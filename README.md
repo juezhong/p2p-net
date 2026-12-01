@@ -2,7 +2,7 @@
 
 安全 P2P 虚拟网络（L3 TUN / 游戏）
 
-> **状态：v0.1 规格已冻结，实现进行中（M0 起）。** 实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
+> **状态：v0.1 代码完成，自动化测试通过；真实双机手工 Gate 未执行。** 实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
 
 ## 产品目标
 
