@@ -24,4 +24,4 @@
 
 ## SDK 基线
 
-`p2p-sdk` 0.2.0 本地分支 `feat/adr-0004-data-plane`（`e2f5cfb`），尚未推送；`Cargo.toml` 暂用绝对 `path` 依赖。SDK 推送/合并后必须在单独变更中改为 `git` URL + 固定 `rev`，见 [001](001-workspace-skeleton.md)。
+`p2p-sdk` 0.2.0 本地分支 `feat/adr-0004-data-plane`（`e2f5cfb`），尚未推送；`Cargo.toml` 使用本地 `file://` git URL + 固定 `rev`。SDK 推送/合并后只需把 URL 换成 GitHub 地址，见 [001](001-workspace-skeleton.md)。

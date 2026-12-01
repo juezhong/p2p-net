@@ -7,12 +7,12 @@
 | 项 | 值 |
 | --- | --- |
 | 分支 | `feat/v0.1-implementation` |
-| 验收基线 tip | `7f6deed3aafd0320b0ffa4b264ce1cefc7cf7849`（`merge: address code review findings`） |
+| 验收基线 tip | `3dbae447d9ffbbc0e1d9d81d62ec31435f76dff3`（`fix(build): pin p2p-sdk via local git rev`；此前的验收/评审合并在其历史中） |
 | 阶段 | **v0.1 代码完成，自动化测试通过；真实双机手工 Gate 未执行。** |
-| 验证环境 | Linux 5.4.0-150-generic x86_64；rustc 1.100.0；cargo 1.100.0；`CARGO_TARGET_DIR=$WS/.tmp/cargo-target-009` |
+| 验证环境 | Linux 5.4.0-150-generic x86_64；rustc 1.100.0；cargo 1.100.0；`CARGO_TARGET_DIR=$WS/.tmp/cargo-target-final` |
 | SDK | `p2p-sdk` **0.2.0**，本地分支 `feat/adr-0004-data-plane` @ `e2f5cfb`，**未推送** |
 
-`Cargo.toml` 目前使用绝对 `path` 依赖 `/home/jrlc/workspace/github_projects/P2P-Proj/p2p-sdk`。这只是本地集成手段：**发布前必须**改为 `git` URL + 固定 `rev`（完整提交 SHA）并更新 `Cargo.lock`（SPEC §4.4、§15，issues/001）。
+`Cargo.toml` 使用本地 `file://` git URL + 固定 `rev`（`e2f5cfb30d79e61e9d18c188b45fa699529bf6da`）。**发布前只需**把 URL 换成 `https://github.com/juezhong/p2p-sdk` 并更新 `Cargo.lock`；`rev` 不需要重新选。之所以不用 `path` 依赖：`cargo fmt --all` 会格式化本地 path 依赖并改写 SDK 检出，而 git 源与发布形态一致（该问题在验收时发现并修复，见 `3dbae44`）。在此之前，GitHub Actions 仍无法在干净 checkout 上解析本地 `file://` URL，因此 CI 仍被阻塞（SPEC §4.4、§15，issues/001）。
 
 **结论边界**：自动化测试只在单机 namespace/loopback 内证明数据面与生命周期；它不证明真实双机、真实 NAT、跨平台或生产权限模型。本文件未把任何 skip 或 namespace 结果写成真实双机成功。
 

@@ -46,3 +46,7 @@ assignee: Claude Code
 - 显式 SKIP：仅 `netns_e2e` 的 oversize 子断言（`skipped:not reproducible through the kernel; covered by the 003 component test`），未计为通过；本次无环境驱动的 skip，0 ignored。
 - 发布阻塞：`p2p-sdk` 0.2.0 分支 `feat/adr-0004-data-plane` @ `e2f5cfb` 未推送，`Cargo.toml` 仍为绝对 `path` 依赖，必须改为 `git` URL + 固定 `rev`；在此之前 `.github/workflows/ci.yml` 无法在干净 checkout 运行。分支未推送、未开 PR。
 - 手工 Gate：SPEC §12.2 的真实双机（LAN、至少一种 NAT、防火墙 `NoDirectPath`、拔网重连、超大包、默认路由/DNS、无残留、3 节点 full mesh）**未执行**；自动化 loopback/netns 结果不代表真实网络成功。清单见 `docs/STATUS.md` §7。
+
+### Addendum：依赖形态与最终 tip
+
+- 验收后追加 `3dbae44`（`fix(build): pin p2p-sdk via local git rev`）：SDK 依赖由绝对 `path` 改为本地 `file://` git URL + 固定 `rev`，避免 `cargo fmt --all` 改写 SDK 检出；最终全量验证在该提交上重跑并全绿（150 个唯一用例）。

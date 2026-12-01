@@ -45,3 +45,8 @@ assignee: Claude Code
 - 合并提交：`a32478a`（`feat/v0.1-implementation`）。
 - 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` → 全绿；28 passed / 0 failed（`net-cli` 集成 4 + `net-core` 单元 24），doc-tests 0。
 - 备注：`LinkError` 定义在 `link.rs`（非 `error.rs`）；`domain` 新增 `LogRecord` 与 `Event::Log` 作为日志通道；`[workspace.lints.cargo] unused_workspace_dependencies = "allow"`（依赖留给 002/005/006，显式放行，rustc 警告未放宽）；`tun` 采用 `0.7`；`p2p-sdk` 已作为本机绝对 path 依赖写入 `[workspace.dependencies]`，但尚无 crate 实际引用，发布前需改为 git URL + 固定 `rev`。
+
+### Addendum：依赖形态改为固定本地 git rev
+
+- `Cargo.toml` 由绝对 `path` 依赖改为 `git = "file:///…/p2p-sdk"` + `rev = "e2f5cfb30d79e61e9d18c188b45fa699529bf6da"`。原因：`cargo fmt --all` 会格式化本地 path 依赖，反复改写 SDK 检出；git 源与发布形态一致，SDK 推送后只改 URL。
+- 验证：`cargo fmt --all -- --check`、clippy、`cargo test --workspace` 在固定 git 源上全绿（150 个唯一用例）；提交 `3dbae44`。

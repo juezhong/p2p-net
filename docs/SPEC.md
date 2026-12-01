@@ -128,7 +128,7 @@ p2p-net/
 
 - Rust + Tokio；QUIC 由 `p2p-sdk` 提供，禁止在本仓库复制 ICE/STUN/NAT/TLS/身份实现。
 - v0.1 基线：`p2p-sdk` **0.2.0**，分支 `feat/adr-0004-data-plane`，commit `e2f5cfb`（ADR-0004 评审修复后的 tip）。相对旧的 `d4cdd2e` 基线，它提供 `TransportTuning`、`LinkOptions { prefer_shared_path }`、`max_datagram_size()` facade、`DirectPeerError::NoDirectPath` 与 `ManagedLinkStatus.local_udp/remote_udp`。
-- 该 SDK 分支**尚未推送**（本阶段不 push）。因此 workspace `Cargo.toml` 暂时使用绝对 `path` 依赖指向工作区的 `p2p-sdk` 检出一份副本；这是本机联调手段，**不是可发布配置**。SDK 推送/合并后必须改为 `git` URL + 固定 `rev` 并更新 `Cargo.lock`，见 [issues/001](../issues/001-workspace-skeleton.md) 与 `docs/STATUS.md`。
+- 该 SDK 分支**尚未推送**（本阶段不 push）。workspace `Cargo.toml` 使用本地 `file://` git URL + 固定 `rev`（`e2f5cfb…`）指向工作区的 `p2p-sdk`：`rev` 已是真实固定值，SDK 推送/合并后只需把 URL 换成 GitHub 地址并更新 `Cargo.lock`。不使用 `path` 依赖，因为 `cargo fmt --all` 会格式化本地 path 依赖、改写 SDK 检出，且与发布形态不一致。见 [issues/001](../issues/001-workspace-skeleton.md) 与 `docs/STATUS.md`。
 - 不使用已推送的 `d4cdd2e`：它没有 P0/P1 API，无法满足 §5.5、§6.5 与 §15 的验收。
 - 依赖只允许通过 workspace 统一版本表引入；`net-cli` 不得直接依赖 `p2p-sdk` 或 `quinn`。
 
@@ -615,7 +615,7 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
 | P1 | `DirectPeerError::NoDirectPath` | 已实现 | 满足“无直连必须明确失败” |
 | P1 | `ManagedLinkStatus.local_udp/remote_udp` | 已实现 | 诊断与 NAT 复用验证 |
 
-- 上述 API 仅在本地分支 `feat/adr-0004-data-plane`（`e2f5cfb`）存在，**未 push、未合并**；真实 NAT 与跨平台 CI 未验证（见 SDK STATUS）。p2p-net 以本地 `path` 依赖联调，发布前必须切换为固定 `git` rev。
+- 上述 API 仅在本地分支 `feat/adr-0004-data-plane`（`e2f5cfb`）存在，**未 push、未合并**；真实 NAT 与跨平台 CI 未验证（见 SDK STATUS）。p2p-net 以本地 `file://` git URL + 固定 `rev` 联调；发布前只需把 URL 换成 GitHub 地址（rev 已固定）。
 - 升级流程：单独变更改 `Cargo.toml` 依赖来源 + `Cargo.lock`，跑全量测试与双机回归，记录在 `docs/STATUS.md`。
 
 ## 16. 风险与未验证项
