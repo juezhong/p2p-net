@@ -3,8 +3,13 @@
 
 pub mod config;
 pub mod domain;
+pub mod engine;
 pub mod error;
 pub mod io;
+#[cfg(any(test, feature = "test-util"))]
+pub mod io_mock;
 pub mod link;
+pub mod mock_link;
+pub mod packet;
 #[cfg(target_os = "linux")]
 pub mod tun;
