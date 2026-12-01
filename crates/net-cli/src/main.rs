@@ -1,7 +1,9 @@
-//! `p2p-net` CLI (SPEC §11). v0.1 ships `run`, `pair`, `status` and
-//! `config check`; the remaining M4 subcommands belong to ticket 008.
+//! `p2p-net` CLI (SPEC §11). Subcommands: `run`, `pair`, `peers`, `status`,
+//! `disconnect`, `config check` and `doctor`.
 
 mod client;
+mod doctor;
+mod logging;
 mod run;
 
 use std::io::Read;
@@ -40,6 +42,9 @@ enum Commands {
         /// Override this node's virtual IP.
         #[arg(long, value_name = "IP")]
         virtual_ip: Option<VirtualIp>,
+        /// Show peer addresses and ports in logs (never keys or packet data).
+        #[arg(long)]
+        verbose: bool,
         /// Validate configuration and preflight only; create no TUN or socket.
         #[arg(long)]
         dry_run: bool,
@@ -75,8 +80,32 @@ enum Commands {
         #[arg(long, group = "pair_action")]
         reject: bool,
     },
+    /// List configured peers and their live session state.
+    ///
+    /// Peers without a live session are marked “未连接/未信任”; listing a peer
+    /// never implies that it is trusted.
+    Peers,
     /// Show a human-readable status snapshot from the running engine.
-    Status,
+    Status {
+        /// Print the stable `StatusSnapshot` JSON fields instead.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close one peer session, or every session with `--all`.
+    ///
+    /// The TUN device and the `run` process stay alive, so peers can be paired
+    /// again afterwards.
+    #[command(group(ArgGroup::new("disconnect_target").required(true)))]
+    Disconnect {
+        /// Peer virtual IP to disconnect.
+        #[arg(group = "disconnect_target")]
+        peer: Option<VirtualIp>,
+        /// Close every peer session instead of a single peer.
+        #[arg(long, group = "disconnect_target")]
+        all: bool,
+    },
+    /// Diagnose TUN, capabilities, configuration, control socket and DATAGRAM.
+    Doctor,
 }
 
 #[derive(Debug, Subcommand)]
@@ -102,12 +131,14 @@ fn main() -> ExitCode {
             tun_name,
             mtu,
             virtual_ip,
+            verbose,
             dry_run,
         } => run::run(run::RunArgs {
             config,
             tun_name,
             mtu,
             virtual_ip,
+            verbose,
             dry_run,
         }),
         Commands::Pair {
@@ -124,7 +155,10 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Commands::Status => client::status(),
+        Commands::Peers => client::peers(),
+        Commands::Status { json } => client::status(json),
+        Commands::Disconnect { peer, all } => client::disconnect(peer, all),
+        Commands::Doctor => doctor::run(),
     }
 }
 
@@ -293,10 +327,70 @@ mod tests {
     }
 
     #[test]
-    fn status_subcommand_parses() {
+    fn status_subcommand_parses_human_and_json() {
         assert!(matches!(
             parse(&["p2p-net", "status"]).unwrap().command,
-            Commands::Status
+            Commands::Status { json: false }
         ));
+        assert!(matches!(
+            parse(&["p2p-net", "status", "--json"]).unwrap().command,
+            Commands::Status { json: true }
+        ));
+    }
+
+    #[test]
+    fn peers_subcommand_parses() {
+        assert!(matches!(
+            parse(&["p2p-net", "peers"]).unwrap().command,
+            Commands::Peers
+        ));
+    }
+
+    #[test]
+    fn disconnect_requires_one_target() {
+        assert!(parse(&["p2p-net", "disconnect"]).is_err());
+        assert!(parse(&["p2p-net", "disconnect", "10.77.0.2", "--all"]).is_err());
+
+        match parse(&["p2p-net", "disconnect", "10.77.0.2"])
+            .unwrap()
+            .command
+        {
+            Commands::Disconnect { peer, all } => {
+                assert_eq!(peer, Some("10.77.0.2".parse().unwrap()));
+                assert!(!all);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&["p2p-net", "disconnect", "--all"]).unwrap().command {
+            Commands::Disconnect { peer, all } => {
+                assert_eq!(peer, None);
+                assert!(all);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn doctor_subcommand_parses() {
+        assert!(matches!(
+            parse(&["p2p-net", "doctor"]).unwrap().command,
+            Commands::Doctor
+        ));
+    }
+
+    #[test]
+    fn run_accepts_verbose() {
+        match parse(&["p2p-net", "run", "--verbose", "--dry-run"])
+            .unwrap()
+            .command
+        {
+            Commands::Run {
+                verbose, dry_run, ..
+            } => {
+                assert!(verbose);
+                assert!(dry_run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

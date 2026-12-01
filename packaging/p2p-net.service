@@ -1,0 +1,37 @@
+[Unit]
+Description=p2p-net secure L3 P2P virtual network
+Documentation=file:/usr/share/doc/p2p-net/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=p2pnet
+Group=p2pnet
+ExecStart=/usr/bin/p2p-net run --config /etc/p2p-net/config.toml
+Restart=on-failure
+RestartSec=5s
+
+# SPEC §7.2: ambient CAP_NET_ADMIN without running as root. Do not enable
+# PrivateDevices=yes here; the service needs /dev/net/tun.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+DeviceAllow=/dev/net/tun rw
+
+# The control socket lives under $XDG_RUNTIME_DIR/p2p-net/control.sock.
+RuntimeDirectory=p2p-net
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run
+
+# Logs go to stderr and are collected by journald; no custom log files.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=p2p-net
+
+ReadOnlyPaths=/etc/p2p-net
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

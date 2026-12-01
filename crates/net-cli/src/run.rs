@@ -12,7 +12,10 @@ use net_core::control::{bind_listener, default_socket_path, serve_with_shutdown}
 use net_core::domain::Event;
 use net_core::engine::spawn_data_plane;
 use net_core::error::NetError;
+use net_core::redact::Redaction;
 use net_core::tun::TunDevice;
+
+use crate::logging;
 
 /// Options accepted by `p2p-net run`.
 pub struct RunArgs {
@@ -24,12 +27,16 @@ pub struct RunArgs {
     pub mtu: Option<u16>,
     /// `--virtual-ip` override.
     pub virtual_ip: Option<VirtualIp>,
+    /// `--verbose`: show addresses and ports in logs.
+    pub verbose: bool,
     /// `--dry-run`: validate and preflight only.
     pub dry_run: bool,
 }
 
 /// Execute `p2p-net run`.
 pub fn run(args: RunArgs) -> ExitCode {
+    logging::init(args.verbose);
+    let redaction = Redaction::new(args.verbose);
     let config = match resolve_config(&args) {
         Ok(config) => config,
         Err(code) => return code,
@@ -48,7 +55,7 @@ pub fn run(args: RunArgs) -> ExitCode {
             return ExitCode::from(7);
         }
     };
-    runtime.block_on(run_engine(config))
+    runtime.block_on(run_engine(config, redaction))
 }
 
 fn resolve_config(args: &RunArgs) -> Result<NetworkConfig, ExitCode> {
@@ -105,7 +112,21 @@ fn dry_run(config: &NetworkConfig) -> ExitCode {
     }
 }
 
-async fn run_engine(config: NetworkConfig) -> ExitCode {
+async fn run_engine(config: NetworkConfig, redaction: Redaction) -> ExitCode {
+    // Install SIGINT/SIGTERM handlers before creating any resource: the TUN
+    // interface becomes visible before startup finishes, so an early signal
+    // must already enter the normal cleanup path (SPEC §7.4).
+    let (mut sigint, mut sigterm) = match (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) {
+        (Ok(sigint), Ok(sigterm)) => (sigint, sigterm),
+        (Err(error), _) | (_, Err(error)) => {
+            eprintln!("run: failed to install signal handlers: {error}");
+            return ExitCode::from(7);
+        }
+    };
+
     let socket_path = match default_socket_path() {
         Some(path) => path,
         None => {
@@ -138,18 +159,6 @@ async fn run_engine(config: NetworkConfig) -> ExitCode {
     let actor = ActorHandle::spawn(config.clone(), data_plane, events);
     let mut event_rx = actor.subscribe();
 
-    let (mut sigint, mut sigterm) = match (
-        signal(SignalKind::interrupt()),
-        signal(SignalKind::terminate()),
-    ) {
-        (Ok(sigint), Ok(sigterm)) => (sigint, sigterm),
-        (Err(error), _) | (_, Err(error)) => {
-            eprintln!("run: failed to install signal handlers: {error}");
-            actor.shutdown().await;
-            return ExitCode::from(7);
-        }
-    };
-
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let server = tokio::spawn(serve_with_shutdown(listener, actor.clone(), shutdown_rx));
 
@@ -164,7 +173,7 @@ async fn run_engine(config: NetworkConfig) -> ExitCode {
     let code = tokio::select! {
         _ = sigint.recv() => ExitCode::SUCCESS,
         _ = sigterm.recv() => ExitCode::SUCCESS,
-        code = pump_events(&mut event_rx) => code,
+        code = pump_events(&mut event_rx, &redaction) => code,
     };
 
     let _ = shutdown_tx.send(true);
@@ -174,13 +183,13 @@ async fn run_engine(config: NetworkConfig) -> ExitCode {
     code
 }
 
-async fn pump_events(events: &mut broadcast::Receiver<Event>) -> ExitCode {
+async fn pump_events(events: &mut broadcast::Receiver<Event>, redaction: &Redaction) -> ExitCode {
     use tokio::sync::broadcast::error::RecvError;
 
     loop {
         match events.recv().await {
             Ok(event) => {
-                print_event(&event);
+                print_event(&event, redaction);
                 if let Event::Error(error) = &event {
                     if matches!(error, NetError::Tun(_)) {
                         // A failing TUN read/write is fatal (SPEC §10.1).
@@ -194,11 +203,30 @@ async fn pump_events(events: &mut broadcast::Receiver<Event>) -> ExitCode {
     }
 }
 
-fn print_event(event: &Event) {
+fn print_event(event: &Event, redaction: &Redaction) {
     match event {
         Event::EngineState(state) => println!("engine: {state:?}"),
         Event::PeerState { peer, state } => println!("peer {peer}: {state:?}"),
-        Event::Error(error) => eprintln!("error: {error}"),
+        Event::Error(error) => {
+            // Error text may contain a remote endpoint; redact it unless the
+            // operator asked for `--verbose` (SPEC §6.5, §10.2).
+            eprintln!("error: {}", redaction.text(&error.to_string()));
+            if matches!(error, NetError::Tun(_)) {
+                tracing::error!(
+                    event = "fatal_error",
+                    category = error.category(),
+                    error = %error,
+                    "fatal engine error"
+                );
+            } else {
+                tracing::warn!(
+                    event = "engine_error",
+                    category = error.category(),
+                    error = %error,
+                    "engine error"
+                );
+            }
+        }
         Event::Log(record) => println!("[{}] {}", record.level, record.message),
         // Pairing text is printed exactly once by the `pair` client, and
         // periodic link statistics are surfaced by `status`.
@@ -236,6 +264,7 @@ mod tests {
             tun_name: Some("p2ptest9".to_string()),
             mtu: Some(1000),
             virtual_ip: Some("10.77.0.9".parse().unwrap()),
+            verbose: false,
             dry_run: true,
         };
         let config = apply_overrides(base_config(), &args);
@@ -254,6 +283,7 @@ mod tests {
             tun_name: None,
             mtu: None,
             virtual_ip: None,
+            verbose: false,
             dry_run: false,
         };
         assert_eq!(apply_overrides(base_config(), &args), base_config());
