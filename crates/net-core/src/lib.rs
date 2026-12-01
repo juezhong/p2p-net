@@ -6,3 +6,5 @@ pub mod domain;
 pub mod error;
 pub mod io;
 pub mod link;
+#[cfg(target_os = "linux")]
+pub mod tun;
