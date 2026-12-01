@@ -1,10 +1,10 @@
 ---
 id: 008
 title: CLI 完整、日志与打包
-status: open
+status: closed
 blocked_by: [006, 007]
 blocks: [009]
-assignee:
+assignee: Claude Code
 ---
 
 # CLI 完整、日志与打包（M4）
@@ -40,3 +40,14 @@ assignee:
 ## 备注
 
 - 发布产物（二进制打包）不在 v0.1 自动化范围；`cargo build --release` 可复现即可。
+
+## Resolution
+
+- 分支：`worktree-agent-a53053b3059364d75`（tip `fd73b1c`），经 `--no-ff` 合并入 `feat/v0.1-implementation`。
+- 合并提交（merge SHA）：`a632a0304ad0c092c9c306647ace24871acd41f3`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 共 **134** 个测试全部通过（net-cli 31 = 25 单元 + 6 集成；net-core 103 = 100 单元 + 3 集成），含新增的脱敏、JSON 稳定性、`doctor` 与 CLI 参数解析测试，以及 007 及更早的集成测试（cleanup/config_check/run_dry_run/netns_e2e/quic_loopback/tun_kernel）。
+- 偏差：
+  - 控制 socket 缺失视为硬失败（exit 3），依据 SPEC §11。
+  - SIGINT/SIGTERM 处理器在创建 TUN 之前安装，修复启动阶段的信号竞态。
+  - 脱敏隐藏日志中所有 IPv4 字面量（含虚拟 IP）；人类可读的 CLI 输出仍显示虚拟 IP。
+  - 无伪造守护进程的集成测试；JSON 字段稳定性由构造快照的 `serde_json::Value` 测试锁定。
