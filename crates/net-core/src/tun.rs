@@ -14,6 +14,7 @@ use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -187,6 +188,53 @@ impl TunDevice {
     /// Configured MTU in bytes.
     pub fn mtu(&self) -> u16 {
         self.mtu
+    }
+
+    /// Split the device into the two halves the data plane uses.
+    ///
+    /// The read half is single-consumer ([`PacketSource`]) and owns a reusable
+    /// read buffer; the write half is the shared [`PacketSink`]. Both halves
+    /// keep the same device alive, so the cleanup guards (route, `rp_filter`
+    /// and fd) run only when the last half is dropped.
+    pub fn into_split(self) -> (Box<dyn PacketSource>, Arc<dyn PacketSink>) {
+        let buffer_len = usize::from(self.mtu);
+        let device = Arc::new(self);
+        let source: Box<dyn PacketSource> = Box::new(TunReadHalf {
+            device: Arc::clone(&device),
+            read_buf: vec![0; buffer_len],
+        });
+        let sink: Arc<dyn PacketSink> = device;
+        (source, sink)
+    }
+}
+
+/// Read half returned by [`TunDevice::into_split`].
+///
+/// It reads through a shared [`Arc<TunDevice>`] but owns its read buffer: the
+/// [`PacketSource`] contract gives `read_packet` exclusive access, so no lock is
+/// needed and no allocation happens per packet.
+struct TunReadHalf {
+    device: Arc<TunDevice>,
+    read_buf: Vec<u8>,
+}
+
+#[async_trait]
+impl PacketSource for TunReadHalf {
+    async fn read_packet(&mut self) -> io::Result<Bytes> {
+        loop {
+            let mut ready = self.device.fd.readable().await?;
+            let result = {
+                let buffer = &mut self.read_buf;
+                ready.try_io(|inner| read_fd(inner.as_raw_fd(), buffer))
+            };
+            match result {
+                Ok(read) => {
+                    let length = read?;
+                    return Ok(Bytes::copy_from_slice(&self.read_buf[..length]));
+                }
+                Err(_would_block) => continue,
+            }
+        }
     }
 }
 

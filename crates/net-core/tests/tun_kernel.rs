@@ -15,7 +15,6 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use net_core::config::NetworkConfig;
-use net_core::io::{PacketSink, PacketSource};
 use net_core::tun::TunDevice;
 
 /// Set in the re-exec'd child so it runs the real test body.
@@ -107,7 +106,7 @@ async fn exercise_tun() {
     };
 
     TunDevice::preflight(&config).expect("preflight without creating the device");
-    let mut tun = TunDevice::open(&config).expect("open TUN device");
+    let tun = TunDevice::open(&config).expect("open TUN device");
     assert_eq!(tun.name(), TUN_NAME);
     assert_eq!(tun.mtu(), 1160);
 
@@ -129,6 +128,9 @@ async fn exercise_tun() {
         "subnet route missing from `ip route`: {routes}"
     );
 
+    // The data plane consumes the two halves, never the `TunDevice` directly.
+    let (mut source, sink) = tun.into_split();
+
     let socket = UdpSocket::bind("10.77.0.1:0").expect("bind UDP socket");
     socket
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -139,7 +141,7 @@ async fn exercise_tun() {
     socket
         .send_to(b"from-host", "10.77.0.99:9")
         .expect("send UDP packet through the TUN route");
-    let packet = tokio::time::timeout(Duration::from_secs(2), tun.read_packet())
+    let packet = tokio::time::timeout(Duration::from_secs(2), source.read_packet())
         .await
         .expect("timed out waiting for a TUN packet")
         .expect("read packet from TUN");
@@ -162,13 +164,27 @@ async fn exercise_tun() {
 
     // TUN -> host: write a constructed IPv4/UDP packet; the socket must get it.
     let reply = build_udp_packet([10, 77, 0, 99], [10, 77, 0, 1], 9, local_port, b"from-tun");
-    tun.write_packet(&reply).await.expect("write packet to TUN");
+    sink.write_packet(&reply)
+        .await
+        .expect("write packet to TUN");
     let mut buffer = [0u8; 64];
     let received = socket.recv(&mut buffer).expect("receive packet from TUN");
     assert_eq!(&buffer[..received], b"from-tun");
 
-    // Dropping the device must remove the route and the interface.
-    drop(tun);
+    // The write half still holds the device, so dropping the read half alone
+    // must not clean up yet.
+    drop(source);
+    let link = Command::new("ip")
+        .args(["link", "show", "dev", TUN_NAME])
+        .output()
+        .expect("run `ip link show`");
+    assert!(
+        link.status.success(),
+        "interface disappeared before the last half was dropped"
+    );
+
+    // Dropping the last half runs the guards: route, rp_filter and fd close.
+    drop(sink);
     let link = Command::new("ip")
         .args(["link", "show", "dev", TUN_NAME])
         .output()
