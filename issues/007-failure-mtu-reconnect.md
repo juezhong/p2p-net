@@ -18,7 +18,7 @@ assignee:
    - 单元测试：校验和、截断长度、DF=0 不生成、非本地源不生成。
 2. 重连语义（SPEC §6.4、§9.4）：
    - `Reconnecting` 期间最多缓冲 50 ms，之后丢弃并计数（`drop_reconnecting`，新增到 `LinkStats` 与 status）。
-   - generation 变化：清空发送队列、重置本窗口统计、重算有效 MTU；广播 `PeerState`。
+   - generation 变化：重置本窗口统计、重算有效 MTU、广播 `PeerState`；发送队列按 50 ms 缓冲规则处理（超时丢弃并计入 `drop_reconnecting`，未超时的包在重连成功后继续发送），不无条件清空。同步更新 003 中“generation 清空队列”的测试。
    - 只有 `ManagedLinkPhase::AuthenticationFailed`/`Stopped` 映射为 `Failed`；SDK 无限退避期间保持 `Reconnecting`，不自行重拨。
 3. MTU 守卫：
    - 有效 MTU < 576 → 该 peer 进入 `Failed`，错误 `TransportError::MtuTooSmall`；不静默降级。

@@ -281,7 +281,7 @@ pub enum SendError { Full, TooLarge, Closed, Unsupported }
 - 只有 6 个方法；不预设计“多路径调度器”接口。
 - `QuicDatagramLink` 是唯一生产实现，内部持有 `ManagedAuthenticatedLink`（保活）与 `quinn::Connection`。
 - 测试用 `LoopbackLink`/`MockLink` 实现同一 trait，不引入 SDK。
-- `generation` 变化时，core 清空该 peer 的发送队列与统计窗口，重新计算有效 MTU。
+- `generation` 变化时，core 重置该 peer 的统计窗口并重新计算有效 MTU；发送队列按 §9.4 的 50 ms 重连缓冲处理——超过 50 ms 的包丢弃并计数，未超时的包在重连成功后继续发送（不无条件清空）。
 
 #### 6.3.1 TUN 接缝（PacketSource / PacketSink）
 
