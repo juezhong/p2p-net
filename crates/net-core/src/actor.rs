@@ -842,6 +842,12 @@ impl Actor {
                 record.state,
                 SessionState::Connected | SessionState::Reconnecting
             ),
+            // The data plane fails a connected peer whose effective MTU fell
+            // below 576 or whose link lost DATAGRAM support (ticket 007).
+            SessionState::Failed => matches!(
+                record.state,
+                SessionState::Connecting | SessionState::Connected | SessionState::Reconnecting
+            ),
             SessionState::Closed => matches!(
                 record.state,
                 SessionState::Connecting
@@ -855,9 +861,11 @@ impl Actor {
             return;
         }
         record.state = state;
-        if state == SessionState::Closed {
+        if matches!(state, SessionState::Closed | SessionState::Failed) {
             record.transport = None;
             record.deadline = None;
+        }
+        if state == SessionState::Closed {
             if let Some(plane) = self.data_plane.as_ref() {
                 plane.remove_peer(peer);
             }

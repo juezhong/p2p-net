@@ -16,5 +16,9 @@ net-core = { path = "../net-core" }
 serde_json.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+# Used by the SIGINT/SIGKILL cleanup test to signal the spawned binary.
+libc.workspace = true
+
 [lints]
 workspace = true

@@ -25,5 +25,10 @@ toml.workspace = true
 tracing.workspace = true
 tun.workspace = true
 
+[dev-dependencies]
+# Deterministic `tokio::time::pause`/`advance` for the reconnect-buffer tests
+# (ticket 007); kept out of production feature unification.
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true
