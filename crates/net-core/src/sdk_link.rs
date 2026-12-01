@@ -20,7 +20,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::error::{NetError, TransportError};
-use crate::link::{LinkError, LinkState, LinkStats, PacketLink, SendError};
+use crate::link::{effective_mtu, LinkError, LinkState, LinkStats, PacketLink, SendError};
+use crate::util::lock;
 
 /// How long [`QuicDatagramLink::new`] waits for the first authenticated link
 /// generation before reporting a closed transport.
@@ -145,7 +146,7 @@ impl QuicDatagramLink {
 
     /// Snapshot the current authenticated connection without holding the lock.
     fn current_connection(&self) -> Option<Connection> {
-        let link = self.link.lock().unwrap();
+        let link = lock(&self.link);
         link.as_ref().and_then(ManagedAuthenticatedLink::current)
     }
 
@@ -186,6 +187,11 @@ impl Drop for QuicDatagramLink {
     }
 }
 
+/// Convert a `Connection::rtt()` duration into whole milliseconds.
+fn duration_ms(duration: Duration) -> u32 {
+    u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
+}
+
 #[async_trait]
 impl PacketLink for QuicDatagramLink {
     fn max_packet_size(&self) -> usize {
@@ -201,7 +207,7 @@ impl PacketLink for QuicDatagramLink {
         let length = packet.len() as u64;
         match connection.send_datagram(packet) {
             Ok(()) => {
-                let mut stats = self.stats.lock().unwrap();
+                let mut stats = lock(&self.stats);
                 stats.sent_packets = stats.sent_packets.saturating_add(1);
                 stats.sent_bytes = stats.sent_bytes.saturating_add(length);
                 Ok(())
@@ -230,7 +236,7 @@ impl PacketLink for QuicDatagramLink {
                     }
                     match connection.read_datagram().await {
                         Ok(packet) => {
-                            let mut stats = self.stats.lock().unwrap();
+                            let mut stats = lock(&self.stats);
                             stats.received_packets = stats.received_packets.saturating_add(1);
                             stats.received_bytes =
                                 stats.received_bytes.saturating_add(packet.len() as u64);
@@ -259,28 +265,32 @@ impl PacketLink for QuicDatagramLink {
 
     fn stats(&self) -> LinkStats {
         let snapshot = self.status.borrow().clone();
-        let mut stats = *self.stats.lock().unwrap();
+        let mut stats = *lock(&self.stats);
         stats.generation = snapshot.generation;
-        stats.effective_mtu = if snapshot.phase == ManagedLinkPhase::Connected {
+        let connected = snapshot.phase == ManagedLinkPhase::Connected;
+        stats.effective_mtu = if connected {
             snapshot
                 .connection
                 .as_ref()
                 .and_then(|connection| connection.max_datagram_size())
-                .unwrap_or(0)
-                .min(usize::from(u16::MAX)) as u16
+                .map_or(0, |size| effective_mtu(u16::MAX, size))
         } else {
             0
         };
+        stats.rtt_ms = snapshot
+            .connection
+            .as_ref()
+            .map(|connection| duration_ms(connection.rtt()));
         stats
     }
 
     async fn shutdown(&self) {
-        let monitor = self.monitor.lock().unwrap().take();
+        let monitor = lock(&self.monitor).take();
         if let Some(handle) = monitor {
             handle.abort();
             let _ = handle.await;
         }
-        let link = self.link.lock().unwrap().take();
+        let link = lock(&self.link).take();
         if let Some(link) = link {
             link.shutdown().await;
         }
@@ -296,7 +306,9 @@ fn map_state(status: &ManagedLinkStatus) -> LinkState {
         ManagedLinkPhase::Reconnecting => LinkState::Reconnecting {
             generation: status.generation,
         },
-        ManagedLinkPhase::AuthenticationFailed | ManagedLinkPhase::Stopped => LinkState::Closed,
+        ManagedLinkPhase::AuthenticationFailed | ManagedLinkPhase::Stopped => LinkState::Failed {
+            generation: status.generation,
+        },
     }
 }
 
@@ -344,11 +356,21 @@ mod tests {
         );
         assert_eq!(
             map_state(&status(ManagedLinkPhase::AuthenticationFailed, 3)),
-            LinkState::Closed
+            LinkState::Failed { generation: 3 }
         );
         assert_eq!(
             map_state(&status(ManagedLinkPhase::Stopped, 3)),
-            LinkState::Closed
+            LinkState::Failed { generation: 3 }
+        );
+    }
+
+    #[test]
+    fn rtt_durations_convert_to_milliseconds() {
+        assert_eq!(duration_ms(Duration::from_millis(42)), 42);
+        assert_eq!(duration_ms(Duration::from_micros(999)), 0);
+        assert_eq!(
+            duration_ms(Duration::from_secs(u64::from(u32::MAX) + 1)),
+            u32::MAX
         );
     }
 }

@@ -25,7 +25,15 @@ pub enum LinkState {
         /// Generation of the last connected link.
         generation: u64,
     },
-    /// Link is closed and will not retry.
+    /// The link failed authentication or was stopped and will not retry.
+    ///
+    /// This is terminal for the peer: the engine maps it to
+    /// [`crate::domain::SessionState::Failed`] (SPEC §6.4, §9.4).
+    Failed {
+        /// Generation of the last connected link.
+        generation: u64,
+    },
+    /// Link is closed and will not produce more packets.
     Closed,
 }
 
@@ -78,10 +86,25 @@ pub struct LinkStats {
     pub drop_too_large: u64,
     /// Packets dropped because no peer matched the destination.
     pub drop_unknown_destination: u64,
+    /// Packets dropped because they were malformed (<20 bytes or bad IPv4).
+    #[serde(default)]
+    pub drop_invalid: u64,
     /// Packets dropped after the 50 ms reconnecting buffer expired.
     pub drop_reconnecting: u64,
     /// Effective MTU for this link, in bytes.
     pub effective_mtu: u16,
+    /// Round-trip time of the current connection, in milliseconds.
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+}
+
+/// Effective MTU is the smaller of the configured TUN MTU and the link's
+/// current maximum packet size (SPEC §5.4).
+///
+/// Link implementations without a configured MTU pass [`u16::MAX`] as
+/// `config_mtu` to derive the link-side value.
+pub fn effective_mtu(config_mtu: u16, link_max: usize) -> u16 {
+    u16::try_from(link_max).unwrap_or(u16::MAX).min(config_mtu)
 }
 
 /// A full-duplex channel that carries complete IPv4 packets for one peer.

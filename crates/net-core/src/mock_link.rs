@@ -12,12 +12,15 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 
-use crate::link::{LinkError, LinkState, LinkStats, PacketLink, SendError};
+use crate::link::{effective_mtu, LinkError, LinkState, LinkStats, PacketLink, SendError};
+use crate::util::lock;
 
 /// Capacity of the in-memory receive queue between paired links.
 const MOCK_QUEUE_CAPACITY: usize = 1024;
 /// Generation of a freshly created, already-connected mock link.
 const INITIAL_GENERATION: u64 = 1;
+/// Fixed round-trip time reported by every [`MockLink`].
+pub const MOCK_RTT_MS: u32 = 7;
 
 /// Test handle for the far end of a [`MockLink`].
 #[derive(Debug)]
@@ -45,10 +48,11 @@ impl MockControls {
     /// Move this link to `Connected { generation + 1 }` and reset its counters.
     pub fn reconnect(&self) {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let effective_mtu = effective_mtu(self.max_packet_size.load(Ordering::SeqCst));
+        let effective_mtu = effective_mtu(u16::MAX, self.max_packet_size.load(Ordering::SeqCst));
         *lock(&self.stats) = LinkStats {
             generation,
             effective_mtu,
+            rtt_ms: Some(MOCK_RTT_MS),
             ..LinkStats::default()
         };
         self.state.send_replace(LinkState::Connected { generation });
@@ -59,10 +63,16 @@ impl MockControls {
         self.state.send_replace(LinkState::Closed);
     }
 
+    /// Permanently fail this link (`AuthenticationFailed`/`Stopped`).
+    pub fn fail(&self) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        self.state.send_replace(LinkState::Failed { generation });
+    }
+
     /// Change the largest packet this link accepts.
     pub fn set_max_packet_size(&self, size: usize) {
         self.max_packet_size.store(size, Ordering::SeqCst);
-        lock(&self.stats).effective_mtu = effective_mtu(size);
+        lock(&self.stats).effective_mtu = effective_mtu(u16::MAX, size);
     }
 }
 
@@ -96,12 +106,14 @@ impl MockLink {
         let b_gen = Arc::new(AtomicU64::new(INITIAL_GENERATION));
         let a_stats = Arc::new(Mutex::new(LinkStats {
             generation: INITIAL_GENERATION,
-            effective_mtu: effective_mtu(max_packet_size),
+            effective_mtu: effective_mtu(u16::MAX, max_packet_size),
+            rtt_ms: Some(MOCK_RTT_MS),
             ..LinkStats::default()
         }));
         let b_stats = Arc::new(Mutex::new(LinkStats {
             generation: INITIAL_GENERATION,
-            effective_mtu: effective_mtu(max_packet_size),
+            effective_mtu: effective_mtu(u16::MAX, max_packet_size),
+            rtt_ms: Some(MOCK_RTT_MS),
             ..LinkStats::default()
         }));
 
@@ -203,16 +215,6 @@ impl PacketLink for MockLink {
         // Nothing to release: the mpsc queues are dropped with the link and
         // the state channel is shared with [`MockControls`].
     }
-}
-
-fn effective_mtu(max_packet_size: usize) -> u16 {
-    max_packet_size.min(usize::from(u16::MAX)) as u16
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]

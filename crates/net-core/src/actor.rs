@@ -10,11 +10,9 @@
 //! `Connected` session only after the link reports a usable DATAGRAM size.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use p2p_sdk::transport_session::ConnectedTransportPeer;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -29,6 +27,7 @@ use crate::error::{NetError, PairingError};
 use crate::link::LinkStats;
 use crate::pairing::Pairing;
 use crate::sdk_link::{transport_tuning, QuicDatagramLink};
+use crate::util::catch_panic;
 
 /// Default pairing step timeout (SPEC §9.1).
 pub const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
@@ -44,7 +43,7 @@ pub struct PeerStatus {
     pub state: SessionState,
     /// Link generation, when a link exists.
     pub generation: Option<u64>,
-    /// Bootstrap round-trip time in milliseconds, when a transport exists.
+    /// Current link round-trip time in milliseconds, when a link exists.
     pub rtt_ms: Option<f64>,
     /// Per-link counters and effective MTU; zeroed when no link exists.
     pub stats: LinkStats,
@@ -59,6 +58,9 @@ pub struct StatusSnapshot {
     pub peers: Vec<PeerStatus>,
     /// Data-plane-wide count of packets with no known destination.
     pub drop_unknown_destination: u64,
+    /// Data-plane-wide count of malformed packets (SPEC §5.3).
+    #[serde(default)]
+    pub drop_invalid: u64,
 }
 
 /// Result of one [`ActorHandle::execute`] call.
@@ -117,6 +119,8 @@ impl ActorHandle {
         let (commands, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (feedback_tx, feedback_rx) = mpsc::unbounded_channel();
         let engine_events = events.subscribe();
+        let stop = data_plane.stop_sender();
+        let task_events = events.clone();
         let actor = Actor {
             config,
             data_plane: Some(data_plane),
@@ -129,7 +133,16 @@ impl ActorHandle {
             sessions: SessionTable::new(),
             pairing_timeout,
         };
-        tokio::spawn(actor.run());
+        tokio::spawn(async move {
+            if let Err(message) = catch_panic(actor.run()).await {
+                // Best-effort cleanup: stop the data plane and surface a fatal
+                // error so `run` exits 7 (SPEC §10.1, §10.5).
+                let _ = task_events.send(Event::Error(NetError::fatal_panic(format!(
+                    "engine actor panicked: {message}"
+                ))));
+                stop.send_replace(true);
+            }
+        });
         Self { commands, events }
     }
 
@@ -213,7 +226,7 @@ enum Feedback {
     Connected {
         peer: VirtualIp,
         pairing_id: u64,
-        result: Result<(Arc<ConnectedTransportPeer>, QuicDatagramLink), NetError>,
+        result: Result<QuicDatagramLink, NetError>,
     },
 }
 
@@ -221,7 +234,6 @@ struct PeerRecord {
     state: SessionState,
     pairing_id: u64,
     pairing: Option<Pairing>,
-    transport: Option<Arc<ConnectedTransportPeer>>,
     job: Option<JoinHandle<()>>,
     deadline: Option<Instant>,
     /// When this peer's pairing flow started, for `duration_ms` audit logs.
@@ -235,7 +247,6 @@ impl PeerRecord {
             state: SessionState::Idle,
             pairing_id: 0,
             pairing: None,
-            transport: None,
             job: None,
             deadline: None,
             started_at: None,
@@ -310,7 +321,6 @@ impl SessionTable {
                 state: SessionState::Pairing,
                 pairing_id,
                 pairing: None,
-                transport: None,
                 job: None,
                 deadline: Some(deadline),
                 started_at: Some(Instant::now()),
@@ -335,12 +345,38 @@ fn ensure_pairing_allowed(state: SessionState) -> Result<(), NetError> {
     }
 }
 
-/// `Disconnect` only makes sense for a live or connecting session.
+/// `Disconnect` clears any session that still owns a link or a terminal
+/// failure: a `Failed` peer must be disconnectable to reach `Closed`
+/// (SPEC §6.4). `Idle` has nothing to disconnect.
 fn ensure_disconnectable(state: SessionState) -> Result<(), NetError> {
     match state {
-        SessionState::Connecting | SessionState::Connected | SessionState::Reconnecting => Ok(()),
+        SessionState::Connecting
+        | SessionState::Connected
+        | SessionState::Reconnecting
+        | SessionState::Failed => Ok(()),
         _ => Err(NetError::Internal("peer is not connected".to_string())),
     }
+}
+
+/// Outcome of a deadline that expired while in `state`.
+///
+/// Pairing steps return to `Idle` (SPEC §9.1); only the connect phase is a
+/// terminal failure (SPEC §6.4).
+fn timed_out_state(state: SessionState) -> SessionState {
+    match state {
+        SessionState::Pairing => SessionState::Idle,
+        _ => SessionState::Failed,
+    }
+}
+
+/// Emit the command error and answer the requester with the same failure.
+fn fail_command(
+    events: &broadcast::Sender<Event>,
+    error: NetError,
+    reply: oneshot::Sender<CommandOutcome>,
+) {
+    let _ = events.send(Event::Error(error.clone()));
+    let _ = reply.send(CommandOutcome::failure(error));
 }
 
 fn ensure_configured(config: &NetworkConfig, peer: VirtualIp) -> Result<(), NetError> {
@@ -450,9 +486,7 @@ impl Actor {
         reply: oneshot::Sender<CommandOutcome>,
     ) {
         if let Err(error) = ensure_configured(&self.config, peer) {
-            let _ = self.events.send(Event::Error(error.clone()));
-            let _ = reply.send(CommandOutcome::failure(error));
-            return;
+            return fail_command(&self.events, error, reply);
         }
 
         match action {
@@ -476,9 +510,7 @@ impl Actor {
         let (pairing_id, previous) = match self.sessions.start_pairing(peer, deadline) {
             Ok(started) => started,
             Err(error) => {
-                let _ = self.events.send(Event::Error(error.clone()));
-                let _ = reply.send(CommandOutcome::failure(error));
-                return;
+                return fail_command(&self.events, error, reply);
             }
         };
         if let Some(record) = self.sessions.get_mut(peer) {
@@ -533,21 +565,15 @@ impl Actor {
         let result = {
             let Some(record) = self.sessions.get_mut(peer) else {
                 let error = NetError::Internal("no pairing in progress".to_string());
-                let _ = self.events.send(Event::Error(error.clone()));
-                let _ = reply.send(CommandOutcome::failure(error));
-                return;
+                return fail_command(&self.events, error, reply);
             };
             if record.state != SessionState::Pairing {
                 let error = NetError::Internal("no pairing in progress".to_string());
-                let _ = self.events.send(Event::Error(error.clone()));
-                let _ = reply.send(CommandOutcome::failure(error));
-                return;
+                return fail_command(&self.events, error, reply);
             }
             let Some(pairing) = record.pairing.as_mut() else {
                 let error = NetError::Internal("pairing text is not ready yet".to_string());
-                let _ = self.events.send(Event::Error(error.clone()));
-                let _ = reply.send(CommandOutcome::failure(error));
-                return;
+                return fail_command(&self.events, error, reply);
             };
             match pairing.submit_reply(&text) {
                 Ok(()) => {
@@ -568,10 +594,7 @@ impl Actor {
                 }
                 let _ = reply.send(CommandOutcome::success(events));
             }
-            Err(error) => {
-                let _ = self.events.send(Event::Error(error.clone()));
-                let _ = reply.send(CommandOutcome::failure(error));
-            }
+            Err(error) => fail_command(&self.events, error, reply),
         }
     }
 
@@ -588,15 +611,11 @@ impl Actor {
         {
             let Some(record) = self.sessions.get_mut(peer) else {
                 let error = NetError::Internal("no pairing in progress".to_string());
-                let _ = self.events.send(Event::Error(error.clone()));
-                let _ = reply.send(CommandOutcome::failure(error));
-                return;
+                return fail_command(&self.events, error, reply);
             };
             if record.state != SessionState::Pairing {
                 let error = NetError::Internal("no pairing in progress".to_string());
-                let _ = self.events.send(Event::Error(error.clone()));
-                let _ = reply.send(CommandOutcome::failure(error));
-                return;
+                return fail_command(&self.events, error, reply);
             }
             if !accept {
                 info!(
@@ -618,27 +637,21 @@ impl Actor {
             }
             let Some(mut pairing) = record.pairing.take() else {
                 let error = NetError::Internal("pairing text is not ready yet".to_string());
-                let _ = self.events.send(Event::Error(error.clone()));
-                let _ = reply.send(CommandOutcome::failure(error));
-                return;
+                return fail_command(&self.events, error, reply);
             };
             if pairing.comparison_code().is_none() {
                 record.pairing = Some(pairing);
                 let error = NetError::Internal("comparison code is not ready yet".to_string());
-                let _ = self.events.send(Event::Error(error.clone()));
-                let _ = reply.send(CommandOutcome::failure(error));
-                return;
+                return fail_command(&self.events, error, reply);
             }
             if let Err(error) = pairing.confirm() {
                 record.state = SessionState::Failed;
                 record.deadline = None;
-                let _ = self.events.send(Event::Error(error.clone()));
                 let _ = self.events.send(Event::PeerState {
                     peer,
                     state: SessionState::Failed,
                 });
-                let _ = reply.send(CommandOutcome::failure(error));
-                return;
+                return fail_command(&self.events, error, reply);
             }
 
             info!(
@@ -662,8 +675,9 @@ impl Actor {
             let job = tokio::spawn(async move {
                 let result = async {
                     let transport = pairing.connect(tuning.clone()).await?;
-                    let link = QuicDatagramLink::new(&transport, &tuning).await?;
-                    Ok((transport, link))
+                    // The SDK worker keeps its own `Arc`; the actor only needs
+                    // the link and never stores an SDK type (SPEC §4.2).
+                    QuicDatagramLink::new(&transport, &tuning).await
                 }
                 .await;
                 let _ = feedback.send(Feedback::Connected {
@@ -689,9 +703,7 @@ impl Actor {
         };
         if record.state != SessionState::Pairing {
             let error = NetError::Internal("no pairing in progress".to_string());
-            let _ = self.events.send(Event::Error(error.clone()));
-            let _ = reply.send(CommandOutcome::failure(error));
-            return;
+            return fail_command(&self.events, error, reply);
         }
         record.abort_job();
         record.resolve(CommandOutcome::failure(NetError::Internal(
@@ -706,9 +718,7 @@ impl Actor {
 
     fn handle_disconnect(&mut self, peer: VirtualIp, reply: oneshot::Sender<CommandOutcome>) {
         if let Err(error) = ensure_disconnectable(self.sessions.state(peer)) {
-            let _ = self.events.send(Event::Error(error.clone()));
-            let _ = reply.send(CommandOutcome::failure(error));
-            return;
+            return fail_command(&self.events, error, reply);
         }
         let generation = self
             .data_plane
@@ -873,7 +883,7 @@ impl Actor {
                     return;
                 }
                 match result {
-                    Ok((transport, link)) => {
+                    Ok(link) => {
                         if let Some(plane) = self.data_plane.as_ref() {
                             plane.add_peer(peer, Box::new(link));
                         }
@@ -894,7 +904,6 @@ impl Actor {
                         );
                         if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Connected;
-                            record.transport = Some(transport);
                             record.job = None;
                             record.deadline = None;
                             // The engine independently broadcasts `Connected`;
@@ -923,7 +932,6 @@ impl Actor {
                         });
                         if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Failed;
-                            record.transport = None;
                             record.job = None;
                             record.deadline = None;
                             record.resolve(CommandOutcome::failure(error));
@@ -992,7 +1000,6 @@ impl Actor {
         }
         record.state = state;
         if matches!(state, SessionState::Closed | SessionState::Failed) {
-            record.transport = None;
             record.deadline = None;
         }
         if state == SessionState::Closed {
@@ -1023,15 +1030,10 @@ impl Actor {
                 .unwrap_or(0);
             record.abort_job();
             record.pairing = None;
-            record.transport = None;
             record.deadline = None;
-            // A pairing step (invite/reply/confirm wait) returns to `Idle`;
-            // a hung transport establishment is a terminal failure (§6.4).
-            record.state = if previous_state == SessionState::Pairing {
-                SessionState::Idle
-            } else {
-                SessionState::Failed
-            };
+            // A pairing step (INVITE/REPLY/confirm wait) returns to `Idle`
+            // (SPEC §9.1); a hung connect phase is a terminal failure (§6.4).
+            record.state = timed_out_state(previous_state);
             let error = NetError::Pairing(PairingError::Timeout);
             record.resolve(CommandOutcome::failure(error.clone()));
             let state = record.state;
@@ -1074,12 +1076,9 @@ impl Actor {
                 let state = self.sessions.state(peer);
                 let stats = self.data_plane.as_ref().and_then(|plane| plane.stats(peer));
                 let generation = stats.map(|stats| stats.generation);
-                let rtt_ms = self
-                    .sessions
-                    .records
-                    .get(&peer)
-                    .and_then(|record| record.transport.as_ref())
-                    .map(|transport| transport.bootstrap.rtt().as_secs_f64() * 1000.0);
+                // RTT comes from the data plane's link snapshot, so the actor
+                // never needs to hold an SDK transport type (SPEC §4.2).
+                let rtt_ms = stats.and_then(|stats| stats.rtt_ms).map(f64::from);
                 PeerStatus {
                     peer,
                     state,
@@ -1096,6 +1095,11 @@ impl Actor {
                 .data_plane
                 .as_ref()
                 .map(DataPlaneHandle::drop_unknown_destination)
+                .unwrap_or(0),
+            drop_invalid: self
+                .data_plane
+                .as_ref()
+                .map(DataPlaneHandle::drop_invalid)
                 .unwrap_or(0),
         }
     }
@@ -1139,6 +1143,7 @@ mod tests {
     use crate::config::PeerConfig;
     use crate::engine::spawn_data_plane;
     use crate::io_mock::MockIo;
+    use std::sync::Arc;
 
     fn ip(addr: &str) -> VirtualIp {
         addr.parse().expect("valid test virtual ip")
@@ -1181,6 +1186,7 @@ mod tests {
         assert_eq!(status.peers[0].generation, None);
         assert_eq!(status.peers[0].rtt_ms, None);
         assert_eq!(status.drop_unknown_destination, 0);
+        assert_eq!(status.drop_invalid, 0);
 
         let json = serde_json::to_string(&status).expect("snapshot is serializable");
         let decoded: StatusSnapshot = serde_json::from_str(&json).expect("snapshot roundtrips");
@@ -1285,11 +1291,10 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_requires_an_active_session() {
+    fn disconnect_clears_active_and_failed_sessions_but_not_idle() {
         for state in [
             SessionState::Idle,
             SessionState::Pairing,
-            SessionState::Failed,
             SessionState::Closed,
         ] {
             assert!(ensure_disconnectable(state).is_err(), "state {state:?}");
@@ -1298,8 +1303,38 @@ mod tests {
             SessionState::Connecting,
             SessionState::Connected,
             SessionState::Reconnecting,
+            SessionState::Failed,
         ] {
             assert!(ensure_disconnectable(state).is_ok(), "state {state:?}");
         }
+    }
+
+    #[test]
+    fn pairing_steps_time_out_to_idle_and_connect_to_failed() {
+        assert_eq!(timed_out_state(SessionState::Pairing), SessionState::Idle);
+        assert_eq!(
+            timed_out_state(SessionState::Connecting),
+            SessionState::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn status_reports_rtt_from_the_data_plane() {
+        use crate::mock_link::{MockLink, MOCK_RTT_MS};
+
+        let config = config();
+        let peer = config.peers[0].virtual_ip;
+        let io = MockIo::new();
+        let (events, _events_rx) = broadcast::channel(64);
+        let plane = spawn_data_plane(&config, Box::new(io.clone()), Arc::new(io), events.clone());
+        let (link, _peer_link, _controls, _peer_controls) = MockLink::pair(1160);
+        plane.add_peer(peer, Box::new(link));
+        let handle = ActorHandle::spawn(config, plane, events);
+
+        let outcome = handle.execute(Command::QueryStatus).await;
+        let status = outcome.status.expect("QueryStatus returns a snapshot");
+        assert_eq!(status.peers[0].stats.rtt_ms, Some(MOCK_RTT_MS));
+        assert_eq!(status.peers[0].rtt_ms, Some(f64::from(MOCK_RTT_MS)));
+        handle.shutdown().await;
     }
 }

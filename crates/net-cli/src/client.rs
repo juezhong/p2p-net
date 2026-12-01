@@ -9,7 +9,7 @@ use net_core::config::VirtualIp;
 use net_core::control::{
     default_socket_path, ControlRequest, ControlResponse, MAX_CONTROL_LINE_BYTES,
 };
-use net_core::domain::{Command, EngineState, Event, PairAction, PairingPrompt, SessionState};
+use net_core::domain::{Command, Event, PairAction, PairingPrompt, SessionState};
 use net_core::error::NetError;
 
 /// Message used whenever the control socket cannot be reached (SPEC §11).
@@ -119,7 +119,7 @@ fn snapshot_or_error(response: &ControlResponse) -> Result<&StatusSnapshot, Exit
 /// state is explicitly rendered as “未连接/未信任” so the listing never implies
 /// that a configured or idle peer is trusted (SPEC §9.2).
 pub(crate) fn peers_report(snapshot: &StatusSnapshot) -> String {
-    let mut output = format!("engine: {}\n", engine_name(snapshot.engine));
+    let mut output = format!("engine: {}\n", snapshot.engine.as_str());
     if snapshot.peers.is_empty() {
         output.push_str("没有配置 peer\n");
         return output;
@@ -132,16 +132,9 @@ pub(crate) fn peers_report(snapshot: &StatusSnapshot) -> String {
     output
 }
 
-fn peer_line(peer: &PeerStatus) -> String {
-    if peer.state != SessionState::Connected {
-        return format!(
-            "peer {}: 未连接/未信任（{}）",
-            peer.peer,
-            session_name(peer.state)
-        );
-    }
-
-    let mut line = format!("peer {}: 已连接", peer.peer);
+/// Shared ` generation=… rtt=… mtu=…` suffix for peer lines.
+fn peer_details(peer: &PeerStatus) -> String {
+    let mut line = String::new();
     if let Some(generation) = peer.generation {
         line.push_str(&format!(" generation={generation}"));
     }
@@ -152,6 +145,17 @@ fn peer_line(peer: &PeerStatus) -> String {
         line.push_str(&format!(" mtu={}", peer.stats.effective_mtu));
     }
     line
+}
+
+fn peer_line(peer: &PeerStatus) -> String {
+    if peer.state != SessionState::Connected {
+        return format!(
+            "peer {}: 未连接/未信任（{}）",
+            peer.peer,
+            session_name(peer.state)
+        );
+    }
+    format!("peer {}: 已连接{}", peer.peer, peer_details(peer))
 }
 
 pub(crate) fn send(command: Command) -> Result<ControlResponse, ClientError> {
@@ -235,23 +239,18 @@ fn print_prompt(prompt: &PairingPrompt) {
 }
 
 fn print_status(snapshot: &StatusSnapshot) {
-    println!("engine: {}", engine_name(snapshot.engine));
+    println!("engine: {}", snapshot.engine.as_str());
     println!(
-        "unknown-destination drops: {}",
-        snapshot.drop_unknown_destination
+        "unknown-destination drops: {}, invalid-packet drops: {}",
+        snapshot.drop_unknown_destination, snapshot.drop_invalid
     );
     for peer in &snapshot.peers {
-        let mut line = format!("peer {}: {}", peer.peer, session_name(peer.state));
-        if let Some(generation) = peer.generation {
-            line.push_str(&format!(" generation={generation}"));
-        }
-        if let Some(rtt_ms) = peer.rtt_ms {
-            line.push_str(&format!(" rtt={rtt_ms:.2}ms"));
-        }
-        if peer.stats.effective_mtu != 0 {
-            line.push_str(&format!(" mtu={}", peer.stats.effective_mtu));
-        }
-        println!("{line}");
+        println!(
+            "peer {}: {}{}",
+            peer.peer,
+            session_name(peer.state),
+            peer_details(peer)
+        );
         println!(
             "  sent={} packets/{} B received={} packets/{} B",
             peer.stats.sent_packets,
@@ -260,8 +259,11 @@ fn print_status(snapshot: &StatusSnapshot) {
             peer.stats.received_bytes
         );
         println!(
-            "  drops: queue_full={} too_large={} reconnecting={}",
-            peer.stats.drop_queue_full, peer.stats.drop_too_large, peer.stats.drop_reconnecting
+            "  drops: queue_full={} too_large={} invalid={} reconnecting={}",
+            peer.stats.drop_queue_full,
+            peer.stats.drop_too_large,
+            peer.stats.drop_invalid,
+            peer.stats.drop_reconnecting
         );
     }
 }
@@ -282,18 +284,10 @@ fn session_name(state: SessionState) -> &'static str {
     }
 }
 
-fn engine_name(state: EngineState) -> &'static str {
-    match state {
-        EngineState::Starting => "starting",
-        EngineState::Running => "running",
-        EngineState::Stopping => "stopping",
-        EngineState::Stopped => "stopped",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use net_core::domain::EngineState;
     use net_core::link::LinkStats;
     use serde_json::json;
 
@@ -325,6 +319,7 @@ mod tests {
                 },
             ],
             drop_unknown_destination: 7,
+            drop_invalid: 9,
         }
     }
 
@@ -349,8 +344,10 @@ mod tests {
                             "drop_queue_full": 0,
                             "drop_too_large": 0,
                             "drop_unknown_destination": 0,
+                            "drop_invalid": 0,
                             "drop_reconnecting": 0,
-                            "effective_mtu": 1160
+                            "effective_mtu": 1160,
+                            "rtt_ms": null
                         }
                     },
                     {
@@ -367,12 +364,15 @@ mod tests {
                             "drop_queue_full": 0,
                             "drop_too_large": 0,
                             "drop_unknown_destination": 0,
+                            "drop_invalid": 0,
                             "drop_reconnecting": 0,
-                            "effective_mtu": 0
+                            "effective_mtu": 0,
+                            "rtt_ms": null
                         }
                     }
                 ],
-                "drop_unknown_destination": 7
+                "drop_unknown_destination": 7,
+                "drop_invalid": 9
             })
         );
     }
@@ -397,6 +397,7 @@ mod tests {
             engine: EngineState::Running,
             peers: Vec::new(),
             drop_unknown_destination: 0,
+            drop_invalid: 0,
         });
         assert!(report.contains("没有配置 peer"), "{report}");
     }

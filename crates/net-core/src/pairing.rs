@@ -106,6 +106,20 @@ enum State {
     ReadyJoiner(ReadyJoiner),
 }
 
+/// Run `$body` with the ready-side value, regardless of creator/joiner role.
+///
+/// Both ready types expose the same methods, so this removes the duplicated
+/// match arms in [`Pairing::finish_ready`] and [`Pairing::connect`].
+macro_rules! with_ready {
+    ($state:expr, |$ready:ident| $body:expr) => {
+        match $state {
+            State::ReadyCreator($ready) => $body,
+            State::ReadyJoiner($ready) => $body,
+            State::AwaitingReply(_) => return Err(not_ready()),
+        }
+    };
+}
+
 impl Pairing {
     /// Generate this side's INVITE using automatic interface and STUN discovery.
     pub async fn create(peer: VirtualIp, self_ip: VirtualIp) -> Result<(Self, String), NetError> {
@@ -231,34 +245,20 @@ impl Pairing {
         } = self;
         let state = state.ok_or_else(not_ready)?;
         let confirmation = confirmation.ok_or_else(not_ready)?;
-        let ready = match state {
-            State::ReadyCreator(ready) => {
-                ready
-                    .connect_transport_now_with_tuning(&confirmation, tuning)
-                    .await
-            }
-            State::ReadyJoiner(ready) => {
-                ready
-                    .connect_transport_now_with_tuning(&confirmation, tuning)
-                    .await
-            }
-            State::AwaitingReply(_) => return Err(not_ready()),
-        };
+        let ready = with_ready!(state, |ready| ready
+            .connect_transport_now_with_tuning(&confirmation, tuning)
+            .await);
         Ok(Arc::new(ready.map_err(map_direct_peer_error)?))
     }
 
     fn finish_ready(&mut self) -> Result<(), NetError> {
-        let (code, confirmation) = match self.state.as_ref().ok_or_else(not_ready)? {
-            State::ReadyCreator(ready) => (
+        let state = self.state.as_ref().ok_or_else(not_ready)?;
+        let (code, confirmation) = with_ready!(state, |ready| {
+            (
                 ready.comparison_code(),
                 ready.confirmation().map_err(map_direct_peer_error)?,
-            ),
-            State::ReadyJoiner(ready) => (
-                ready.comparison_code(),
-                ready.confirmation().map_err(map_direct_peer_error)?,
-            ),
-            State::AwaitingReply(_) => return Err(not_ready()),
-        };
+            )
+        });
         self.comparison_code = Some(code);
         self.confirmation = Some(confirmation);
         Ok(())
@@ -412,5 +412,27 @@ mod tests {
         let peer = ip("10.77.0.2");
         let text = encode_pairing_text("sdk-text", peer);
         assert_eq!(decode_for_peer(&text, self_ip, peer).unwrap(), "sdk-text");
+    }
+
+    #[test]
+    fn direct_peer_errors_map_to_stable_categories() {
+        assert_eq!(
+            map_direct_peer_error(DirectPeerError::NoDirectPath),
+            NetError::Transport(TransportError::NoDirectPath)
+        );
+        assert_eq!(
+            map_direct_peer_error(DirectPeerError::Confirmation),
+            NetError::Pairing(PairingError::CodeMismatch)
+        );
+        assert!(matches!(
+            map_direct_peer_error(DirectPeerError::ManualSignal),
+            NetError::Pairing(PairingError::InvalidText(_))
+        ));
+        // Any other SDK failure is a closed link, never a fabricated
+        // `NoDirectPath` (SPEC §6.5).
+        assert_eq!(
+            map_direct_peer_error(DirectPeerError::IceCheck),
+            NetError::Transport(TransportError::LinkClosed)
+        );
     }
 }

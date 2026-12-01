@@ -8,23 +8,17 @@
 //! fail the command.
 
 use std::path::PathBuf;
-use std::process::Command as ProcessCommand;
 
 use net_core::actor::{PeerStatus, StatusSnapshot};
-use net_core::config::{default_config_path, load_config, NetworkConfig};
+use net_core::config::{default_config_path, load_config, NetworkConfig, MIN_MTU};
 use net_core::control::default_socket_path;
 use net_core::domain::{Command, SessionState};
+use net_core::tun::{caps_have_net_admin, interface_exists, read_cap_eff, TUN_DEV_PATH};
 
 use crate::client::{self, ClientError};
 
-/// The Linux TUN clone device (SPEC §7.1).
-const TUN_DEVICE: &str = "/dev/net/tun";
 /// Where Linux exposes the effective capability set.
 const PROC_STATUS: &str = "/proc/self/status";
-/// `CAP_NET_ADMIN` bit in `CapEff` (SPEC §7.2).
-const CAP_NET_ADMIN: u32 = 12;
-/// Minimum effective MTU accepted by v0.1 (SPEC §5.4).
-const MIN_MTU: u16 = 576;
 
 /// Problem severity, ordered exactly like the exit codes of SPEC §10.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -134,11 +128,13 @@ impl DoctorEnv {
             .as_deref()
             .map(|path| load_config(path).map_err(|error| error.to_string()));
         let interface_exists = match &config {
-            Some(Ok(config)) => Some(interface_exists(&config.tun_name)),
+            Some(Ok(config)) => {
+                Some(interface_exists(&config.tun_name).map_err(|error| error.to_string()))
+            }
             _ => None,
         };
         Self {
-            tun_device: PathBuf::from(TUN_DEVICE),
+            tun_device: PathBuf::from(TUN_DEV_PATH),
             proc_status: PathBuf::from(PROC_STATUS),
             config_path,
             config,
@@ -241,27 +237,25 @@ fn tun_check(env: &DoctorEnv) -> Check {
 
 fn capability_check(env: &DoctorEnv) -> Check {
     const LABEL: &str = "CAP_NET_ADMIN";
-    match std::fs::read_to_string(&env.proc_status) {
-        Ok(text) => match parse_cap_eff(&text) {
-            Some(caps) if caps & (1u64 << CAP_NET_ADMIN) != 0 => Check {
-                label: LABEL,
-                result: CheckResult::Pass,
-                detail: format!(
-                    "CapEff 已包含 CAP_NET_ADMIN（{}）",
-                    env.proc_status.display()
-                ),
-            },
-            Some(_) => Check {
-                label: LABEL,
-                result: CheckResult::Fail(Severity::TunRoute),
-                detail: "CapEff 缺少 CAP_NET_ADMIN；使用 root 或 systemd AmbientCapabilities"
-                    .to_string(),
-            },
-            None => Check {
-                label: LABEL,
-                result: CheckResult::Fail(Severity::TunRoute),
-                detail: format!("无法从 {} 解析 CapEff", env.proc_status.display()),
-            },
+    match read_cap_eff(&env.proc_status) {
+        Ok(Some(caps)) if caps_have_net_admin(caps) => Check {
+            label: LABEL,
+            result: CheckResult::Pass,
+            detail: format!(
+                "CapEff 已包含 CAP_NET_ADMIN（{}）",
+                env.proc_status.display()
+            ),
+        },
+        Ok(Some(_)) => Check {
+            label: LABEL,
+            result: CheckResult::Fail(Severity::TunRoute),
+            detail: "CapEff 缺少 CAP_NET_ADMIN；使用 root 或 systemd AmbientCapabilities"
+                .to_string(),
+        },
+        Ok(None) => Check {
+            label: LABEL,
+            result: CheckResult::Fail(Severity::TunRoute),
+            detail: format!("无法从 {} 解析 CapEff", env.proc_status.display()),
         },
         Err(error) => Check {
             label: LABEL,
@@ -325,7 +319,7 @@ fn daemon_check(env: &DoctorEnv) -> Check {
             result: CheckResult::Pass,
             detail: format!(
                 "守护进程可用（engine {}，{} 个 peer）",
-                engine_name(snapshot),
+                snapshot.engine.as_str(),
                 snapshot.peers.len()
             ),
         },
@@ -389,23 +383,6 @@ fn datagram_check(env: &DoctorEnv) -> Check {
     }
 }
 
-fn engine_name(snapshot: &StatusSnapshot) -> &'static str {
-    match snapshot.engine {
-        net_core::domain::EngineState::Starting => "starting",
-        net_core::domain::EngineState::Running => "running",
-        net_core::domain::EngineState::Stopping => "stopping",
-        net_core::domain::EngineState::Stopped => "stopped",
-    }
-}
-
-/// Parse the `CapEff:` line of a `/proc/<pid>/status` dump as a bit mask.
-fn parse_cap_eff(status: &str) -> Option<u64> {
-    status.lines().find_map(|line| {
-        let value = line.strip_prefix("CapEff:")?;
-        u64::from_str_radix(value.trim(), 16).ok()
-    })
-}
-
 /// Probe the daemon through the local control socket (SPEC §11).
 fn probe_daemon() -> DaemonProbe {
     let Some(path) = default_socket_path() else {
@@ -454,15 +431,6 @@ fn probe_daemon() -> DaemonProbe {
             }
         }
     }
-}
-
-/// Whether a network interface with `name` already exists.
-fn interface_exists(name: &str) -> Result<bool, String> {
-    let output = ProcessCommand::new("ip")
-        .args(["link", "show", "dev", name])
-        .output()
-        .map_err(|error| format!("failed to run `ip link show dev {name}`: {error}"))?;
-    Ok(output.status.success())
 }
 
 #[cfg(test)]
@@ -529,6 +497,7 @@ mod tests {
                 },
             }],
             drop_unknown_destination: 0,
+            drop_invalid: 0,
         }
     }
 
@@ -679,8 +648,14 @@ mod tests {
     }
 
     #[test]
-    fn cap_eff_is_parsed_like_proc_status() {
-        assert!(parse_cap_eff("CapEff:\t0000000000001000\n").is_some());
-        assert!(parse_cap_eff("Name:\ttest\n").is_none());
+    fn cap_eff_fixture_is_read_by_the_core_helper() {
+        let dir = unique_dir("cap-parse");
+        let status = dir.join("status");
+        fs::write(&status, "Name:\ttest\nCapEff:\t0000000000001000\n").unwrap();
+        assert_eq!(read_cap_eff(&status).unwrap(), Some(0x1000));
+        assert!(caps_have_net_admin(0x1000));
+        fs::write(&status, "Name:\ttest\n").unwrap();
+        assert_eq!(read_cap_eff(&status).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,7 @@ use net_core::domain::Event;
 use net_core::engine::spawn_data_plane;
 use net_core::error::NetError;
 use net_core::redact::Redaction;
-use net_core::tun::TunDevice;
+use net_core::tun::{self, TunDevice};
 
 use crate::logging;
 
@@ -96,7 +96,7 @@ pub(crate) fn apply_overrides(mut config: NetworkConfig, args: &RunArgs) -> Netw
 /// `--dry-run` validates configuration and capability preflight without
 /// creating a TUN device, engine or control socket.
 fn dry_run(config: &NetworkConfig) -> ExitCode {
-    match TunDevice::preflight(config) {
+    match tun::preflight(config) {
         Ok(()) => {
             println!(
                 "dry run: configuration OK for {} ({} peer(s)); preflight passed",
@@ -191,8 +191,9 @@ async fn pump_events(events: &mut broadcast::Receiver<Event>, redaction: &Redact
             Ok(event) => {
                 print_event(&event, redaction);
                 if let Event::Error(error) = &event {
-                    if matches!(error, NetError::Tun(_)) {
-                        // A failing TUN read/write is fatal (SPEC §10.1).
+                    // A failing TUN read/write and a caught task panic are
+                    // fatal (SPEC §10.1, §10.5).
+                    if matches!(error, NetError::Tun(_)) || error.is_fatal_panic() {
                         return exit_code(error);
                     }
                 }
