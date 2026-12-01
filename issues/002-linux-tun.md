@@ -1,10 +1,10 @@
 ---
 id: 002
 title: Linux TUN 生命周期（创建、地址、路由、清理）
-status: open
+status: closed
 blocked_by: [001]
 blocks: [004, 006, 007]
-assignee:
+assignee: Claude Code
 ---
 
 # Linux TUN 生命周期（M1）
@@ -43,3 +43,21 @@ assignee:
 
 - 本环境已实测：`unshare -Urn` 内可创建 TUN、veth、路由（无 CAP_NET_ADMIN 的主进程可通过 userns 获得）。
 - 不实现 ICMP、队列、SDK；那些属于 003/005/007。
+
+## Resolution
+
+- 分支：`feat/v0.1-implementation`
+- 实现提交：`ec2cd2b`（`feat(net-core): 实现 Linux TUN 生命周期`）
+- 合并提交：`820d3a9`（`--no-ff` 合入 `worktree-agent-abfd5de0578fee680`，无冲突）
+- 验证（`source env.sh` 后）：
+  - `cargo fmt --all -- --check` 通过。
+  - `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+  - `cargo test --workspace`：60 passed，0 failed，0 ignored。其中 net-cli 单元 0 + `config_check` 4，net-core 单元 55，`tun_kernel` 1，doc-tests 0。
+  - `tun_kernel` 真实执行（未 skip）：`--nocapture` 输出可见 `kernel TUN test: re-executing inside unshare -Urn --map-root-user`，子进程内 `tun_lifecycle_in_userns ... ok`；全程无 `SKIP` 标记。测试在 userns 内完成 `p2ptest0` 创建、地址/路由断言、UDP↔TUN 双向收发与 Drop 清理。
+
+### 与计划的偏差
+
+- 内核在地址配置时自动创建直连的 `<ip>/24` 路由，因此字面执行 `ip route add` 会返回 EEXIST。实现改为校验已有路由确实指向本设备，否则报 `RouteError::Conflict`，并在 Drop 时删除该路由。
+- `tun` 模块仅限 Linux（`#[cfg(target_os = "linux")]`），同时提供自由函数 `preflight` 与 `TunDevice::preflight`。
+- `TunDevice::open` 必须在已启用 I/O driver 的 Tokio runtime 内调用。
+- `Cargo.lock` 因引入 `tun`/`nix` 及 Windows 目标依赖而增长。

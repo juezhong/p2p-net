@@ -1,10 +1,10 @@
 ---
 id: 005
 title: QuicDatagramLink 与配对编排
-status: open
+status: closed
 blocked_by: [001]
 blocks: [004, 006, 007]
-assignee:
+assignee: Claude Code
 ---
 
 # QuicDatagramLink 与配对编排（M2）
@@ -71,3 +71,27 @@ assignee:
 
 - `net-core` 的 Cargo.toml 通过 workspace 依赖使用 `p2p-sdk`；`net-cli` 不得直接依赖 SDK。
 - 真实 NAT、NAT 映射变化后的重连属于手工验收，不在本票声称完成。
+
+## Resolution
+
+- 分支：`feat/v0.1-implementation`（实现者分支 `worktree-agent-aab0506a445a1d28c`）
+- 实现提交：`e082ceb`（`feat(net-core): 实现 QuicDatagramLink 与手工配对编排`）
+- 合并提交：`8dcb246`（`--no-ff` 合入 `worktree-agent-aab0506a445a1d28c`；实现者已先合入 `e11c7c9`）
+- 冲突解决（机械保留双方）：
+  - `crates/net-core/src/lib.rs`：保留 `pairing`、`sdk_link`，同时保留 `#[cfg(target_os = "linux")] pub mod tun;`
+  - `crates/net-core/Cargo.toml`：同时保留 `libc`、`p2p-sdk`、`quinn` 依赖。
+  - `Cargo.lock`：以 HEAD 为基础重新解析，生成包含 `tun`/`libc` 与 `p2p-sdk`/`quinn` 的联合锁文件。
+- 验证（`source env.sh` 后）：
+  - `cargo fmt --all -- --check` 通过。
+  - `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+  - `cargo test --workspace`：72 passed，0 failed，0 ignored。其中 net-cli `config_check` 4，net-core 单元 66，`quic_loopback` 1，`tun_kernel` 1，doc-tests 0。
+  - 真实 SDK loopback：`loopback_pairing_establishes_bidirectional_datagrams` 通过（0.68 s）。测试用真实 `p2p-sdk` 在 `127.0.0.1:0` + 空 STUN 上完成手工 INVITE/REPLY、比较码一致与确认，`tokio::join!` 建链，两端 `QuicDatagramLink` 双向收发 20 字节 payload，断言 `max_packet_size() >= 576`，shutdown 后任务退出。
+  - `tun_kernel` 仍通过：`tun_lifecycle_in_userns ... ok`（userns 内真实创建 TUN，未 skip）。
+
+### 与计划的偏差
+
+- `QuicDatagramLink::new` 为 `async`：必须在 `max_datagram_size` 校验前观察到首个已认证 generation。
+- 内部新增 `quinn = "0.11"` 依赖以匹配 `SendDatagramError` 变体；公开 API 不暴露任何 `quinn` 类型。
+- `transport_tuning()` 辅助函数仅暴露 64 KiB 发送 / 256 KiB 接收两个 datagram 缓冲区字段，其余保持默认。
+- 生产 `create`/`join` 委托给 `_with`，使用 SDK `local_addresses` 与 `discover_default_stun`，并按 IPv6/IPv4 交错排列。
+- ready 之前调用 `confirm()` 返回 `PairingError::InvalidText`；SDK 错误映射为 Confirmation→CodeMismatch、ManualSignal→InvalidText、NoDirectPath→Transport(NoDirectPath)，其余→Transport(LinkClosed)。

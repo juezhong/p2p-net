@@ -11,5 +11,7 @@ pub mod io_mock;
 pub mod link;
 pub mod mock_link;
 pub mod packet;
+pub mod pairing;
+pub mod sdk_link;
 #[cfg(target_os = "linux")]
 pub mod tun;
