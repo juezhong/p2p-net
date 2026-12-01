@@ -1218,6 +1218,8 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "net-core",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

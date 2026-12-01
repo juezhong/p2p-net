@@ -1,7 +1,9 @@
 //! `net-core` is the UI-independent business core of p2p-net: configuration,
 //! domain types, error model and the packet-link seams.
 
+pub mod actor;
 pub mod config;
+pub mod control;
 pub mod domain;
 pub mod engine;
 pub mod error;
