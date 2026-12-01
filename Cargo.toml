@@ -34,6 +34,10 @@ tracing-subscriber = "0.3"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 serde_json = "1"
+base64 = "0.22"
+# Same version as the one `p2p-sdk` uses; needed only to classify
+# `Connection::send_datagram` errors inside `net-core` (never in public API).
+quinn = "0.11"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 tun = "0.7"
