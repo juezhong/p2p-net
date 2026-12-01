@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Core configuration, domain and link abstractions for p2p-net"
 
+[features]
+# Exposes the in-memory `MockIo` packet source/sink for integration tests.
+test-util = []
+
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true

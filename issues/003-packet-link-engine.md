@@ -1,10 +1,10 @@
 ---
 id: 003
 title: PacketLink、MockLink 与数据面引擎
-status: open
+status: closed
 blocked_by: [001]
 blocks: [004, 006, 007]
-assignee:
+assignee: Claude Code
 ---
 
 # PacketLink、MockLink 与数据面引擎（M1）
@@ -70,3 +70,14 @@ assignee:
 ## 备注
 
 - `PacketSource/PacketSink`、`PacketLink`、`SendError`、`LinkState`、`LinkStats`、`SessionState`、`Event` 均已由 001 定义；本票只实现，不改签名。确需改签名先改 001 的类型并同步 SPEC。
+
+## Resolution
+
+- 分支：`worktree-agent-ae3f35973c39bc593`，实现提交 `09a1bde`。
+- 合并：`6a2e24cbafd251b891d83e962fa61f703c2c960f`（`--no-ff`，无冲突）。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 通过，共 53 个测试（net-core 49 单元 + net-cli 4 集成，doc-tests 0）。
+- 与实现者的偏差：
+  - 未知目的丢弃在数据面层面记录（`DataPlaneHandle::drop_unknown_destination()`），不进入每 peer `LinkStats`。
+  - 非 `Connected` 状态下的发送当前计入 `drop_reconnecting`；50 ms 缓冲留给票据 007。
+  - TUN 读失败按致命处理，与写失败一致。
+  - `MockLink` 初始状态为 `Connected{generation: 1}`。
