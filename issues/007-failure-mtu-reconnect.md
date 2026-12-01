@@ -1,10 +1,10 @@
 ---
 id: 007
 title: 失败语义、MTU、重连与清理
-status: open
+status: closed
 blocked_by: [003, 005, 006]
 blocks: [008, 009]
-assignee:
+assignee: Claude Code
 ---
 
 # 失败语义、MTU、重连与清理（M3）
@@ -44,3 +44,15 @@ assignee:
 
 - 不实现日志脱敏、doctor、systemd（008）。
 - 真实 NAT 断网/切网只能手工记录；自动化证据仅证明状态机与缓冲逻辑。
+
+## Resolution
+
+- 分支：`worktree-agent-a1c8aa0a899779eec`（tip `9fc1f5d`），以 `--no-ff` 合并进 `feat/v0.1-implementation`。
+- 合并提交：`0942cd4179a44fc99e9bc140f48e860925f05b95`（`merge: ticket 007 failure mtu reconnect cleanup`）。
+- 验证：`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 全绿，共 112 个测试：net-core 单元 95（含 ICMP 构造、MTU 守卫、50 ms 重连缓冲/丢弃/统计重置用例）、netns_e2e 1、quic_loopback 1、tun_kernel 1、net-cli 单元 8、cleanup 1（真实二进制 userns 内 SIGINT + SIGKILL）、config_check 4、run_dry_run 1；doc-tests 0。
+- 偏差说明：
+  - 50 ms 重连缓冲在截止前保留队列；到达/超过截止时丢弃并计入 `drop_reconnecting`，重连成功的新 `Connected` generation 会冲刷存活包；generation 变化重置窗口统计，因此成功重连后 `drop_reconnecting` 归零。
+  - 每 peer 的 `MtuTooSmall`/`DatagramUnsupported` 将该 peer 置为 `Failed` 并停止该 peer，不改变 `run` 进程退出码（仅致命 TUN 错误退出 3）。
+  - actor 现在接受 engine 上报的 `Failed`，并清空其 transport/deadline。
+  - ICMPv4 frag-needed 仅对 DF=1 且源地址属于本地子网的内层包构造，并异步写回；sink 写失败视为致命。
+  - `tests/cleanup.rs` 在 userns 中启动真实二进制，验证 SIGINT 清理接口/路由/socket 与 SIGKILL 后内核清理；仅当 `/dev/net/tun` 不可用时打印原因并跳过。
