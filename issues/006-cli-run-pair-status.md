@@ -1,10 +1,10 @@
 ---
 id: 006
 title: CLI run/pair/status 与控制 socket
-status: open
+status: closed
 blocked_by: [002, 003, 005]
 blocks: [007, 008]
-assignee:
+assignee: Claude Code
 ---
 
 # CLI run/pair/status 与控制 socket（M2）
@@ -44,3 +44,13 @@ assignee:
 
 - CLI 不直接依赖 `p2p-sdk`/`quinn`；所有 SDK 调用留在 `net-core`。
 - 控制 socket 不是网络服务：只允许本机同用户，不监听 TCP。
+
+## Resolution
+
+- 实现提交 `c023711`（分支 `worktree-agent-aee08e1168c4d1187`），以 `--no-ff` 合并入 `feat/v0.1-implementation`，合并提交 `96bca49c852238c536f59aae9bf93ac04b66b33f`（`96bca49`）。
+- 测试：`cargo test --workspace` 全部通过，共 97 项：net-cli 单测 8、config_check 4、`run --dry-run` userns 1、net-core 单测 81、netns_e2e 1、quic_loopback 1、tun_kernel 1；`cargo fmt --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。`run_dry_run_in_userns`、`netns_e2e`、`tun_lifecycle_in_userns` 均真实执行并通过。
+- 与设计文本的偏差：
+  - 每 peer 链路通过 `DataPlaneHandle::remove_peer` 关闭；actor 为 RTT 持有 `Arc<ConnectedTransportPeer>`，经 `bootstrap.rtt()` 读取。
+  - 未知 peer、未连接时 disconnect、重复的活动配对均使用 `NetError::Internal`（未新增错误变体）；对 Connecting/Connected 的 peer 重新配对需先 disconnect。
+  - connect 成功结果回显在控制响应中，供 `pair --confirm` 展示；`run` 不打印提示与周期统计。
+  - 控制 socket 的路径/权限/残留清理/64 KiB 上限与坏 JSON 韧性均有测试覆盖。
