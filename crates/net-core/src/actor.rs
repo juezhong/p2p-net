@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
+use tracing::{debug, info, warn};
 
 use crate::config::{NetworkConfig, VirtualIp};
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
@@ -223,6 +224,8 @@ struct PeerRecord {
     transport: Option<Arc<ConnectedTransportPeer>>,
     job: Option<JoinHandle<()>>,
     deadline: Option<Instant>,
+    /// When this peer's pairing flow started, for `duration_ms` audit logs.
+    started_at: Option<Instant>,
     pending: Option<oneshot::Sender<CommandOutcome>>,
 }
 
@@ -235,6 +238,7 @@ impl PeerRecord {
             transport: None,
             job: None,
             deadline: None,
+            started_at: None,
             pending: None,
         }
     }
@@ -272,6 +276,14 @@ impl SessionTable {
             .unwrap_or(SessionState::Idle)
     }
 
+    /// Milliseconds since the peer's pairing flow started, if one has.
+    fn elapsed_ms(&self, peer: VirtualIp) -> Option<u64> {
+        self.records
+            .get(&peer)
+            .and_then(|record| record.started_at)
+            .map(|started| started.elapsed().as_millis() as u64)
+    }
+
     fn get_mut(&mut self, peer: VirtualIp) -> Option<&mut PeerRecord> {
         self.records.get_mut(&peer)
     }
@@ -301,6 +313,7 @@ impl SessionTable {
                 transport: None,
                 job: None,
                 deadline: Some(deadline),
+                started_at: Some(Instant::now()),
                 pending: None,
             },
         );
@@ -356,6 +369,11 @@ struct Actor {
 impl Actor {
     async fn run(mut self) {
         self.engine = EngineState::Running;
+        info!(
+            event = "engine_started",
+            category = "engine",
+            "engine actor started"
+        );
         let _ = self.events.send(Event::EngineState(EngineState::Running));
 
         loop {
@@ -472,6 +490,12 @@ impl Actor {
                 "pairing superseded by a new request".to_string(),
             )));
         }
+        info!(
+            peer = %peer,
+            event = "pairing_started",
+            category = "pairing",
+            "pairing flow started"
+        );
         let _ = self.events.send(Event::PeerState {
             peer,
             state: SessionState::Pairing,
@@ -575,6 +599,12 @@ impl Actor {
                 return;
             }
             if !accept {
+                info!(
+                    peer = %peer,
+                    event = "pairing_rejected",
+                    category = "pairing",
+                    "operator rejected the comparison code"
+                );
                 record.abort_job();
                 record.resolve(CommandOutcome::failure(NetError::Internal(
                     "pairing rejected".to_string(),
@@ -611,6 +641,12 @@ impl Actor {
                 return;
             }
 
+            info!(
+                peer = %peer,
+                event = "pairing_confirmed",
+                category = "pairing",
+                "comparison code accepted; connecting transport"
+            );
             record.abort_job();
             record.state = SessionState::Connecting;
             record.deadline = Some(Instant::now() + self.pairing_timeout);
@@ -674,6 +710,27 @@ impl Actor {
             let _ = reply.send(CommandOutcome::failure(error));
             return;
         }
+        let generation = self
+            .data_plane
+            .as_ref()
+            .and_then(|plane| plane.stats(peer))
+            .map(|stats| stats.generation);
+        if let Some(generation) = generation {
+            info!(
+                peer = %peer,
+                session_generation = generation,
+                event = "disconnected",
+                category = "session",
+                "peer disconnected by user"
+            );
+        } else {
+            info!(
+                peer = %peer,
+                event = "disconnected",
+                category = "session",
+                "peer disconnected by user"
+            );
+        }
         let closed = Event::PeerState {
             peer,
             state: SessionState::Closed,
@@ -691,8 +748,15 @@ impl Actor {
             .filter(|(_, record)| ensure_disconnectable(record.state).is_ok())
             .map(|(peer, _)| *peer)
             .collect();
+        let count = peers.len();
         let mut events = Vec::new();
         for peer in peers {
+            info!(
+                peer = %peer,
+                event = "disconnected",
+                category = "session",
+                "peer disconnected by disconnect --all"
+            );
             self.close_peer(peer);
             let event = Event::PeerState {
                 peer,
@@ -701,6 +765,12 @@ impl Actor {
             let _ = self.events.send(event.clone());
             events.push(event);
         }
+        info!(
+            event = "disconnect_all",
+            category = "session",
+            peers = count,
+            "all sessions disconnected; TUN kept alive"
+        );
         let _ = reply.send(CommandOutcome::success(events));
     }
 
@@ -735,6 +805,12 @@ impl Actor {
                 }
                 match result {
                     Ok((pairing, text)) => {
+                        debug!(
+                            peer = %peer,
+                            event = "pairing_text_ready",
+                            category = "pairing",
+                            "pairing text is ready (text is never logged)"
+                        );
                         let code = pairing.comparison_code().map(str::to_owned);
                         let mut events = Vec::new();
                         let prompt = match kind {
@@ -758,6 +834,15 @@ impl Actor {
                         }
                     }
                     Err(error) => {
+                        let duration_ms = self.sessions.elapsed_ms(peer).unwrap_or(0);
+                        warn!(
+                            peer = %peer,
+                            event = "pairing_failed",
+                            category = error.category(),
+                            duration_ms,
+                            error = %error,
+                            "pairing failed"
+                        );
                         let _ = self.events.send(Event::Error(error.clone()));
                         let _ = self.events.send(Event::PeerState {
                             peer,
@@ -792,6 +877,21 @@ impl Actor {
                         if let Some(plane) = self.data_plane.as_ref() {
                             plane.add_peer(peer, Box::new(link));
                         }
+                        let generation = self
+                            .data_plane
+                            .as_ref()
+                            .and_then(|plane| plane.stats(peer))
+                            .map(|stats| stats.generation)
+                            .unwrap_or(0);
+                        let duration_ms = self.sessions.elapsed_ms(peer).unwrap_or(0);
+                        info!(
+                            peer = %peer,
+                            session_generation = generation,
+                            event = "connected",
+                            category = "session",
+                            duration_ms,
+                            "peer connected"
+                        );
                         if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Connected;
                             record.transport = Some(transport);
@@ -807,6 +907,15 @@ impl Actor {
                         }
                     }
                     Err(error) => {
+                        let duration_ms = self.sessions.elapsed_ms(peer).unwrap_or(0);
+                        warn!(
+                            peer = %peer,
+                            event = "connection_failed",
+                            category = error.category(),
+                            duration_ms,
+                            error = %error,
+                            "peer connection failed"
+                        );
                         let _ = self.events.send(Event::Error(error.clone()));
                         let _ = self.events.send(Event::PeerState {
                             peer,
@@ -860,6 +969,27 @@ impl Actor {
         if !accepted {
             return;
         }
+        match state {
+            SessionState::Reconnecting => info!(
+                peer = %peer,
+                event = "reconnecting",
+                category = "peer",
+                "peer link lost its path; SDK is reconnecting"
+            ),
+            SessionState::Failed => warn!(
+                peer = %peer,
+                event = "peer_failed",
+                category = "peer",
+                "peer session failed"
+            ),
+            SessionState::Closed => info!(
+                peer = %peer,
+                event = "peer_closed",
+                category = "peer",
+                "peer session closed"
+            ),
+            _ => {}
+        }
         record.state = state;
         if matches!(state, SessionState::Closed | SessionState::Failed) {
             record.transport = None;
@@ -887,6 +1017,10 @@ impl Actor {
                 continue;
             };
             let previous_state = record.state;
+            let duration_ms = record
+                .started_at
+                .map(|started| started.elapsed().as_millis() as u64)
+                .unwrap_or(0);
             record.abort_job();
             record.pairing = None;
             record.transport = None;
@@ -905,6 +1039,25 @@ impl Actor {
                 if let Some(plane) = self.data_plane.as_ref() {
                     plane.remove_peer(peer);
                 }
+            }
+            if previous_state == SessionState::Pairing {
+                warn!(
+                    peer = %peer,
+                    event = "pairing_timeout",
+                    category = "pairing",
+                    duration_ms,
+                    error = %error,
+                    "pairing step timed out"
+                );
+            } else {
+                warn!(
+                    peer = %peer,
+                    event = "connection_timeout",
+                    category = "session",
+                    duration_ms,
+                    error = %error,
+                    "transport establishment timed out"
+                );
             }
             let _ = self.events.send(Event::Error(error));
             let _ = self.events.send(Event::PeerState { peer, state });
@@ -952,6 +1105,11 @@ impl Actor {
             return;
         }
         self.engine = EngineState::Stopping;
+        info!(
+            event = "engine_stopping",
+            category = "engine",
+            "engine stopping; closing all sessions"
+        );
         let _ = self.events.send(Event::EngineState(EngineState::Stopping));
 
         let peers: Vec<VirtualIp> = self.sessions.records.keys().copied().collect();
@@ -966,6 +1124,11 @@ impl Actor {
             plane.shutdown().await;
         }
         self.engine = EngineState::Stopped;
+        info!(
+            event = "engine_stopped",
+            category = "engine",
+            "engine stopped"
+        );
         let _ = self.events.send(Event::EngineState(EngineState::Stopped));
     }
 }

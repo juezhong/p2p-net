@@ -17,6 +17,7 @@ use bytes::Bytes;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{interval_at, sleep_until, Instant, MissedTickBehavior};
+use tracing::{info, warn};
 
 use crate::config::{NetworkConfig, VirtualIp, MIN_MTU};
 use crate::domain::{Event, SessionState};
@@ -477,6 +478,13 @@ async fn peer_loop(
             }
             Wake::Received(Err(LinkError::Closed)) => break,
             Wake::Received(Err(LinkError::Transport(message))) => {
+                warn!(
+                    peer = %context.peer,
+                    event = "link_error",
+                    category = "transport",
+                    error = %message,
+                    "peer link reported a transport error"
+                );
                 send_event(
                     &context.events,
                     Event::Error(NetError::Internal(format!(
@@ -608,6 +616,25 @@ fn apply_state(
 
     let session = session_state(new_state);
     if session != *last_session {
+        let generation = generation_of(new_state);
+        if generation == 0 {
+            info!(
+                peer = %context.peer,
+                event = "link_state",
+                category = "peer",
+                state = ?session,
+                "peer link state changed"
+            );
+        } else {
+            info!(
+                peer = %context.peer,
+                session_generation = generation,
+                event = "link_state",
+                category = "peer",
+                state = ?session,
+                "peer link state changed"
+            );
+        }
         send_event(
             &context.events,
             Event::PeerState {

@@ -14,6 +14,7 @@ pub mod link;
 pub mod mock_link;
 pub mod packet;
 pub mod pairing;
+pub mod redact;
 pub mod sdk_link;
 #[cfg(target_os = "linux")]
 pub mod tun;

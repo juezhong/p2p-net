@@ -365,10 +365,18 @@ impl Drop for RouteGuard {
     fn drop(&mut self) {
         match remove_route(&self.name, &self.cidr) {
             Ok(()) => {
-                tracing::debug!(route = %self.cidr, interface = %self.name, "removed virtual subnet route");
+                tracing::debug!(
+                    event = "route_changed",
+                    category = "route",
+                    route = %self.cidr,
+                    interface = %self.name,
+                    "removed virtual subnet route"
+                );
             }
             Err(err) => {
                 tracing::warn!(
+                    event = "route_changed",
+                    category = "route",
                     route = %self.cidr,
                     interface = %self.name,
                     error = %err,
@@ -387,7 +395,13 @@ fn ensure_route(name: &str, cidr: &str) -> Result<(), RouteError> {
     })?;
 
     if output.status.success() {
-        tracing::debug!(route = %cidr, interface = %name, "added virtual subnet route");
+        tracing::info!(
+            event = "route_changed",
+            category = "route",
+            route = %cidr,
+            interface = %name,
+            "added virtual subnet route"
+        );
         return Ok(());
     }
 
@@ -397,7 +411,13 @@ fn ensure_route(name: &str, cidr: &str) -> Result<(), RouteError> {
     // only when the existing route already points at our device.
     if stderr.contains("File exists") {
         if route_is_on_device(name, cidr) {
-            tracing::debug!(route = %cidr, interface = %name, "virtual subnet route already present");
+            tracing::debug!(
+                event = "route_changed",
+                category = "route",
+                route = %cidr,
+                interface = %name,
+                "virtual subnet route already present"
+            );
             return Ok(());
         }
         return Err(RouteError::Conflict(format!(
@@ -447,8 +467,15 @@ struct RpFilterGuard {
 impl Drop for RpFilterGuard {
     fn drop(&mut self) {
         match std::fs::write(&self.path, self.original.to_string()) {
-            Ok(()) => tracing::debug!(path = %self.path.display(), "restored rp_filter"),
+            Ok(()) => tracing::debug!(
+                event = "rp_filter_changed",
+                category = "route",
+                path = %self.path.display(),
+                "restored rp_filter"
+            ),
             Err(err) => tracing::warn!(
+                event = "rp_filter_changed",
+                category = "route",
                 path = %self.path.display(),
                 value = self.original,
                 error = %err,
@@ -496,6 +523,8 @@ fn relax_rp_filter(name: &str) -> Option<RpFilterGuard> {
     match std::fs::write(&path, b"0") {
         Ok(()) => {
             tracing::info!(
+                event = "rp_filter_changed",
+                category = "route",
                 interface = %name,
                 "set rp_filter=0 (was 1) to accept virtual subnet traffic"
             );
@@ -503,6 +532,8 @@ fn relax_rp_filter(name: &str) -> Option<RpFilterGuard> {
         }
         Err(err) => {
             tracing::warn!(
+                event = "rp_filter_changed",
+                category = "route",
                 interface = %name,
                 error = %err,
                 "failed to set rp_filter=0; continuing"
