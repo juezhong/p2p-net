@@ -9,11 +9,13 @@ rust-version = "1.85"
 license = "GPL-2.0-only"
 
 [workspace.dependencies]
-# `p2p-sdk` is consumed from the local working tree while the SDK branch
-# `feat/adr-0004-data-plane` is unpublished. This absolute path is a local
-# integration aid only: before release it MUST become a `git` URL plus a
-# pinned `rev` (see docs/SPEC.md §4.4 / §15 and issues/001).
-p2p-sdk = { path = "/home/jrlc/workspace/github_projects/P2P-Proj/p2p-sdk" }
+# `p2p-sdk` is pinned by commit on the unpublished ADR-0004 branch. A local
+# `file://` git URL stands in for the GitHub URL until the SDK branch is
+# pushed; `rev` is already the real pin. Using `git` (not `path`) keeps
+# `cargo fmt --all` from rewriting the SDK checkout and matches the release
+# dependency shape. Before release only the URL changes (see docs/SPEC.md
+# §4.4 / §15 and issues/001).
+p2p-sdk = { git = "file:///home/jrlc/workspace/github_projects/P2P-Proj/p2p-sdk", rev = "e2f5cfb30d79e61e9d18c188b45fa699529bf6da" }
 
 tokio = { version = "1", features = [
     "rt",

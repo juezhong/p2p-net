@@ -1428,6 +1428,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 [[package]]
 name = "p2p-sdk"
 version = "0.2.0"
+source = "git+file:///home/jrlc/workspace/github_projects/P2P-Proj/p2p-sdk?rev=e2f5cfb30d79e61e9d18c188b45fa699529bf6da#e2f5cfb30d79e61e9d18c188b45fa699529bf6da"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
