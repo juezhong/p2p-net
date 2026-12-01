@@ -1,7 +1,7 @@
 ---
 id: 001
 title: workspace 骨架、配置与错误模型
-status: in-progress
+status: closed
 blocked_by: []
 blocks: [002, 003, 005]
 assignee: Claude Code
@@ -38,3 +38,10 @@ assignee: Claude Code
 - 环境：先 `source /home/jrlc/workspace/github_projects/P2P-Proj/env.sh`，cargo/rustc 在 `tools/` 下。
 - 不实现 TUN、SDK 连接、控制 socket；这些属于 002/005/006。
 - 本票只需让 `net-core` 能被 002/003/005 并行扩展；模块名与公开类型一旦确定，后续票不得重命名。
+
+## Resolution
+
+- 分支：`worktree-agent-abe1fa3de5de98ebf`，提交 `b4f7b2c`。
+- 合并提交：`a32478a`（`feat/v0.1-implementation`）。
+- 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` → 全绿；28 passed / 0 failed（`net-cli` 集成 4 + `net-core` 单元 24），doc-tests 0。
+- 备注：`LinkError` 定义在 `link.rs`（非 `error.rs`）；`domain` 新增 `LogRecord` 与 `Event::Log` 作为日志通道；`[workspace.lints.cargo] unused_workspace_dependencies = "allow"`（依赖留给 002/005/006，显式放行，rustc 警告未放宽）；`tun` 采用 `0.7`；`p2p-sdk` 已作为本机绝对 path 依赖写入 `[workspace.dependencies]`，但尚无 crate 实际引用，发布前需改为 git URL + 固定 `rev`。
