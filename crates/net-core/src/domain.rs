@@ -43,6 +43,18 @@ pub enum EngineState {
     Stopped,
 }
 
+impl EngineState {
+    /// Stable lowercase name used by the CLI.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EngineState::Starting => "starting",
+            EngineState::Running => "running",
+            EngineState::Stopping => "stopping",
+            EngineState::Stopped => "stopped",
+        }
+    }
+}
+
 /// Commands accepted by the core actor (SPEC §6.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -216,8 +228,10 @@ mod tests {
                 drop_queue_full: 1,
                 drop_too_large: 2,
                 drop_unknown_destination: 3,
+                drop_invalid: 5,
                 drop_reconnecting: 4,
                 effective_mtu: 1160,
+                rtt_ms: Some(6),
             },
         };
         assert_eq!(
@@ -233,8 +247,10 @@ mod tests {
                     "drop_queue_full": 1,
                     "drop_too_large": 2,
                     "drop_unknown_destination": 3,
+                    "drop_invalid": 5,
                     "drop_reconnecting": 4,
-                    "effective_mtu": 1160
+                    "effective_mtu": 1160,
+                    "rtt_ms": 6
                 }
             }})
         );

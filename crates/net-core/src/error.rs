@@ -172,7 +172,23 @@ pub enum NetError {
     Internal(String),
 }
 
+/// Prefix that marks an internal error raised by the panic guard (SPEC §10.5).
+///
+/// Ordinary [`NetError::Internal`] values (for example a rejected command) are
+/// not fatal; only errors carrying this prefix stop `run` with exit code 7.
+const FATAL_PANIC_PREFIX: &str = "fatal internal error (panic): ";
+
 impl NetError {
+    /// Build the fatal internal error emitted after a caught task panic.
+    pub fn fatal_panic(message: impl Into<String>) -> Self {
+        NetError::Internal(format!("{FATAL_PANIC_PREFIX}{}", message.into()))
+    }
+
+    /// Whether this error came from the panic guard and must stop the process.
+    pub fn is_fatal_panic(&self) -> bool {
+        matches!(self, NetError::Internal(message) if message.starts_with(FATAL_PANIC_PREFIX))
+    }
+
     /// Map an error to the CLI exit code defined in SPEC §10.1.
     pub fn exit_code(&self) -> i32 {
         match self {
@@ -248,5 +264,14 @@ mod tests {
             assert_eq!(err.category(), category);
         }
         assert_eq!(ConfigError::MtuOutOfRange(500).category(), "config");
+    }
+
+    #[test]
+    fn only_panic_guard_errors_are_fatal() {
+        let error = NetError::fatal_panic("peer task panicked");
+        assert!(error.is_fatal_panic());
+        assert_eq!(error.exit_code(), 7);
+        assert!(!NetError::Internal("ordinary command failure".into()).is_fatal_panic());
+        assert!(!NetError::Tun(TunError::Io("closed".into())).is_fatal_panic());
     }
 }

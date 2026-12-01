@@ -12,6 +12,7 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 use crate::io::{PacketSink, PacketSource};
+use crate::util::lock;
 
 /// Shared handle for a mock TUN device.
 #[derive(Debug, Clone)]
@@ -78,12 +79,6 @@ impl PacketSink for MockIo {
         lock(&self.inner.written).push(Bytes::copy_from_slice(packet));
         Ok(())
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]

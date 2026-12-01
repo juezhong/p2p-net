@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::{interval_at, sleep_until, Instant, MissedTickBehavior};
 use tracing::{info, warn};
@@ -23,8 +23,9 @@ use crate::config::{NetworkConfig, VirtualIp, MIN_MTU};
 use crate::domain::{Event, SessionState};
 use crate::error::{NetError, TransportError, TunError};
 use crate::io::{PacketSink, PacketSource};
-use crate::link::{LinkError, LinkState, LinkStats, PacketLink, SendError};
+use crate::link::{effective_mtu, LinkError, LinkState, LinkStats, PacketLink, SendError};
 use crate::packet::{build_icmp_frag_needed, parse_ipv4, Ipv4Header};
+use crate::util::{catch_panic, lock};
 
 /// Per-peer egress queue capacity (SPEC §5.2).
 pub const PEER_QUEUE_CAPACITY: usize = 256;
@@ -70,11 +71,13 @@ struct DataPlaneShared {
     stop: watch::Sender<bool>,
     /// Data-plane-wide counter: an unknown destination has no peer to charge.
     drop_unknown_destination: AtomicU64,
+    /// Data-plane-wide counter: an invalid packet has no peer to charge.
+    drop_invalid: AtomicU64,
 }
 
 struct PeerRuntime {
     queue: Arc<PacketQueue>,
-    signal: mpsc::UnboundedSender<()>,
+    signal: Arc<Notify>,
     stop: watch::Sender<bool>,
     alive: Arc<AtomicBool>,
     stats: Arc<Mutex<LinkStats>>,
@@ -134,6 +137,7 @@ impl DataPlaneHandle {
     /// Attach (or replace) the link for `peer`.
     pub fn add_peer(&self, peer: VirtualIp, link: Box<dyn PacketLink>) {
         let initial_state = *link.subscribe_state().borrow();
+        let link_stats = link.stats();
         let max_packet_size = link.max_packet_size();
         let generation = generation_of(initial_state);
         let effective_mtu = effective_mtu(self.inner.config.mtu, max_packet_size);
@@ -141,10 +145,11 @@ impl DataPlaneHandle {
         let stats = Arc::new(Mutex::new(LinkStats {
             generation,
             effective_mtu,
+            rtt_ms: link_stats.rtt_ms,
             ..LinkStats::default()
         }));
         let queue = Arc::new(PacketQueue::new(PEER_QUEUE_CAPACITY));
-        let (signal, signal_rx) = mpsc::unbounded_channel();
+        let signal = Arc::new(Notify::new());
         let (stop, stop_rx) = watch::channel(false);
         let alive = Arc::new(AtomicBool::new(true));
         let max_packet_size_shared = Arc::new(AtomicUsize::new(max_packet_size));
@@ -153,7 +158,7 @@ impl DataPlaneHandle {
         let context = PeerContext {
             peer,
             queue: Arc::clone(&queue),
-            signal: signal_rx,
+            signal: Arc::clone(&signal),
             stop: stop_rx,
             global_stop: self.inner.stop.subscribe(),
             stats: Arc::clone(&stats),
@@ -165,7 +170,7 @@ impl DataPlaneHandle {
             config_mtu: self.inner.config.mtu,
         };
         let global_stop = self.inner.stop.clone();
-        let join = tokio::spawn(peer_loop(link, context, global_stop));
+        let join = tokio::spawn(peer_task(link, context, global_stop));
 
         let runtime = PeerRuntime {
             queue,
@@ -205,6 +210,19 @@ impl DataPlaneHandle {
     /// rather than part of any one [`LinkStats`].
     pub fn drop_unknown_destination(&self) -> u64 {
         self.inner.drop_unknown_destination.load(Ordering::Relaxed)
+    }
+
+    /// Total packets dropped because they were not valid IPv4.
+    ///
+    /// Invalid packets have no peer to charge, so this counter is
+    /// data-plane-wide rather than part of any one [`LinkStats`].
+    pub fn drop_invalid(&self) -> u64 {
+        self.inner.drop_invalid.load(Ordering::Relaxed)
+    }
+
+    /// A cheap handle that can signal the data plane to stop.
+    pub fn stop_sender(&self) -> watch::Sender<bool> {
+        self.inner.stop.clone()
     }
 
     /// Stop ingress and every peer task, then wait for them to finish.
@@ -248,10 +266,22 @@ pub fn spawn_data_plane(
         peers: Mutex::new(HashMap::new()),
         stop,
         drop_unknown_destination: AtomicU64::new(0),
+        drop_invalid: AtomicU64::new(0),
     });
 
     let ingress_shared = Arc::clone(&shared);
-    let join = tokio::spawn(ingress_loop(source, ingress_shared));
+    let join = tokio::spawn(async move {
+        if let Err(message) = catch_panic(ingress_loop(source, Arc::clone(&ingress_shared))).await {
+            // A panic must stop the data plane and surface a fatal error so
+            // `run` can clean up and exit 7 (SPEC §10.5).
+            let _ = ingress_shared
+                .events
+                .send(Event::Error(NetError::fatal_panic(format!(
+                    "ingress task panicked: {message}"
+                ))));
+            ingress_shared.stop.send_replace(true);
+        }
+    });
     DataPlaneHandle {
         inner: shared,
         ingress: Mutex::new(Some(join)),
@@ -285,7 +315,12 @@ async fn ingress_loop(mut source: Box<dyn PacketSource>, shared: Arc<DataPlaneSh
 fn route_ingress(shared: &DataPlaneShared, packet: Bytes) {
     let header = match parse_ipv4(&packet) {
         Ok(header) => header,
-        Err(_) => return,
+        Err(_) => {
+            // SPEC §5.3: malformed packets are a counted drop. They have no
+            // destination, so the counter is data-plane-wide.
+            shared.drop_invalid.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     };
     let destination = match VirtualIp::new(header.destination) {
         Ok(destination) => destination,
@@ -336,7 +371,7 @@ fn route_ingress(shared: &DataPlaneShared, packet: Bytes) {
             if runtime.queue.push(packet) {
                 lock(&runtime.stats).drop_queue_full += 1;
             }
-            let _ = runtime.signal.send(());
+            runtime.signal.notify_one();
             return;
         }
         None => {}
@@ -359,7 +394,7 @@ fn route_ingress(shared: &DataPlaneShared, packet: Bytes) {
     if runtime.queue.push(packet) {
         lock(&runtime.stats).drop_queue_full += 1;
     }
-    let _ = runtime.signal.send(());
+    runtime.signal.notify_one();
 }
 
 /// Whether `source` belongs to this node's virtual /24.
@@ -399,7 +434,8 @@ fn reply_icmp_frag_needed(
 struct PeerContext {
     peer: VirtualIp,
     queue: Arc<PacketQueue>,
-    signal: mpsc::UnboundedReceiver<()>,
+    /// Coalescing wake-up for queued packets (never an unbounded queue).
+    signal: Arc<Notify>,
     stop: watch::Receiver<bool>,
     global_stop: watch::Receiver<bool>,
     stats: Arc<Mutex<LinkStats>>,
@@ -418,6 +454,25 @@ enum Wake {
     State(Result<(), watch::error::RecvError>),
     ReconnectDeadline,
     Tick,
+}
+
+/// Run one peer task, containing a panic so the engine can stop cleanly.
+async fn peer_task(
+    link: Box<dyn PacketLink>,
+    context: PeerContext,
+    global_stop: watch::Sender<bool>,
+) {
+    let peer = context.peer;
+    let alive = Arc::clone(&context.alive);
+    let events = context.events.clone();
+    let stop = global_stop.clone();
+    if let Err(message) = catch_panic(peer_loop(link, context, global_stop)).await {
+        alive.store(false, Ordering::Release);
+        let _ = events.send(Event::Error(NetError::fatal_panic(format!(
+            "peer {peer} task panicked: {message}"
+        ))));
+        stop.send_replace(true);
+    }
 }
 
 async fn peer_loop(
@@ -456,7 +511,7 @@ async fn peer_loop(
             _ = context.stop.changed() => Wake::Stop,
             _ = context.global_stop.changed() => Wake::Stop,
             changed = state_rx.changed() => Wake::State(changed),
-            _ = context.signal.recv() => Wake::Signal,
+            _ = context.signal.notified() => Wake::Signal,
             received = link.recv() => Wake::Received(received),
             _ = reconnect_timer => Wake::ReconnectDeadline,
             _ = ticker.tick() => Wake::Tick,
@@ -573,6 +628,8 @@ async fn handle_received(
         return true;
     }
     if parse_ipv4(&packet).is_err() {
+        // SPEC §5.3: malformed packets received from a peer are counted.
+        lock(&context.stats).drop_invalid += 1;
         return true;
     }
 
@@ -607,6 +664,17 @@ fn apply_state(
         .max_packet_size
         .store(max_packet_size, Ordering::Relaxed);
     let effective = effective_mtu(context.config_mtu, max_packet_size);
+
+    // `AuthenticationFailed`/`Stopped` is terminal (SPEC §6.4, §9.4): emit
+    // exactly one error and stop this peer task.
+    if matches!(new_state, LinkState::Failed { .. }) {
+        fail_peer(
+            context,
+            NetError::Transport(TransportError::LinkClosed),
+            last_session,
+        );
+        return true;
+    }
 
     if let Some(error) = mtu_guard_error(new_state, max_packet_size, context.config_mtu) {
         lock(&context.stats).effective_mtu = effective;
@@ -662,6 +730,7 @@ fn apply_state(
                 *phase = ReconnectPhase::Accepting;
                 expired
             };
+            let link_rtt = link.stats().rtt_ms;
             let mut stats = lock(&context.stats);
             if generation != stats.generation {
                 // A rebuilt connection starts a fresh statistics window. The
@@ -670,10 +739,12 @@ fn apply_state(
                 *stats = LinkStats {
                     generation,
                     effective_mtu: effective,
+                    rtt_ms: link_rtt,
                     ..LinkStats::default()
                 };
             } else {
                 stats.effective_mtu = effective;
+                stats.rtt_ms = link_rtt;
             }
             if expired {
                 let dropped = context.queue.clear_count() as u64;
@@ -743,7 +814,10 @@ fn refresh_max_packet_size(
 ) {
     let max = link.max_packet_size();
     max_packet_size.store(max, Ordering::Relaxed);
-    lock(stats).effective_mtu = effective_mtu(config_mtu, max);
+    let link_stats = link.stats();
+    let mut stats = lock(stats);
+    stats.effective_mtu = effective_mtu(config_mtu, max);
+    stats.rtt_ms = link_stats.rtt_ms;
 }
 
 fn broadcast_stats(context: &PeerContext) {
@@ -765,38 +839,29 @@ fn session_state(state: LinkState) -> SessionState {
         LinkState::Connecting => SessionState::Connecting,
         LinkState::Connected { .. } => SessionState::Connected,
         LinkState::Reconnecting { .. } => SessionState::Reconnecting,
+        LinkState::Failed { .. } => SessionState::Failed,
         LinkState::Closed => SessionState::Closed,
     }
 }
 
 fn generation_of(state: LinkState) -> u64 {
     match state {
-        LinkState::Connected { generation } | LinkState::Reconnecting { generation } => generation,
+        LinkState::Connected { generation }
+        | LinkState::Reconnecting { generation }
+        | LinkState::Failed { generation } => generation,
         LinkState::Connecting | LinkState::Closed => 0,
     }
-}
-
-/// Effective MTU is the smaller of the configured TUN MTU and the link's
-/// current maximum packet size (SPEC §5.4).
-fn effective_mtu(config_mtu: u16, link_max: usize) -> u16 {
-    u16::try_from(link_max).unwrap_or(u16::MAX).min(config_mtu)
 }
 
 fn send_event(events: &broadcast::Sender<Event>, event: Event) {
     let _ = events.send(event);
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::io_mock::MockIo;
-    use crate::mock_link::MockLink;
+    use crate::mock_link::{MockLink, MOCK_RTT_MS};
 
     const LOCAL: &str = "10.77.0.1";
     const PEER: &str = "10.77.0.2";
@@ -930,8 +995,13 @@ mod tests {
             session_state(LinkState::Reconnecting { generation: 7 }),
             SessionState::Reconnecting
         );
+        assert_eq!(
+            session_state(LinkState::Failed { generation: 7 }),
+            SessionState::Failed
+        );
         assert_eq!(session_state(LinkState::Closed), SessionState::Closed);
         assert_eq!(generation_of(LinkState::Connected { generation: 7 }), 7);
+        assert_eq!(generation_of(LinkState::Failed { generation: 7 }), 7);
         assert_eq!(generation_of(LinkState::Closed), 0);
     }
 
@@ -1244,6 +1314,74 @@ mod tests {
         plane_2.shutdown().await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn packet_buffered_just_before_the_deadline_survives() {
+        let local = vip(LOCAL);
+        let peer = vip(PEER);
+        let io_1 = MockIo::new();
+        let io_2 = MockIo::new();
+        let (plane_1, mut events_1) = plane(&config(LOCAL, 1160, &[PEER]), &io_1);
+        let (plane_2, _events_2) = plane(&config(PEER, 1160, &[LOCAL]), &io_2);
+        let (link_1, link_2, controls_1, _controls_2) = MockLink::pair(1160);
+        plane_1.add_peer(peer, Box::new(link_1));
+        plane_2.add_peer(local, Box::new(link_2));
+
+        controls_1.disconnect();
+        wait_for_state(&mut events_1, SessionState::Reconnecting).await;
+        io_1.inject(ipv4_packet(local, peer, 10));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+
+        // One millisecond before the 50 ms deadline the packet is still valid.
+        tokio::time::advance(Duration::from_millis(49)).await;
+        controls_1.reconnect();
+        wait_for_state(&mut events_1, SessionState::Connected).await;
+        yield_until(|| io_2.written_len() >= 1).await;
+        assert_eq!(io_2.written()[0].len(), 30);
+        assert_eq!(plane_1.stats(peer).unwrap().drop_reconnecting, 0);
+
+        plane_1.shutdown().await;
+        plane_2.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn packet_buffered_exactly_at_the_deadline_is_dropped() {
+        let local = vip(LOCAL);
+        let peer = vip(PEER);
+        let io_1 = MockIo::new();
+        let io_2 = MockIo::new();
+        let (plane_1, mut events_1) = plane(&config(LOCAL, 1160, &[PEER]), &io_1);
+        let (plane_2, _events_2) = plane(&config(PEER, 1160, &[LOCAL]), &io_2);
+        let (link_1, link_2, controls_1, _controls_2) = MockLink::pair(1160);
+        plane_1.add_peer(peer, Box::new(link_1));
+        plane_2.add_peer(local, Box::new(link_2));
+
+        controls_1.disconnect();
+        wait_for_state(&mut events_1, SessionState::Reconnecting).await;
+        io_1.inject(ipv4_packet(local, peer, 10));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+
+        // Exactly at the deadline the buffer is flushed and counted.
+        tokio::time::advance(Duration::from_millis(50)).await;
+        yield_until(|| plane_1.stats(peer).unwrap().drop_reconnecting == 1).await;
+
+        controls_1.reconnect();
+        wait_for_state(&mut events_1, SessionState::Connected).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            io_2.written().is_empty(),
+            "a packet at the deadline must not be sent"
+        );
+
+        plane_1.shutdown().await;
+        plane_2.shutdown().await;
+    }
+
     /// Wait for the `Failed` state event and the error that follows it.
     async fn wait_for_failure(events: &mut broadcast::Receiver<Event>) -> NetError {
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1375,6 +1513,125 @@ mod tests {
         .await;
         assert!(closed.is_ok(), "Closed event was not broadcast");
 
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn link_failure_maps_to_failed_with_exactly_one_error() {
+        let peer = vip(PEER);
+        let config_1 = config(LOCAL, 1160, &[PEER]);
+        let io = MockIo::new();
+        let (plane, mut events) = plane(&config_1, &io);
+        let (link, _peer_link, controls, _peer_controls) = MockLink::pair(1160);
+        plane.add_peer(peer, Box::new(link));
+
+        controls.fail();
+        assert_eq!(
+            wait_for_failure(&mut events).await,
+            NetError::Transport(TransportError::LinkClosed)
+        );
+        wait_for_task_exit(&plane, peer).await;
+
+        // No second `Failed`/`LinkClosed` pair may be emitted.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut errors = 0;
+        while let Ok(event) = events.try_recv() {
+            if matches!(
+                event,
+                Event::Error(NetError::Transport(TransportError::LinkClosed))
+            ) {
+                errors += 1;
+            }
+        }
+        assert_eq!(errors, 0, "a duplicate fatal error was broadcast");
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_ingress_packet_is_counted() {
+        let config_1 = config(LOCAL, 1160, &[PEER]);
+        let io = MockIo::new();
+        let (plane, _events) = plane(&config_1, &io);
+
+        io.inject(Bytes::from_static(&[0u8; 10]));
+        wait_for(|| plane.drop_invalid() == 1).await;
+        assert!(io.written().is_empty());
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_received_packet_is_counted_per_peer() {
+        let peer = vip(PEER);
+        let config_1 = config(LOCAL, 1160, &[PEER]);
+        let io = MockIo::new();
+        let (plane, _events) = plane(&config_1, &io);
+        let (link, _peer_link, _controls, controls_2) = MockLink::pair(1160);
+        plane.add_peer(peer, Box::new(link));
+
+        // `controls_2.push` feeds the attached link's receive path.
+        controls_2.push(Bytes::from_static(&[0u8; 10]));
+        wait_for(|| plane.stats(peer).unwrap().drop_invalid == 1).await;
+        assert!(io.written().is_empty());
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mock_link_rtt_flows_into_per_peer_stats() {
+        let peer = vip(PEER);
+        let config_1 = config(LOCAL, 1160, &[PEER]);
+        let io = MockIo::new();
+        let (plane, _events) = plane(&config_1, &io);
+        let (link, _peer_link, _controls, _peer_controls) = MockLink::pair(1160);
+        plane.add_peer(peer, Box::new(link));
+
+        assert_eq!(plane.stats(peer).unwrap().rtt_ms, Some(MOCK_RTT_MS));
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn panicking_peer_task_emits_a_fatal_error_and_stops() {
+        struct PanicLink {
+            state: watch::Receiver<LinkState>,
+        }
+
+        #[async_trait::async_trait]
+        impl PacketLink for PanicLink {
+            fn max_packet_size(&self) -> usize {
+                1160
+            }
+            fn try_send(&self, _packet: Bytes) -> Result<(), SendError> {
+                Ok(())
+            }
+            async fn recv(&mut self) -> Result<Bytes, LinkError> {
+                panic!("synthetic peer task panic");
+            }
+            fn subscribe_state(&self) -> watch::Receiver<LinkState> {
+                self.state.clone()
+            }
+            fn stats(&self) -> LinkStats {
+                LinkStats::default()
+            }
+            async fn shutdown(&self) {}
+        }
+
+        let peer = vip(PEER);
+        let config_1 = config(LOCAL, 1160, &[PEER]);
+        let io = MockIo::new();
+        let (plane, mut events) = plane(&config_1, &io);
+        let (_tx, state) = watch::channel(LinkState::Connected { generation: 1 });
+        plane.add_peer(peer, Box::new(PanicLink { state }));
+
+        let error = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match events.recv().await.expect("event stream stays open") {
+                    Event::Error(error) if error.is_fatal_panic() => break error,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("fatal panic event was not broadcast");
+        assert_eq!(error.exit_code(), 7);
         plane.shutdown().await;
     }
 

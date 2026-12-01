@@ -15,7 +15,7 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use net_core::config::NetworkConfig;
-use net_core::tun::TunDevice;
+use net_core::tun::{self, TunDevice};
 
 /// Set in the re-exec'd child so it runs the real test body.
 const IN_NETNS: &str = "P2PNET_TEST_IN_NETNS";
@@ -105,7 +105,7 @@ async fn exercise_tun() {
         peers: Vec::new(),
     };
 
-    TunDevice::preflight(&config).expect("preflight without creating the device");
+    tun::preflight(&config).expect("preflight without creating the device");
     let tun = TunDevice::open(&config).expect("open TUN device");
     assert_eq!(tun.name(), TUN_NAME);
     assert_eq!(tun.mtu(), 1160);

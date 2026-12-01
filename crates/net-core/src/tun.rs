@@ -25,10 +25,25 @@ use crate::error::{NetError, RouteError, TunError};
 use crate::io::{PacketSink, PacketSource};
 
 /// The Linux TUN clone device.
-const TUN_DEV_PATH: &str = "/dev/net/tun";
+pub const TUN_DEV_PATH: &str = "/dev/net/tun";
 
 /// `CAP_NET_ADMIN` capability number (SPEC §7.2).
-const CAP_NET_ADMIN: u32 = 12;
+pub const CAP_NET_ADMIN: u32 = 12;
+
+/// Whether a `CapEff` bit mask includes `CAP_NET_ADMIN`.
+pub fn caps_have_net_admin(caps: u64) -> bool {
+    caps & (1u64 << CAP_NET_ADMIN) != 0
+}
+
+/// Read a `/proc/<pid>/status`-shaped file and return its `CapEff` mask.
+///
+/// `Ok(None)` means the file was readable but `CapEff` was missing or
+/// malformed; `Err` is an I/O failure. Exposed so `doctor` can inject a
+/// fixture path instead of duplicating the parser.
+pub fn read_cap_eff(path: &Path) -> io::Result<Option<u64>> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(parse_cap_eff(&text))
+}
 
 /// Check everything needed to start a TUN device without creating one
 /// (SPEC §7.1, §7.2 and §10.3): config validity, `/dev/net/tun`, the
@@ -56,7 +71,7 @@ pub fn preflight(config: &NetworkConfig) -> Result<(), NetError> {
 }
 
 /// Whether an interface with `name` already exists in the current namespace.
-fn interface_exists(name: &str) -> Result<bool, TunError> {
+pub fn interface_exists(name: &str) -> Result<bool, TunError> {
     match Command::new("ip")
         .args(["link", "show", "dev", name])
         .output()
@@ -100,7 +115,7 @@ fn parse_rp_filter(text: &str) -> Option<u8> {
 }
 
 /// Parse the `CapEff:` line of `/proc/self/status` as a bit mask.
-fn parse_cap_eff(status: &str) -> Option<u64> {
+pub fn parse_cap_eff(status: &str) -> Option<u64> {
     status.lines().find_map(|line| {
         let value = line.strip_prefix("CapEff:")?;
         u64::from_str_radix(value.trim(), 16).ok()
@@ -108,8 +123,8 @@ fn parse_cap_eff(status: &str) -> Option<u64> {
 }
 
 /// Whether a `/proc/self/status` dump has `CAP_NET_ADMIN` (bit 12).
-fn has_cap_net_admin(status: &str) -> bool {
-    parse_cap_eff(status).is_some_and(|caps| caps & (1u64 << CAP_NET_ADMIN) != 0)
+pub fn has_cap_net_admin(status: &str) -> bool {
+    parse_cap_eff(status).is_some_and(caps_have_net_admin)
 }
 
 /// A non-persistent Linux TUN device plus the network state it owns.
@@ -175,11 +190,6 @@ impl TunDevice {
         })
     }
 
-    /// Convenience wrapper around the free [`preflight`] function.
-    pub fn preflight(config: &NetworkConfig) -> Result<(), NetError> {
-        preflight(config)
-    }
-
     /// Interface name (for example `p2pnet0`).
     pub fn name(&self) -> &str {
         &self.name
@@ -218,43 +228,31 @@ struct TunReadHalf {
     read_buf: Vec<u8>,
 }
 
+/// Read one packet from `fd` into `buffer`, retrying on `WouldBlock`.
+async fn read_packet_from(fd: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> io::Result<Bytes> {
+    loop {
+        let mut ready = fd.readable().await?;
+        match ready.try_io(|inner| read_fd(inner.as_raw_fd(), buffer)) {
+            Ok(read) => {
+                let length = read?;
+                return Ok(Bytes::copy_from_slice(&buffer[..length]));
+            }
+            Err(_would_block) => continue,
+        }
+    }
+}
+
 #[async_trait]
 impl PacketSource for TunReadHalf {
     async fn read_packet(&mut self) -> io::Result<Bytes> {
-        loop {
-            let mut ready = self.device.fd.readable().await?;
-            let result = {
-                let buffer = &mut self.read_buf;
-                ready.try_io(|inner| read_fd(inner.as_raw_fd(), buffer))
-            };
-            match result {
-                Ok(read) => {
-                    let length = read?;
-                    return Ok(Bytes::copy_from_slice(&self.read_buf[..length]));
-                }
-                Err(_would_block) => continue,
-            }
-        }
+        read_packet_from(&self.device.fd, &mut self.read_buf).await
     }
 }
 
 #[async_trait]
 impl PacketSource for TunDevice {
     async fn read_packet(&mut self) -> io::Result<Bytes> {
-        loop {
-            let mut ready = self.fd.readable().await?;
-            let result = {
-                let buffer = &mut self.read_buf;
-                ready.try_io(|inner| read_fd(inner.as_raw_fd(), buffer))
-            };
-            match result {
-                Ok(read) => {
-                    let length = read?;
-                    return Ok(Bytes::copy_from_slice(&self.read_buf[..length]));
-                }
-                Err(_would_block) => continue,
-            }
-        }
+        read_packet_from(&self.fd, &mut self.read_buf).await
     }
 }
 
@@ -600,6 +598,19 @@ mod tests {
             parse_cap_eff("CapEff:\t0000003fffffffff\n"),
             Some(0x003f_ffff_ffff)
         );
+        assert!(caps_have_net_admin(0x1000));
+        assert!(!caps_have_net_admin(0x0fff));
+    }
+
+    #[test]
+    fn read_cap_eff_reads_a_fixture_path() {
+        let path =
+            std::env::temp_dir().join(format!("p2p-net-cap-eff-{}-fixture", std::process::id()));
+        std::fs::write(&path, "Name:\ttest\nCapEff:\t0000000000001000\n").unwrap();
+        assert_eq!(read_cap_eff(&path).unwrap(), Some(0x1000));
+        std::fs::write(&path, "Name:\ttest\n").unwrap();
+        assert_eq!(read_cap_eff(&path).unwrap(), None);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

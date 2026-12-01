@@ -18,6 +18,7 @@ use tracing_subscriber::registry::LookupSpan;
 /// Install the global subscriber. Default level is `info`; `--verbose` lowers
 /// it to `debug` and lets addresses and ports through.
 pub fn init(verbose: bool) {
+    install_panic_hook();
     let inner = Format::default().with_target(false).with_thread_ids(false);
     let event_format = RedactingFormat {
         inner,
@@ -34,6 +35,23 @@ pub fn init(verbose: bool) {
         .with_writer(std::io::stderr)
         .event_format(event_format)
         .try_init();
+}
+
+/// Log panics through the tracing subscriber before the default hook runs.
+///
+/// Caught panics are also reported by `net-core`'s task guard; this hook
+/// covers panics on threads that are not guarded (SPEC §10.5).
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!(
+            event = "panic",
+            category = "internal",
+            panic = %info,
+            "thread panicked"
+        );
+        default(info);
+    }));
 }
 
 struct RedactingFormat {

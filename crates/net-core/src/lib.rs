@@ -18,3 +18,4 @@ pub mod redact;
 pub mod sdk_link;
 #[cfg(target_os = "linux")]
 pub mod tun;
+pub(crate) mod util;

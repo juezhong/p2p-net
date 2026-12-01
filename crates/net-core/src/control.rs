@@ -319,6 +319,7 @@ mod tests {
                 stats: LinkStats::default(),
             }],
             drop_unknown_destination: 0,
+            drop_invalid: 0,
         }
     }
 

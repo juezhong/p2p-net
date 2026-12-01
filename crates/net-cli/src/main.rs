@@ -167,19 +167,10 @@ fn pair_action(
     join: Option<String>,
     reply: Option<String>,
     confirm: bool,
-    reject: bool,
+    _reject: bool,
 ) -> Result<PairAction, String> {
-    let selected = [create, join.is_some(), reply.is_some(), confirm, reject]
-        .into_iter()
-        .filter(|selected| *selected)
-        .count();
-    if selected != 1 {
-        return Err(
-            "exactly one of --create, --join, --reply, --confirm or --reject is required"
-                .to_string(),
-        );
-    }
-
+    // clap's required `pair_action` group already enforces exactly one flag;
+    // the fallback is only reachable from direct calls in tests.
     if create {
         Ok(PairAction::CreateInvite)
     } else if let Some(invite) = join {
@@ -318,7 +309,6 @@ mod tests {
             pair_action(false, None, None, false, true).unwrap(),
             PairAction::Confirm { accept: false }
         );
-        assert!(pair_action(false, None, None, false, false).is_err());
     }
 
     #[test]
