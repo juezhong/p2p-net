@@ -1,0 +1,247 @@
+//! Error model and exit-code mapping (SPEC §6.5 and §10.1).
+
+use std::net::Ipv4Addr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::VirtualIp;
+
+/// Configuration errors. Every variant maps to CLI exit code 2.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigError {
+    /// Reading the config file failed.
+    #[error("I/O error reading config: {0}")]
+    Io(String),
+    /// TOML syntax or a value had the wrong shape.
+    #[error("invalid TOML: {0}")]
+    Parse(String),
+    /// An unrecognized field was present (`deny_unknown_fields`).
+    #[error("unknown configuration field: {0}")]
+    UnknownField(String),
+    /// A virtual IP was the network or broadcast address of its /24.
+    #[error("virtual IP {0} is a network or broadcast address")]
+    NetworkOrBroadcast(Ipv4Addr),
+    /// A peer was outside the local /24 subnet.
+    #[error("peer {0} is not in the local /24 subnet")]
+    PeerNotInSubnet(Ipv4Addr),
+    /// A peer used the same address as this node.
+    #[error("peer {0} equals the local virtual IP")]
+    PeerIsSelf(Ipv4Addr),
+    /// Two peers shared one virtual IP.
+    #[error("duplicate peer {0}")]
+    DuplicatePeer(Ipv4Addr),
+    /// More than [`crate::config::MAX_PEERS`] peers were configured.
+    #[error("too many peers: {0} (maximum 8)")]
+    TooManyPeers(usize),
+    /// The prefix length was not 24.
+    #[error("unsupported prefix length {0}; v0.1 requires /24")]
+    UnsupportedPrefixLen(u8),
+    /// The MTU was outside 576..=1160.
+    #[error("MTU {0} out of range 576..=1160")]
+    MtuOutOfRange(u16),
+    /// The TUN interface name was empty, too long, or contained `/` or whitespace.
+    #[error(
+        "invalid tun interface name {0:?}: must be 1..=15 characters without '/' or whitespace"
+    )]
+    InvalidTunName(String),
+}
+
+impl ConfigError {
+    /// Stable machine-readable category used by the CLI.
+    pub fn category(&self) -> &'static str {
+        "config"
+    }
+}
+
+/// TUN device and capability errors. These map to exit code 3.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunError {
+    /// Missing `CAP_NET_ADMIN` or an `EPERM`/`EACCES` failure.
+    #[error("missing CAP_NET_ADMIN (or permission denied) for /dev/net/tun")]
+    Permission,
+    /// The interface name already exists and is owned by something else.
+    #[error("TUN interface is busy or already exists")]
+    DeviceBusy,
+    /// Any other I/O failure.
+    #[error("TUN I/O error: {0}")]
+    Io(String),
+}
+
+/// Route manipulation errors. These map to exit code 3.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteError {
+    /// Adding the virtual-subnet route failed.
+    #[error("failed to add route: {0}")]
+    AddFailed(String),
+    /// Removing the virtual-subnet route failed.
+    #[error("failed to remove route: {0}")]
+    RemoveFailed(String),
+    /// A route for the subnet already exists and does not point at our TUN.
+    #[error("route conflict: {0}")]
+    Conflict(String),
+}
+
+/// Pairing and authentication errors. These map to exit code 5.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingError {
+    /// The remote side rejected pairing.
+    #[error("pairing rejected by peer")]
+    Rejected,
+    /// Pairing timed out.
+    #[error("pairing timed out")]
+    Timeout,
+    /// The comparison codes did not match.
+    #[error("comparison code mismatch")]
+    CodeMismatch,
+    /// Pairing text could not be decoded.
+    #[error("invalid pairing text: {0}")]
+    InvalidText(String),
+    /// Both sides configured the same virtual IP.
+    #[error("virtual IP conflict: both sides use {0}")]
+    Conflict(VirtualIp),
+    /// The peer IP in the pairing text did not match the requested peer.
+    #[error("peer mismatch: expected {expected}, got {actual}")]
+    PeerMismatch {
+        /// Virtual IP the user asked to pair with.
+        expected: VirtualIp,
+        /// Virtual IP found in the pairing envelope.
+        actual: VirtualIp,
+    },
+}
+
+/// Transport/link errors.
+///
+/// `NoDirectPath` maps to exit code 4; all other variants map to 6.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportError {
+    /// No direct path exists and no relay fallback is allowed.
+    #[error("no direct path to peer")]
+    NoDirectPath,
+    /// The peer/link does not support QUIC DATAGRAM.
+    #[error("QUIC DATAGRAM is unsupported on this link")]
+    DatagramUnsupported,
+    /// The link/session was closed.
+    #[error("link closed")]
+    LinkClosed,
+    /// The effective MTU is below the v0.1 minimum.
+    #[error("effective MTU is below 576 bytes")]
+    MtuTooSmall,
+}
+
+/// Per-packet routing errors. These map to exit code 6.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PacketError {
+    /// The packet exceeds the effective MTU.
+    #[error("packet is too large")]
+    TooLarge,
+    /// No peer matches the destination virtual IP.
+    #[error("unknown destination")]
+    UnknownDestination,
+}
+
+/// Top-level error for `net-core`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetError {
+    /// Configuration error.
+    #[error("configuration error: {0}")]
+    Config(#[from] ConfigError),
+    /// TUN/permission error.
+    #[error("TUN error: {0}")]
+    Tun(#[from] TunError),
+    /// Route manipulation error.
+    #[error("route error: {0}")]
+    Route(#[from] RouteError),
+    /// Pairing/authentication error.
+    #[error("pairing error: {0}")]
+    Pairing(#[from] PairingError),
+    /// Transport/link error.
+    #[error("transport error: {0}")]
+    Transport(#[from] TransportError),
+    /// Packet routing error.
+    #[error("packet error: {0}")]
+    Packet(#[from] PacketError),
+    /// Internal/unexpected error.
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl NetError {
+    /// Map an error to the CLI exit code defined in SPEC §10.1.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            NetError::Config(_) => 2,
+            NetError::Tun(_) | NetError::Route(_) => 3,
+            NetError::Transport(TransportError::NoDirectPath) => 4,
+            NetError::Pairing(_) => 5,
+            NetError::Transport(_) | NetError::Packet(_) => 6,
+            NetError::Internal(_) => 7,
+        }
+    }
+
+    /// Stable machine-readable category used by the CLI and logs.
+    pub fn category(&self) -> &'static str {
+        match self {
+            NetError::Config(_) => "config",
+            NetError::Tun(_) => "tun",
+            NetError::Route(_) => "route",
+            NetError::Pairing(_) => "pairing",
+            NetError::Transport(_) => "transport",
+            NetError::Packet(_) => "packet",
+            NetError::Internal(_) => "internal",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_errors() -> Vec<(NetError, i32)> {
+        vec![
+            (NetError::Config(ConfigError::MtuOutOfRange(500)), 2),
+            (NetError::Tun(TunError::Permission), 3),
+            (NetError::Route(RouteError::AddFailed("x".into())), 3),
+            (NetError::Transport(TransportError::NoDirectPath), 4),
+            (NetError::Pairing(PairingError::Timeout), 5),
+            (NetError::Transport(TransportError::LinkClosed), 6),
+            (NetError::Transport(TransportError::DatagramUnsupported), 6),
+            (NetError::Transport(TransportError::MtuTooSmall), 6),
+            (NetError::Packet(PacketError::TooLarge), 6),
+            (NetError::Internal("boom".into()), 7),
+        ]
+    }
+
+    #[test]
+    fn exit_codes_match_spec_10_1() {
+        for (err, expected) in all_errors() {
+            assert_eq!(err.exit_code(), expected, "wrong exit code for {err:?}");
+        }
+    }
+
+    #[test]
+    fn categories_are_stable() {
+        let expected = [
+            ("config", NetError::Config(ConfigError::MtuOutOfRange(500))),
+            ("tun", NetError::Tun(TunError::Permission)),
+            ("route", NetError::Route(RouteError::AddFailed("x".into()))),
+            ("pairing", NetError::Pairing(PairingError::CodeMismatch)),
+            (
+                "transport",
+                NetError::Transport(TransportError::NoDirectPath),
+            ),
+            ("packet", NetError::Packet(PacketError::TooLarge)),
+            ("internal", NetError::Internal("boom".into())),
+        ];
+        for (category, err) in expected {
+            assert_eq!(err.category(), category);
+        }
+        assert_eq!(ConfigError::MtuOutOfRange(500).category(), "config");
+    }
+}

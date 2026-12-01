@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = ["crates/net-core", "crates/net-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-2.0-only"
+
+[workspace.dependencies]
+# `p2p-sdk` is consumed from the local working tree while the SDK branch
+# `feat/adr-0004-data-plane` is unpublished. This absolute path is a local
+# integration aid only: before release it MUST become a `git` URL plus a
+# pinned `rev` (see docs/SPEC.md §4.4 / §15 and issues/001).
+p2p-sdk = { path = "/home/jrlc/workspace/github_projects/P2P-Proj/p2p-sdk" }
+
+tokio = { version = "1", features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "time",
+    "sync",
+    "signal",
+    "io-util",
+] }
+tokio-util = "0.7"
+async-trait = "0.1"
+bytes = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+tun = "0.7"
+
+# Ticket 001 requires the full unified version table up front, while M0 only
+# uses a subset. Later tickets (002/005/006) consume the rest, so this Cargo
+# bookkeeping lint would be noise until then; it is allowed explicitly rather
+# than by deleting required entries. Rust/rustc warnings are NOT relaxed.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"

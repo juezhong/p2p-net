@@ -1,10 +1,10 @@
 ---
 id: 001
 title: workspace 骨架、配置与错误模型
-status: open
+status: in-progress
 blocked_by: []
 blocks: [002, 003, 005]
-assignee:
+assignee: Claude Code
 ---
 
 # workspace 骨架、配置与错误模型（M0）
