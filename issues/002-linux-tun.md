@@ -61,3 +61,10 @@ assignee: Claude Code
 - `tun` 模块仅限 Linux（`#[cfg(target_os = "linux")]`），同时提供自由函数 `preflight` 与 `TunDevice::preflight`。
 - `TunDevice::open` 必须在已启用 I/O driver 的 Tokio runtime 内调用。
 - `Cargo.lock` 因引入 `tun`/`nix` 及 Windows 目标依赖而增长。
+
+### Addendum：TunDevice::into_split
+
+- 提交 `39fc1e7`（`feat(net-core): 为 TunDevice 增加 into_split 读写半边`），合并提交 `21c8531`。
+- 新增 `TunDevice::into_split(self) -> (Box<dyn PacketSource>, Arc<dyn PacketSink>)`：设备由 `Arc` 共享，读半边单消费者复用缓冲区，写半边为同一 Arc；最后一个半边 drop 时才执行路由/rp_filter/fd 清理。原 `PacketSource for TunDevice` 保留。
+- `tun_kernel` 改为用拆分后的读/写半边完成往返，并断言仅释放读半边时接口仍存在。
+- 测试（合并树）：`cargo test --workspace` 72 passed，0 failed，0 ignored（net-cli 单元 0 + `config_check` 4，net-core 单元 66，`quic_loopback` 1，`tun_kernel` 1，doc-tests 0）。`tun_kernel` 真实执行（未 skip）：`--nocapture` 可见 `kernel TUN test: re-executing inside unshare -Urn --map-root-user`，子进程 `tun_lifecycle_in_userns ... ok`，全程无 `SKIP`。
