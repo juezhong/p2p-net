@@ -25,14 +25,26 @@ assignee:
    - `Pairing` 状态机持有 SDK 的 `PendingCreator`/`ReadyCreator`/`ReadyJoiner` 与 `ManualConfirmation`（SDK 类型不进入公开签名）：
      ```rust
      impl Pairing {
+         // 生产路径：自动枚举本机接口并使用默认 STUN 发现。
          pub async fn create(peer: VirtualIp, self_ip: VirtualIp) -> Result<(Self, String), NetError>;
          pub async fn join(invite: &str, peer: VirtualIp, self_ip: VirtualIp) -> Result<(Self, String), NetError>;
+         // 可控路径：显式接口/STUN，供 loopback 测试与 netns 测试（004）使用；
+         // 生产路径委托给这两个函数。
+         pub async fn create_with(
+             peer: VirtualIp, self_ip: VirtualIp,
+             local_interfaces: &[std::net::SocketAddr], stun: &[std::net::SocketAddr],
+         ) -> Result<(Self, String), NetError>;
+         pub async fn join_with(
+             invite: &str, peer: VirtualIp, self_ip: VirtualIp,
+             local_interfaces: &[std::net::SocketAddr], stun: &[std::net::SocketAddr],
+         ) -> Result<(Self, String), NetError>;
          pub fn submit_reply(&mut self, reply: &str) -> Result<(), NetError>;
          pub fn comparison_code(&self) -> Option<&str>;
          pub fn confirm(&mut self) -> Result<(), NetError>;
          pub async fn connect(self, tuning: TransportTuning) -> Result<std::sync::Arc<ConnectedTransportPeer>, NetError>;
      }
      ```
+     说明：SDK 类型（`PendingCreator`/`ReadyCreator`/`ReadyJoiner`/`ConnectedTransportPeer`）只作为私有字段或 `connect` 的返回值出现；`_with` 返回的文本同样带 p2pnet1 信封。
    - 规则：解码信封时版本/JSON/base64 错误 → `PairingError::InvalidText`；对端 `ip` 等于本端 → `Conflict`；不等于命令中的 peer IP → `PeerMismatch`；SDK `DirectPeerError::Confirmation` → `CodeMismatch`，`ManualSignal` → `InvalidText`，`NoDirectPath` → `Transport(NoDirectPath)`，其余连接类 → `Transport(LinkClosed)`（不要把所有失败报成 NoDirectPath）。
    - `confirm()` 只确认已展示的比较码；人类核对由 CLI 的显式 `--confirm` 承担。未 ready 时 `confirm` 报错。
 2. `crates/net-core/src/sdk_link.rs`
