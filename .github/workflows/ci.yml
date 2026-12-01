@@ -1,0 +1,42 @@
+# CI for p2p-net.
+#
+# NOTE: the workspace currently depends on `p2p-sdk` through a local absolute
+# `path` (see Cargo.toml and docs/SPEC.md §4.4). That local path does not exist
+# on GitHub runners, so this workflow will not run until the SDK branch
+# `feat/adr-0004-data-plane` is pushed and the dependency is switched to a
+# pinned `git` URL + `rev`. The workflow is committed now so the checks are
+# fixed with the M0 skeleton.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: fmt, clippy, test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.85"
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace

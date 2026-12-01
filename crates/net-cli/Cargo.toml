@@ -1,0 +1,18 @@
+[package]
+name = "net-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line interface for p2p-net"
+
+[[bin]]
+name = "p2p-net"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+net-core = { path = "../net-core" }
+
+[lints]
+workspace = true
