@@ -807,6 +807,27 @@ level = "info"
     }
 
     #[test]
+    fn virtual_ip_readback_failure_is_reported_as_a_persistence_failure() {
+        let base = unique_dir("vip-readback-fail");
+        let path = base.join("config.toml");
+        write_config_atomic(&path, &config(), None).expect("seed config");
+        let new_ip: VirtualIp = "10.77.0.9".parse().unwrap();
+
+        inject_readback_failure();
+        let error =
+            write_virtual_ip_atomic(&path, new_ip, None).expect_err("injected read-back fails");
+
+        assert!(matches!(error, ConfigError::Io(_)), "{error:?}");
+        // The rename already happened; the caller must treat this as a failed
+        // write while the disk (not the old in-memory value) is authoritative.
+        assert_eq!(
+            load_config(&path).expect("disk stays readable").virtual_ip,
+            new_ip
+        );
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
     fn write_config_atomic_new_roundtrips_and_sets_permissions() {
         let base = unique_dir("create-new-ok");
         let path = base.join("p2p-net").join("config.toml");
