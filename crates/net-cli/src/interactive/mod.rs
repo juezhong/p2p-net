@@ -592,6 +592,13 @@ fn handle_menu_action(
             let invite = prompt("粘贴对方的 INVITE: ")?;
             pairing::pair_join(config, &invite)?;
         }
+        menu::MenuAction::Wizard => {
+            if let Some(mismatch) = mismatch {
+                return Err(mismatch.refusal());
+            }
+            require_config(config, resolved)?;
+            pairing::invite_wizard()?;
+        }
         menu::MenuAction::Reserve { action } => {
             if let Some(mismatch) = mismatch {
                 return Err(mismatch.refusal());
