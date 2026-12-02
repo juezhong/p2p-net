@@ -35,6 +35,8 @@
 
    菜单只打印 `p2pjoin1:...` 短凭证和加入方步骤（`config init` → 选 2 → 粘贴）。把该凭证通过带外渠道发给加入方；不要发送连接阶段的 INVITE，也不需要让加入方抄写 IP。加入方回传 `p2pack1:...` 回执后，A 执行 `p2p-net reserve ack` 粘贴回执（写入 `Acknowledged` 并广播），此时仍不产生成员。
 
+   **初始 `.1` 且尚无 peer 时**，也可以在启动引擎前用普通用户的配置管理模式直接 `reserve` / `reserve ack`：生成凭证与写盘不需要 root，只把预留标记为待广播；随后启动引擎会补播。**已有 peer 后**（包括 `.1` 已邀请过成员）必须启动引擎、完成 roster 与预留快照同步后再 `reserve`，不能离线分配。
+
 2. **加入方（B）**在 `config init` 粘贴短入网凭证，不需要知道或输入 IP；随后把打印的 `p2pack1:` 回执发回邀请方：
 
    ```bash
@@ -57,6 +59,8 @@
 5. 菜单命令：`status`、`peers`、`invite`、`join`、`reserve`、`disconnect`、`doctor`、`config`、`help`、`quit`。菜单只在启动时打印一次，提示符为 `p2p-net> `。
 
 **地址预留（`reserve`）与连接阶段 `invite` 的区别**：`reserve` 是配置阶段的短凭证/回执流程，写入 0600 的 `reservations.toml`（与 `config.toml` 同目录），`Offered`/`Acknowledged` 都只让分配器跳过该地址，不创建成员；`invite`/`join` 是连接阶段的 SDK INVITE/REPLY。预留在 owner 重启/下线后仍保留：owner 重启会重新广播，成员重启从文件恢复；取消只通过显式 `reserve cancel <IP>`（owner，写 `Released` 后广播）、删除配置/预留文件，或成员显式 `reserve forget <邀请方> <IP>`（需确认，仅本机）。**没有自动过期、租约或 120 秒回收。** 预留文件损坏时会报错并阻止新地址分配，直到修复或删除。并发同址冲突按 `(inviter_ip, nonce, epoch)` 确定性裁决，败方释放并提示加入方重新配置；广播不能解决网络分区。
+
+**离线 config 模式（无引擎、无 root）**：只有初始 `.1` 且 `peers` 为空时，`reserve`/`reserve ack` 可以在配置管理模式离线完成；写入 `Offered`/`Acknowledged` 并标记待广播，**不广播**，生成凭证/写盘不需要 root。引擎启动或控制流连接后会补播并清除标记。其余节点（B/C…）以及已有 peer 的 `.1` 必须启动引擎、完成 roster 与预留快照同步后在线分配，否则会被拒绝并提示。这是把新增成员串行化到在线控制面的取舍：离线推断地址在分区下无法保证唯一，所以不用于已有成员的网络。
 
 地址规则：邀请方从“持久 peer + 本地预留 + 远程预留”中取最大末位 `+1`，从 `.2` 开始，`.254` 为最后可加入地址，已持久化地址单调递增且永不复用离线地址；加入方不得自行推导地址。地址簿 = 本机 + 全部已知 peer（含离线成员）。`.1` 固定且永不复用。目标 2–5 台、硬上限 8 个 peer，可加入地址用尽后明确报错。已有 peer 的节点必须先连接到一个 peer 并收到其 roster、完成预留快照交换，才能分配新地址；只有控制连接但尚未收到 roster 时会拒绝分配。初始 `.1` 无 peer 时可直接邀请第一个成员。预留跨进程持久化，配对取消/拒绝/失败/引擎退出不释放；只有显式 `reserve cancel`/`reserve forget` 或删除配置/预留文件才释放。介绍配对同样只在成功后持久化 roster。旧版 INVITE 仅做解码兼容；`join` 时本机已配置地址必须等于旧规则推导值，不匹配会报错，不会自动修改本机地址。
 
@@ -165,6 +169,7 @@ p2p-net doctor                 # TUN、CapEff、同名接口、配置、控制 s
 p2p-net disconnect 10.77.0.2   # 只断开该 peer
 p2p-net disconnect --all       # 断开全部会话，TUN 与 run 保持运行
 p2p-net reserve                # 配置阶段：分配地址、生成 p2pjoin1: 凭证、写盘并广播
+                               # 初始 .1 且无 peer 时可在配置管理模式离线执行（标记待广播，无需 root）
 p2p-net reserve ack '<p2pack1:...>'   # 粘贴加入方回执，推进到半确认
 p2p-net reserve cancel 10.77.0.2      # owner 显式释放（写 Released 后广播）
 p2p-net reserve forget 10.77.0.1 10.77.0.3  # 成员本机删除孤儿远程预留（需确认）
