@@ -25,8 +25,8 @@
 
 | 项 | 值 |
 | --- | --- |
-| 分支 | `feat/v0.1-ux-interactive` @ `7c5d676` + `fix/code-review` 评审修复（rc.2 准备；尚未合入 `main`） |
-| 验收基线 tip | 上述分支；最近已发布版本仍为 tag `v0.1.0-rc.1` |
+| 分支 | `feat/v0.1-ux-interactive` @ `62ae40e`（含 `fix/code-review` 评审修复；待合入 `main`） |
+| 验收基线 tip | `62ae40e`；最近已发布版本仍为 tag `v0.1.0-rc.1` |
 | 阶段 | **v0.1 代码完成，自动化测试通过；rc.2 发布准备中；真实双机手工 Gate 未执行。** |
 | 验证环境 | Linux 5.4.0-150-generic x86_64；rustc 1.100.0；cargo 1.100.0；GitHub Actions `ubuntu-latest`（CI/Release） |
 | SDK | `p2p-sdk` **0.2.0** @ `e2f5cfb`，GitHub（`https://github.com/juezhong/p2p-sdk`） |
