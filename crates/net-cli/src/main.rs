@@ -3,6 +3,8 @@
 
 mod client;
 mod doctor;
+mod interactive;
+mod labels;
 mod logging;
 mod run;
 
@@ -15,49 +17,50 @@ use net_core::config::{default_config_path, load_config, VirtualIp};
 use net_core::domain::PairAction;
 
 #[derive(Debug, Parser)]
-#[command(name = "p2p-net", version, about = "Secure L3 P2P virtual network")]
+#[command(name = "p2p-net", version, about = "安全的三层 P2P 虚拟网络")]
 struct Cli {
+    /// 子命令；省略时进入交互模式（SPEC §11）。
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Inspect or validate configuration.
+    /// 检查或校验配置。
     Config {
         #[command(subcommand)]
         action: ConfigCommands,
     },
-    /// Run the tunnel in the foreground and serve the local control socket.
+    /// 在前台运行隧道，并提供本地控制 socket 服务。
     Run {
-        /// Path to config.toml; defaults to the XDG config path.
+        /// config.toml 的路径；默认为 XDG 配置路径。
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
-        /// Override the TUN interface name.
+        /// 覆盖 TUN 接口名。
         #[arg(long, value_name = "NAME")]
         tun_name: Option<String>,
-        /// Override the TUN MTU (576..=1160).
+        /// 覆盖 TUN MTU（576..=1160）。
         #[arg(long, value_name = "N")]
         mtu: Option<u16>,
-        /// Override this node's virtual IP.
+        /// 覆盖本节点的虚拟 IP。
         #[arg(long, value_name = "IP")]
         virtual_ip: Option<VirtualIp>,
-        /// Show peer addresses and ports in logs (never keys or packet data).
+        /// 在日志中显示 peer 地址和端口（从不显示密钥或数据包内容）。
         #[arg(long)]
         verbose: bool,
-        /// Validate configuration and preflight only; create no TUN or socket.
+        /// 仅校验配置并做预检；不创建 TUN 或 socket。
         #[arg(long)]
         dry_run: bool,
     },
-    /// Drive the manual pairing flow through the running engine.
+    /// 通过运行中的引擎驱动手动配对流程。
     #[command(group(ArgGroup::new("pair_action").required(true)))]
     Pair {
-        /// Peer virtual IP.
+        /// 对端虚拟 IP。
         peer: VirtualIp,
-        /// Generate this side's INVITE.
+        /// 生成本端的 INVITE。
         #[arg(long, group = "pair_action")]
         create: bool,
-        /// Paste the remote side's INVITE text (`-` reads stdin).
+        /// 粘贴对端的 INVITE 文本（`-` 表示从 stdin 读取）。
         #[arg(
             long,
             value_name = "INVITE",
@@ -65,7 +68,7 @@ enum Commands {
             allow_hyphen_values = true
         )]
         join: Option<String>,
-        /// Paste the remote side's REPLY text (`-` reads stdin).
+        /// 粘贴对端的 REPLY 文本（`-` 表示从 stdin 读取）。
         #[arg(
             long,
             value_name = "REPLY",
@@ -73,48 +76,46 @@ enum Commands {
             allow_hyphen_values = true
         )]
         reply: Option<String>,
-        /// Accept the displayed comparison code and connect.
+        /// 接受显示的比较码并连接。
         #[arg(long, group = "pair_action")]
         confirm: bool,
-        /// Reject the displayed comparison code.
+        /// 拒绝显示的比较码。
         #[arg(long, group = "pair_action")]
         reject: bool,
     },
-    /// List configured peers and their live session state.
+    /// 列出已配置的 peer 及其实时会话状态。
     ///
-    /// Peers without a live session are marked “未连接/未信任”; listing a peer
-    /// never implies that it is trusted.
+    /// 没有实时会话的 peer 标记为“未连接/未信任”；列出 peer 从不表示它已被信任。
     Peers,
-    /// Show a human-readable status snapshot from the running engine.
+    /// 显示来自运行中引擎的人类可读状态快照。
     Status {
-        /// Print the stable `StatusSnapshot` JSON fields instead.
+        /// 改为打印稳定的 `StatusSnapshot` JSON 字段。
         #[arg(long)]
         json: bool,
     },
-    /// Close one peer session, or every session with `--all`.
+    /// 关闭一个 peer 会话，或用 `--all` 关闭所有会话。
     ///
-    /// The TUN device and the `run` process stay alive, so peers can be paired
-    /// again afterwards.
+    /// TUN 设备和 `run` 进程保持运行，因此之后可以再次配对 peer。
     #[command(group(ArgGroup::new("disconnect_target").required(true)))]
     Disconnect {
-        /// Peer virtual IP to disconnect.
+        /// 要断开的 peer 虚拟 IP。
         #[arg(group = "disconnect_target")]
         peer: Option<VirtualIp>,
-        /// Close every peer session instead of a single peer.
+        /// 关闭全部 peer 会话，而非单个 peer。
         #[arg(long, group = "disconnect_target")]
         all: bool,
     },
-    /// Diagnose TUN, capabilities, configuration, control socket and DATAGRAM.
+    /// 诊断 TUN、能力、配置、控制 socket 与 DATAGRAM。
     Doctor,
 }
 
 #[derive(Debug, Subcommand)]
 enum ConfigCommands {
-    /// Validate a configuration file.
+    /// 校验配置文件。
     ///
-    /// Exits 0 when valid and 2 when the configuration is invalid.
+    /// 配置有效时退出码为 0，无效时为 2。
     Check {
-        /// Path to config.toml; defaults to the XDG config path.
+        /// config.toml 的路径；默认为 XDG 配置路径。
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
     },
@@ -123,17 +124,18 @@ enum ConfigCommands {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Config { action } => match action {
+        None => interactive::run(),
+        Some(Commands::Config { action }) => match action {
             ConfigCommands::Check { config } => config_check(config),
         },
-        Commands::Run {
+        Some(Commands::Run {
             config,
             tun_name,
             mtu,
             virtual_ip,
             verbose,
             dry_run,
-        } => run::run(run::RunArgs {
+        }) => run::run(run::RunArgs {
             config,
             tun_name,
             mtu,
@@ -141,24 +143,24 @@ fn main() -> ExitCode {
             verbose,
             dry_run,
         }),
-        Commands::Pair {
+        Some(Commands::Pair {
             peer,
             create,
             join,
             reply,
             confirm,
             reject,
-        } => match pair_action(create, join, reply, confirm, reject) {
+        }) => match pair_action(create, join, reply, confirm, reject) {
             Ok(action) => client::pair(peer, action),
             Err(message) => {
                 eprintln!("pair: {message}");
                 ExitCode::from(2)
             }
         },
-        Commands::Peers => client::peers(),
-        Commands::Status { json } => client::status(json),
-        Commands::Disconnect { peer, all } => client::disconnect(peer, all),
-        Commands::Doctor => doctor::run(),
+        Some(Commands::Peers) => client::peers(),
+        Some(Commands::Status { json }) => client::status(json),
+        Some(Commands::Disconnect { peer, all }) => client::disconnect(peer, all),
+        Some(Commands::Doctor) => doctor::run(),
     }
 }
 
@@ -197,7 +199,7 @@ fn read_text(value: String) -> Result<String, String> {
     let mut text = String::new();
     std::io::stdin()
         .read_to_string(&mut text)
-        .map_err(|err| format!("failed to read pairing text from stdin: {err}"))?;
+        .map_err(|err| format!("无法从 stdin 读取配对文本: {err}"))?;
     Ok(text.trim().to_string())
 }
 
@@ -205,7 +207,7 @@ fn config_check(config: Option<PathBuf>) -> ExitCode {
     let path = match config.or_else(default_config_path) {
         Some(path) => path,
         None => {
-            eprintln!("config: no config path given and neither XDG_CONFIG_HOME nor HOME is set");
+            eprintln!("config: 未提供配置路径，且未设置 XDG_CONFIG_HOME 或 HOME");
             return ExitCode::from(2);
         }
     };
@@ -213,7 +215,7 @@ fn config_check(config: Option<PathBuf>) -> ExitCode {
     match load_config(&path) {
         Ok(config) => {
             println!(
-                "configuration OK: {} ({} peer(s))",
+                "配置有效：{}（{} 个 peer）",
                 config.name,
                 config.peers.len()
             );
@@ -229,9 +231,42 @@ fn config_check(config: Option<PathBuf>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn help_text_is_chinese() {
+        let error = parse(&["p2p-net", "--help"]).expect_err("--help exits with DisplayHelp");
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = error.to_string();
+        assert!(help.contains("安全"), "{help}");
+        assert!(help.contains("诊断"), "{help}");
+        assert!(help.contains("校验"), "{help}");
+
+        let error = parse(&["p2p-net", "run", "--help"]).expect_err("run --help");
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = error.to_string();
+        assert!(help.contains("隧道"), "{help}");
+        assert!(help.contains("覆盖"), "{help}");
+        assert!(help.contains("预检"), "{help}");
+
+        let mut command = Cli::command();
+        let pair_help = command
+            .find_subcommand_mut("pair")
+            .expect("pair subcommand")
+            .render_help()
+            .to_string();
+        assert!(pair_help.contains("配对"), "{pair_help}");
+        assert!(pair_help.contains("比较码"), "{pair_help}");
+    }
+
+    #[test]
+    fn no_subcommand_enters_interactive_mode() {
+        let cli = parse(&["p2p-net"]).expect("bare invocation is valid");
+        assert!(cli.command.is_none());
     }
 
     #[test]
@@ -249,13 +284,13 @@ mod tests {
         ])
         .expect("valid run command");
         match cli.command {
-            Commands::Run {
+            Some(Commands::Run {
                 tun_name,
                 mtu,
                 virtual_ip,
                 dry_run,
                 ..
-            } => {
+            }) => {
                 assert_eq!(tun_name.as_deref(), Some("p2pnet9"));
                 assert_eq!(mtu, Some(1000));
                 assert_eq!(virtual_ip, Some("10.77.0.5".parse().unwrap()));
@@ -278,7 +313,7 @@ mod tests {
         let cli =
             parse(&["p2p-net", "pair", "10.77.0.2", "--join", "-"]).expect("stdin marker parses");
         match cli.command {
-            Commands::Pair { join, .. } => assert_eq!(join.as_deref(), Some("-")),
+            Some(Commands::Pair { join, .. }) => assert_eq!(join.as_deref(), Some("-")),
             other => panic!("unexpected command: {other:?}"),
         }
     }
@@ -320,11 +355,11 @@ mod tests {
     fn status_subcommand_parses_human_and_json() {
         assert!(matches!(
             parse(&["p2p-net", "status"]).unwrap().command,
-            Commands::Status { json: false }
+            Some(Commands::Status { json: false })
         ));
         assert!(matches!(
             parse(&["p2p-net", "status", "--json"]).unwrap().command,
-            Commands::Status { json: true }
+            Some(Commands::Status { json: true })
         ));
     }
 
@@ -332,7 +367,7 @@ mod tests {
     fn peers_subcommand_parses() {
         assert!(matches!(
             parse(&["p2p-net", "peers"]).unwrap().command,
-            Commands::Peers
+            Some(Commands::Peers)
         ));
     }
 
@@ -345,14 +380,14 @@ mod tests {
             .unwrap()
             .command
         {
-            Commands::Disconnect { peer, all } => {
+            Some(Commands::Disconnect { peer, all }) => {
                 assert_eq!(peer, Some("10.77.0.2".parse().unwrap()));
                 assert!(!all);
             }
             other => panic!("unexpected command: {other:?}"),
         }
         match parse(&["p2p-net", "disconnect", "--all"]).unwrap().command {
-            Commands::Disconnect { peer, all } => {
+            Some(Commands::Disconnect { peer, all }) => {
                 assert_eq!(peer, None);
                 assert!(all);
             }
@@ -364,7 +399,7 @@ mod tests {
     fn doctor_subcommand_parses() {
         assert!(matches!(
             parse(&["p2p-net", "doctor"]).unwrap().command,
-            Commands::Doctor
+            Some(Commands::Doctor)
         ));
     }
 
@@ -374,9 +409,9 @@ mod tests {
             .unwrap()
             .command
         {
-            Commands::Run {
+            Some(Commands::Run {
                 verbose, dry_run, ..
-            } => {
+            }) => {
                 assert!(verbose);
                 assert!(dry_run);
             }

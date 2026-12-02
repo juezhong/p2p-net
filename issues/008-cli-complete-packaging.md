@@ -51,3 +51,11 @@ assignee: Claude Code
   - SIGINT/SIGTERM 处理器在创建 TUN 之前安装，修复启动阶段的信号竞态。
   - 脱敏隐藏日志中所有 IPv4 字面量（含虚拟 IP）；人类可读的 CLI 输出仍显示虚拟 IP。
   - 无伪造守护进程的集成测试；JSON 字段稳定性由构造快照的 `serde_json::Value` 测试锁定。
+
+## Post-close note
+
+按用户 2026-12-02 的决定（完全不使用 systemd），票 016 已删除本票交付的
+`packaging/p2p-net.service` 及 `packaging/` 目录，并移除文档/代码中的 systemd
+内容。v0.1 改为按需运行：交互式 `sudo p2p-net` 或前台 `sudo p2p-net run`，
+TUN/路由/控制 socket 只在运行期间存在，退出时清理。本票不重开、不修改上方
+历史 Resolution。

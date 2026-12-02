@@ -104,7 +104,7 @@ fn run_inside_namespace() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("dry run") && stdout.contains("preflight passed"),
+        stdout.contains("预检通过") && stdout.contains("配置合法"),
         "unexpected stdout: {stdout}"
     );
 

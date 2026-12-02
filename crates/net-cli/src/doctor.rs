@@ -249,7 +249,7 @@ fn capability_check(env: &DoctorEnv) -> Check {
         Ok(Some(_)) => Check {
             label: LABEL,
             result: CheckResult::Fail(Severity::TunRoute),
-            detail: "CapEff 缺少 CAP_NET_ADMIN；使用 root 或 systemd AmbientCapabilities"
+            detail: "CapEff 缺少 CAP_NET_ADMIN；以 root（sudo）运行，或授予 CAP_NET_ADMIN"
                 .to_string(),
         },
         Ok(None) => Check {
@@ -386,7 +386,9 @@ fn datagram_check(env: &DoctorEnv) -> Check {
 /// Probe the daemon through the local control socket (SPEC §11).
 fn probe_daemon() -> DaemonProbe {
     let Some(path) = default_socket_path() else {
-        return DaemonProbe::Unavailable("XDG_RUNTIME_DIR 未设置，无法定位控制 socket".to_string());
+        return DaemonProbe::Unavailable(
+            "无法确定控制 socket 路径（XDG_RUNTIME_DIR、/run、TMPDIR 均不可用）".to_string(),
+        );
     };
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -426,7 +428,7 @@ fn probe_daemon() -> DaemonProbe {
                 Some(status) => DaemonProbe::Snapshot(status),
                 None => DaemonProbe::Failed {
                     exit_code: 7,
-                    detail: "engine returned no status snapshot".to_string(),
+                    detail: "引擎未返回状态快照".to_string(),
                 },
             }
         }
