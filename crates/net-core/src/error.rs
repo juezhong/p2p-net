@@ -48,7 +48,7 @@ pub enum ConfigError {
         "invalid tun interface name {0:?}: must be 1..=15 characters without '/' or whitespace"
     )]
     InvalidTunName(String),
-    /// A configuration or pending file path was unsafe (for example a symlink).
+    /// A configuration file path was unsafe (for example a symlink).
     #[error("unsafe configuration path: {0}")]
     UnsafePath(String),
 }

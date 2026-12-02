@@ -18,7 +18,6 @@ pub mod link;
 pub mod mock_link;
 pub mod packet;
 pub mod pairing;
-pub mod pending;
 pub mod redact;
 pub mod roster;
 pub mod sdk_link;

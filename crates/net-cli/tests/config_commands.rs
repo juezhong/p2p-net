@@ -1,17 +1,15 @@
-//! End-to-end checks for the ticket 018 config commands.
+//! End-to-end checks for the config commands (tickets 018/026).
 //!
 //! These run the real `p2p-net` binary, pipe the interactive role choices, and
-//! assert file modes, pending actions and non-leakage. They never touch `/etc`
-//! or the real user's home: every path is injected through
-//! `P2P_NET_CONFIG`/`XDG_CONFIG_HOME`.
+//! assert file modes, the absence of any `pending-*` file, and non-leakage.
+//! They never touch `/etc` or the real user's home: every path is injected
+//! through `P2P_NET_CONFIG`/`XDG_CONFIG_HOME`.
 
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-
-use net_core::pairing::encode_pairing_text;
 
 const VALID: &str = r#"
 [network]
@@ -56,12 +54,23 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).expect("metadata").permissions().mode() & 0o777
 }
 
-fn invite() -> String {
-    encode_pairing_text("sdk-invite", "10.77.0.1".parse().unwrap())
+fn dir_entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("read config dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 #[test]
-fn config_init_creator_writes_0600_config_and_marker_without_root() {
+fn config_init_creator_writes_only_config_toml_without_root() {
     let dir = unique_dir("creator");
     let config = dir.join("p2p-net").join("config.toml");
 
@@ -87,18 +96,25 @@ fn config_init_creator_writes_0600_config_and_marker_without_root() {
     assert!(config.exists());
     assert_eq!(mode(&config), 0o600);
     assert_eq!(mode(&dir.join("p2p-net")), 0o700);
-    assert!(dir.join("p2p-net").join("pending-create").exists());
+    assert_eq!(
+        dir_entries(config.parent().unwrap()),
+        vec!["config.toml".to_string()],
+        "config init must not leave a pending file"
+    );
     let text = fs::read_to_string(&config).expect("read config");
     assert!(text.contains("10.77.0.1"), "{text}");
+    assert!(
+        !text.contains("[[peers]]"),
+        "the inviter starts empty: {text}"
+    );
     assert!(!text.contains("/etc/p2p-net"), "{text}");
     fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn config_init_joiner_writes_config_and_pending_invite() {
+fn config_init_joiner_registers_the_given_address_only() {
     let dir = unique_dir("joiner");
     let config = dir.join("p2p-net").join("config.toml");
-    let invite = invite();
 
     let output = run_with_stdin(
         {
@@ -110,7 +126,7 @@ fn config_init_joiner_writes_config_and_pending_invite() {
                 .env_remove("SUDO_GID");
             command
         },
-        &format!("2\n{invite}\n"),
+        "2\n10.77.0.3\n",
     );
 
     assert_eq!(
@@ -120,11 +136,61 @@ fn config_init_joiner_writes_config_and_pending_invite() {
         String::from_utf8_lossy(&output.stderr)
     );
     let text = fs::read_to_string(&config).expect("read config");
-    assert!(text.contains("10.77.0.2"), "{text}");
-    assert!(text.contains("10.77.0.1"), "{text}");
-    let pending = dir.join("p2p-net").join("pending-join.txt");
-    assert_eq!(mode(&pending), 0o600);
-    assert_eq!(fs::read_to_string(&pending).expect("read pending"), invite);
+    assert!(text.contains("10.77.0.3"), "{text}");
+    assert!(!text.contains("[[peers]]"), "no roster is written: {text}");
+    assert_eq!(
+        dir_entries(config.parent().unwrap()),
+        vec!["config.toml".to_string()],
+        "config init must not leave a pending file"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn config_init_address_flag_skips_the_role_prompt() {
+    let dir = unique_dir("address-flag");
+    let config = dir.join("p2p-net").join("config.toml");
+
+    let output = p2p_net()
+        .args(["config", "init", "--address", "10.77.0.4"])
+        .env("P2P_NET_CONFIG", &config)
+        .env_remove("SUDO_UID")
+        .env_remove("SUDO_GID")
+        .output()
+        .expect("run p2p-net");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = fs::read_to_string(&config).expect("read config");
+    assert!(text.contains("10.77.0.4"), "{text}");
+    assert_eq!(dir_entries(config.parent().unwrap()), ["config.toml"]);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn config_init_joiner_rejects_an_invalid_address() {
+    let dir = unique_dir("bad-address");
+    let config = dir.join("p2p-net").join("config.toml");
+
+    let output = run_with_stdin(
+        {
+            let mut command = p2p_net();
+            command
+                .args(["config", "init"])
+                .env("P2P_NET_CONFIG", &config)
+                .env_remove("SUDO_UID")
+                .env_remove("SUDO_GID");
+            command
+        },
+        "2\n10.77.0.1\n",
+    );
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!config.exists(), "an invalid address writes nothing");
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -155,11 +221,67 @@ fn config_init_refuses_to_overwrite_an_existing_config() {
 }
 
 #[test]
-fn config_show_never_leaks_the_pending_invite() {
+fn config_set_address_corrects_an_empty_config_but_refuses_after_joining() {
+    let dir = unique_dir("set-address");
+    let config = dir.join("p2p-net").join("config.toml");
+
+    let init = run_with_stdin(
+        {
+            let mut command = p2p_net();
+            command
+                .args(["config", "init"])
+                .env("P2P_NET_CONFIG", &config)
+                .env_remove("SUDO_UID")
+                .env_remove("SUDO_GID");
+            command
+        },
+        "2\n10.77.0.2\n",
+    );
+    assert_eq!(init.status.code(), Some(0));
+
+    let output = p2p_net()
+        .args(["config", "set-address", "10.77.0.3"])
+        .env("P2P_NET_CONFIG", &config)
+        .env_remove("SUDO_UID")
+        .env_remove("SUDO_GID")
+        .output()
+        .expect("run p2p-net");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fs::read_to_string(&config)
+        .expect("read")
+        .contains("10.77.0.3"));
+
+    // Once peers exist (the node has joined), the address is settled.
+    mark_joined(&config);
+    let output = p2p_net()
+        .args(["config", "set-address", "10.77.0.4"])
+        .env("P2P_NET_CONFIG", &config)
+        .env_remove("SUDO_UID")
+        .env_remove("SUDO_GID")
+        .output()
+        .expect("run p2p-net");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("加入"), "{stderr}");
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Replace the config with one that already has a peer (as a successful join
+/// would), so `set-address` sees a settled network.
+fn mark_joined(config: &Path) {
+    fs::write(config, VALID).expect("write joined config");
+}
+
+#[test]
+fn config_show_prints_only_the_configuration() {
     let dir = unique_dir("show");
     let config = dir.join("config.toml");
     fs::write(&config, VALID).expect("config");
-    fs::write(dir.join("pending-join.txt"), "SECRET-INVITE-TEXT").expect("pending");
 
     let output = p2p_net()
         .args(["config", "show"])
@@ -172,18 +294,15 @@ fn config_show_never_leaks_the_pending_invite() {
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("[network]"), "{stdout}");
-    assert!(!stdout.contains("SECRET-INVITE-TEXT"), "{stdout}");
     fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn config_path_reports_absolute_path_source_and_pending() {
+fn config_path_reports_absolute_path_and_has_no_pending_mention() {
     let dir = unique_dir("path");
     fs::create_dir_all(dir.join("p2p-net")).expect("config dir");
     let config = dir.join("p2p-net").join("config.toml");
     fs::write(&config, VALID).expect("config");
-    let pending = dir.join("p2p-net").join("pending-join.txt");
-    fs::write(&pending, "invite").expect("pending");
 
     let output = p2p_net()
         .args(["config", "path"])
@@ -203,7 +322,8 @@ fn config_path_reports_absolute_path_source_and_pending() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains(&config.display().to_string()), "{stdout}");
     assert!(stdout.contains("当前用户"), "{stdout}");
-    assert!(stdout.contains("pending-join.txt"), "{stdout}");
+    assert!(stdout.contains("只需移动 config.toml"), "{stdout}");
+    assert!(!stdout.contains("pending"), "{stdout}");
     assert!(!stdout.contains("/etc/p2p-net"), "{stdout}");
     fs::remove_dir_all(&dir).ok();
 }
