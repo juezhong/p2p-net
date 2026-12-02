@@ -7,6 +7,7 @@
 - `p2p-sdk` 依赖从本地 `file://` URL 切换为 `https://github.com/juezhong/p2p-sdk` + `rev = e2f5cfb…`，`Cargo.lock` 已同步；干净 checkout 不再需要本地 SDK 检出。SDK 的 ADR-0004 已合入其 `main`，GitHub CI 全绿。
 - 新增 `.github/workflows/build-binaries.yml`（Linux x86_64 gnu + musl）和 `.github/workflows/release.yml`（`v*` tag 发布、生成 SHA256SUMS）；`ci.yml` 继续跑 fmt/clippy/test。产物命名见 `docs/ARTIFACTS.md`。
 - 发布 tag：`v0.1.0-rc.1`，GitHub Release 标记为 prerelease。
+- 发布资产已下载复验：SHA256 全部匹配；`linux-x86_64-musl` 在旧 glibc 主机上可直接运行 `--version`。`linux-x86_64-gnu` 在 Ubuntu 24.04 构建，要求 `glibc ≥ 2.38`，旧主机请用 musl。
 - 本地复验（2026-12-02，Linux x86_64，从 GitHub rev 构建）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（**150 passed / 0 failed / 0 ignored**）、`cargo build --locked --release --workspace` 全部通过。`netns_e2e` 真实执行；超大包子断言仍按原记录 SKIP。
 - **仍未验证**：真实两台 Linux（LAN/NAT/CGNAT/对称 NAT）、真实防火墙下的 `NoDirectPath`、拔网/切网重连、systemd 实际部署。Release 产物只证明可构建、可启动，不证明真实网络可用。
 

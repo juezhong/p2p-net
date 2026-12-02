@@ -24,7 +24,7 @@
 
 ```bash
 VERSION=v0.1.0-rc.1
-# 普通发行版（glibc）
+# 较新的发行版（glibc ≥ 2.38；旧发行版请用下面的 musl）
 curl -LO "https://github.com/juezhong/p2p-net/releases/download/${VERSION}/p2p-net-${VERSION}-linux-x86_64-gnu"
 # 任意 Linux x86_64（静态，推荐）
 curl -LO "https://github.com/juezhong/p2p-net/releases/download/${VERSION}/p2p-net-${VERSION}-linux-x86_64-musl"

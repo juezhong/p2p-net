@@ -14,6 +14,10 @@ v0.1 只发布 Linux x86_64：
 | `p2p-net-linux-x86_64-gnu` | `x86_64-unknown-linux-gnu` | ubuntu | 普通 Linux（glibc） |
 | `p2p-net-linux-x86_64-musl` | `x86_64-unknown-linux-musl` | ubuntu（cross） | 静态 x86_64，无 glibc 依赖 |
 
+> `linux-x86_64-gnu` 在 `ubuntu-latest`（24.04，glibc 2.39）上构建，要求目标机
+> `glibc ≥ 2.38`。更老的发行版（如 Ubuntu 20.04/22.04）请使用
+> `linux-x86_64-musl`；它是静态链接，已验证可在旧 glibc 主机直接运行。
+
 Android/Windows/macOS 不在 v0.1 范围。Android 需要 v0.2 的 VpnService App
 （系统下发 TUN fd，不依赖 root 或 Termux TUN）；shell/ADB/Shizuku 的
 uid 2000 没有 `CAP_NET_ADMIN`，不能创建 TUN。
