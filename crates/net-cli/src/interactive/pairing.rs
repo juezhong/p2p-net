@@ -293,7 +293,7 @@ pub(super) fn disconnect_all() -> Result<(), String> {
 
 /// Query the engine and return its status snapshot, mapping a daemon error to
 /// the same Chinese message used by `show_status`/`show_peers`.
-fn fetch_snapshot() -> Result<StatusSnapshot, String> {
+pub(super) fn fetch_snapshot() -> Result<StatusSnapshot, String> {
     let response = send_command(CoreCommand::QueryStatus)?;
     if let Some(error) = &response.error {
         return Err(format!("引擎返回错误：{error}"));

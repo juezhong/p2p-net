@@ -56,6 +56,9 @@ pub enum ConfigError {
     /// A configuration file path was unsafe (for example a symlink).
     #[error("unsafe configuration path: {0}")]
     UnsafePath(String),
+    /// The address book could not be persisted after the peer connected.
+    #[error("{0}")]
+    Persist(String),
     /// Text that should have been an IPv4 address was not one.
     ///
     /// Deliberately carries no copy of the input: the user may have pasted a

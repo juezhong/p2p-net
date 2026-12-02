@@ -572,6 +572,8 @@ mod tests {
                 introduced_by: None,
                 control_available: false,
             }],
+            unpersisted_peers: Vec::new(),
+            config_path: None,
             reservations: Vec::new(),
             drop_unknown_destination: 0,
             drop_invalid: 0,

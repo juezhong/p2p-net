@@ -16,7 +16,7 @@ mod menu;
 mod pairing;
 
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ExitCode};
 
 use net_core::config::{NetworkConfig, VirtualIp};
@@ -171,16 +171,27 @@ fn run_inner(explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
         StartupAction::ConfigOnly => unreachable!("handled above"),
         StartupAction::Attach => {
             let config = load_optional_config(&resolved.path)?;
+            let mismatch = engine_config_mismatch(&resolved.path);
+            if let Some(mismatch) = &mismatch {
+                println!("{}", mismatch.warning());
+            }
             let plan = plan_session(action, config_exists);
             let mut daemon = None;
-            session(config.as_ref(), &mut daemon, plan, &resolved, explicit)
+            session(
+                config.as_ref(),
+                &mut daemon,
+                plan,
+                &resolved,
+                explicit,
+                mismatch.as_ref(),
+            )
         }
         StartupAction::Spawn => {
             let config = init::load_valid_config(&resolved.path)?;
             println!("未发现运行中的引擎，正在启动…");
             let mut daemon = Some(daemon::spawn_daemon(&resolved.path)?);
             let plan = plan_session(action, config_exists);
-            let result = session(Some(&config), &mut daemon, plan, &resolved, explicit);
+            let result = session(Some(&config), &mut daemon, plan, &resolved, explicit, None);
             if result.is_err() {
                 // Do not leave an engine (and its TUN) behind when the
                 // interactive session fails after this process started it.
@@ -336,12 +347,65 @@ fn print_config_mode_help(resolved: &ResolvedConfigPath) {
     );
 }
 
+/// A live engine that was launched with a different configuration file.
+///
+/// Pairing operations are refused so the CLI never mixes the engine's address
+/// book with a different requested config (ticket 032).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigMismatch {
+    engine: PathBuf,
+    requested: PathBuf,
+}
+
+impl ConfigMismatch {
+    fn warning(&self) -> String {
+        format!(
+            "警告：引擎使用的是 {}，但本次请求的是 {}。为避免混用配置，已禁用 invite/join；\
+             请退出后用正确的 --config 重新启动，或附着到同一配置的引擎。",
+            config_cmd::absolute_path(&self.engine).display(),
+            config_cmd::absolute_path(&self.requested).display()
+        )
+    }
+
+    fn refusal(&self) -> String {
+        format!(
+            "配置不一致：引擎实际使用 {}，本次请求 {}；已禁用配对操作。\
+             请退出后用正确的 --config 重新启动，或附着到同一配置的引擎。",
+            config_cmd::absolute_path(&self.engine).display(),
+            config_cmd::absolute_path(&self.requested).display()
+        )
+    }
+}
+
+/// Attach-time validation: query the engine's `config_path` and compare it
+/// with the requested path after canonicalization. `None` when the engine did
+/// not report a path, the query failed, or the paths match.
+fn engine_config_mismatch(requested: &Path) -> Option<ConfigMismatch> {
+    let snapshot = pairing::fetch_snapshot().ok()?;
+    let engine = snapshot.config_path?;
+    (!same_config_path(&engine, requested)).then(|| ConfigMismatch {
+        engine,
+        requested: requested.to_path_buf(),
+    })
+}
+
+/// Compare two config paths after canonicalization; a path that cannot be
+/// canonicalized falls back to its absolute form (for example if it vanished).
+fn same_config_path(left: &Path, right: &Path) -> bool {
+    canonical_or_absolute(left) == canonical_or_absolute(right)
+}
+
+fn canonical_or_absolute(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| config_cmd::absolute_path(path))
+}
+
 fn session(
     config: Option<&NetworkConfig>,
     daemon: &mut Option<Child>,
     plan: StartupPlan,
     resolved: &ResolvedConfigPath,
     explicit: Option<&Path>,
+    mismatch: Option<&ConfigMismatch>,
 ) -> Result<ExitCode, Fatal> {
     // Ticket 026: startup never allocates an address or prints an INVITE. The
     // user picks `invite` or `join` from the menu after the engine is up.
@@ -363,7 +427,7 @@ fn session(
             println!("{}", unknown_command_message(&input));
             continue;
         };
-        match handle_menu_action(action, config, daemon, resolved, explicit) {
+        match handle_menu_action(action, config, daemon, resolved, explicit, mismatch) {
             Ok(MenuOutcome::Continue) => {}
             Ok(MenuOutcome::Quit) => return Ok(ExitCode::SUCCESS),
             // A failed menu action must not end the session or stop the
@@ -388,11 +452,15 @@ fn handle_menu_action(
     daemon: &mut Option<Child>,
     resolved: &ResolvedConfigPath,
     explicit: Option<&Path>,
+    mismatch: Option<&ConfigMismatch>,
 ) -> Result<MenuOutcome, String> {
     match action {
         menu::MenuAction::Status => pairing::show_status()?,
         menu::MenuAction::Peers => pairing::show_peers()?,
         menu::MenuAction::Invite { peer } => {
+            if let Some(mismatch) = mismatch {
+                return Err(mismatch.refusal());
+            }
             // The engine owns allocation; the CLI still requires a caller
             // config so the menu gives the same guidance as other actions.
             require_config(config, resolved)?;
@@ -405,6 +473,9 @@ fn handle_menu_action(
             }
         }
         menu::MenuAction::Join => {
+            if let Some(mismatch) = mismatch {
+                return Err(mismatch.refusal());
+            }
             // Ticket 026: paste the INVITE exactly once; the engine imports
             // the roster after validating the assigned address.
             let config = require_config(config, resolved)?;
@@ -627,6 +698,95 @@ mod tests {
     }
 
     #[test]
+    fn config_path_comparison_canonicalizes_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "p2p-net-config-match-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("config.toml");
+        std::fs::write(&file, "").expect("write config");
+        let link = dir.join("link.toml");
+        symlink(&file, &link).expect("create symlink");
+        let other = dir.join("other.toml");
+        std::fs::write(&other, "").expect("write other");
+
+        assert!(
+            same_config_path(&file, &link),
+            "a symlink and its target are the same configuration"
+        );
+        assert!(
+            same_config_path(&file, &dir.join(".").join("config.toml")),
+            "canonicalization removes dot components"
+        );
+        assert!(!same_config_path(&file, &other));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mismatched_engine_config_refuses_invite_and_join() {
+        let resolved = resolved_for_test(
+            net_core::config_path::ConfigSource::Explicit,
+            "/srv/requested/config.toml",
+        );
+        let config = net_core::config_init::config_for_creator();
+        let mismatch = ConfigMismatch {
+            engine: PathBuf::from("/srv/engine/config.toml"),
+            requested: PathBuf::from("/srv/requested/config.toml"),
+        };
+        let mut daemon = None;
+
+        for action in [
+            menu::MenuAction::Invite { peer: None },
+            menu::MenuAction::Join,
+        ] {
+            let error = handle_menu_action(
+                action.clone(),
+                Some(&config),
+                &mut daemon,
+                &resolved,
+                None,
+                Some(&mismatch),
+            )
+            .expect_err("pairing is refused on a config mismatch");
+            assert!(
+                error.contains("/srv/engine/config.toml"),
+                "{action:?}: {error}"
+            );
+            assert!(
+                error.contains("/srv/requested/config.toml"),
+                "{action:?}: {error}"
+            );
+            assert!(error.contains("禁用配对操作"), "{action:?}: {error}");
+        }
+        assert!(daemon.is_none(), "no engine may be spawned");
+    }
+
+    #[test]
+    fn mismatch_warning_names_both_paths() {
+        let warning = ConfigMismatch {
+            engine: PathBuf::from("/srv/engine/config.toml"),
+            requested: PathBuf::from("/srv/requested/config.toml"),
+        }
+        .warning();
+        assert!(
+            warning.contains("引擎使用的是 /srv/engine/config.toml"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("本次请求的是 /srv/requested/config.toml"),
+            "{warning}"
+        );
+        assert!(warning.contains("禁用 invite/join"), "{warning}");
+    }
+
+    #[test]
     fn usage_errors_exit_with_two() {
         let fatal = Fatal::Usage("bad config".to_string());
         assert_eq!(fatal.exit_code(), EXIT_USAGE);
@@ -649,18 +809,33 @@ mod tests {
                 target: menu::DisconnectTarget::Select,
             },
         ] {
-            let error = handle_menu_action(action.clone(), None, &mut daemon, &resolved, None)
-                .expect_err("config-requiring action fails without a config");
+            let error =
+                handle_menu_action(action.clone(), None, &mut daemon, &resolved, None, None)
+                    .expect_err("config-requiring action fails without a config");
             assert!(error.contains("config init"), "{action:?}: {error}");
             assert!(daemon.is_none(), "no engine was spawned for {action:?}");
         }
 
         assert!(matches!(
-            handle_menu_action(menu::MenuAction::Help, None, &mut daemon, &resolved, None),
+            handle_menu_action(
+                menu::MenuAction::Help,
+                None,
+                &mut daemon,
+                &resolved,
+                None,
+                None
+            ),
             Ok(MenuOutcome::Continue)
         ));
         assert!(matches!(
-            handle_menu_action(menu::MenuAction::Quit, None, &mut daemon, &resolved, None),
+            handle_menu_action(
+                menu::MenuAction::Quit,
+                None,
+                &mut daemon,
+                &resolved,
+                None,
+                None
+            ),
             Ok(MenuOutcome::Quit)
         ));
     }
