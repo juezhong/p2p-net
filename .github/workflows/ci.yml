@@ -1,11 +1,8 @@
 # CI for p2p-net.
 #
-# NOTE: the workspace currently depends on `p2p-sdk` through a local absolute
-# `path` (see Cargo.toml and docs/SPEC.md §4.4). That local path does not exist
-# on GitHub runners, so this workflow will not run until the SDK branch
-# `feat/adr-0004-data-plane` is pushed and the dependency is switched to a
-# pinned `git` URL + `rev`. The workflow is committed now so the checks are
-# fixed with the M0 skeleton.
+# 测试只在本机原生平台跑；发布产物由 build-binaries.yml 构建，release.yml
+# 在 tag 推送时发布。p2p-sdk 通过 GitHub URL + 固定 rev 获取，干净 checkout
+# 可直接构建。
 name: CI
 
 on:
@@ -14,6 +11,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -26,7 +27,6 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.85"
           components: rustfmt, clippy
 
       - name: Cache Cargo
@@ -38,5 +38,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # netns/TUN 用例在缺少 unshare、ip 或 /dev/net/tun 时显式 SKIP，
+      # 不会伪装成通过（SPEC §12.1）。
       - name: Test
         run: cargo test --workspace

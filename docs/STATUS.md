@@ -1,18 +1,26 @@
 # p2p-net 状态交接
 
-> 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-01**。
+> 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
+
+## 2026-12-02：v0.1.0-rc.1 发布准备（SDK 已发布，CI/Release 接入）
+
+- `p2p-sdk` 依赖从本地 `file://` URL 切换为 `https://github.com/juezhong/p2p-sdk` + `rev = e2f5cfb…`，`Cargo.lock` 已同步；干净 checkout 不再需要本地 SDK 检出。SDK 的 ADR-0004 已合入其 `main`，GitHub CI 全绿。
+- 新增 `.github/workflows/build-binaries.yml`（Linux x86_64 gnu + musl）和 `.github/workflows/release.yml`（`v*` tag 发布、生成 SHA256SUMS）；`ci.yml` 继续跑 fmt/clippy/test。产物命名见 `docs/ARTIFACTS.md`。
+- 发布 tag：`v0.1.0-rc.1`，GitHub Release 标记为 prerelease。
+- 本地复验（2026-12-02，Linux x86_64，从 GitHub rev 构建）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（**150 passed / 0 failed / 0 ignored**）、`cargo build --locked --release --workspace` 全部通过。`netns_e2e` 真实执行；超大包子断言仍按原记录 SKIP。
+- **仍未验证**：真实两台 Linux（LAN/NAT/CGNAT/对称 NAT）、真实防火墙下的 `NoDirectPath`、拔网/切网重连、systemd 实际部署。Release 产物只证明可构建、可启动，不证明真实网络可用。
 
 ## 1. 基线与结论
 
 | 项 | 值 |
 | --- | --- |
-| 分支 | `feat/v0.1-implementation` |
-| 验收基线 tip | `3dbae447d9ffbbc0e1d9d81d62ec31435f76dff3`（`fix(build): pin p2p-sdk via local git rev`；此前的验收/评审合并在其历史中） |
-| 阶段 | **v0.1 代码完成，自动化测试通过；真实双机手工 Gate 未执行。** |
-| 验证环境 | Linux 5.4.0-150-generic x86_64；rustc 1.100.0；cargo 1.100.0；`CARGO_TARGET_DIR=$WS/.tmp/cargo-target-final` |
-| SDK | `p2p-sdk` **0.2.0**，本地分支 `feat/adr-0004-data-plane` @ `e2f5cfb`，**未推送** |
+| 分支 | `main`（`feat/v0.1-implementation` 已合并；发布 tag `v0.1.0-rc.1`） |
+| 验收基线 tip | tag `v0.1.0-rc.1`（发布提交的 `main` HEAD） |
+| 阶段 | **v0.1 代码完成，自动化测试通过，预编译产物已发布；真实双机手工 Gate 未执行。** |
+| 验证环境 | Linux 5.4.0-150-generic x86_64；rustc 1.100.0；cargo 1.100.0；GitHub Actions `ubuntu-latest`（CI/Release） |
+| SDK | `p2p-sdk` **0.2.0** @ `e2f5cfb`，GitHub（`https://github.com/juezhong/p2p-sdk`） |
 
-`Cargo.toml` 使用本地 `file://` git URL + 固定 `rev`（`e2f5cfb30d79e61e9d18c188b45fa699529bf6da`）。**发布前只需**把 URL 换成 `https://github.com/juezhong/p2p-sdk` 并更新 `Cargo.lock`；`rev` 不需要重新选。之所以不用 `path` 依赖：`cargo fmt --all` 会格式化本地 path 依赖并改写 SDK 检出，而 git 源与发布形态一致（该问题在验收时发现并修复，见 `3dbae44`）。在此之前，GitHub Actions 仍无法在干净 checkout 上解析本地 `file://` URL，因此 CI 仍被阻塞（SPEC §4.4、§15，issues/001）。
+`Cargo.toml` 现使用 `https://github.com/juezhong/p2p-sdk` + 固定 `rev`（`e2f5cfb30d79e61e9d18c188b45fa699529bf6da`），`Cargo.lock` 锁定同一 rev，干净 checkout 可直接构建。之所以不用 `path` 依赖：`cargo fmt --all` 会格式化本地 path 依赖并改写 SDK 检出，而 git 源与发布形态一致（该问题在验收时发现并修复，见 `3dbae44`；URL 切换见 2026-12-02 记录）。
 
 **结论边界**：自动化测试只在单机 namespace/loopback 内证明数据面与生命周期；它不证明真实双机、真实 NAT、跨平台或生产权限模型。本文件未把任何 skip 或 namespace 结果写成真实双机成功。
 
@@ -94,9 +102,9 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 
 ## 6. 发布阻塞
 
-1. **SDK 未发布**：`p2p-sdk` 0.2.0 分支 `feat/adr-0004-data-plane` @ `e2f5cfb` 未推送；当前为绝对 `path` 依赖。发布前必须推送该 rev，并把 workspace 依赖改为 `git` URL + 固定 `rev`，更新 `Cargo.lock`。
-2. **CI 无法运行**：`.github/workflows/ci.yml` 已提交，但干净 checkout 中不存在上述本地 path，CI 在 SDK rev 发布前必然失败。SDK rev 发布后先改依赖，再让 CI 真正执行。
-3. **代码分支未推送、未开 PR**：按当前阶段要求（不 push/不开 PR），验收记录以提交 SHA 代替 PR 链接。
+1. ~~SDK 未发布~~：已推送并合入 `p2p-sdk` `main`（`e2f5cfb`），其 GitHub CI 全绿。
+2. ~~CI 无法运行~~：依赖已改为 GitHub URL + 固定 `rev`，干净 checkout 可构建。
+3. ~~代码分支未推送~~：`feat/v0.1-implementation` 已合并到 `main`，tag `v0.1.0-rc.1` 通过 GitHub Actions 发布。
 4. **v0.1 Gate 未闭环**：SPEC §1.2/§12.2 的真实双机手工项尚未执行（见下节）。
 
 ## 7. 手工验收清单（SPEC §12.2，均未勾选）

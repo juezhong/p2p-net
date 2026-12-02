@@ -16,7 +16,31 @@
 
 ## 安装
 
-需要 Linux x86_64、Rust 1.85+、`/dev/net/tun` 与 `CAP_NET_ADMIN`。v0.1 只支持手工配对的直连 QUIC DATAGRAM，不提供中继、TURN 或信令服务器。
+需要 Linux x86_64、`/dev/net/tun` 与 `CAP_NET_ADMIN`。v0.1 只支持手工配对的直连 QUIC DATAGRAM，不提供中继、TURN 或信令服务器。
+
+### 下载预编译二进制（手工测试推荐）
+
+从 GitHub Release 下载对应产物。`musl` 为静态链接，不依赖目标机 glibc：
+
+```bash
+VERSION=v0.1.0-rc.1
+# 普通发行版（glibc）
+curl -LO "https://github.com/juezhong/p2p-net/releases/download/${VERSION}/p2p-net-${VERSION}-linux-x86_64-gnu"
+# 任意 Linux x86_64（静态，推荐）
+curl -LO "https://github.com/juezhong/p2p-net/releases/download/${VERSION}/p2p-net-${VERSION}-linux-x86_64-musl"
+# 校验
+curl -LO "https://github.com/juezhong/p2p-net/releases/download/${VERSION}/SHA256SUMS"
+sha256sum -c SHA256SUMS
+
+chmod +x "p2p-net-${VERSION}-linux-x86_64-musl"
+sudo install -m 0755 "p2p-net-${VERSION}-linux-x86_64-musl" /usr/local/bin/p2p-net
+```
+
+发布产物命名与校验规则见 [docs/ARTIFACTS.md](docs/ARTIFACTS.md)。
+
+### 从源码构建
+
+需要 Rust 1.85+。
 
 ```bash
 cargo build --release
