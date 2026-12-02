@@ -263,7 +263,11 @@ fn config_mode(resolved: &ResolvedConfigPath, explicit: Option<&Path>) -> Result
             }
             ConfigModeCommand::ReserveAck => {
                 let receipt = prompt("粘贴加入方回传的 p2pack1: 回执（直接回车取消）: ")?;
-                if receipt.is_empty() {
+                // Empty line, EOF (`prompt` returns `q`) and an explicit `q`
+                // all cancel without writing.
+                if receipt.is_empty()
+                    || matches!(receipt.to_lowercase().as_str(), "q" | "quit" | "exit")
+                {
                     println!("已取消，未确认任何回执。");
                 } else {
                     let _ = config_cmd::reserve_ack_offline(resolved, &receipt);
