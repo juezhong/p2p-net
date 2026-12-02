@@ -396,11 +396,16 @@ pub fn validate_pair_offer(
             envelope.ip, message.from
         )));
     }
-    if envelope.assigned_ip != Some(self_ip) {
-        return Err(ControlError::InvalidOffer(format!(
-            "offer assigns {:?}, but this node is {self_ip}",
-            envelope.assigned_ip
-        )));
+    // Ticket 034: new connection-stage INVITEs carry no `assigned_ip`; the
+    // target keeps the address already written by `config init`. A legacy v2
+    // INVITE may still assign this node's address, but any other value is
+    // rejected without ever suggesting that the target change its config.
+    if let Some(assigned) = envelope.assigned_ip {
+        if assigned != self_ip {
+            return Err(ControlError::InvalidOffer(format!(
+                "legacy offer assigns {assigned}, but this node is configured as {self_ip}; the inviter must re-invite the same reservation address"
+            )));
+        }
     }
     let envelope_roster = envelope.roster.clone().unwrap_or_default();
     if envelope_roster != *roster {

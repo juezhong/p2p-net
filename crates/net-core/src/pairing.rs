@@ -47,19 +47,19 @@ pub fn dotted_octet(ip: VirtualIp) -> String {
     format!(".{}", ip.get().octets()[3])
 }
 
-/// Actionable error for an INVITE that assigns a different address than the
-/// one this node registered with `config init`.
+/// Actionable error for a legacy INVITE whose optional `assigned_ip` differs
+/// from the address this node registered with `config init`.
 ///
-/// The running engine snapshots the configuration at startup, so editing the
-/// file alone has no effect: the user must stop the engine, run
-/// `config set-address`, and restart (SPEC §9.1). Both the actor and the CLI
-/// use this exact text.
+/// Ticket 034: the connection stage never allocates or recommends an address.
+/// The joiner must keep its configured address and ask the inviter to
+/// regenerate the INVITE for the same reserved address; it must never be told
+/// to rewrite its own configuration. Both the actor and the CLI use this exact
+/// text.
 pub fn address_mismatch_message(assigned: VirtualIp, configured: VirtualIp) -> String {
     format!(
-        "INVITE 分配给 {}，但本机配置为 {}；请退出正在运行的引擎，运行 config set-address {}，然后重新启动 p2p-net 再重试",
+        "旧版 INVITE 携带的分配地址为 {}，但本机配置为 {}；连接阶段不分配地址，请让邀请方使用同一预留地址重新执行 invite，然后重试（不要修改本机地址）",
         dotted_octet(assigned),
-        dotted_octet(configured),
-        assigned
+        dotted_octet(configured)
     )
 }
 
@@ -203,88 +203,73 @@ pub struct PairingEnvelope {
 }
 
 impl PairingEnvelope {
-    /// Validate a v2 envelope against SPEC §9.1.
+    /// Validate a pairing envelope against SPEC §9.1.
     ///
-    /// Legacy envelopes (both fields absent) are valid. A v2 envelope must
-    /// carry both fields, keep every roster entry unique and inside the
-    /// creator's /24, include the creator, and assign a distinct host address
-    /// in the same /24. The assigned address may appear in the roster: the
-    /// creator registers the joiner before building the book (SPEC example).
+    /// Three shapes are accepted:
+    ///
+    /// * legacy (both fields absent): decode-only backwards compatibility;
+    /// * legacy v2 (`assigned_ip` + `roster`): the old connection-stage INVITE
+    ///   that still recommended a configuration address;
+    /// * ticket 034 (`roster` only): the new connection-stage INVITE. It never
+    ///   carries or recommends a configuration address; the joiner keeps the
+    ///   address already written by `config init`.
+    ///
+    /// Every roster must have unique entries inside the creator's /24 and name
+    /// the creator. A legacy v2 `assigned_ip` must be a distinct host in the
+    /// same /24 and appear in the roster.
     pub fn validate(&self) -> Result<(), PairingError> {
-        match (&self.assigned_ip, &self.roster) {
-            (None, None) => Ok(()),
-            (Some(assigned), Some(roster)) => {
-                if !self.ip.is_same_subnet(*assigned) {
-                    return Err(PairingError::InvalidText(format!(
-                        "assigned IP {assigned} is outside the creator's /24"
-                    )));
-                }
-                if *assigned == self.ip {
-                    return Err(PairingError::Conflict(self.ip));
-                }
-                let mut seen: Vec<VirtualIp> = Vec::with_capacity(roster.len());
-                for entry in roster {
-                    if !self.ip.is_same_subnet(*entry) {
-                        return Err(PairingError::InvalidText(format!(
-                            "roster entry {entry} is outside the creator's /24"
-                        )));
-                    }
-                    if seen.contains(entry) {
-                        return Err(PairingError::InvalidText(format!(
-                            "duplicate roster entry {entry}"
-                        )));
-                    }
-                    seen.push(*entry);
-                }
-                if !seen.contains(&self.ip) {
-                    return Err(PairingError::InvalidText(
-                        "roster does not include the creator's virtual IP".to_string(),
-                    ));
-                }
-                // Ticket 026: the address book must also name the freshly
-                // assigned slot so the joiner imports a complete roster.
-                if !seen.contains(assigned) {
-                    return Err(PairingError::InvalidText(
-                        "roster does not include the assigned address".to_string(),
-                    ));
-                }
-                Ok(())
+        let Some(roster) = &self.roster else {
+            return match self.assigned_ip {
+                None => Ok(()),
+                Some(_) => Err(PairingError::InvalidText(
+                    "assigned_ip requires a roster".to_string(),
+                )),
+            };
+        };
+
+        let mut seen: Vec<VirtualIp> = Vec::with_capacity(roster.len());
+        for entry in roster {
+            if !self.ip.is_same_subnet(*entry) {
+                return Err(PairingError::InvalidText(format!(
+                    "roster entry {entry} is outside the creator's /24"
+                )));
             }
-            _ => Err(PairingError::InvalidText(
-                "assigned_ip and roster must appear together".to_string(),
-            )),
+            if seen.contains(entry) {
+                return Err(PairingError::InvalidText(format!(
+                    "duplicate roster entry {entry}"
+                )));
+            }
+            seen.push(*entry);
         }
+        if !seen.contains(&self.ip) {
+            return Err(PairingError::InvalidText(
+                "roster does not include the creator's virtual IP".to_string(),
+            ));
+        }
+
+        if let Some(assigned) = self.assigned_ip {
+            if !self.ip.is_same_subnet(assigned) {
+                return Err(PairingError::InvalidText(format!(
+                    "assigned IP {assigned} is outside the creator's /24"
+                )));
+            }
+            if assigned == self.ip {
+                return Err(PairingError::Conflict(self.ip));
+            }
+            // Legacy v2 encoders registered the joiner before building the
+            // book, so the assigned address must appear in the roster.
+            if !seen.contains(&assigned) {
+                return Err(PairingError::InvalidText(
+                    "roster does not include the assigned address".to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Whether this is a legacy envelope with no v2 fields.
     pub fn is_legacy(&self) -> bool {
         self.assigned_ip.is_none() && self.roster.is_none()
-    }
-
-    /// Human-readable last-octet summary shown next to a generated INVITE
-    /// (ticket 026):
-    ///
-    /// ```text
-    /// 本机: .1
-    /// 已用: .1, .2
-    /// 给你的地址: .3
-    /// ```
-    ///
-    /// Returns `None` for a legacy envelope that has no assigned address.
-    pub fn address_summary(&self) -> Option<String> {
-        let assigned = self.assigned_ip?;
-        let roster = self.roster.as_deref()?;
-        let used = roster
-            .iter()
-            .map(|ip| dotted_octet(*ip))
-            .collect::<Vec<_>>()
-            .join(", ");
-        Some(format!(
-            "本机: {}\n已用: {}\n给你的地址: {}",
-            dotted_octet(self.ip),
-            used,
-            dotted_octet(assigned)
-        ))
     }
 }
 
@@ -311,8 +296,24 @@ pub fn encode_pairing_text(sdk_text: &str, ip: VirtualIp) -> String {
     })
 }
 
-/// Wrap raw SDK INVITE text in a v2 envelope carrying the assigned address
-/// and the creator's address book (SPEC §9.1).
+/// Wrap raw SDK INVITE text in the ticket 034 connection-stage envelope: the
+/// creator's address book only, with **no** `assigned_ip`.
+///
+/// The joiner already has its address from `config init`; the roster lets it
+/// verify the inviter, the same `/24`, deduplication and that both sides are
+/// named, without recommending a configuration address.
+pub fn encode_invite_roster(sdk_text: &str, ip: VirtualIp, roster: &[VirtualIp]) -> String {
+    encode_envelope(PairingEnvelope {
+        sdk: sdk_text.to_owned(),
+        ip,
+        assigned_ip: None,
+        roster: Some(roster.to_vec()),
+    })
+}
+
+/// Wrap raw SDK INVITE text in the **legacy** v2 envelope that still carries
+/// `assigned_ip`. Kept for decoding compatibility tests and for rc.6 peers;
+/// new local INVITEs use [`encode_invite_roster`] (ticket 034).
 pub fn encode_invite_v2(
     sdk_text: &str,
     ip: VirtualIp,
@@ -359,7 +360,10 @@ pub fn decode_pairing_text(text: &str) -> Result<(String, VirtualIp), PairingErr
 /// Decode an envelope and check it against this side's virtual IP and the peer
 /// IP the user asked to pair with.
 ///
-/// A v2 envelope must assign exactly this side's virtual IP.
+/// A roster-bearing INVITE must name this side's configured address (the
+/// connection stage never changes it). A legacy v2 envelope must assign
+/// exactly this side's virtual IP; a fully legacy envelope carries no address
+/// at all and is checked by the caller against the old derivation rule.
 fn decode_for_peer(
     text: &str,
     self_ip: VirtualIp,
@@ -378,8 +382,15 @@ fn decode_for_peer(
     }
     if let Some(assigned) = envelope.assigned_ip {
         if assigned != self_ip {
+            return Err(PairingError::InvalidText(address_mismatch_message(
+                assigned, self_ip,
+            )));
+        }
+    }
+    if let Some(roster) = &envelope.roster {
+        if !roster.contains(&self_ip) {
             return Err(PairingError::InvalidText(format!(
-                "assigned IP {assigned} does not match this node's virtual IP {self_ip}"
+                "INVITE 的地址簿不包含本机配置地址 {self_ip}；连接阶段不分配地址，请让邀请方使用同一预留地址重新 invite"
             )));
         }
     }
@@ -459,33 +470,32 @@ impl Pairing {
         Ok((pairing, text))
     }
 
-    /// Generate a v2 INVITE assigning `assigned_ip` to the joiner, using
-    /// automatic interface and STUN discovery.
-    pub async fn create_assigning(
+    /// Generate a ticket 034 connection-stage INVITE carrying the creator's
+    /// roster (and no configuration address), using automatic interface and
+    /// STUN discovery.
+    pub async fn create_with_roster(
         peer: VirtualIp,
         self_ip: VirtualIp,
-        assigned_ip: VirtualIp,
         roster: Vec<VirtualIp>,
     ) -> Result<(Self, String), NetError> {
         let interfaces = discover_local_interfaces()?;
         let stun = p2p_sdk::direct_peer::discover_default_stun().await;
-        Self::create_assigning_with(peer, self_ip, assigned_ip, roster, &interfaces, &stun).await
+        Self::create_with_roster_with(peer, self_ip, roster, &interfaces, &stun).await
     }
 
-    /// Generate a v2 INVITE with explicit local interfaces and STUN servers.
-    pub async fn create_assigning_with(
+    /// Generate a roster-only INVITE with explicit local interfaces and STUN.
+    pub async fn create_with_roster_with(
         peer: VirtualIp,
         self_ip: VirtualIp,
-        assigned_ip: VirtualIp,
         roster: Vec<VirtualIp>,
         local_interfaces: &[SocketAddr],
         stun: &[SocketAddr],
     ) -> Result<(Self, String), NetError> {
-        // Validate the v2 fields before touching the network.
+        // Validate the roster before touching the network.
         PairingEnvelope {
             sdk: String::new(),
             ip: self_ip,
-            assigned_ip: Some(assigned_ip),
+            assigned_ip: None,
             roster: Some(roster.clone()),
         }
         .validate()?;
@@ -493,7 +503,7 @@ impl Pairing {
             begin_creator(local_interfaces, stun, unix_now()?, INVITE_VALIDITY_SECS)
                 .await
                 .map_err(map_direct_peer_error)?;
-        let text = encode_invite_v2(&invite, self_ip, assigned_ip, &roster);
+        let text = encode_invite_roster(&invite, self_ip, &roster);
         let pairing = Self {
             peer,
             self_ip,
@@ -779,14 +789,26 @@ mod tests {
     }
 
     #[test]
-    fn address_summary_uses_last_octets_and_includes_everyone() {
-        let envelope = decode_envelope(&v2()).expect("valid v2 envelope");
+    fn ticket_034_invite_carries_roster_but_no_assigned_address() {
+        let roster = [ip("10.77.0.1"), ip("10.77.0.2")];
+        let text = encode_invite_roster("INVITE-raw-text", ip("10.77.0.1"), &roster);
+        let envelope = decode_envelope(&text).expect("valid roster envelope");
+        assert_eq!(envelope.ip, ip("10.77.0.1"));
+        assert_eq!(envelope.assigned_ip, None, "no configuration address");
+        assert_eq!(envelope.roster, Some(roster.to_vec()));
+        assert!(!envelope.is_legacy());
+        envelope.validate().expect("roster-only envelope is valid");
+
+        let payload = text
+            .strip_prefix(PAIRING_ENVELOPE_PREFIX)
+            .expect("prefix present");
+        let bytes = STANDARD.decode(payload).expect("valid base64");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("valid json");
         assert_eq!(
-            envelope.address_summary().as_deref(),
-            Some("本机: .1\n已用: .1, .2, .4\n给你的地址: .4")
+            value,
+            serde_json::json!({"sdk": "INVITE-raw-text", "ip": 1, "roster": [1, 2]}),
+            "the new wire envelope must not contain assigned_ip"
         );
-        let legacy = decode_envelope(&encode_pairing_text("sdk", ip("10.77.0.1"))).expect("legacy");
-        assert_eq!(legacy.address_summary(), None);
     }
 
     #[test]
@@ -848,7 +870,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_assigned_and_roster_must_appear_together() {
+    fn assigned_ip_without_a_roster_is_invalid_but_roster_only_is_valid() {
         let assigned_only = PairingEnvelope {
             sdk: "sdk".into(),
             ip: ip("10.77.0.1"),
@@ -861,9 +883,11 @@ mod tests {
             sdk: "sdk".into(),
             ip: ip("10.77.0.1"),
             assigned_ip: None,
-            roster: Some(vec![ip("10.77.0.1")]),
+            roster: Some(vec![ip("10.77.0.1"), ip("10.77.0.2")]),
         };
-        assert!(roster_only.validate().is_err());
+        roster_only
+            .validate()
+            .expect("ticket 034 roster-only envelope is valid");
     }
 
     #[test]
@@ -974,14 +998,23 @@ mod tests {
         assert_eq!(dotted_octet(ip("10.77.0.254")), ".254");
 
         let message = address_mismatch_message(ip("10.77.0.3"), ip("10.77.0.2"));
-        assert!(message.contains("INVITE 分配给 .3"), "{message}");
+        assert!(message.contains("旧版 INVITE"), "{message}");
+        assert!(message.contains("分配地址为 .3"), "{message}");
         assert!(message.contains("本机配置为 .2"), "{message}");
-        assert!(message.contains("退出正在运行的引擎"), "{message}");
-        assert!(
-            message.contains("config set-address 10.77.0.3"),
-            "{message}"
-        );
-        assert!(message.contains("重新启动"), "{message}");
+        assert!(message.contains("连接阶段不分配地址"), "{message}");
+        assert!(message.contains("重新执行 invite"), "{message}");
+        assert!(!message.contains("config set-address"), "{message}");
+        assert!(!message.contains("修改本机配置"), "{message}");
+    }
+
+    #[test]
+    fn a_roster_only_invite_must_name_the_local_address() {
+        let text =
+            encode_invite_roster("sdk", ip("10.77.0.1"), &[ip("10.77.0.1"), ip("10.77.0.3")]);
+        let err = decode_for_peer(&text, ip("10.77.0.2"), ip("10.77.0.1")).unwrap_err();
+        assert!(matches!(err, PairingError::InvalidText(_)), "{err:?}");
+        assert!(err.to_string().contains("不包含本机配置地址"), "{err}");
+        assert!(!err.to_string().contains("config set-address"), "{err}");
     }
 
     #[test]
