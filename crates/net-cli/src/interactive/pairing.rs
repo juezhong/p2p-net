@@ -4,11 +4,10 @@
 //! is duplicated and the comparison-code confirmation is never skipped.
 
 use net_core::actor::StatusSnapshot;
-use net_core::config::{NetworkConfig, VirtualIp, MAX_PEERS};
+use net_core::config::{NetworkConfig, VirtualIp};
 use net_core::control::ControlResponse;
-use net_core::domain::{Command as CoreCommand, Event, PairAction, PairingPrompt, SessionState};
+use net_core::domain::{Command as CoreCommand, Event, PairAction, PairingPrompt};
 use net_core::pairing::decode_envelope;
-use net_core::roster;
 
 use crate::client::{self, ClientError};
 use crate::labels::session_state_zh;
@@ -17,6 +16,7 @@ use super::ask_yes_no;
 
 #[derive(Default)]
 struct PairingTexts {
+    peer: Option<VirtualIp>,
     invite: Option<String>,
     reply: Option<String>,
     code: Option<String>,
@@ -36,8 +36,9 @@ fn handle_response(response: &ControlResponse) -> Result<PairingTexts, String> {
     let mut texts = PairingTexts::default();
     for event in &response.events {
         match event {
-            Event::PairingPrompt(PairingPrompt::Invite { text, .. }) => {
+            Event::PairingPrompt(PairingPrompt::Invite { peer, text }) => {
                 println!("邀请码 (INVITE):\n{text}\n");
+                texts.peer = Some(*peer);
                 texts.invite = Some(text.clone());
             }
             Event::PairingPrompt(PairingPrompt::Reply { text, .. }) => {
@@ -124,67 +125,25 @@ fn confirm_pairing(peer: VirtualIp) -> Result<(), String> {
     Ok(())
 }
 
-/// Allocate the next sequential virtual IP from the startup configuration
-/// plus the engine's live (runtime-registered) peers.
-fn allocate_next_peer(
-    config: &NetworkConfig,
-    runtime_peers: &[VirtualIp],
-) -> Result<VirtualIp, String> {
-    let mut book = config.clone();
-    roster::merge_peers(&mut book, runtime_peers)
-        .map_err(|error| format!("地址簿无效: {error}"))?;
-    if book.peers.len() >= MAX_PEERS {
-        return Err(format!("peer 已达上限 {MAX_PEERS}，无法分配新地址"));
-    }
-    roster::next_address(&book).map_err(|error| format!("地址分配失败: {error}"))
-}
-
-/// Whether this node may allocate a brand-new address (ticket 026).
+/// Bare `invite`: ask the actor to allocate the next temporary address.
 ///
-/// A node that already has peers must be connected to at least one of them
-/// (with the authenticated control stream up, i.e. roster synced) before it
-/// can hand out the next address; otherwise it would allocate from a stale
-/// address book. The initial creator (`.1`) with no peers may invite the very
-/// first member.
-fn may_allocate_new_address(
-    config: &NetworkConfig,
-    snapshot: &StatusSnapshot,
-) -> Result<(), String> {
-    if config.peers.is_empty() {
-        if config.virtual_ip.to_string() == "10.77.0.1" {
-            return Ok(());
-        }
-        return Err(
-            "本机尚无 peer，且不是初始创建方 .1；请先用 `join` 加入网络，再由邀请方分配地址"
-                .to_string(),
-        );
-    }
-    let synced = snapshot
-        .peers
-        .iter()
-        .any(|peer| peer.state == SessionState::Connected && peer.control_available);
-    if synced {
-        Ok(())
-    } else {
-        Err(
-            "本机已有 peer，但当前没有已连接并完成地址簿同步的 peer；请先连接后再分配新地址"
-                .to_string(),
-        )
-    }
-}
-
-/// Bare `invite`: allocate the next sequential address, then invite it (020).
-pub(super) fn pair_create(config: &NetworkConfig) -> Result<(), String> {
-    let snapshot = fetch_snapshot()?;
-    may_allocate_new_address(config, &snapshot)?;
-    let runtime_peers: Vec<VirtualIp> = snapshot.peers.iter().map(|peer| peer.peer).collect();
-    let peer = allocate_next_peer(config, &runtime_peers)?;
+/// Ticket 027 removed CLI-side allocation: the actor is the single writer and
+/// holds the live reservation table, so two concurrent invites cannot receive
+/// the same address from a stale status snapshot.
+pub(super) fn pair_create(_config: &NetworkConfig) -> Result<(), String> {
+    let response = send_command(CoreCommand::CreateNewInvite)?;
+    let texts = handle_response(&response)?;
+    let Some(peer) = texts.peer else {
+        return Err("引擎没有返回分配地址".to_string());
+    };
+    let Some(invite) = texts.invite.as_deref() else {
+        return Err("引擎没有返回 INVITE".to_string());
+    };
     println!("已分配地址: {peer}");
-    pair_create_for(peer)
+    continue_invite(peer, invite)
 }
 
-/// `invite <IP>` and the allocated path: create an INVITE for `peer` without
-/// allocating a new address, then show the REPLY flow and comparison code.
+/// `invite <IP>`: reuse the configured or already reserved address for `peer`.
 pub(super) fn pair_create_for(peer: VirtualIp) -> Result<(), String> {
     let response = send_command(CoreCommand::Pair {
         peer,
@@ -194,6 +153,11 @@ pub(super) fn pair_create_for(peer: VirtualIp) -> Result<(), String> {
     let Some(invite) = texts.invite.as_deref() else {
         return Err("引擎没有返回 INVITE".to_string());
     };
+    continue_invite(peer, invite)
+}
+
+/// Show the INVITE, take the REPLY and drive the comparison-code confirmation.
+fn continue_invite(peer: VirtualIp, invite: &str) -> Result<(), String> {
     if let Ok(envelope) = decode_envelope(invite) {
         if let Some(summary) = envelope.address_summary() {
             println!("{summary}\n");
@@ -202,15 +166,25 @@ pub(super) fn pair_create_for(peer: VirtualIp) -> Result<(), String> {
     println!("把上面的 INVITE 发给对方。");
     let reply = super::prompt("对方回复后粘贴 REPLY（直接回车跳过）: ")?;
     if reply.is_empty() {
-        println!("已生成 INVITE；稍后可再执行 `invite` 继续。");
+        // Ticket 027: abandoning the flow releases the temporary address so a
+        // later bare `invite` can reuse it instead of burning a slot.
+        let _ = send_command(CoreCommand::CancelPairing { peer });
+        println!("已取消本次邀请；稍后可再次执行 `invite`。");
         return Ok(());
     }
     let response = send_command(CoreCommand::Pair {
         peer,
         action: PairAction::SubmitReply { reply },
     })?;
-    let texts = handle_response(&response)?;
+    let texts = match handle_response(&response) {
+        Ok(texts) => texts,
+        Err(error) => {
+            let _ = send_command(CoreCommand::CancelPairing { peer });
+            return Err(error);
+        }
+    };
     if texts.code.is_none() {
+        let _ = send_command(CoreCommand::CancelPairing { peer });
         return Err("引擎没有返回比较码".to_string());
     }
     confirm_pairing(peer)
@@ -330,64 +304,6 @@ mod tests {
     }
 
     #[test]
-    fn allocator_starts_at_two_and_counts_runtime_peers() {
-        let config = config("10.77.0.1", &[]);
-        assert_eq!(allocate_next_peer(&config, &[]).unwrap(), ip("10.77.0.2"));
-        assert_eq!(
-            allocate_next_peer(&config, &[ip("10.77.0.2"), ip("10.77.0.3")]).unwrap(),
-            ip("10.77.0.4")
-        );
-    }
-
-    #[test]
-    fn allocator_never_reuses_a_hole() {
-        let config = config("10.77.0.1", &["10.77.0.2", "10.77.0.4"]);
-        assert_eq!(allocate_next_peer(&config, &[]).unwrap(), ip("10.77.0.5"));
-    }
-
-    #[test]
-    fn allocator_refuses_when_the_peer_cap_is_reached() {
-        let config = config(
-            "10.77.0.1",
-            &[
-                "10.77.0.2",
-                "10.77.0.3",
-                "10.77.0.4",
-                "10.77.0.5",
-                "10.77.0.6",
-                "10.77.0.7",
-                "10.77.0.8",
-                "10.77.0.9",
-            ],
-        );
-        let error = allocate_next_peer(&config, &[]).unwrap_err();
-        assert!(error.contains("上限"), "{error}");
-    }
-
-    fn peer_status(
-        address: VirtualIp,
-        state: SessionState,
-        control_available: bool,
-    ) -> StatusSnapshot {
-        StatusSnapshot {
-            engine: net_core::domain::EngineState::Running,
-            peers: vec![net_core::actor::PeerStatus {
-                peer: address,
-                state,
-                generation: None,
-                rtt_ms: None,
-                stats: Default::default(),
-                origin: Default::default(),
-                introduced_by: None,
-                control_available,
-            }],
-            drop_unknown_destination: 0,
-            drop_invalid: 0,
-            introduction: Default::default(),
-        }
-    }
-
-    #[test]
     fn dotted_addresses_use_only_the_last_octet() {
         assert_eq!(dotted(ip("10.77.0.1")), ".1");
         assert_eq!(dotted(ip("10.77.0.254")), ".254");
@@ -406,56 +322,6 @@ mod tests {
         assert_eq!(
             error,
             "INVITE 分配给 .3，但本机配置为 .2；请先运行 config set-address 10.77.0.3 再重试"
-        );
-    }
-
-    #[test]
-    fn only_the_initial_creator_may_invite_without_any_peers() {
-        let creator = config("10.77.0.1", &[]);
-        assert_eq!(
-            may_allocate_new_address(
-                &creator,
-                &peer_status(ip("10.77.0.1"), SessionState::Idle, false)
-            ),
-            Ok(())
-        );
-
-        // A joiner that has not imported a roster yet cannot allocate.
-        let joiner = config("10.77.0.2", &[]);
-        let error = may_allocate_new_address(
-            &joiner,
-            &peer_status(ip("10.77.0.2"), SessionState::Idle, false),
-        )
-        .unwrap_err();
-        assert!(error.contains("join"), "{error}");
-    }
-
-    #[test]
-    fn a_node_with_peers_must_be_connected_and_synced_before_allocating() {
-        let config = config("10.77.0.1", &["10.77.0.2"]);
-        // Not connected yet.
-        let error = may_allocate_new_address(
-            &config,
-            &peer_status(ip("10.77.0.2"), SessionState::Idle, false),
-        )
-        .unwrap_err();
-        assert!(error.contains("先连接"), "{error}");
-
-        // Connected but the control stream (roster sync) is not up yet.
-        let error = may_allocate_new_address(
-            &config,
-            &peer_status(ip("10.77.0.2"), SessionState::Connected, false),
-        )
-        .unwrap_err();
-        assert!(error.contains("同步"), "{error}");
-
-        // Connected with the authenticated control stream available.
-        assert_eq!(
-            may_allocate_new_address(
-                &config,
-                &peer_status(ip("10.77.0.2"), SessionState::Connected, true),
-            ),
-            Ok(())
         );
     }
 }

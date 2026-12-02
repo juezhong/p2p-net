@@ -572,6 +572,7 @@ mod tests {
                 introduced_by: None,
                 control_available: false,
             }],
+            reservations: Vec::new(),
             drop_unknown_destination: 0,
             drop_invalid: 0,
             introduction: net_core::actor::IntroductionStatus::default(),

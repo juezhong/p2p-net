@@ -39,8 +39,23 @@ pub fn address_book(config: &NetworkConfig) -> Vec<VirtualIp> {
 /// `.254` is the last joinable address; once it is in the book this returns
 /// [`ConfigError::AddressExhausted`].
 pub fn next_address(config: &NetworkConfig) -> Result<VirtualIp, ConfigError> {
+    next_address_with_reserved(config, &[])
+}
+
+/// Allocate the next sequential address while treating `reserved` as
+/// temporarily occupied (ticket 027).
+///
+/// Reservations are session state rather than configured peers, but two
+/// concurrent invitations must still receive distinct addresses. Allocation
+/// therefore takes the maximum over the configured address book and the live
+/// reservations before adding one. Reserved addresses do not persist.
+pub fn next_address_with_reserved(
+    config: &NetworkConfig,
+    reserved: &[VirtualIp],
+) -> Result<VirtualIp, ConfigError> {
     let highest = address_book(config)
-        .iter()
+        .into_iter()
+        .chain(reserved.iter().copied())
         .map(|ip| ip.get().octets()[3])
         .max()
         .unwrap_or(1);
@@ -134,6 +149,28 @@ mod tests {
     fn allocation_reports_exhaustion_after_254() {
         let config = config("10.77.0.1", &["10.77.0.2", "10.77.0.254"]);
         assert_eq!(next_address(&config), Err(ConfigError::AddressExhausted));
+    }
+
+    #[test]
+    fn allocation_skips_temporary_reservations() {
+        let config = config("10.77.0.1", &[]);
+        assert_eq!(
+            next_address_with_reserved(&config, &[ip("10.77.0.2")]),
+            Ok(ip("10.77.0.3"))
+        );
+        assert_eq!(
+            next_address_with_reserved(&config, &[ip("10.77.0.2"), ip("10.77.0.3")]),
+            Ok(ip("10.77.0.4"))
+        );
+    }
+
+    #[test]
+    fn a_reserved_254_exhausts_allocation() {
+        let config = config("10.77.0.1", &["10.77.0.2"]);
+        assert_eq!(
+            next_address_with_reserved(&config, &[ip("10.77.0.254")]),
+            Err(ConfigError::AddressExhausted)
+        );
     }
 
     #[test]

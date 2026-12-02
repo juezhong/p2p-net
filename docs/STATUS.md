@@ -2,12 +2,27 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：票 027 邀请地址生命周期（rc.5 分支）
+
+- 背景：票 026 已把配对成功作为持久化提交点，但地址分配仍由 CLI 基于状态快照执行，两个并发裸 `invite` 可能都拿到 `.2`；也没有会话级预留表。票 027 收紧地址生命周期与并发行为。
+- 实现：
+  - actor 新增仅在内存中的临时预留表；邀请创建时预留地址，INVITE roster 携带该地址，但不写配置。
+  - 裸 `invite` 改为 `Command::CreateNewInvite`，由 actor 在单写路径内同时基于配置地址簿与活动预留分配；CLI 不再自行分配。两个并发邀请得到不同地址（如 `.2`/`.3`）。
+  - 取消、拒绝、超时、Ctrl+C/引擎停止与进程退出都会释放预留；只有配对确认并成功写回配置后才转为持久化 peer 并广播 roster。写回失败会保留占用以免地址被重复分配。
+  - `status`/`peers` 新增“待确认邀请占用地址（未持久化）”分区，与已持久化 peer 分开。
+  - 同一 peer 的重复邀请复用同一预留；`invite <IP>` 对已有 peer 使用原地址，不新增分配。
+  - 介绍配对改为：`PairOffer` 通过时只做只读合并校验，连接成功后才合并/持久化 roster 并广播；失败/超时/拒绝不留下孤儿 peer 或预留。目标端在成功前允许来自在途介绍创建方的控制消息。
+  - 地址耗尽与 peer 上限仍显式报错。
+- 文档：更新 SPEC §8.1/§9.6.3/§9.7/§11.4/§12.1/§16 与 README；移除 STATUS 中“迁移时连同 `pending-*` 一起移动”的旧表述。
+- 自动化证据（本分支，Linux x86_64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全部通过；唯一用例 **328**（net-core 单元 234、net-cli 单元 71、`config_check` 4、`config_commands` 12、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 3），0 failed / 0 ignored。新增覆盖：并发裸邀请分配 `.2/.3`、取消/超时/重启回收、确认后持久化并分配 `.3`、重复邀请复用一个预留、地址耗尽与 peer 上限、roster 合并清除已持久化预留、介绍失败无孤儿、介绍成功后才持久化未知 roster 成员。
+- 状态：实现位于 `feat/027-address-lifetime` 分支，尚未推送/合并；`netns_e2e` 超大包子断言仍按既有原因 SKIP。真实双机/三机与真实 NAT 仍归票 015。
+
 ## 2026-12-02：v0.1.0-rc.4 发布准备
 
 - 背景：rc.3 实测时加入方在尚未取得 INVITE 时看到粘贴提示，误以为流程卡死；同时需要把配置迁移到非 XDG 目录。
 - 变更（票 023）：
   - 全局 `--config PATH`：无子命令交互、`config init/path/show/check`、`run`、`doctor` 均可显式指定配置；`sudo p2p-net --config PATH` 可用。
-  - `config init` 加入前提示“创建方先运行 `sudo p2p-net` 生成 INVITE，未取得按 Ctrl+C”；创建方成功后提示生成 INVITE；`config path` 提示迁移时连同 `pending-*` 一起移动。
+  - `config init` 加入前提示“创建方先运行 `sudo p2p-net` 生成 INVITE，未取得按 Ctrl+C”；创建方成功后提示生成 INVITE；`config path` 提示迁移时只需移动 `config.toml`。
   - 默认仍为 `$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时 `~/.config/p2p-net/`）；不恢复 `/etc`。
 - 本地验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（302 唯一用例）、`cargo build --locked --release --workspace` 通过；手工验证 `--config` 前置/后置、`config init/path/show/check`、待办同目录。
 - 发布结果：`main` @ `782422a`，tag `v0.1.0-rc.4`；GitHub Release（prerelease）：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.4>。资产已下载并 `sha256sum -c SHA256SUMS` 全部 OK；musl 直接运行 `--version` 输出 `p2p-net 0.1.0`、`--help` 正常；gnu 在本地旧 glibc 上按预期报 `GLIBC_2.38` 缺失。SHA256：musl `7f5ce818f289c71b39e5f90977a8e67d5eaf706056cbddbe033008c4a1ec6bf6`，gnu `a9dc23b107bdd0dad5fc17cef213d917531f5b4689ceaf05ed4b54bbbae8a725`。
@@ -205,6 +220,9 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [022](../issues/022-release-rc3.md) | 发布 | rc.3 构建与发布 | closed（tag `v0.1.0-rc.3`，Release run `46810535528`） |
 | [023](../issues/023-explicit-config-path-and-join-guidance.md) | UX | 显式配置路径与加入提示 | closed（`000fc90`） |
 | [024](../issues/024-release-rc4.md) | 发布 | rc.4 构建与发布 | closed（tag `v0.1.0-rc.4`） |
+| 025 | 配置 | 配置路径支持目录 | closed（`02fcaf6`） |
+| 026 | 多节点 | 移除 pending、邀请方连续分配、配对成功才持久化 | closed（`7679966`） |
+| [027](../issues/027-invite-address-lifetime.md) | 地址生命周期 | 邀请地址临时预留、确认后持久化、介绍配对延迟提交 | 实现完成（`feat/027-address-lifetime`，待合并） |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 
