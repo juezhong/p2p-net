@@ -51,7 +51,7 @@ pub fn run(args: RunArgs) -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("run: failed to start the Tokio runtime: {error}");
+            eprintln!("run: 无法启动 Tokio 运行时: {error}");
             return ExitCode::from(7);
         }
     };
@@ -64,7 +64,7 @@ fn resolve_config(args: &RunArgs) -> Result<NetworkConfig, ExitCode> {
         .clone()
         .or_else(default_config_path)
         .ok_or_else(|| {
-            eprintln!("run: no config path given and neither XDG_CONFIG_HOME nor HOME is set");
+            eprintln!("run: 未提供配置路径，且未设置 XDG_CONFIG_HOME 或 HOME");
             ExitCode::from(2)
         })?;
     let config = load_config(&path).map_err(|error| {
@@ -122,7 +122,7 @@ async fn run_engine(config: NetworkConfig, redaction: Redaction) -> ExitCode {
     ) {
         (Ok(sigint), Ok(sigterm)) => (sigint, sigterm),
         (Err(error), _) | (_, Err(error)) => {
-            eprintln!("run: failed to install signal handlers: {error}");
+            eprintln!("run: 无法安装信号处理器: {error}");
             return ExitCode::from(7);
         }
     };
@@ -138,7 +138,7 @@ async fn run_engine(config: NetworkConfig, redaction: Redaction) -> ExitCode {
         Ok(bound) => bound,
         Err(error) => {
             eprintln!(
-                "run: 绑定控制 socket {} 失败: {error}",
+                "run: 无法绑定控制 socket {}: {error}",
                 socket_path.display()
             );
             return ExitCode::from(3);

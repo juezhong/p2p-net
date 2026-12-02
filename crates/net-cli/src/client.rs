@@ -54,7 +54,7 @@ pub fn status(json: bool) -> ExitCode {
                     match serde_json::to_string_pretty(snapshot) {
                         Ok(text) => println!("{text}"),
                         Err(error) => {
-                            eprintln!("status: failed to serialize status snapshot: {error}");
+                            eprintln!("status: 无法序列化状态快照: {error}");
                             return ExitCode::from(7);
                         }
                     }
@@ -76,7 +76,7 @@ pub fn disconnect(peer: Option<VirtualIp>, all: bool) -> ExitCode {
         (true, _) => Command::DisconnectAll,
         (false, Some(peer)) => Command::Disconnect { peer },
         (false, None) => {
-            eprintln!("disconnect: exactly one of <PEER_IP> or --all is required");
+            eprintln!("disconnect: 必须且只能指定 <PEER_IP> 或 --all 之一");
             return ExitCode::from(2);
         }
     };
@@ -110,7 +110,7 @@ fn snapshot_or_error(response: &ControlResponse) -> Result<&StatusSnapshot, Exit
         return Err(exit_code(error));
     }
     response.status.as_ref().ok_or_else(|| {
-        eprintln!("status: engine returned no status snapshot");
+        eprintln!("status: 引擎未返回状态快照");
         ExitCode::from(7)
     })
 }
@@ -158,12 +158,12 @@ pub(crate) fn send(command: Command) -> Result<ControlResponse, ClientError> {
     let path = default_socket_path()
         .ok_or_else(|| ClientError::Unavailable("无法确定控制 socket 路径".to_string()))?;
     let stream = UnixStream::connect(&path).map_err(|error| {
-        ClientError::Unavailable(format!("cannot connect to {}: {error}", path.display()))
+        ClientError::Unavailable(format!("无法连接 {}: {error}", path.display()))
     })?;
 
     let request = ControlRequest::new(command);
     let mut line = serde_json::to_vec(&request)
-        .map_err(|error| ClientError::Protocol(format!("failed to encode request: {error}")))?;
+        .map_err(|error| ClientError::Protocol(format!("无法编码请求: {error}")))?;
     line.push(b'\n');
     let mut writer = stream
         .try_clone()
@@ -182,16 +182,16 @@ pub(crate) fn send(command: Command) -> Result<ControlResponse, ClientError> {
         .map_err(|error| ClientError::Unavailable(error.to_string()))?;
     if response_line.is_empty() {
         return Err(ClientError::Protocol(
-            "engine closed the control socket without replying".to_string(),
+            "引擎未回复即关闭了控制 socket".to_string(),
         ));
     }
     if response_line.len() > MAX_CONTROL_LINE_BYTES {
         return Err(ClientError::Protocol(
-            "engine reply exceeded the control line limit".to_string(),
+            "引擎回复超过控制行长度上限".to_string(),
         ));
     }
     serde_json::from_str(response_line.trim_end())
-        .map_err(|error| ClientError::Protocol(format!("invalid control reply: {error}")))
+        .map_err(|error| ClientError::Protocol(format!("无效的控制回复: {error}")))
 }
 
 fn report_client_error(error: ClientError) -> ExitCode {
