@@ -4,6 +4,7 @@
 mod client;
 mod doctor;
 mod interactive;
+mod labels;
 mod logging;
 mod run;
 

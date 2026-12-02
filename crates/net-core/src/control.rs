@@ -21,6 +21,7 @@ use tokio::sync::watch;
 use crate::actor::StatusSnapshot;
 use crate::domain::{Command, Event};
 use crate::error::NetError;
+use crate::sys::effective_uid;
 
 /// Maximum accepted request/response line length (64 KiB, SPEC ticket 006).
 pub const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
@@ -122,11 +123,6 @@ pub fn default_runtime_dir() -> Option<PathBuf> {
 /// Resolve the default control socket path.
 pub fn default_socket_path() -> Option<PathBuf> {
     control_socket_path_in(default_runtime_dir().as_deref())
-}
-
-fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and does not access Rust memory.
-    unsafe { libc::geteuid() }
 }
 
 fn runtime_dir_usable(path: &Path, euid: u32) -> bool {

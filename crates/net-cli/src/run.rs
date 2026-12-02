@@ -15,6 +15,7 @@ use net_core::error::NetError;
 use net_core::redact::Redaction;
 use net_core::tun::{self, TunDevice};
 
+use crate::labels::{engine_state_zh, session_state_zh};
 use crate::logging;
 
 /// Options accepted by `p2p-net run`.
@@ -206,8 +207,10 @@ async fn pump_events(events: &mut broadcast::Receiver<Event>, redaction: &Redact
 
 fn print_event(event: &Event, redaction: &Redaction) {
     match event {
-        Event::EngineState(state) => println!("引擎: {}", state.zh()),
-        Event::PeerState { peer, state } => println!("peer {peer}: {}", state.zh()),
+        Event::EngineState(state) => println!("引擎: {}", engine_state_zh(*state)),
+        Event::PeerState { peer, state } => {
+            println!("peer {peer}: {}", session_state_zh(*state));
+        }
         Event::Error(error) => {
             // Error text may contain a remote endpoint; redact it unless the
             // operator asked for `--verbose` (SPEC §6.5, §10.2).

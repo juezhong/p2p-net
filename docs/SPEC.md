@@ -375,7 +375,7 @@ ip route add 10.77.0.0/24 dev p2pnet0
 - v0.1 不提供服务管理器 unit；通过交互式 `p2p-net` 或前台 `p2p-net run` 按需运行。
 - TUN 设备、路由与控制 socket 仅在进程运行期间存在；`q`/`SIGINT`/`SIGTERM` 退出时走同一 RAII 清理路径。
 - 不设 `TUNSETPERSIST`；即使异常终止，关闭 fd 后内核也会删除接口与路由。
-- 日志走 stderr/stdout；不写自定义日志文件。
+- `run` 的日志走 stdout/stderr；交互模式把本次拉起的子进程 stdout/stderr 追加到 `<runtime>/p2p-net/interactive.log`（0600），供启动失败时查看日志尾部。配对文本与密钥从不写入日志。
 
 ## 8. 虚拟 IP 与配置
 
@@ -516,7 +516,7 @@ level = "info"        # error|warn|info|debug
 
 - 配对即信任（本会话）；比较码不一致必须中止，不得“仍然继续”。
 - 数据只走 SDK 认证的直连 QUIC；任何中继/代理路径都视为错误并报 `NoDirectPath`。
-- 无监听的公网控制端口；控制面仅本机 Unix socket（0600，同用户）。
+- 无监听的公网控制端口；控制面仅本机 Unix socket（0600，同用户）。socket 所在目录按 §11 的回退顺序解析（`$XDG_RUNTIME_DIR` → root 的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（或 `/tmp`）下的 `p2p-net-<uid>`），并校验目录属于当前 euid。
 - 不实现自定义加密；不导出 SDK 会话密钥；不公开 `Endpoint`。
 - 内层源地址欺骗由“已认证 peer”边界承担：一个 peer 可以伪造其虚拟子网内的源 IP，这是 L3 隧道的固有信任模型，v0.1 明确接受并在文档声明。
 
@@ -543,17 +543,17 @@ p2p-net config check [--config PATH]
 p2p-net doctor
 ```
 
-- `run` 前台运行，创建 TUN 与本地控制 socket（`$XDG_RUNTIME_DIR/p2p-net/control.sock`，0600）；`--dry-run` 只做配置/权限检查，不建 TUN。
+- `run` 前台运行，创建 TUN 与本地控制 socket；`--dry-run` 只做配置/权限检查，不建 TUN。控制 socket 目录解析顺序：非空 `$XDG_RUNTIME_DIR` → `euid == 0` 时的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（未设置时为 `/tmp`）下的 `p2p-net-<uid>`。已存在的候选目录必须属于当前 euid（缺失目录由程序创建）；socket 为 0600，目录为 0700。`run`、`pair`、`status`、`disconnect`、`doctor` 共用同一解析。
 - 其余子命令通过本地 Unix socket 控制已运行的 `run`；socket 不存在时报“先运行 p2p-net run”（退出码 3）。
 - `pair` 的交互文本只打印一次；支持从 stdin 读取，避免进入 shell 历史。
 - `status` 默认人类可读，`--json` 输出事件/状态快照。
 - 本地 socket 不是网络服务：不监听 TCP、不跨用户、不转发业务数据。
 - 无子命令运行 `p2p-net` 进入交互模式（面向日常使用）；上面的子命令仍供脚本使用，行为不变：
   - 控制 socket 已可达：附着到已运行的 `run`，不重复启动引擎。
-  - 控制 socket 不可达且 `euid == 0`：以 `p2p-net run --config <path>` 启动引擎，stdout/stderr 写入运行时目录下的日志，等待控制 socket 就绪；子进程提前退出或等待超时时打印日志尾部并返回失败。
+  - 控制 socket 不可达且 `euid == 0`：以 `p2p-net run --config <path>` 启动引擎，子进程 stdout/stderr 追加到运行时目录下的 `p2p-net/interactive.log`（0600），等待控制 socket 就绪；子进程提前退出或等待超时时打印日志尾部并返回失败。
   - 控制 socket 不可达且非 root：提示用 `sudo p2p-net` 运行，退出码 3。
 - 交互菜单（中文）：状态 / peers / 创建邀请 / 加入邀请 / 断开一个 peer / 全部断开 / doctor / 帮助 / 退出。创建邀请依次显示 INVITE、请求粘贴对方 REPLY、显示 6 位比较码并确认；加入邀请依次粘贴 INVITE、显示 REPLY 与比较码并确认。配对复用控制 socket 上的同一 `Command::Pair` 流程，不复制 SDK 调用，也不跳过比较码确认。
-- 交互模式配置路径优先级：`P2P_NET_CONFIG` >（root）`/etc/p2p-net/config.toml` > `$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `$HOME/.config/p2p-net/config.toml`）。配置缺失时由交互流程按 §8.1 引导生成：创建方写 `10.77.0.1` 与 peer `10.77.0.2`；加入方粘贴 INVITE 后自动推导同一 /24 内的本机地址并保存 INVITE，引擎启动后自动执行 `JoinInvite`，无需再次粘贴。生成文件为 0600、新建目录为 0700，保存后重新校验。手写配置与 `run --config` 仍受支持。
+- 交互模式配置路径优先级：`P2P_NET_CONFIG` >（root）`/etc/p2p-net/config.toml` > `$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `$HOME/.config/p2p-net/config.toml`）。配置缺失时由交互流程按 §8.1 引导生成：创建方写 `10.77.0.1` 与 peer `10.77.0.2`；加入方粘贴 INVITE 后自动推导同一 /24 内的本机地址，INVITE 只在本次运行的内存中保留（不落盘，§9.1），引擎启动后自动执行 `JoinInvite`，无需再次粘贴。若自动加入失败，本次会话继续运行，可再用「加入邀请」重新粘贴。生成文件为 0600、新建目录为 0700，保存后重新校验。手写配置与 `run --config` 仍受支持。
 - 退出时仅当引擎由本次交互进程拉起才询问是否停止（发送 `SIGTERM`）；附着的引擎保持运行。`Ctrl+C` 对本次拉起的引擎发送 `SIGTERM` 后再退出，避免留下本进程启动的引擎或 TUN。
 
 ## 12. 测试矩阵
