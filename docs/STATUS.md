@@ -9,7 +9,9 @@
 - 运行时目录回退（票 010/012）：非空 `$XDG_RUNTIME_DIR` → root 的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（或 `/tmp`）下的 `p2p-net-<uid>`；已存在目录须属于当前 euid；socket 0600、目录 0700；`run`/`pair`/`status`/`disconnect`/`doctor` 共用。
 - 中文人类输出（票 011）：状态中文名集中在 `net-cli/src/labels.rs`，`net-core` 只保留 `as_str()` 与稳定的 serde 字段。
 - 服务管理器 unit 已由票 016 完全移除，v0.1 默认按需运行；README/docs/crates 中不再保留相关文档或打包内容。
-- 预期发布 tag：`v0.1.0-rc.2`（prerelease）。**本记录只说明发布准备，尚未验证 rc.2 的 GitHub Release 或任何发布资产。**
+- 发布 tag：`v0.1.0-rc.2`（prerelease）；Release 工作流成功，资产为 `p2p-net-v0.1.0-rc.2-linux-x86_64-{musl,gnu}` + `SHA256SUMS`。发布页：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.2>
+- 发布资产已下载复验：`sha256sum -c SHA256SUMS` 全部 OK；musl 静态产物直接运行 `--version` 输出 `p2p-net 0.1.0`；gnu 在本地旧 glibc 上按预期报 `GLIBC_2.38` 缺失，旧主机请用 musl。
+- 本地复验（`main` `d7b54a5`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（**187 唯一用例通过**）、`cargo build --locked --release --workspace` 全部通过。GitHub CI run `46794682072`、Release run `46794828613` 均成功。
 - 仍未验证：真实两台 Linux 的 v0.1 Gate（SPEC §12.2）未执行；交互式两机创建/加入端到端流程归票 015，仍为未验证项。
 
 ## 2026-12-02：v0.1.0-rc.1 发布准备（SDK 已发布，CI/Release 接入）
@@ -25,9 +27,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 分支 | `feat/v0.1-ux-interactive` @ `62ae40e`（含 `fix/code-review` 评审修复；待合入 `main`） |
-| 验收基线 tip | `62ae40e`；最近已发布版本仍为 tag `v0.1.0-rc.1` |
-| 阶段 | **v0.1 代码完成，自动化测试通过；rc.2 发布准备中；真实双机手工 Gate 未执行。** |
+| 分支 | `main` @ `d7b54a5`（`feat/v0.1-ux-interactive` 已合并，含 code review 修复） |
+| 验收基线 tip | tag `v0.1.0-rc.2`（指向 `d7b54a5`） |
+| 阶段 | **v0.1 代码完成，自动化测试通过，rc.2 预编译产物已发布；真实双机手工 Gate 未执行。** |
 | 验证环境 | Linux 5.4.0-150-generic x86_64；rustc 1.100.0；cargo 1.100.0；GitHub Actions `ubuntu-latest`（CI/Release） |
 | SDK | `p2p-sdk` **0.2.0** @ `e2f5cfb`，GitHub（`https://github.com/juezhong/p2p-sdk`） |
 
@@ -120,7 +122,7 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 
 1. ~~SDK 未发布~~：已推送并合入 `p2p-sdk` `main`（`e2f5cfb`），其 GitHub CI 全绿。
 2. ~~CI 无法运行~~：依赖已改为 GitHub URL + 固定 `rev`，干净 checkout 可构建。
-3. ~~代码分支未推送~~：`feat/v0.1-implementation` 已合并到 `main`，tag `v0.1.0-rc.1` 通过 GitHub Actions 发布。
+3. ~~代码分支未推送~~：`feat/v0.1-implementation` 已合并到 `main`，tag `v0.1.0-rc.1` 通过 GitHub Actions 发布；rc.2 已在 `main` `d7b54a5` 上以 tag `v0.1.0-rc.2` 发布并通过 CI/Release。
 4. **v0.1 Gate 未闭环**：SPEC §1.2/§12.2 的真实双机手工项尚未执行（见下节）。
 
 ## 7. 手工验收清单（SPEC §12.2，均未勾选）
@@ -150,6 +152,13 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [007](../issues/007-failure-mtu-reconnect.md) | M3 | 失败语义、MTU/ICMP、重连缓冲、清理 | closed |
 | [008](../issues/008-cli-complete-packaging.md) | M4 | CLI 补全、doctor/日志脱敏 | closed |
 | [009](../issues/009-acceptance-status.md) | Gate | 验收、状态与交接 | closed |
+| [010](../issues/010-runtime-dir-fallback.md) | UX | 运行时目录回退 | closed |
+| [011](../issues/011-chinese-cli-help.md) | UX | CLI 中文帮助与输出 | closed |
+| [012](../issues/012-interactive-cli.md) | UX | 无子命令交互式 CLI | closed |
+| [013](../issues/013-zero-handwritten-config.md) | UX | 零手写配置与自动虚拟 IP | closed |
+| [014](../issues/014-release-rc2.md) | 发布 | rc.2 构建与发布 | closed |
+| [015](../issues/015-real-two-machine-acceptance.md) | Gate | 真实双机手工验收 | open（用户执行） |
+| [016](../issues/016-no-systemd.md) | UX | 完全移除服务管理器交付 | closed |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 
