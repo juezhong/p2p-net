@@ -382,11 +382,22 @@ ip route add 10.77.0.0/24 dev p2pnet0
 
 - 默认 `10.77.0.0/24`；v0.1 只支持 /24（校验拒绝其他前缀）。
 - 每节点静态指定自己的虚拟 IP；`.0`/`.255` 拒绝。
-- 不自动分配、不探测冲突；启动时只做本地配置校验。两端配置相同虚拟 IP 时，配对阶段检测并拒绝（比较码确认前报 `PairingError::Conflict`）。
+- 手写配置时地址完全由用户指定；交互初始化（§11）在首次运行时自动生成：
+  创建方使用 `10.77.0.1`、peer `10.77.0.2`；加入方从 INVITE 读取对方虚拟 IP，
+  在同一 /24 内把末位 `+1`（`.254` 时改为 `-1`）得到本机地址，因此默认加入方
+  为 `10.77.0.2`。推导永不产生 `.0` 或 `.255`。
+- v0.1 不做 DHCP、运行时地址分配或主动冲突探测；启动时只做本地配置校验。两端
+  配置相同虚拟 IP 时，配对阶段检测并拒绝（比较码确认前报 `PairingError::Conflict`）。
 
 ### 8.2 配置文件
 
-默认路径 `$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时 `~/.config/p2p-net/config.toml`），`--config` 覆盖。TOML：
+手写配置与交互模式共用同一 TOML 结构。`run`/`config check` 用 `--config` 指定路径（默认 XDG 路径）；交互模式按以下优先级选择路径并在缺失时自动生成：
+
+1. `P2P_NET_CONFIG` 环境变量。
+2. `euid == 0` 时：`/etc/p2p-net/config.toml`。
+3. 其余用户：`$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `~/.config/p2p-net/config.toml`）。
+
+交互模式生成的文件权限为 0600，新建父目录为 0700；保存后会重新解析并校验，失败时打印具体字段且不启动引擎。生成后的文件仍是普通 TOML 配置，可继续手工编辑。TOML：
 
 ```toml
 [network]
@@ -408,6 +419,7 @@ level = "info"        # error|warn|info|debug
 
 - CLI 参数可覆盖 `--config`、`--tun-name`、`--mtu`、`--virtual-ip`；其余以文件为准。
 - 不接受 JSON/YAML；v0.1 只有 TOML。
+- 高级用户可完全手写上述配置并用 `run --config` 启动；交互模式只负责首次生成，不锁定或隐藏该文件。
 
 ### 8.3 校验规则
 
@@ -540,7 +552,7 @@ p2p-net doctor
   - 控制 socket 不可达且 `euid == 0`：以 `p2p-net run --config <path>` 启动引擎，stdout/stderr 写入运行时目录下的日志，等待控制 socket 就绪；子进程提前退出或等待超时时打印日志尾部并返回失败。
   - 控制 socket 不可达且非 root：提示用 `sudo p2p-net` 运行，退出码 3。
 - 交互菜单（中文）：状态 / peers / 创建邀请 / 加入邀请 / 断开一个 peer / 全部断开 / doctor / 帮助 / 退出。创建邀请依次显示 INVITE、请求粘贴对方 REPLY、显示 6 位比较码并确认；加入邀请依次粘贴 INVITE、显示 REPLY 与比较码并确认。配对复用控制 socket 上的同一 `Command::Pair` 流程，不复制 SDK 调用，也不跳过比较码确认。
-- 交互模式配置路径优先级：`P2P_NET_CONFIG` >（root）`/etc/p2p-net/config.toml` > `$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `$HOME/.config/p2p-net/config.toml`）。配置缺失时由交互流程按默认值引导生成；手写配置与 `run --config` 仍受支持。
+- 交互模式配置路径优先级：`P2P_NET_CONFIG` >（root）`/etc/p2p-net/config.toml` > `$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `$HOME/.config/p2p-net/config.toml`）。配置缺失时由交互流程按 §8.1 引导生成：创建方写 `10.77.0.1` 与 peer `10.77.0.2`；加入方粘贴 INVITE 后自动推导同一 /24 内的本机地址并保存 INVITE，引擎启动后自动执行 `JoinInvite`，无需再次粘贴。生成文件为 0600、新建目录为 0700，保存后重新校验。手写配置与 `run --config` 仍受支持。
 - 退出时仅当引擎由本次交互进程拉起才询问是否停止（发送 `SIGTERM`）；附着的引擎保持运行。`Ctrl+C` 对本次拉起的引擎发送 `SIGTERM` 后再退出，避免留下本进程启动的引擎或 TUN。
 
 ## 12. 测试矩阵

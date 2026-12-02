@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -325,29 +325,64 @@ fn ensure_config(path: &Path) -> Result<Option<String>, String> {
     println!("  1) 创建邀请（本机 {DEFAULT_SELF}，对方 {DEFAULT_PEER}）");
     println!("  2) 加入邀请（粘贴对方的 INVITE，本机自动分配地址）");
     let choice = prompt("选择 [1/2]: ")?;
-
-    let (config, pending) = match choice.as_str() {
-        "1" => (
-            config_with_peers(parse_ip(DEFAULT_SELF)?, vec![parse_ip(DEFAULT_PEER)?]),
-            None,
-        ),
-        "2" => {
-            let invite = prompt("粘贴对方的 INVITE（整段粘贴后回车）: ")?;
-            let (_, remote_ip) =
-                decode_pairing_text(&invite).map_err(|error| format!("邀请码无效: {error}"))?;
-            let self_ip = derive_self_ip(remote_ip);
-            println!("检测到对方虚拟 IP {remote_ip}，本机使用 {self_ip}");
-            (config_with_peers(self_ip, vec![remote_ip]), Some(invite))
-        }
-        _ => return Err("请选择 1 或 2".to_string()),
+    let invite = if choice == "2" {
+        Some(prompt("粘贴对方的 INVITE（整段粘贴后回车）: ")?)
+    } else {
+        None
     };
 
+    let (config, pending) = build_init_config(&choice, invite.as_deref())?;
+    let peers = config
+        .peers
+        .iter()
+        .map(|peer| peer.virtual_ip.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("本机虚拟 IP {}，peer {peers}", config.virtual_ip);
+
+    persist_config(path, &config)?;
+    println!("已写入配置：{}", path.display());
+    Ok(pending)
+}
+
+/// Build the auto-generated config for the first-run role choice.
+///
+/// `"1"` is the creator default (`10.77.0.1` with peer `10.77.0.2`). `"2"`
+/// decodes the pasted INVITE, derives the local address in the same /24, and
+/// returns the INVITE so the caller can run `JoinInvite` automatically once
+/// the engine is up.
+fn build_init_config(
+    choice: &str,
+    invite: Option<&str>,
+) -> Result<(NetworkConfig, Option<String>), String> {
+    match choice {
+        "1" => Ok((creator_config()?, None)),
+        "2" => {
+            let invite = invite.ok_or_else(|| "缺少 INVITE，无法加入".to_string())?;
+            let (config, pending) = config_for_invite(invite)?;
+            Ok((config, Some(pending)))
+        }
+        _ => Err("请选择 1 或 2".to_string()),
+    }
+}
+
+fn creator_config() -> Result<NetworkConfig, String> {
+    Ok(config_with_peers(
+        parse_ip(DEFAULT_SELF)?,
+        vec![parse_ip(DEFAULT_PEER)?],
+    ))
+}
+
+/// Derive the joining side's config from the creator's INVITE.
+fn config_for_invite(invite: &str) -> Result<(NetworkConfig, String), String> {
+    let (_, remote_ip) =
+        decode_pairing_text(invite).map_err(|error| format!("邀请码无效: {error}"))?;
+    let self_ip = derive_self_ip(remote_ip);
+    let config = config_with_peers(self_ip, vec![remote_ip]);
     config
         .validate()
         .map_err(|error| format!("配置错误: {error}"))?;
-    save_config(path, &config)?;
-    println!("已写入配置：{}", path.display());
-    Ok(pending)
+    Ok((config, invite.to_string()))
 }
 
 fn config_with_peers(self_ip: VirtualIp, peers: Vec<VirtualIp>) -> NetworkConfig {
@@ -367,29 +402,36 @@ fn config_with_peers(self_ip: VirtualIp, peers: Vec<VirtualIp>) -> NetworkConfig
     }
 }
 
-/// Pick the other side's address inside the same /24: prefer `.2` for a `.1`
-/// creator, otherwise step to a free-looking neighbour (never .0 or .255).
+/// Pick the joining side's address inside the same /24 by stepping the last
+/// octet of the creator's address. `.1` yields the default `.2`; otherwise
+/// step up (and down at `.254`), never producing `.0` or `.255`.
 fn derive_self_ip(peer: VirtualIp) -> VirtualIp {
     let mut octets = peer.get().octets();
     let last = octets[3];
-    octets[3] = if last == 1 {
-        2
-    } else if last < 254 {
-        last + 1
-    } else {
-        last - 1
-    };
+    // `VirtualIp` guarantees `1..=254`, so both branches stay host addresses.
+    octets[3] = if last < 254 { last + 1 } else { last - 1 };
     VirtualIp::new(std::net::Ipv4Addr::from(octets)).expect("derived address is a host address")
 }
 
-fn save_config(path: &Path, config: &NetworkConfig) -> Result<(), String> {
+/// Render, write and re-validate a generated config.
+///
+/// The file is created with mode 0600, and a missing parent directory with
+/// mode 0700. An existing parent is left untouched: it may be `/tmp` or a
+/// shared XDG directory whose permissions are not ours to change.
+fn persist_config(path: &Path, config: &NetworkConfig) -> Result<(), String> {
     let text = render_config(config).map_err(|error| format!("生成配置失败: {error}"))?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("创建配置目录 {} 失败: {error}", parent.display()))?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-            .map_err(|error| format!("设置配置目录权限失败: {error}"))?;
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|error| format!("创建配置目录 {} 失败: {error}", parent.display()))?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("设置配置目录权限失败: {error}"))?;
+        }
     }
+
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -398,7 +440,19 @@ fn save_config(path: &Path, config: &NetworkConfig) -> Result<(), String> {
         .open(path)
         .map_err(|error| format!("写入配置 {} 失败: {error}", path.display()))?;
     file.write_all(text.as_bytes())
-        .map_err(|error| format!("写入配置 {} 失败: {error}", path.display()))
+        .map_err(|error| format!("写入配置 {} 失败: {error}", path.display()))?;
+    drop(file);
+    // `mode` only applies when the file is created; correct a pre-existing one.
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|error| format!("设置配置权限失败: {error}"))?;
+
+    // Validate after saving: a serializer bug must not start the engine on a
+    // config it would reject. The error text names the offending field/rule.
+    let reloaded = load_config(path).map_err(|error| format!("生成的配置校验失败: {error}"))?;
+    if reloaded != *config {
+        return Err("生成的配置回读不一致（序列化未被完整保留）".to_string());
+    }
+    Ok(())
 }
 
 fn parse_ip(text: &str) -> Result<VirtualIp, String> {
@@ -804,10 +858,44 @@ fn ask_yes_no(label: &str, default: bool) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use net_core::error::ConfigError;
+    use net_core::pairing::encode_pairing_text;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn ip(text: &str) -> VirtualIp {
         text.parse().expect("valid test ip")
+    }
+
+    fn file_mode(path: &Path) -> u32 {
+        fs::metadata(path)
+            .expect("path metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    /// A unique temporary directory removed on drop. Tests never touch `/etc`.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+            let mut path = std::env::temp_dir();
+            path.push(format!(
+                "p2p-net-013-{tag}-{}-{}",
+                std::process::id(),
+                SEQUENCE.fetch_add(1, Ordering::SeqCst)
+            ));
+            fs::create_dir(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -943,6 +1031,144 @@ mod tests {
         assert_eq!(derive_self_ip(ip("10.77.0.1")), ip("10.77.0.2"));
         assert_eq!(derive_self_ip(ip("10.77.0.2")), ip("10.77.0.3"));
         assert_eq!(derive_self_ip(ip("10.77.0.254")), ip("10.77.0.253"));
+    }
+
+    #[test]
+    fn derive_self_ip_handles_last_octet_boundaries() {
+        for (peer, expected) in [
+            ("10.77.0.1", "10.77.0.2"),
+            ("10.77.0.2", "10.77.0.3"),
+            ("10.77.0.253", "10.77.0.254"),
+            ("10.77.0.254", "10.77.0.253"),
+        ] {
+            let peer = ip(peer);
+            let derived = derive_self_ip(peer);
+            assert_eq!(derived, ip(expected), "derived from {peer}");
+            assert!(derived.is_same_subnet(peer), "must stay in the same /24");
+            assert_ne!(derived, peer, "must pick a different host");
+            assert!(
+                !matches!(derived.get().octets()[3], 0 | 255),
+                "never the network or broadcast address"
+            );
+        }
+    }
+
+    #[test]
+    fn creator_config_uses_the_default_pair() {
+        let (config, pending) = build_init_config("1", None).expect("creator init");
+        assert_eq!(config.virtual_ip, ip(DEFAULT_SELF));
+        assert_eq!(config.peers.len(), 1);
+        assert_eq!(config.peers[0].virtual_ip, ip(DEFAULT_PEER));
+        assert_eq!(config.prefix_len, 24);
+        assert_eq!(config.mtu, DEFAULT_MTU);
+        assert_eq!(config.tun_name, DEFAULT_TUN);
+        assert!(pending.is_none(), "creator joins nothing automatically");
+        config.validate().expect("creator config validates");
+    }
+
+    #[test]
+    fn joiner_config_reads_the_invite_ip_and_keeps_the_invite() {
+        let invite = encode_pairing_text("sdk-invite", ip("10.77.0.1"));
+        let (config, pending) = build_init_config("2", Some(&invite)).expect("joiner init");
+        assert_eq!(config.virtual_ip, ip("10.77.0.2"));
+        assert_eq!(config.peers.len(), 1);
+        assert_eq!(config.peers[0].virtual_ip, ip("10.77.0.1"));
+        assert_eq!(
+            pending.as_deref(),
+            Some(invite.as_str()),
+            "the INVITE must be retained for automatic JoinInvite"
+        );
+        config.validate().expect("joiner config validates");
+    }
+
+    #[test]
+    fn invalid_invite_is_rejected_before_writing() {
+        for invite in ["definitely-not-an-invite", "p2pnet1:not base64!!"] {
+            let err = build_init_config("2", Some(invite)).unwrap_err();
+            assert!(
+                err.contains("邀请码无效"),
+                "unexpected error for {invite:?}: {err}"
+            );
+        }
+        assert!(build_init_config("2", None).is_err());
+        assert!(build_init_config("3", None).is_err());
+    }
+
+    #[test]
+    fn generated_configs_enforce_self_duplicate_and_subnet_rules() {
+        let self_peer = config_with_peers(ip("10.77.0.1"), vec![ip("10.77.0.1")]);
+        assert!(matches!(
+            self_peer.validate(),
+            Err(ConfigError::PeerIsSelf(addr)) if addr == ip("10.77.0.1").get()
+        ));
+
+        let duplicate = config_with_peers(ip("10.77.0.5"), vec![ip("10.77.0.2"), ip("10.77.0.2")]);
+        assert!(matches!(
+            duplicate.validate(),
+            Err(ConfigError::DuplicatePeer(addr)) if addr == ip("10.77.0.2").get()
+        ));
+
+        let outside = config_with_peers(ip("10.77.0.1"), vec![ip("10.88.0.2")]);
+        assert!(matches!(
+            outside.validate(),
+            Err(ConfigError::PeerNotInSubnet(addr)) if addr == ip("10.88.0.2").get()
+        ));
+    }
+
+    #[test]
+    fn persist_config_writes_0600_file_in_0700_directory_and_roundtrips() {
+        let dir = TempDir::new("perms");
+        let parent = dir.0.join("p2p-net");
+        let path = parent.join("config.toml");
+        let config = config_with_peers(ip("10.77.0.1"), vec![ip("10.77.0.2")]);
+
+        persist_config(&path, &config).expect("persist generated config");
+
+        assert_eq!(file_mode(&path), 0o600, "config file must be 0600");
+        assert_eq!(file_mode(&parent), 0o700, "config dir must be 0700");
+        assert_eq!(
+            load_config(&path).expect("reload generated config"),
+            config,
+            "saved config must roundtrip"
+        );
+    }
+
+    #[test]
+    fn persist_config_fixes_an_existing_file_but_leaves_an_existing_parent_alone() {
+        let dir = TempDir::new("existing");
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).expect("base mode");
+        let path = dir.0.join("config.toml");
+        fs::write(&path, "stale").expect("pre-existing file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("stale mode");
+
+        let config = config_with_peers(ip("10.77.0.1"), vec![ip("10.77.0.2")]);
+        persist_config(&path, &config).expect("overwrite generated config");
+
+        assert_eq!(
+            file_mode(&path),
+            0o600,
+            "existing file is corrected to 0600"
+        );
+        assert_eq!(
+            file_mode(&dir.0),
+            0o755,
+            "an existing shared parent (e.g. /tmp) must not be chmod'd"
+        );
+    }
+
+    #[test]
+    fn persist_config_reports_the_specific_field_when_the_saved_config_is_invalid() {
+        let dir = TempDir::new("invalid");
+        let path = dir.0.join("config.toml");
+        // The peer equals the local IP: `render_config` writes it, and the
+        // post-save validation must catch it with the offending field/address.
+        let invalid = config_with_peers(ip("10.77.0.1"), vec![ip("10.77.0.1")]);
+
+        let err = persist_config(&path, &invalid).unwrap_err();
+        assert!(
+            err.contains("local virtual IP") && err.contains("10.77.0.1"),
+            "error must name the failing rule: {err}"
+        );
     }
 
     #[test]
