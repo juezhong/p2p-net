@@ -6,7 +6,8 @@
 
 - `status: open | in-progress | closed`；认领时写 `assignee`。
 - 票号即依赖引用；关闭时在票内追加 `## Resolution`（分支、提交 SHA、测试命令与结果、遗留风险），并更新 `docs/STATUS.md`。
-- 本阶段按用户要求**不 push、不开 PR**；`## Resolution` 记录实现提交 SHA 代替 PR 链接，不得编造 PR 编号。
+- 实现提交在 `feat/*` 分支，验证通过后合入 `main` 并推送；`## Resolution` 记录分支、
+  提交 SHA、测试命令与结果。发布相关变更按 tag 走 GitHub Release，不编造 PR 编号。
 - 所有实现必须通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
 - `docs/SPEC.md` 是唯一规格；票内与规格冲突时先改规格再改代码。
 - 真实双机 / 真实 NAT 证据不能由 loopback、netns 或 CI 冒充；未实测写“未验证”。
@@ -21,7 +22,15 @@
 | [007](007-failure-mtu-reconnect.md) | M3 |
 | [008](008-cli-complete-packaging.md) | M4 |
 | [009](009-acceptance-status.md) | Gate |
+| [010](010-runtime-dir-fallback.md) | UX：sudo/运行时目录 |
+| [011](011-chinese-cli-help.md) | UX：中文帮助 |
+| [012](012-interactive-cli.md) | UX：交互式 CLI |
+| [013](013-zero-handwritten-config.md) | UX：零手写配置 |
+| [014](014-release-rc2.md) | 发布 rc.2 |
+| [015](015-real-two-machine-acceptance.md) | 手工 Gate |
 
 ## SDK 基线
 
-`p2p-sdk` 0.2.0 本地分支 `feat/adr-0004-data-plane`（`e2f5cfb`），尚未推送；`Cargo.toml` 使用本地 `file://` git URL + 固定 `rev`。SDK 推送/合并后只需把 URL 换成 GitHub 地址，见 [001](001-workspace-skeleton.md)。
+`p2p-sdk` 0.2.0，GitHub `https://github.com/juezhong/p2p-sdk`，固定
+`rev = e2f5cfb…`（ADR-0004 已合入 SDK `main`）。`Cargo.lock` 锁定同一 rev，
+干净 checkout 可直接构建。
