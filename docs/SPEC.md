@@ -242,6 +242,7 @@ pub enum Command {
     Start,
     Stop,
     Pair { peer: VirtualIp, action: PairAction },
+    CreateNewInvite,               // 裸 invite：actor 分配下一个临时地址；JSON {"type":"create_new_invite"}
     CancelPairing { peer: VirtualIp },
     Disconnect { peer: VirtualIp },
     DisconnectAll,
@@ -409,9 +410,9 @@ ip route add 10.77.0.0/24 dev p2pnet0
 - 地址分配**单调递增且永不复用离线地址**：某地址离线或缺席仍保留，后续新节点取当前最大末位 `+1`；重启/重入必须沿用自己配置中的地址，不重新分配。
 - **邀请创建只是临时预留**：temporary 地址只属于当前邀请会话，INVITE 的 roster 携带该地址。邀请取消、拒绝、超时、Ctrl+C、进程退出或配对失败时作废，下一次邀请可再次使用；只有配对确认并建立认证连接后才写入本地配置并广播。v0.1 的地址池因此不会因取消的邀请被“烧掉”。
 - 裸 `invite` 的地址分配只在 actor 的单写路径内执行：分配时同时考虑配置地址簿与会话内临时预留。因此两个并发邀请即使都尚未确认，也会得到不同地址（如 `.2`/`.3`）；CLI 不基于状态快照自行分配。
-- 同一地址的重复邀请复用同一预留；`invite <IP>` 对已有配置 peer 直接使用原地址，不产生新分配。`status`/`peers` 把未确认的临时占用单列并标注“未持久化”，不得与已持久化 peer 混淆。
+- 同一地址的重复邀请复用同一预留；`invite <IP>` 只接受**已有配置 peer** 或**当前会话已预留的地址**，对它们直接复用原地址，不产生新分配。对未配置的显式地址（例如 `invite 10.77.0.9` 而地址簿只有 `.1`–`.3`）返回稳定的配置类错误（退出码 2），提示新成员改用裸 `invite`，不得静默预占任意同子网地址。`status`/`peers` 把未确认的临时占用单列并标注“未持久化”，不得与已持久化 peer 混淆。
 - **重新配对已有 peer**（`invite <IP>`）：不分配新地址，直接复用配置中的原地址；离线或全部重启后也可使用，用于重启/重入/重新信任。
-- 加入方不得自行推导或重新分配：从 INVITE 的 `assigned_ip` 读取自身地址；旧版 INVITE 缺少该字段时，按旧的“对方 IP `+1`（`.254` 时 `-1`）”兼容规则推导并标注 legacy（§9.1）。
+- 加入方不得自行推导或重新分配：从 INVITE 的 `assigned_ip` 读取自身地址。旧版 INVITE 只做解码兼容；`join` 时要求本机已配置地址等于旧的“对方 IP `+1`（`.254` 时 `-1`）”规则，匹配才继续并标注 legacy，不匹配则返回可操作错误，绝不静默修改本机地址（§9.1）。
 - `config init` 创建方只写 `.1` 与空 peer 表；加入方只输入邀请方给出的地址（`10.77.0.0/24` 的主机地址、`.2`–`.254`），只写本机地址与空 peer 表，不粘贴、不保存 INVITE。加入前 `peers` 为空是预期行为。支持 `config init --address ADDR` 与 `config set-address ADDR`（仅在 peer 表为空、尚未加入时纠正地址；已有 peer 时拒绝）。
 - v0.1 不做 DHCP、不做主动冲突探测；启动时只做本地配置校验。邀请串行由用户保证；程序仍在 join/配对阶段检测地址冲突（同一地址、`PeerIsSelf`、roster 不一致），明确报错并提示重新生成邀请，不静默改号。两端配置相同虚拟 IP 时，配对阶段检测并拒绝（比较码确认前报 `PairingError::Conflict`）。
 - 规模：目标 2–5 台，硬上限 8 个 peer（配置校验拒绝超过 8 个 peer）；`.2`–`.254` 的 253 个可加入地址用尽后拒绝新增，不因上限 8 而放宽地址规则。
@@ -426,7 +427,7 @@ ip route add 10.77.0.0/24 dev p2pnet0
 4. 当前用户的 XDG 配置：`$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `$HOME/.config/p2p-net/config.toml`）。直接 root 登录时使用 root 自己的 XDG 配置。
 
 - `P2P_NET_CONFIG`/显式 `--config` 的基准路径可指向配置文件或目录：已存在且为目录，或以 `/` 结尾（目录可以尚不存在），解析为 `<路径>/config.toml`；已存在的普通文件（含符号链接，沿用既有符号链接拒绝覆盖规则），或不存在且未以 `/` 结尾的路径，视为配置文件本身。已存在但不是普通文件/目录（FIFO、socket、设备等）明确报“路径类型不支持”。
-- 规范化结果统一用于 `config init/path/show/check`、`run`、`doctor` 与无子命令交互模式。发生“目录 → 配置文件”规范化时打印 `配置目录: … → 配置文件: …`；`config init` 打印最终配置文件绝对路径。待办文件始终与最终配置文件同目录。
+- 规范化结果统一用于 `config init/path/show/check`、`run`、`doctor` 与无子命令交互模式。发生“目录 → 配置文件”规范化时打印 `配置目录: … → 配置文件: …`；`config init` 打印最终配置文件绝对路径。
 - **不存在 `/etc/p2p-net/config.toml` 默认路径**。root 只用于启动引擎与创建 TUN；提权不会把配置写进 root 或 `/etc`。
 - 配置文件 0600、新建 `p2p-net` 目录 0700、属主为调用者。`sudo` 场景由 root 写入后 `chown` 到 `SUDO_UID:SUDO_GID`；已存在的共享父目录不修改权限。
 - 写入使用同目录临时文件 + `rename` 的原子方式，拒绝跟随符号链接覆盖。
@@ -481,7 +482,7 @@ level = "info"        # error|warn|info|debug
 沿用 SDK 的手工配对原语（`begin_creator`/`begin_joiner`、`connect_transport`、`ManualConfirmation`），CLI 只负责传递文本与展示比较码：
 
 1. 邀请方在菜单执行 `invite`（或脚本用 `pair 10.77.0.2 --create`），按 §8.1 从地址簿临时分配下一个地址，得到 INVITE 文本（base64/二维码可选）。若该节点已有 peer，必须先完成一次连接与 roster 同步；初始 `.1` 尚无可邀请。
-2. 加入方在菜单执行 `join` 并**粘贴一次** INVITE（或脚本用 `pair 10.77.0.1 --join <INVITE>`），得到 REPLY 文本。引擎先校验 `assigned_ip` 等于本机 `config init` 登记的地址；不等时报可操作错误：`INVITE 分配给 .3，但本机配置为 .2；请先运行 config set-address 10.77.0.3 再重试`。
+2. 加入方在菜单执行 `join` 并**粘贴一次** INVITE（或脚本用 `pair 10.77.0.1 --join <INVITE>`），得到 REPLY 文本。引擎先校验 `assigned_ip` 等于本机 `config init` 登记的地址；不等时报可操作错误：`INVITE 分配给 .3，但本机配置为 .2；请退出正在运行的引擎，运行 config set-address 10.77.0.3，然后重新启动 p2p-net 再重试`。运行中的引擎只在启动时读取配置，改文件不会热加载，因此必须先停引擎。
 3. 邀请方执行 `pair 10.77.0.2 --reply <REPLY>`。
 4. 双方显示 6 位比较码；用户核对一致后确认。首次手工配对**必须**人工核对比较码。
 5. 双方进入 `Connecting → Connected`；失败则 `Failed` 并给出类别。**只有连接成功后才**把新 peer / 导入的 roster 持久化到本地配置并立即向已连接 peer 广播完整 roster；取消/失败/进程退出不写 peer 表，临时地址回到可用池。
@@ -498,7 +499,7 @@ level = "info"        # error|warn|info|debug
   - `roster`：邀请方当前地址簿（含邀请方自身、本次分配地址、全部已知成员，含离线成员）的末段。
   - 加入方校验：`assigned_ip` 在 /24、非 `.0`/`.255`、不等于邀请方（对端）IP；`roster` 去重、同一 /24 且包含邀请方 IP **与本次 `assigned_ip`**；重复条目、`assigned_ip == 邀请方 IP` 或 roster 缺少分配地址一律拒绝并报 `PairingError`。
   - 加入方持久化的配置：连接成功后 `peers` 为校验通过的 `roster` 去掉自身；legacy 时 `peers` 至少包含邀请方 `ip`。不得把自身重复写入 peer 表。
-  - 旧 `p2pnet1` 信封（无 `assigned_ip`/`roster`）仍可解码：按旧的“对方 IP `+1`（`.254` 时 `-1`）”规则兼容，并在日志中标注 legacy。
+  - 旧 `p2pnet1` 信封（无 `assigned_ip`/`roster`）仍可解码（legacy）。`join` 不替加入方改地址：要求本机已配置地址等于旧的“对方 IP `+1`（`.254` 时 `-1`）”，匹配才继续并在日志中标注 legacy；不匹配返回可操作错误，提示退出引擎后 `config set-address`、重启，或让邀请方生成新版 INVITE。
   - 新信封仍使用 `p2pnet1:` 前缀；未知字段保持 `deny_unknown_fields` 拒绝，不做版本协商。
   - 人类可读摘要（生成邀请时展示）：`本机: .1` / `已用: .1, .2` / `给你的地址: .3`。
 - 信封用途：配对前发现双方配置了相同虚拟 IP（报 `PairingError::Conflict`），核对对端虚拟 IP 与目标一致，并把分配地址/地址簿带给加入方。信封不改变 SDK 文本。
@@ -651,6 +652,8 @@ p2p-net disconnect <PEER_IP> | --all
 p2p-net doctor [--config PATH]
 ```
 
+- 脚本 `pair <PEER_IP> --create` 只用于已有配置 peer 的重新配对；为新成员分配地址请使用交互菜单的裸 `invite`（由 actor 单写路径分配）。未配置的显式地址返回配置类错误（退出码 2）。
+
 #### 11.1 首次使用顺序
 
 1. 普通用户运行 `p2p-net config init [--config PATH]`，在**唯一**的角色选择点选择邀请方或加入方；不需要 root：
@@ -691,8 +694,9 @@ p2p-net doctor [--config PATH]
 - 命令：`status`、`peers`、`invite`、`join`、`disconnect`、`doctor`、`config`、`help`、`quit`。
 - 启动时打印一次完整命令菜单；之后提示符为 `p2p-net> `，不再重复打印整屏；`help` 重新打印。
 - 不再显示数字选择；数字不作为主界面（解析层可保留兼容别名或直接拒绝，以实现为准）。
-- `invite` 说明为“生成邀请（为新成员分配地址）”：默认由引擎在 actor 单写路径内按 §8.1 分配下一个地址；`invite <IP>` 复用原地址对已有 peer 重新配对。`status`/`peers` 把已持久化 peer 与待确认邀请占用的地址分开展示，后者标注“未持久化”。
-- `join` 说明为“加入网络（粘贴 INVITE）”：粘贴一次 INVITE，使用 v2 信封；校验 `assigned_ip` 等于本机地址后显示 REPLY 与比较码，手工配对必须人工确认比较码。成功后提示“地址簿已从 INVITE 导入”。
+- `invite` 说明为“生成邀请（为新成员分配地址）”：默认由引擎在 actor 单写路径内按 §8.1 分配下一个地址；`invite <IP>` 只对已有配置 peer 或当前预留地址重新配对，对未配置地址报配置类错误并提示改用裸 `invite`。`status`/`peers` 把已持久化 peer 与待确认邀请占用的地址分开展示，后者标注“未持久化”。
+- `join` 说明为“加入网络（粘贴 INVITE）”：粘贴一次 INVITE，使用 v2 信封；校验 `assigned_ip` 等于本机地址后显示 REPLY 与比较码，手工配对必须人工确认比较码。**只有确认接受且连接成功后**才提示“地址簿已从 INVITE 导入”；拒绝时不提示。
+- 升级兼容：新 CLI 的裸 `invite` 使用 `Command::CreateNewInvite`，旧引擎不认识该命令。升级后必须先停止旧引擎（`quit` 不会停止附着的引擎，需要另行结束其进程）再启动新引擎；不承诺新 CLI 与旧引擎跨版本互通。
 - UI 统一称呼为**邀请方**与**加入方**。
 - `config` 显示路径/来源/内容入口（调用 11.2）。
 - 菜单动作失败打印错误后继续，不因一次无效 INVITE/REPLY 退出会话或停止引擎；配对复用控制 socket 上的同一 `Command::Pair` 流程，不复制 SDK 调用。
@@ -705,7 +709,7 @@ p2p-net doctor [--config PATH]
 
 | 层 | 内容 |
 | --- | --- |
-| 单元 | 配置校验、虚拟 IP 解析、状态机迁移、队列丢弃策略、MTU 计算、错误映射；顺序地址分配（`.2/.3/.4`、离线保留、不复用空洞、`.254` 后耗尽报错）；actor 单写路径分配（并发裸 `invite` 得到不同临时地址、取消/超时/重启回收、确认后才持久化、`status` 分离预留与已持久化 peer）；INVITE v2 末段地址往返、摘要与 legacy 完整 IP 兼容；地址簿合并/去重/上限；`config init` 加入地址 `.2`–`.254` 校验与 `config set-address`；任意已同步节点邀请前置条件；配对成功才持久化/取消不写；介绍配对失败不残留 roster；配置路径优先级、`SUDO_UID` 映射、0600/0700 与属主、原子写入/符号链接拒绝；命令解析与默认启动只进菜单 |
+| 单元 | 配置校验、虚拟 IP 解析、状态机迁移、队列丢弃策略、MTU 计算、错误映射；顺序地址分配（`.2/.3/.4`、离线保留、不复用空洞、`.254` 后耗尽报错）；actor 单写路径分配（并发裸 `invite` 得到不同临时地址、取消/超时/重启回收、确认后才持久化、`status` 分离预留与已持久化 peer）；新地址分配要求已连接且有已合并 roster；显式 `invite <IP>` 拒绝未配置地址；peer 上限返回配置类错误；INVITE v2 末段地址往返、摘要与 legacy 完整 IP 兼容；legacy `join` 地址匹配成功/不匹配报错；地址簿合并/去重/上限；`config init` 加入地址 `.2`–`.254` 校验与 `config set-address`；任意已同步节点邀请前置条件；配对成功才持久化/取消不写；介绍配对失败不残留 roster；配置路径优先级、`SUDO_UID` 映射、0600/0700 与属主、原子写入/符号链接拒绝；命令解析与默认启动只进菜单 |
 | 组件 | `MockLink` 双向回环：TUN 读写泵、peer 路由、断链/重连 generation 重置；介绍控制帧编解码、64 KiB 上限、坏帧不影响数据面、去重、确定性发起方、单跳转发、目标字段校验；介绍人数据面收发包计数为 0 |
 | 内核 TUN | 无特权 user+network namespace（测试自动 `unshare -Urn` 重入，需 `unshare`/`ip`）：地址、MTU、子网路由、读写 IP 包、退出无残留 |
 | 集成（命名空间/loopback） | 两个 netns（PID 方式，不依赖 `ip netns`）+ veth + 两个 TUN：真实 SDK 配对后 ping、TCP、UDP、超大包丢弃、路由清理；三节点模拟或 QUIC loopback：A-B、A-C 直连后 B-C 自动建链，A 不转发数据 |
@@ -821,7 +825,7 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
 | 临时预留地址的取消/失败回收 | 【已验证】actor 单写路径分配与临时预留表；取消/拒绝/超时/进程退出回收，确认后才持久化，并发邀请分配不同地址 | 创建→取消→再次邀请仍可用同一地址；只有确认后才持久化；`status` 分离预留与已持久化 peer；SPEC §8.1/§9.7；§12.1 单元测试 |
 | 任意节点邀请使用过期地址簿 | 设计约束 | 已有 peer 的节点必须完成一次连接与 roster 同步才能分配新地址；§12.1 单元测试 |
 | 配置与连接混淆 | 设计约束 | `config init` 只登记本机地址；配对成功才写 peer 表并广播；§9.7、§12.2 |
-| INVITE 末段编码与 legacy 兼容 | 设计约束 | 固定 `10.77.0` 前缀补全；接受数字、`.n` 与完整 IP；§12.1 往返测试 |
+| INVITE 末段编码与 legacy 兼容 | 设计约束 | 固定 `10.77.0` 前缀补全；接受数字、`.n` 与完整 IP；legacy 仅解码，`join` 要求本机已配置地址符合旧推导，匹配才继续、不匹配报错；§12.1 往返与 join 测试 |
 | 配置属主/权限（`sudo` 调用者） | 设计约束 | `SUDO_UID` 映射、0600/0700、`chown` 调用者、路径来源展示；§12.1 与 §12.2 验证 |
 | 真机 TUN 创建与 rp_filter 行为 | 【未验证】宿主无 root，仅有无特权 userns | M1 用无特权 netns 覆盖；真实宿主（capability）仍待手工验收 |
 | Android VpnService/JNI 性能与后台存活 | 【未实现】 | v0.2 原型验证；本规格不承诺 |

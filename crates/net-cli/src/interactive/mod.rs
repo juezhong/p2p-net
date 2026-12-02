@@ -358,12 +358,15 @@ fn handle_menu_action(
         menu::MenuAction::Status => pairing::show_status()?,
         menu::MenuAction::Peers => pairing::show_peers()?,
         menu::MenuAction::Invite { peer } => {
-            let config = require_config(config)?;
+            // The engine owns allocation; the CLI still requires a caller
+            // config so the menu gives the same guidance as other actions.
+            require_config(config)?;
             match peer {
-                // `invite <IP>` re-pairs with the named peer without allocating
-                // a new address; bare `invite` allocates the next one (020).
+                // `invite <IP>` re-pairs with a configured peer without
+                // allocating a new address; bare `invite` allocates the next
+                // one (020/027).
                 Some(peer) => pairing::pair_create_for(peer)?,
-                None => pairing::pair_create(config)?,
+                None => pairing::pair_create()?,
             }
         }
         menu::MenuAction::Join => {

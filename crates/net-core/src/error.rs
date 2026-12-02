@@ -28,6 +28,11 @@ pub enum ConfigError {
     /// A peer used the same address as this node.
     #[error("peer {0} equals the local virtual IP")]
     PeerIsSelf(Ipv4Addr),
+    /// An explicit `invite <IP>` named an address that is neither a configured
+    /// peer nor a live temporary reservation. New members must use bare
+    /// `invite` so the actor allocates the next address.
+    #[error("peer {0} is not configured; use bare `invite` to allocate a new address")]
+    PeerNotConfigured(Ipv4Addr),
     /// Two peers shared one virtual IP.
     #[error("duplicate peer {0}")]
     DuplicatePeer(Ipv4Addr),
