@@ -204,6 +204,31 @@ pub struct LogSection {
     pub level: String,
 }
 
+impl From<NetworkConfig> for ConfigFile {
+    fn from(config: NetworkConfig) -> Self {
+        ConfigFile {
+            network: NetworkSection {
+                name: config.name,
+                virtual_ip: config.virtual_ip,
+                prefix_len: config.prefix_len,
+                mtu: config.mtu,
+            },
+            tun: TunSection {
+                name: config.tun_name,
+            },
+            peers: config
+                .peers
+                .into_iter()
+                .map(|peer| PeerSection {
+                    ip: peer.virtual_ip,
+                    label: peer.label,
+                })
+                .collect(),
+            log: None,
+        }
+    }
+}
+
 impl ConfigFile {
     /// Convert the file model into the validated runtime model.
     pub fn into_network_config(self) -> Result<NetworkConfig, ConfigError> {
@@ -251,6 +276,16 @@ fn map_toml_error(err: toml::de::Error) -> ConfigError {
 pub fn parse_config_str(text: &str) -> Result<NetworkConfig, ConfigError> {
     let file: ConfigFile = toml::from_str(text).map_err(map_toml_error)?;
     file.into_network_config()
+}
+
+/// Render a validated runtime configuration back to the on-disk TOML shape.
+///
+/// The interactive CLI uses this to generate a config file without asking the
+/// user to write TOML (ticket 013). The output parses back to an equal
+/// [`NetworkConfig`].
+pub fn render_config(config: &NetworkConfig) -> Result<String, ConfigError> {
+    let file = ConfigFile::from(config.clone());
+    toml::to_string_pretty(&file).map_err(|err| ConfigError::Parse(err.to_string()))
 }
 
 /// Load and validate a configuration from `path`.
@@ -320,6 +355,13 @@ level = "info"
                 label: Some("desktop".to_string()),
             }]
         );
+    }
+
+    #[test]
+    fn rendered_config_roundtrips() {
+        let cfg = parse_config_str(EXAMPLE).expect("valid config");
+        let text = render_config(&cfg).expect("render config");
+        assert_eq!(parse_config_str(&text).expect("reparse"), cfg);
     }
 
     #[test]
