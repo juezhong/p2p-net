@@ -166,22 +166,23 @@ fn run_inner() -> Result<ExitCode, Fatal> {
         StartupAction::Attach => {
             let config = load_optional_config(&resolved.path)?;
             // Attaching never starts a second engine. A pending action left by
-            // `config init` is consumed on this engine exactly like the spawn
-            // path (SPEC §11.1/§11.3).
-            let pending = consume_pending(&resolved.path);
+            // `config init` is read (not yet consumed) on this engine exactly
+            // like the spawn path (SPEC §11.1/§11.3).
+            let pending = read_pending_action(&resolved.path);
             let plan = plan_session(action, config_exists, pending);
             let mut daemon = None;
-            session(config.as_ref(), &mut daemon, plan)
+            session(config.as_ref(), &mut daemon, plan, &resolved.path)
         }
         StartupAction::Spawn => {
             let config = init::load_valid_config(&resolved.path)?;
             println!("未发现运行中的引擎，正在启动…");
             let mut daemon = Some(daemon::spawn_daemon(&resolved.path)?);
-            // Consume the pending action only after the engine is reachable, so
-            // a failed spawn leaves the INVITE marker/file for the next try.
-            let pending = consume_pending(&resolved.path);
+            // Read the pending action only after the engine is reachable, and
+            // consume it only after the first action succeeds, so a failed
+            // attempt keeps the INVITE marker/file for the next try.
+            let pending = read_pending_action(&resolved.path);
             let plan = plan_session(action, config_exists, pending);
-            let result = session(Some(&config), &mut daemon, plan);
+            let result = session(Some(&config), &mut daemon, plan, &resolved.path);
             if result.is_err() {
                 // Do not leave an engine (and its TUN) behind when the
                 // interactive session fails after this process started it.
@@ -193,18 +194,35 @@ fn run_inner() -> Result<ExitCode, Fatal> {
     }
 }
 
-/// Read and delete the pending action exactly once.
+/// Read the pending action without deleting it.
 ///
+/// The pending file is consumed only after the first action succeeds (see
+/// [`finish_pending`]), so a failed join keeps the INVITE for the next start.
 /// A corrupt or unreadable pending file is warned about (never its content)
 /// and cleared so the session is not blocked forever by the same bad file.
-fn consume_pending(config_path: &Path) -> Option<PendingAction> {
-    match pending::take_pending(config_path) {
+fn read_pending_action(config_path: &Path) -> Option<PendingAction> {
+    match pending::read_pending(config_path) {
         Ok(action) => action,
         Err(error) => {
             eprintln!("警告: 待办读取失败，已忽略：{error}");
             let _ = pending::clear_pending(config_path);
             None
         }
+    }
+}
+
+/// Consume the pending action after a successful first action.
+///
+/// A failed first action (`Err`) leaves the pending action untouched so the
+/// next `sudo p2p-net` can retry it. `had_pending` is false when the startup
+/// plan did not come from a pending file, making this a no-op.
+fn finish_pending(config_path: &Path, had_pending: bool, result: &Result<(), String>) {
+    if !had_pending || result.is_err() {
+        return;
+    }
+    if let Err(error) = pending::clear_pending(config_path) {
+        // Deleting the pending file must not abort the session (ticket 018).
+        eprintln!("警告: 待办删除失败：{error}");
     }
 }
 
@@ -339,13 +357,19 @@ fn session(
     config: Option<&NetworkConfig>,
     daemon: &mut Option<Child>,
     plan: StartupPlan,
+    config_path: &Path,
 ) -> Result<ExitCode, Fatal> {
-    // Consume the one-shot pending action before the menu, so a first run sees
+    // Run the one-shot pending action before the menu, so a first run sees
     // INVITE or REPLY/comparison code directly instead of another role prompt.
-    if let Err(error) = run_first_action(config, &plan) {
+    // The pending file is consumed only when this action succeeds; on failure
+    // it stays on disk for the next startup and the menu is still available.
+    let had_pending = matches!(plan, StartupPlan::CreateInvite | StartupPlan::JoinInvite(_));
+    let first = run_first_action(config, &plan);
+    finish_pending(config_path, had_pending, &first);
+    if let Err(error) = first {
         println!("错误: {error}");
         if matches!(plan, StartupPlan::JoinInvite(_)) {
-            println!("提示：待办 INVITE 已消费，若要重试请用 `join` 重新粘贴 INVITE。");
+            println!("提示：待办保留到下次启动；现在也可用 `join` 重新粘贴 INVITE 重试。");
         }
     }
 
@@ -627,21 +651,76 @@ mod tests {
     }
 
     #[test]
-    fn pending_is_consumed_exactly_once() {
-        let config_path = temp_config_path("consume");
+    fn pending_is_read_without_being_consumed_before_the_first_action() {
+        let config_path = temp_config_path("read-only");
         pending::write_pending_join(&config_path, "p2pnet1:secret-invite", None)
             .expect("write pending invite");
 
+        // Reading must not delete: a failed first action keeps the pending
+        // action for the next `sudo p2p-net` (ticket 019).
         assert_eq!(
-            consume_pending(&config_path),
+            read_pending_action(&config_path),
             Some(PendingAction::JoinInvite(
                 "p2pnet1:secret-invite".to_string()
             ))
         );
         assert_eq!(
-            consume_pending(&config_path),
+            read_pending_action(&config_path),
+            Some(PendingAction::JoinInvite(
+                "p2pnet1:secret-invite".to_string()
+            )),
+            "the pending action survives until the action succeeds"
+        );
+
+        let dir = config_path.parent().unwrap().parent().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pending_is_cleared_only_after_a_successful_first_action() {
+        let config_path = temp_config_path("clear-on-success");
+        pending::write_pending_join(&config_path, "p2pnet1:secret-invite", None)
+            .expect("write pending invite");
+
+        finish_pending(&config_path, true, &Err("join failed".to_string()));
+        assert!(
+            pending::read_pending(&config_path)
+                .expect("read after failure")
+                .is_some(),
+            "a failed first action must keep the pending action"
+        );
+
+        finish_pending(&config_path, true, &Ok(()));
+        assert_eq!(
+            pending::read_pending(&config_path).expect("read after success"),
             None,
-            "second startup sees nothing"
+            "a successful first action consumes the pending action"
+        );
+
+        // Without a pending plan the helper is a no-op.
+        finish_pending(&config_path, false, &Ok(()));
+        assert_eq!(pending::read_pending(&config_path).expect("read"), None);
+
+        let dir = config_path.parent().unwrap().parent().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_pending_is_warned_about_and_cleared() {
+        let config_path = temp_config_path("corrupt");
+        pending::write_pending_join(&config_path, "small", None).expect("write pending");
+        let pending_path = pending::pending_paths(&config_path).join;
+        std::fs::write(
+            &pending_path,
+            vec![b'a'; pending::MAX_PENDING_BYTES as usize + 1],
+        )
+        .expect("oversize pending");
+
+        assert_eq!(read_pending_action(&config_path), None);
+        assert_eq!(
+            pending::read_pending(&config_path).expect("read after clearing"),
+            None,
+            "a corrupt pending file must not block the next startup"
         );
 
         let dir = config_path.parent().unwrap().parent().unwrap();
