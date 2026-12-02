@@ -1,25 +1,29 @@
 //! Pairing, status and disconnect actions over the local control socket.
 //!
 //! These reuse the same `Command`/`Event` flow as the subcommands; no SDK call
-//! is duplicated and the comparison-code confirmation is never skipped.
+//! is duplicated. Manual pairing trusts the out-of-band INVITE/REPLY exchange:
+//! after the REPLY the local comparison code is confirmed automatically, with
+//! no 6-digit human prompt and no application-level timeout (ticket 031).
 
 use net_core::actor::StatusSnapshot;
 use net_core::config::{NetworkConfig, VirtualIp};
 use net_core::control::ControlResponse;
 use net_core::domain::{Command as CoreCommand, Event, PairAction, PairingPrompt};
+use net_core::error::{NetError, PairingError};
 use net_core::pairing::{address_mismatch_message, decode_envelope};
 
 use crate::client::{self, ClientError};
 use crate::labels::session_state_zh;
 
-use super::ask_yes_no;
+/// Security note shown before the automatic confirmation.
+pub(super) const SECURITY_WARNING: &str =
+    "INVITE/REPLY 已验证；请确保两个连接码通过可信、私密渠道交换。";
 
 #[derive(Default)]
 struct PairingTexts {
     peer: Option<VirtualIp>,
     invite: Option<String>,
     reply: Option<String>,
-    code: Option<String>,
 }
 
 fn send_command(command: CoreCommand) -> Result<ControlResponse, String> {
@@ -45,10 +49,9 @@ fn handle_response(response: &ControlResponse) -> Result<PairingTexts, String> {
                 println!("回复码 (REPLY):\n{text}\n");
                 texts.reply = Some(text.clone());
             }
-            Event::PairingPrompt(PairingPrompt::ComparisonCode { code, .. }) => {
-                println!("比较码: {code}\n");
-                texts.code = Some(code.clone());
-            }
+            // Ticket 031: the comparison code is never shown for human
+            // comparison. The actor confirms it locally after the REPLY.
+            Event::PairingPrompt(PairingPrompt::ComparisonCode { .. }) => {}
             Event::PeerState { peer, state } => {
                 println!("peer {peer}: {}", session_state_zh(*state));
             }
@@ -124,37 +127,36 @@ fn select_peer_by_index(
         .ok_or_else(|| "无效序号：超出范围".to_string())
 }
 
-/// Explicit outcome of the comparison-code prompt.
+/// Whether a failed REPLY submission can be corrected by pasting again.
 ///
-/// Accepting and rejecting both complete the command successfully, but only an
-/// accepted pairing may report that the INVITE roster was imported.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Confirmation {
-    Accepted,
-    Rejected,
+/// The actor keeps the pairing session alive for malformed/foreign text; a
+/// missing session or an already-connected peer is terminal.
+fn is_retryable_reply_error(error: &NetError) -> bool {
+    matches!(
+        error,
+        NetError::Pairing(
+            PairingError::InvalidText(_)
+                | PairingError::PeerMismatch { .. }
+                | PairingError::Conflict(_)
+                | PairingError::CodeMismatch
+        )
+    )
 }
 
-impl Confirmation {
-    fn accepted(self) -> bool {
-        matches!(self, Confirmation::Accepted)
-    }
-}
-
-/// Ask the user to compare the 6-digit code and send the confirmation.
-fn confirm_pairing(peer: VirtualIp) -> Result<Confirmation, String> {
-    let accept = ask_yes_no("两边显示的 6 位比较码一致吗？[y/N]: ", false)?;
+/// Confirm the locally computed comparison code and connect.
+///
+/// This mirrors `p2p-transfer`'s `verify_user`: automatic confirmation plus a
+/// one-line warning, never a human SAS/6-digit prompt.
+fn auto_confirm(peer: VirtualIp) -> Result<(), String> {
+    println!("{SECURITY_WARNING}");
+    println!("正在建立加密连接…");
     let response = send_command(CoreCommand::Pair {
         peer,
-        action: PairAction::Confirm { accept },
+        action: PairAction::Confirm { accept: true },
     })?;
     handle_response(&response)?;
-    if accept {
-        println!("配对确认完成。");
-        Ok(Confirmation::Accepted)
-    } else {
-        println!("已拒绝本次配对。");
-        Ok(Confirmation::Rejected)
-    }
+    println!("配对完成。");
+    Ok(())
 }
 
 /// Bare `invite`: ask the actor to allocate the next temporary address.
@@ -188,7 +190,11 @@ pub(super) fn pair_create_for(peer: VirtualIp) -> Result<(), String> {
     continue_invite(peer, invite)
 }
 
-/// Show the INVITE, take the REPLY and drive the comparison-code confirmation.
+/// Show the INVITE, take the REPLY and drive automatic confirmation.
+///
+/// The wait has no timeout. The user can cancel by pressing Enter (or an
+/// explicit cancel from another terminal); a malformed REPLY is re-prompted
+/// without regenerating the INVITE.
 fn continue_invite(peer: VirtualIp, invite: &str) -> Result<(), String> {
     if let Ok(envelope) = decode_envelope(invite) {
         if let Some(summary) = envelope.address_summary() {
@@ -199,30 +205,32 @@ fn continue_invite(peer: VirtualIp, invite: &str) -> Result<(), String> {
     println!(
         "提示：config 阶段的短入网凭证由邀请方的地址预留流程生成；加入方在 `config init` 粘贴该凭证，不需要输入 IP。"
     );
-    let reply = super::prompt("对方回复后粘贴 REPLY（直接回车跳过）: ")?;
-    if reply.is_empty() {
-        // Ticket 027: abandoning the flow releases the temporary address so a
-        // later bare `invite` can reuse it instead of burning a slot.
-        let _ = send_command(CoreCommand::CancelPairing { peer });
-        println!("已取消本次邀请；稍后可再次执行 `invite`。");
+    println!("等待 REPLY；没有超时，可直接回车取消本次邀请。");
+    loop {
+        let reply = super::prompt("对方回复后粘贴 REPLY（直接回车取消）: ")?;
+        if reply.is_empty() {
+            let _ = send_command(CoreCommand::CancelPairing { peer });
+            println!("已取消本次邀请（临时地址预留保留，配对会话已结束）。");
+            return Ok(());
+        }
+        let response = send_command(CoreCommand::Pair {
+            peer,
+            action: PairAction::SubmitReply { reply },
+        })?;
+        if let Some(error) = &response.error {
+            if is_retryable_reply_error(error) {
+                println!("REPLY 无效，请重新粘贴（直接回车取消）：{error}");
+                continue;
+            }
+            if matches!(error, NetError::Pairing(PairingError::NoActiveSession)) {
+                let _ = send_command(CoreCommand::CancelPairing { peer });
+            }
+            return Err(format!("引擎返回错误：{error}"));
+        }
+        handle_response(&response)?;
+        auto_confirm(peer)?;
         return Ok(());
     }
-    let response = send_command(CoreCommand::Pair {
-        peer,
-        action: PairAction::SubmitReply { reply },
-    })?;
-    let texts = match handle_response(&response) {
-        Ok(texts) => texts,
-        Err(error) => {
-            let _ = send_command(CoreCommand::CancelPairing { peer });
-            return Err(error);
-        }
-    };
-    if texts.code.is_none() {
-        let _ = send_command(CoreCommand::CancelPairing { peer });
-        return Err("引擎没有返回比较码".to_string());
-    }
-    confirm_pairing(peer).map(|_| ())
 }
 
 pub(super) fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), String> {
@@ -248,12 +256,17 @@ pub(super) fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), Stri
     })?;
     let texts = handle_response(&response)?;
     if texts.reply.is_none() {
+        // Ticket 031: a failed join must not leave the actor's pairing session
+        // behind (the address reservation itself stays).
+        let _ = send_command(CoreCommand::CancelPairing { peer: remote_ip });
         return Err("引擎没有返回 REPLY".to_string());
     }
-    println!("把上面的 REPLY 发给对方。");
-    if confirm_pairing(remote_ip)?.accepted() {
-        println!("地址簿已从 INVITE 导入。");
+    println!("把上面的 REPLY 发给邀请方。");
+    if let Err(error) = auto_confirm(remote_ip) {
+        let _ = send_command(CoreCommand::CancelPairing { peer: remote_ip });
+        return Err(error);
     }
+    println!("地址簿已从 INVITE 导入。");
     Ok(())
 }
 
@@ -355,9 +368,33 @@ mod tests {
     }
 
     #[test]
-    fn only_an_accepted_confirmation_reports_the_import() {
-        assert!(Confirmation::Accepted.accepted());
-        assert!(!Confirmation::Rejected.accepted());
+    fn malformed_replies_are_retryable_but_missing_sessions_are_not() {
+        for error in [
+            NetError::Pairing(PairingError::InvalidText("bad".into())),
+            NetError::Pairing(PairingError::PeerMismatch {
+                expected: ip("10.77.0.1"),
+                actual: ip("10.77.0.9"),
+            }),
+            NetError::Pairing(PairingError::Conflict(ip("10.77.0.1"))),
+        ] {
+            assert!(is_retryable_reply_error(&error), "{error:?}");
+        }
+        for error in [
+            NetError::Pairing(PairingError::NoActiveSession),
+            NetError::Pairing(PairingError::AlreadyConnected),
+            NetError::Pairing(PairingError::NotReady("lost".into())),
+            NetError::Internal("boom".into()),
+        ] {
+            assert!(!is_retryable_reply_error(&error), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn the_security_warning_is_the_documented_line() {
+        assert_eq!(
+            SECURITY_WARNING,
+            "INVITE/REPLY 已验证；请确保两个连接码通过可信、私密渠道交换。"
+        );
     }
 
     #[test]
