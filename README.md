@@ -33,9 +33,9 @@
    p2p-net> reserve        # 分配下一个地址（.2）、写 reservations.toml（Offered）并广播
    ```
 
-   菜单只打印 `p2pjoin1:...` 短凭证和加入方步骤（`config init` → 选 2 → 粘贴）。把该凭证通过带外渠道发给加入方；不要发送连接阶段的 INVITE，也不需要让加入方抄写 IP。加入方回传 `p2pack1:...` 回执后，A 执行 `p2p-net reserve ack` 粘贴回执（写入 `Acknowledged` 并广播），此时仍不产生成员。
+   菜单只打印 `p2pjoin1:...` 短凭证和加入方步骤（`config init` → 选 2 → 粘贴）。把该凭证通过带外渠道发给加入方；不要发送连接阶段的 INVITE，也不需要让加入方抄写 IP。加入方回传 `p2pack1:...` 回执后，A 执行 `p2p-net reserve ack` 粘贴回执（写入 `Acknowledged` 并广播）；**引擎模式下确认成功后会直接打印该预留地址的连接 INVITE**（用“连接阶段”标题与配置阶段分隔，不重新分配地址），把它发给加入方即可，A 无需再单独执行 `invite`。菜单里的 `wizard`（邀请新成员）向导可把 `reserve` → 回执 → `reserve ack` → 连接 INVITE 串起来；多个活跃预留时必须显式选择。
 
-   **初始 `.1` 且尚无 peer 时**，也可以在启动引擎前用普通用户的配置管理模式直接 `reserve` / `reserve ack`：生成凭证与写盘不需要 root，只把预留标记为待广播；随后启动引擎会补播。**已有 peer 后**（包括 `.1` 已邀请过成员）必须启动引擎、完成 roster 与预留快照同步后再 `reserve`，不能离线分配。
+   **初始 `.1` 且尚无 peer 时**，也可以在启动引擎前用普通用户的配置管理模式直接 `reserve` / `reserve ack`：生成凭证与写盘不需要 root，只把预留标记为待广播；随后启动引擎会补播。离线 `reserve ack` 无法生成连接 INVITE，启动引擎后运行 `invite <IP>` 获取。**已有 peer 后**（包括 `.1` 已邀请过成员）必须启动引擎、完成 roster 与预留快照同步后再 `reserve`，不能离线分配。
 
 2. **加入方（B）**在 `config init` 粘贴短入网凭证，不需要知道或输入 IP；随后把打印的 `p2pack1:` 回执发回邀请方：
 
@@ -43,20 +43,20 @@
    p2p-net config init     # 选择 2，粘贴 p2pjoin1:...；得到本机地址、peer 表与 p2pack1: 回执
    ```
 
-   连接阶段再启动引擎并粘贴连接阶段的 INVITE：
+   连接阶段再启动引擎并粘贴邀请方在 `reserve ack` 后给出的连接 INVITE：
 
    ```bash
    sudo p2p-net            # 启动引擎，直接进入命令菜单
    p2p-net> join           # 粘贴一次连接阶段的 INVITE
    ```
 
-   引擎校验 INVITE 的 `assigned_ip` 等于本机配置地址，通过后显示 REPLY，随后自动确认并连接（不显示、也不要求 6 位比较码）；**只有连接成功后**才把 INVITE 的地址簿导入并提示“地址簿已从 INVITE 导入”。若地址不一致，会提示先退出正在运行的引擎，运行 `config set-address 10.77.0.x`，再重新启动：运行中的引擎只在启动时读取配置，改文件后不会热加载。
+   引擎始终使用 `config init` 写入的本机地址，并校验 INVITE 的地址簿包含邀请方与本机；通过后显示 REPLY，随后自动确认并连接（不显示、也不要求 6 位比较码）；**只有连接成功后**才把 INVITE 的地址簿导入并提示“地址簿已从 INVITE 导入”。地址不匹配时提示请邀请方使用同一预留地址重新生成 INVITE，不会建议改本机地址。
 
-3. 邀请方执行 `invite <预留地址>`（例如 `invite 10.77.0.2`）生成连接阶段的 SDK INVITE；裸 `invite` 仍可临时分配新地址，但不会生成短入网凭证。按提示粘贴 REPLY（等待没有超时，可直接回车取消），连接前会打印一行安全提示。**只有配对成功才写入 peer 表并广播完整地址簿**；配对取消/失败/进程退出不写配置，也不自动释放预留。`status`/`peers` 把“已持久化 peer”“本机半预留/半确认”“远程半预留/半确认”分开展示，并标注未上线/未持久化。
+3. 邀请方对加入方的 REPLY 执行 `pair <预留地址> --reply`（交互菜单会提示粘贴 REPLY），等待没有超时，可直接回车取消。连接前会打印一行安全提示。**只有配对成功才写入 peer 表并广播完整地址簿**；配对取消/失败/进程退出不写配置，也不自动释放预留。`status`/`peers` 把“已持久化 peer”“本机半预留/半确认”“远程半预留/半确认”分开展示，并标注未上线/未持久化。若稍后需要重新生成 INVITE，仍可用 `invite <预留地址>`（或裸 `invite` 复用唯一已确认预留），只复用地址，不重新分配。
 
 4. 任意已完成一次地址簿同步的节点都可以继续邀请：例如 B 与 A 连通后，B 也可用 `reserve` 给 C 分配下一个地址（`.3`）。`.1` 只是最初的网络创建者，不是常驻中心，也不转发数据。
 
-5. 菜单命令：`status`、`peers`、`invite`、`join`、`reserve`、`disconnect`、`doctor`、`config`、`help`、`quit`。菜单只在启动时打印一次，提示符为 `p2p-net> `。
+5. 菜单命令：`status`、`peers`、`invite`、`join`、`wizard`、`reserve`、`disconnect`、`doctor`、`config`、`help`、`quit`。菜单只在启动时打印一次，提示符为 `p2p-net> `。
 
 **地址预留（`reserve`）与连接阶段 `invite` 的区别**：`reserve` 是配置阶段的短凭证/回执流程，写入 0600 的 `reservations.toml`（与 `config.toml` 同目录），`Offered`/`Acknowledged` 都只让分配器跳过该地址，不创建成员；`invite`/`join` 是连接阶段的 SDK INVITE/REPLY。预留在 owner 重启/下线后仍保留：owner 重启会重新广播，成员重启从文件恢复；取消只通过显式 `reserve cancel <IP>`（owner，写 `Released` 后广播）、删除配置/预留文件，或成员显式 `reserve forget <邀请方> <IP>`（需确认，仅本机）。**没有自动过期、租约或 120 秒回收。** 预留文件损坏时会报错并阻止新地址分配，直到修复或删除。并发同址冲突按 `(inviter_ip, nonce, epoch)` 确定性裁决，败方释放并提示加入方重新配置；广播不能解决网络分区。
 
@@ -180,7 +180,8 @@ p2p-net reserve forget 10.77.0.1 10.77.0.3  # 成员本机删除孤儿远程预�
 手工配对（两台机器反向执行；配对文本不进入配置/日志，只通过用户选择的带外渠道交换）：
 
 ```bash
-# A：为新成员分配地址请用交互菜单的裸 `invite`（actor 分配下一个地址）；
+# A：为新成员分配地址用配置阶段的 reserve；reserve ack 成功后会自动打印连接 INVITE，
+# 也可稍后用 invite <预留地址> 重新生成（只复用地址，不重新分配）。
 # 脚本 `pair <PEER> --create` 只用于已有配置 peer 的重新配对。
 p2p-net pair 10.77.0.2 --create
 # B：把 A 的 INVITE 粘贴给 --join
