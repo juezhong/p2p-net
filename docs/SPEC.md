@@ -416,7 +416,7 @@ ip route add 10.77.0.0/24 dev p2pnet0
 - **地址预留与连接分离**：临时地址只由 config 阶段 `reserve` 写入 `reservations.toml`，与配对会话分离。配对取消、拒绝、连接失败或引擎退出**不释放**预留；只有显式 `reserve cancel`/删除或删除配置/预留文件才释放（票 030/033）。连接阶段 `invite` 只复用已有预留或已配置 peer 地址，不新建预留、不改预留状态；只有配对确认并建立认证连接后才写入本地配置并广播。配对失败可重试，占用不变。
 - **预留持久化（票 033）**：配置阶段 `reserve` 从“持久 peer + 本地预留 + 远程预留”中取下一个空闲地址，生成 `p2pjoin1:` 短凭证，**先原子写入 `reservations.toml`（`Offered`），写盘成功后才广播并打印可用凭证**；写盘失败时不广播、不返回可用凭证。收到广播的成员先校验/落盘，再让分配器跳过该地址；成员写盘失败时内存仍跳过，但 `status` 标注“未持久化”并报错，不能假装已落盘。连接阶段的 `invite` 只读取该预留文件，不再新增或推进预留；连接成功提交为 peer 后删除对应预留。
 - **离线 config 模式（票 035）**：无引擎的配置管理模式中，`reserve`/`reserve ack` **仅**在本机为初始 `.1` 且 `peers` 为空时可用。该路径加载 `config.toml` 与同目录 `reservations.toml`，从持久 peer + 本地/远程预留分配、生成短凭证、原子写入 `Offered`/`Acknowledged`，并标记 `pending_broadcast`；**不广播**，生成凭证与写盘不需要 root。其余节点或已有 peer 的场景必须启动引擎，完成“已连接控制流 + roster + 预留快照”同步后在线分配；否则返回可操作错误，提示先启动引擎并完成同步。
-- **启动重播与冲突失败关闭**：引擎启动时加载预留文件并重播 `pending_broadcast` 的本地预留，只有成功广播/发送快照后才清除标记。若待广播地址与已持久化 peer/roster 或另一条活跃预留冲突，**失败关闭**：阻止新地址分配并要求显式 `reserve cancel <IP>`，不得静默覆盖或删除该预留。冲突期间快照不发布冲突条目；显式取消后（`Released` 墓碑）分配才恢复。
+- **启动重播与冲突失败关闭**：引擎启动时加载预留文件并重播 `pending_broadcast` 的本地预留，只有成功广播/发送快照后才清除标记。若待广播地址与已同步 roster 中的成员或另一条活跃预留冲突，**失败关闭**：阻止新地址分配并要求显式 `reserve cancel <IP>`，不得静默覆盖或删除该预留。**已持久化 peer 优先**：若该地址已写入本机 peer 表，则视为已提交成员（连接成功后的正常状态），启动时删除对应预留而不要求取消；这修复了“提交 peer 后清除标记前崩溃”导致真实成员地址被当成冲突的问题（SPEC §8.1）。冲突期间快照不发布冲突条目；显式取消后（`Released` 墓碑）分配才恢复。
 - **分区边界**：离线分配只服务于天然单节点的初始 `.1` 引导，不提供分布式唯一性保证；已有成员的网络增员必须在线串行完成。广播/持久化不是共识，分区期间仍可能冲突；程序在启动/分配前检测并失败关闭，但已交给加入方的凭证可能仍需人工重新配置。方案 C（任意节点离线生成 + 事后裁决）不采用。
 - **三态与无自动过期**：`Offered`（半预留）< `Acknowledged`（半确认，收到 `p2pack1:` 回执）< `Released`（终态墓碑）。状态只前进：更高状态必须来自不更旧的 epoch，同状态只在 epoch 更新时刷新；更高 epoch **不得**把 `Acknowledged` 退回 `Offered`，旧 epoch/旧状态被忽略；`Released` 不能被旧广播复活。**没有 `expires_at`、租约或超时**：只有 owner 的 `reserve cancel`、删除配置/预留文件，或成员的显式 `reserve forget` 才结束预留。owner 的完整快照只合并已有状态，快照缺失某条远程预留不会静默删除它。
 - **远程预留与同步门槛**：远程 `Offered`/`Acknowledged` 参与地址分配，但只在“已连接控制流 + 至少一次 roster + 预留快照已交换”之后；未完成同步前拒绝分配新地址。`status`/`peers` 分区显示已持久化成员 / 本机半预留 / 本机半确认 / 远程半预留/半确认，并标注未上线/未持久化。
@@ -730,14 +730,14 @@ p2p-net doctor [--config PATH]
 
 #### 11.4 命令菜单
 
-- 命令：`status`、`peers`、`invite`、`join`、`reserve`、`disconnect`、`doctor`、`config`、`help`、`quit`。
+- 命令：`status`、`peers`、`invite`、`join`、`wizard`（`邀请新成员`）、`reserve`、`disconnect`、`doctor`、`config`、`help`、`quit`。
 - `reserve` 子形式：`reserve`（无活跃本地预留时生成凭证；有则列出并拒绝再分配）、`reserve new`（显式为另一个加入方新建）、`reserve ack`（交互粘贴回执）、`reserve ack <回执>`（内联粘贴，保留回执原始大小写）、`reserve list`（列出本机/远程活跃预留及状态）、`reserve cancel <IP>`（显式释放）、`reserve forget <邀请方> <IP> [--yes]`（确认后仅删除本机远程孤儿预留，`--yes` 跳过确认）。帮助逐条列出上述形式，不使用含糊的 `[ack|cancel|forget]`。
 - 配置管理模式头部/帮助直接显示 `path | show | init | set-address <ADDR> | doctor | help | quit`，同时保留 `config path/show/init/set-address` 别名；引擎模式也接受 `path`/`show` 直观别名。粘贴以 `p2pack1:` 开头的回执时提示 `reserve ack <回执>`，粘贴 `p2pjoin1:` 凭证时提示运行 `config init` 并选择加入方，输入裸 `ack` 时提示 `reserve ack`；完整凭证/回执仍脱敏。
-- 分阶段文案：`invite`/`join` 只输出连接阶段内容，不出现短凭证、`config init`、`reserve`；`reserve`/`config init` 只输出配置阶段内容，不出现 `invite`/`join`/连接 INVITE。`reserve ack` 的连接阶段后续说明必须与配置阶段结果明确分隔。
+- 分阶段文案：`invite`/`join` 只输出连接阶段内容，不出现短凭证、`config init`、`reserve`；`reserve`/`config init` 只输出配置阶段内容，不出现 `invite`/`join`/连接 INVITE。**唯一例外**：无引擎的 config 模式 `reserve ack` 无法生成 SDK INVITE，必须提示后续步骤，允许在配置阶段结果之后以明确分隔的“下一步（启动引擎后，连接阶段）”行指向 `invite <IP>`；该行不得包含连接 INVITE 文本、短凭证、回执，也不得声称已连接或已配对。引擎模式 `reserve ack` 成功后的连接阶段 INVITE 仍必须与配置阶段结果明确分隔。
 - 启动时打印一次完整命令菜单；之后提示符为 `p2p-net> `，不再重复打印整屏；`help` 重新打印。
 - 不再显示数字选择；数字不作为主界面（解析层可保留兼容别名或直接拒绝，以实现为准）。
 - `invite` 说明为“连接阶段生成邀请（复用地址，不分配）”：`invite <IP>` 只对已有配置 peer 或本机活跃预留（`Offered`/`Acknowledged`）复用地址；裸 `invite` 只使用唯一一个已确认（`Acknowledged`）预留，多个活跃预留时列出并要求显式 `invite <IP>`，无预留时返回可操作错误并提示先 `reserve`/`reserve ack`。输出只含连接阶段可复制粘贴的 INVITE 文本与一句“让对方 `join`”，不打印 `已分配地址`/`给你的地址`/`已用`，不出现 config 阶段内容。配置阶段的短入网凭证由 `reserve` 生成，不在菜单 `invite` 中输出。`status`/`peers` 把已持久化 peer、本机半预留/半确认、远程半预留/半确认分开展示，后两者标注“未上线”，写盘失败标注“未持久化”；已连接但地址簿写盘失败的 peer 另列“已连接但未持久化”，不得隐藏。预留文件损坏时 `status` 显示错误并说明新地址分配已被阻止。
-- `join` 说明为“加入网络（连接阶段，粘贴 INVITE）”：配置阶段已在 `config init` 用短入网凭证完成；这里粘贴一次 INVITE，使用 v2 信封，但**不从中改号**：校验邀请方 `ip` 与已知 peer/地址簿一致、roster 含邀请方与本机后显示 REPLY，随后自动确认并连接（不显示/不要求 `[y/N]` 比较码），连接前打印安全提示。旧版 `assigned_ip` 不匹配时提示邀请方用同一预留地址重新 `invite`，不提示改本机地址或 `config set-address`。**只有自动确认、连接成功且地址簿写盘成功后**才提示“地址簿已从 INVITE 导入”；写盘失败时不提示。`join` 不输出 config 凭证/回执/`config init` 等内容。
+- `join` 说明为“加入网络（连接阶段，粘贴 INVITE）”：配置阶段已在 `config init` 用短入网凭证完成；这里粘贴一次 INVITE，使用 v2 信封，但**不从中改号**：校验邀请方 `ip` 与已知 peer/地址簿一致、roster 含邀请方与本机后显示 REPLY，随后自动确认并连接（不显示/不要求 `[y/N]` 比较码），连接前打印安全提示。本机 peer 表非空时邀请方必须已在表中；peer 表为空时只有 legacy 规则派生的本机地址被接受，否则返回可操作错误，要求先用 `config init` 粘贴 `p2pjoin1:` 短入网凭证（或使用与 legacy 规则一致的旧版 INVITE），不接受仅用 `--address` 登记地址后直接 join 任意邀请方。旧版 `assigned_ip` 不匹配时提示邀请方用同一预留地址重新 `invite`，不提示改本机地址或 `config set-address`。**只有自动确认、连接成功且地址簿写盘成功后**才提示“地址簿已从 INVITE 导入”；写盘失败时不提示。`join` 不输出 config 凭证/回执/`config init` 等内容。
 - 升级兼容：新 CLI 的裸 `invite` 使用 `Command::CreateNewInvite`，旧引擎不认识该命令。升级后必须先停止旧引擎（`quit` 不会停止附着的引擎，需要另行结束其进程）再启动新引擎；不承诺新 CLI 与旧引擎跨版本互通。
 - UI 统一称呼为**邀请方**与**加入方**。
 - `config` 显示路径/来源/内容入口（调用 11.2）。
