@@ -1,7 +1,7 @@
 ---
 id: 018
 title: 配置路径与免 root 配置管理
-status: open
+status: closed
 blocked_by: [017]
 blocks: [019, 020, 022]
 assignee: Claude Code

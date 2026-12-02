@@ -1,7 +1,7 @@
 ---
 id: 019
 title: 交互流程单层化与命令式菜单
-status: open
+status: closed
 blocked_by: [017, 018, 020]
 blocks: [022]
 assignee: Claude Code

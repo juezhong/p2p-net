@@ -1,7 +1,7 @@
 ---
 id: 021
 title: peer 介绍控制通道与自动建链
-status: open
+status: closed
 blocked_by: [017, 020]
 blocks: [022]
 assignee: Claude Code

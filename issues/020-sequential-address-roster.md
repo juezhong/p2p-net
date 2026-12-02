@@ -1,7 +1,7 @@
 ---
 id: 020
 title: 顺序地址分配、地址簿与运行时新增 peer
-status: open
+status: closed
 blocked_by: [017, 018]
 blocks: [019, 021, 022]
 assignee: Claude Code

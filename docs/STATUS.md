@@ -2,23 +2,28 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
-## 2026-12-02：v0.1.0-rc.3 开发中（票 017–022）
+## 2026-12-02：v0.1.0-rc.3 发布准备
 
-- 用户已完成 rc.2 双机实测：可创建、可加入、可 `ping`；本记录不把它扩写为完整 Gate，NAT/`NoDirectPath`/重连/清理仍按票 015 执行。
-- 待实现：
-  - 配置先行：普通用户先运行 `p2p-net config init`（唯一的角色选择点），再运行 `sudo p2p-net` 启动引擎；无配置的 `sudo p2p-net` 只打印引导，不写 root/`/etc` 配置。创建/加入待办只消费一次。
-  - 单层交互：`config init` 选择创建/加入后直接生成配置与一次性待办；`sudo p2p-net` 首次启动直接进入 INVITE 或 REPLY/比较码流程，不再二次选择；命令式菜单启动时打印一次。
-  - 配置免 root：`config init/path/show` 写 `$XDG_CONFIG_HOME/p2p-net/`（默认 `~/.config/p2p-net/`）；`sudo` 时读取调用者配置；删除 `/etc` 默认；root 只用于启动引擎/创建 TUN。
-  - 顺序地址：邀请方从持久地址簿分配 `.2/.3/.4…`，离线保留、永不复用，INVITE 携带 `assigned_ip` 与 `roster`；`.1` 固定为创建方，`.2`–`.254` 共 253 个可加入地址，地址簿含自身最多 254 个；目标 2–5 台，硬上限 8 个 peer。
-  - peer 介绍：A-B、A-C 直连后，A 通过已认证 QUIC 控制流把 C 介绍给 B，B-C 自动直连；A 只转发配对信令，不转发数据。介绍配对**自动确认，信任介绍人**；首次手工配对仍人工核对比较码。该信任边界是已知安全风险。
-- 票 021 已实现于 `feat/021-introduction`（提交 `4fa6054`/`9a69952`/`4d52011`/`fb9d006`）：控制流 `u32 长度 + JSON`、`Roster/PairOffer/PairAnswer/PairCommit/PairReject`、去重、单跳转发、确定性发起、目标校验、自动确认、介绍事件与状态。自动化证据：三节点 actor 模拟（A 数据转发计数 0，断开 A 后 B-C 仍直连）与真实 SDK 三节点 QUIC loopback 控制流/数据面共存；`cargo test --workspace` 全部通过。**真实三机介绍建链仍未验证**，归票 015；本记录不写成真实三机成功。
-- 任务图见票 017–022；真实三机验收归票 015（blocked_by 022）。
-- rc.3 审查修复（分支 `feat/rc3-review-fixes`，基于 `feat/v0.1-rc3-intro` tip `3408340`）：
-  - 提交：`5378543` 待办成功后才清理；`1bd6c66` 配置写回只替换 peers；`c4238f7` 介绍超时/roster/控制通道；`75d04bc` 介绍事件 session_id；本文件与 SPEC/README/票面为独立 `docs` 提交。
-  - 修复要点：待办失败保留；`write_peers_atomic` 保留 `[log]` 与文件值、不持久化 CLI 覆盖；介绍步骤超时清理并可重试、次数不双计；目标接受未知 roster 成员并先合并持久化；`PairOffer.roster` 取自 INVITE；reject 按 `(channel_from, session_id)` 关联；事件/日志补 `session_id`；`replays` 归入 `IntroductionStatus`、删除恒 0 的 `data_relayed`；控制 incoming 有界 64、并发 16、读超时 10 s、旧流用 `JoinSet` 取消。
-  - 文档：地址上限统一为“`.1` 固定创建方；`.2`–`.254` 共 253 个可加入地址；地址簿含自身最多 254 个”；SPEC §6.3 补 `control()`；§8.2 `sudo` 使用调用者 home；§9.1 说明 `assigned_ip` 可作为自身槽位出现在 roster；§11.3 待办在引擎可达且首次动作成功后才删除；§6.2/§10.2 补 session_id。
-  - 验证（2026-12-02，Linux 5.4 x86_64，先 `source env.sh`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 均通过；唯一用例 299 个（net-core 单元 215、net-cli 单元 65、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`config_check` 4、`config_commands` 8、`quic_loopback` 3），0 failed / 0 ignored。`netns_e2e` 的超大包子断言仍按既有原因 SKIP，不计为通过。
-  - 票状态保持 open；真实双机/三机（015）、rc.3 打包发布（022）仍未验证。
+- 集成基线：`feat/v0.1-rc3-intro` @ `baa980e`。票 017–021 与 rc.3 审查修复均已合入；本文档提交前会再 `git merge feat/v0.1-rc3-intro` 确认快进。
+- 已合入能力：
+  - **配置先行**：普通用户先运行 `p2p-net config init`（唯一角色选择点），再运行 `sudo p2p-net` 启动引擎；无调用者配置的 `sudo p2p-net` 只打印引导，不写 root 或 `/etc` 配置；创建/加入待办只在引擎可达且首次动作成功后消费一次。
+  - **单层交互**：`config init` 选择创建/加入后直接生成配置与一次性待办；`sudo p2p-net` 首次启动直接进入 INVITE 或 REPLY/比较码流程，不再二次选择；命令式菜单启动时打印一次。
+  - **配置免 root / XDG**：`config init/path/show` 写 `$XDG_CONFIG_HOME/p2p-net/`（默认 `~/.config/p2p-net/`）；`sudo` 通过 `SUDO_UID` 读取调用者 home 的 `~/.config/p2p-net/config.toml`；不存在 `/etc/p2p-net` 默认路径；root 只用于启动引擎/创建 TUN。
+  - **顺序地址**：邀请方从持久地址簿分配 `.2/.3/.4…`，离线保留、永不复用，INVITE 携带 `assigned_ip` 与 `roster`；`.1` 固定为创建方，`.2`–`.254` 共 253 个可加入地址，地址簿含自身最多 254 个；目标 2–5 台，硬上限 8 个 peer；INVITE v2 与 legacy 兼容。
+  - **peer 介绍**：A-B、A-C 直连后，A 通过已认证 QUIC 控制流把 C 介绍给 B，B-C 自动直连；A 只单跳转发配对信令，不转发数据。介绍配对自动确认、信任介绍人；首次手工配对仍须人工核对比较码。
+  - **rc.3 审查修复**（`5378543`/`1bd6c66`/`c4238f7`/`75d04bc`/`ef1448f`/`baa980e`）：待办成功后才清理；配置写回只替换 `[[peers]]` 并保留文件段；介绍步骤超时清理与重试、roster 合并、控制通道有界/并发/读超时；介绍事件补 `session_id`；删除恒 0 的 `data_relayed`。
+- 自动化证据（2026-12-02，Linux 5.4 x86_64，先 `source env.sh`）：
+  - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo build --locked --release --workspace` 均通过。
+  - 唯一用例 299 个（net-core 单元 215、net-cli 单元 65、`config_check` 4、`config_commands` 8、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 3），0 failed / 0 ignored。
+  - 三节点 actor 模拟：A-B、A-C 手工配对后 B 经 A 自动介绍与 C 直连；A 的数据面收发计数为 0，断开 A 后 B-C 仍直连。
+  - 真实 SDK 三节点 QUIC loopback：已认证控制流与 DATAGRAM 数据面共存，B-C 独立直连。
+- `netns_e2e` 的超大包子断言仍按既有原因 SKIP（内核分片/拒绝，由 003 组件测试覆盖），不计为通过。
+- 已知风险：
+  - **信任介绍人**：介绍配对可被介绍人冒充或替换成员；只应在自己控制的介绍人网络中使用。
+  - `send_control` 在 actor 内等待发送，慢链路或对端不读时可能阻塞该 actor 的其他事件。
+  - 控制通道的压力/洪泛尚无基准测试，仅有队列上限与并发上限的组件测试。
+  - 真实 NAT、真实三机介绍建链、断开介绍人后的数据可用性仍未验证，归票 015。
+- 发布动作：tag `v0.1.0-rc.3`、GitHub Release、资产下载与 SHA256 校验均**尚未执行**；票 022 保持 in-progress。
 
 ## 2026-12-02：v0.1.0-rc.2 发布准备
 
@@ -45,9 +50,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 分支 | `main` @ `d7b54a5`（`feat/v0.1-ux-interactive` 已合并，含 code review 修复） |
-| 验收基线 tip | tag `v0.1.0-rc.2`（指向 `d7b54a5`） |
-| 阶段 | **v0.1 代码完成，自动化测试通过，rc.2 预编译产物已发布；真实双机手工 Gate 未执行。** |
+| 分支 | 集成分支 `feat/v0.1-rc3-intro` @ `baa980e`（017–021 与审查修复已合入） |
+| 验收基线 tip | `v0.1.0-rc.3` 候选 = `baa980e`；上一发布 tag `v0.1.0-rc.2`（指向 `d7b54a5`） |
+| 阶段 | **rc.3 发布准备，待 tag/Release；真实多机 Gate 未执行。** |
 | 验证环境 | Linux 5.4.0-150-generic x86_64；rustc 1.100.0；cargo 1.100.0；GitHub Actions `ubuntu-latest`（CI/Release） |
 | SDK | `p2p-sdk` **0.2.0** @ `e2f5cfb`，GitHub（`https://github.com/juezhong/p2p-sdk`） |
 
@@ -177,12 +182,12 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [014](../issues/014-release-rc2.md) | 发布 | rc.2 构建与发布 | closed |
 | [015](../issues/015-real-two-machine-acceptance.md) | Gate | 真实多机手工验收（rc.3） | open（用户执行） |
 | 016 | UX | 完全移除服务管理器交付 | closed |
-| [017](../issues/017-spec-v01-introduction.md) | 规格 | 单层交互、XDG、顺序地址、介绍 | open |
-| [018](../issues/018-config-path-privilege.md) | UX | 配置路径与免 root | open |
-| [019](../issues/019-interactive-single-layer.md) | UX | 单层交互与命令菜单 | open |
-| [020](../issues/020-sequential-address-roster.md) | 多节点 | 顺序地址与地址簿 | open |
-| [021](../issues/021-peer-introduction.md) | 多节点 | 介绍与自动建链 | open |
-| [022](../issues/022-release-rc3.md) | 发布 | rc.3 构建与发布 | open |
+| [017](../issues/017-spec-v01-introduction.md) | 规格 | 单层交互、XDG、顺序地址、介绍 | closed（`2d1bd69`） |
+| [018](../issues/018-config-path-privilege.md) | UX | 配置路径与免 root | closed（`e4d402a`） |
+| [019](../issues/019-interactive-single-layer.md) | UX | 单层交互与命令菜单 | closed（`451d650`） |
+| [020](../issues/020-sequential-address-roster.md) | 多节点 | 顺序地址与地址簿 | closed（`1b29cd7`） |
+| [021](../issues/021-peer-introduction.md) | 多节点 | 介绍与自动建链 | closed（`3408340`，审查修复 `c4238f7`/`75d04bc`） |
+| [022](../issues/022-release-rc3.md) | 发布 | rc.3 构建与发布 | in-progress（发布中；待 tag/Release） |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 
