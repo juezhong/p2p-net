@@ -1,0 +1,52 @@
+# CI 构建产物命名规范
+
+本规范定义可下载构建产物的名字、内容与校验方式。参考实现是
+`.github/workflows/build-binaries.yml`；`.github/workflows/release.yml` 在
+`v*` tag 上调用同一工作流并发布到 GitHub Release。命名规则与
+`p2p-tunnel/docs/ARTIFACTS.md` 保持一致。
+
+## 1. 平台矩阵（v0.1）
+
+v0.1 只发布 Linux x86_64：
+
+| 产物名 | target triple | 构建机 | 用途 |
+| --- | --- | --- | --- |
+| `p2p-net-linux-x86_64-gnu` | `x86_64-unknown-linux-gnu` | ubuntu | 普通 Linux（glibc） |
+| `p2p-net-linux-x86_64-musl` | `x86_64-unknown-linux-musl` | ubuntu（cross） | 静态 x86_64，无 glibc 依赖 |
+
+Android/Windows/macOS 不在 v0.1 范围。Android 需要 v0.2 的 VpnService App
+（系统下发 TUN fd，不依赖 root 或 Termux TUN）；shell/ADB/Shizuku 的
+uid 2000 没有 `CAP_NET_ADMIN`，不能创建 TUN。
+
+## 2. 命名格式
+
+```
+<binary>-<platform>-<arch>[-<libc>]                  开发构建
+<binary>-v<semver>-<platform>-<arch>[-<libc>]        发布构建
+```
+
+- `<binary>`：`Cargo.toml` 的 `[[bin]] name`，即 `p2p-net`。
+- `<semver>`：tag 去掉前缀 `v`，如 `0.1.0-rc.1`。
+- `<platform>`：`linux`；`<arch>`：`x86_64`；`<libc>`：`gnu` 或 `musl`。
+- 全小写，字段用 `-`。
+
+## 3. 产物内容
+
+每个 artifact 只放一个平台，结构固定：
+
+```
+p2p-net
+SHA256SUMS
+```
+
+- `SHA256SUMS` 用 `sha256sum` 兼容格式：`<hex>  <binary>`。
+- 上传前做冒烟测试：构建机原生执行 `p2p-net --version` 与 `--help`；
+  musl 静态产物同样可在构建机直接运行。
+- Release 发布时再按 `p2p-net-<tag>-<platform>` 重命名，并生成覆盖全部
+  资产的 `SHA256SUMS`。
+
+## 4. 手工测试提示
+
+手工双机测试推荐下载 `linux-x86_64-musl`：单个静态二进制，复制到目标机后
+`chmod +x` 即可运行。TUN 操作仍需 root 或 `CAP_NET_ADMIN`；见 README 的
+systemd 示例与 `p2p-net doctor`。

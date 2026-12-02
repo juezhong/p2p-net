@@ -1,0 +1,44 @@
+# CI for p2p-net.
+#
+# 测试只在本机原生平台跑；发布产物由 build-binaries.yml 构建，release.yml
+# 在 tag 推送时发布。p2p-sdk 通过 GitHub URL + 固定 rev 获取，干净 checkout
+# 可直接构建。
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: fmt, clippy, test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # netns/TUN 用例在缺少 unshare、ip 或 /dev/net/tun 时显式 SKIP，
+      # 不会伪装成通过（SPEC §12.1）。
+      - name: Test
+        run: cargo test --workspace

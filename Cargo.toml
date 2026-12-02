@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = ["crates/net-core", "crates/net-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-2.0-only"
+
+[workspace.dependencies]
+# `p2p-sdk` 0.2.0, pinned by commit on the GitHub repository. Using `git`
+# (not `path`) keeps `cargo fmt --all` from rewriting the SDK checkout and
+# matches the release dependency shape (docs/SPEC.md §4.4 / §15).
+p2p-sdk = { git = "https://github.com/juezhong/p2p-sdk", rev = "e2f5cfb30d79e61e9d18c188b45fa699529bf6da" }
+
+tokio = { version = "1", features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "time",
+    "sync",
+    "signal",
+    "io-util",
+] }
+tokio-util = "0.7"
+async-trait = "0.1"
+bytes = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+serde_json = "1"
+base64 = "0.22"
+# Same version as the one `p2p-sdk` uses; needed only to classify
+# `Connection::send_datagram` errors inside `net-core` (never in public API).
+quinn = "0.11"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+tun = "0.7"
+
+# Ticket 001 requires the full unified version table up front, while M0 only
+# uses a subset. Later tickets (002/005/006) consume the rest, so this Cargo
+# bookkeeping lint would be noise until then; it is allowed explicitly rather
+# than by deleting required entries. Rust/rustc warnings are NOT relaxed.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"

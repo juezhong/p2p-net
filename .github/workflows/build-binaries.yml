@@ -1,0 +1,78 @@
+name: Build binaries
+
+# v0.1 只发布 Linux x86_64 产物：动态链接（gnu）与静态（musl）。
+# Android/Windows/macOS 属于后续版本，不在这里构建。
+on:
+  workflow_call:
+    inputs:
+      upload-artifacts:
+        description: 是否上传产物（Release 用于发布）
+        type: boolean
+        default: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64-gnu
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            build: native
+          - platform: linux-x86_64-musl
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            build: cross
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (cross)
+        if: matrix.build == 'cross'
+        uses: houseabsolute/actions-rust-cross@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: "--locked --release --workspace"
+
+      - name: Build (native)
+        if: matrix.build == 'native'
+        run: cargo build --locked --release --workspace --target ${{ matrix.target }}
+
+      # 冒烟测试：产物必须真的能启动。musl 是静态链接，可直接在构建机运行。
+      - name: Smoke test
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/p2p-net"
+          "$bin" --version
+          "$bin" --help > /dev/null
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          cd "target/${{ matrix.target }}/release"
+          sha256sum p2p-net > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload artifact
+        if: ${{ inputs.upload-artifacts }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: p2p-net-${{ matrix.platform }}
+          path: |
+            target/${{ matrix.target }}/release/p2p-net
+            target/${{ matrix.target }}/release/SHA256SUMS
+          if-no-files-found: error

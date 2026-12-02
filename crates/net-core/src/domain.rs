@@ -1,0 +1,314 @@
+//! Runtime domain types shared by the actor, CLI and future frontends.
+//!
+//! Every type here is serializable and free of SDK/QUIC types (SPEC §6.2).
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::VirtualIp;
+use crate::error::NetError;
+
+pub use crate::link::LinkStats;
+
+/// Per-peer session state machine (SPEC §6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// No session; a fresh `Pair` may start one.
+    Idle,
+    /// Manual pairing is in progress.
+    Pairing,
+    /// Pairing succeeded; the authenticated transport is being established.
+    Connecting,
+    /// Authenticated link is up and DATAGRAM is available.
+    Connected,
+    /// The managed link lost its path and is retrying.
+    Reconnecting,
+    /// Terminal failure for this peer until the user pairs again.
+    Failed,
+    /// The session was closed by the user or engine shutdown.
+    Closed,
+}
+
+/// Whole-engine state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineState {
+    /// Engine is starting; no data plane yet.
+    Starting,
+    /// Engine is running and accepts commands.
+    Running,
+    /// Engine is shutting down.
+    Stopping,
+    /// Engine has stopped.
+    Stopped,
+}
+
+impl EngineState {
+    /// Stable lowercase name used by the CLI.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EngineState::Starting => "starting",
+            EngineState::Running => "running",
+            EngineState::Stopping => "stopping",
+            EngineState::Stopped => "stopped",
+        }
+    }
+}
+
+/// Commands accepted by the core actor (SPEC §6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Command {
+    /// Start the engine and data plane.
+    Start,
+    /// Stop the engine and clean up resources.
+    Stop,
+    /// Drive the manual pairing flow for one peer.
+    Pair {
+        /// Peer being paired with.
+        peer: VirtualIp,
+        /// Pairing step.
+        action: PairAction,
+    },
+    /// Cancel an in-flight pairing for one peer.
+    CancelPairing {
+        /// Peer whose pairing is cancelled.
+        peer: VirtualIp,
+    },
+    /// Close one peer session, leaving the TUN and other peers untouched.
+    Disconnect {
+        /// Peer to disconnect.
+        peer: VirtualIp,
+    },
+    /// Close every peer session, keeping the engine and TUN alive.
+    DisconnectAll,
+    /// Ask the engine for a status snapshot.
+    QueryStatus,
+}
+
+/// One step of the manual pairing flow (SPEC §9.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PairAction {
+    /// Generate this side's INVITE text.
+    CreateInvite,
+    /// Paste the remote side's INVITE text.
+    JoinInvite {
+        /// Remote INVITE text.
+        invite: String,
+    },
+    /// Paste the remote side's REPLY text.
+    SubmitReply {
+        /// Remote REPLY text.
+        reply: String,
+    },
+    /// Accept or reject the displayed comparison code.
+    Confirm {
+        /// Whether the comparison code matched.
+        accept: bool,
+    },
+}
+
+/// Text the user must exchange out of band during pairing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PairingPrompt {
+    /// INVITE text to hand to the remote side.
+    Invite {
+        /// Peer being paired with.
+        peer: VirtualIp,
+        /// INVITE text.
+        text: String,
+    },
+    /// REPLY text to hand back to the pairing creator.
+    Reply {
+        /// Peer being paired with.
+        peer: VirtualIp,
+        /// REPLY text.
+        text: String,
+    },
+    /// Six-digit comparison code both users must match.
+    ComparisonCode {
+        /// Peer being paired with.
+        peer: VirtualIp,
+        /// Comparison code.
+        code: String,
+    },
+}
+
+/// A human-facing log record carried through the event stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogRecord {
+    /// Log level name (`error`, `warn`, `info`, `debug`).
+    pub level: String,
+    /// Message text (already redacted by the producer).
+    pub message: String,
+    /// Related peer, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<VirtualIp>,
+}
+
+/// Events broadcast by the core actor (SPEC §6.2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Event {
+    /// Engine lifecycle transition.
+    EngineState(EngineState),
+    /// Peer session transition.
+    PeerState {
+        /// Peer whose state changed.
+        peer: VirtualIp,
+        /// New state.
+        state: SessionState,
+    },
+    /// Pairing text or comparison code for the user.
+    PairingPrompt(PairingPrompt),
+    /// Periodic per-peer link statistics.
+    LinkStats {
+        /// Peer the statistics belong to.
+        peer: VirtualIp,
+        /// Current counters.
+        stats: LinkStats,
+    },
+    /// An error worth surfacing.
+    Error(NetError),
+    /// A log record.
+    Log(LogRecord),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::TransportError;
+    use serde_json::json;
+
+    fn ip(addr: &str) -> VirtualIp {
+        addr.parse().expect("valid test ip")
+    }
+
+    #[test]
+    fn peer_state_event_json_fields_are_stable() {
+        let event = Event::PeerState {
+            peer: ip("10.77.0.2"),
+            state: SessionState::Connected,
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({"PeerState": {"peer": "10.77.0.2", "state": "connected"}})
+        );
+    }
+
+    #[test]
+    fn engine_state_event_json_fields_are_stable() {
+        let event = Event::EngineState(EngineState::Running);
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({"EngineState": "running"})
+        );
+    }
+
+    #[test]
+    fn error_event_json_fields_are_stable() {
+        let event = Event::Error(NetError::Transport(TransportError::NoDirectPath));
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({"Error": {"transport": "no_direct_path"}})
+        );
+    }
+
+    #[test]
+    fn link_stats_event_json_fields_are_stable() {
+        let event = Event::LinkStats {
+            peer: ip("10.77.0.2"),
+            stats: LinkStats {
+                generation: 3,
+                sent_packets: 10,
+                sent_bytes: 500,
+                received_packets: 9,
+                received_bytes: 450,
+                drop_queue_full: 1,
+                drop_too_large: 2,
+                drop_unknown_destination: 3,
+                drop_invalid: 5,
+                drop_reconnecting: 4,
+                effective_mtu: 1160,
+                rtt_ms: Some(6),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({"LinkStats": {
+                "peer": "10.77.0.2",
+                "stats": {
+                    "generation": 3,
+                    "sent_packets": 10,
+                    "sent_bytes": 500,
+                    "received_packets": 9,
+                    "received_bytes": 450,
+                    "drop_queue_full": 1,
+                    "drop_too_large": 2,
+                    "drop_unknown_destination": 3,
+                    "drop_invalid": 5,
+                    "drop_reconnecting": 4,
+                    "effective_mtu": 1160,
+                    "rtt_ms": 6
+                }
+            }})
+        );
+    }
+
+    #[test]
+    fn pairing_prompt_event_roundtrips() {
+        let event = Event::PairingPrompt(PairingPrompt::ComparisonCode {
+            peer: ip("10.77.0.2"),
+            code: "123456".to_string(),
+        });
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), event);
+    }
+
+    #[test]
+    fn command_json_fields_are_stable() {
+        let command = Command::Pair {
+            peer: ip("10.77.0.2"),
+            action: PairAction::Confirm { accept: true },
+        };
+        assert_eq!(
+            serde_json::to_value(command).unwrap(),
+            json!({
+                "type": "pair",
+                "peer": "10.77.0.2",
+                "action": {"action": "confirm", "accept": true}
+            })
+        );
+    }
+
+    #[test]
+    fn commands_roundtrip() {
+        let commands = vec![
+            Command::Start,
+            Command::Stop,
+            Command::CancelPairing {
+                peer: ip("10.77.0.2"),
+            },
+            Command::Disconnect {
+                peer: ip("10.77.0.2"),
+            },
+            Command::DisconnectAll,
+            Command::QueryStatus,
+            Command::Pair {
+                peer: ip("10.77.0.2"),
+                action: PairAction::JoinInvite {
+                    invite: "p2pnet1:xxx".to_string(),
+                },
+            },
+        ];
+        for command in commands {
+            let json = serde_json::to_string(&command).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Command>(&json).unwrap(),
+                command,
+                "roundtrip failed for {json}"
+            );
+        }
+    }
+}

@@ -1,0 +1,44 @@
+# p2p-net 设计基线
+
+> 高层结构与不变量。实现细节、参数、验收标准以 [docs/SPEC.md](SPEC.md) 为准；本文不重复规格内容。
+
+## 不变量
+
+- **纯 L3（TUN）**：只承诺虚拟 IPv4 可达；不提供 L2/TAP、以太网广播/组播、ARP 或 LAN 自动发现。
+- **直连优先且只直连**：业务数据经 `p2p-sdk` 已认证的 QUIC 直连；无直连路径时明确失败，绝不回退到中继/TURN/HTTP 代理。
+- **无中心节点**：没有中心数据节点，也没有信令/协调服务器；配对由用户手工两两完成，拓扑为 full mesh。
+- **SDK 负责穿透与身份**：ICE/STUN/NAT、QUIC、mTLS 与会话认证、诊断全部由 `p2p-sdk` 提供；本仓库不复制这些实现。
+- **core 与界面解耦**：CLI/TUI/GUI 只通过 `net-core` 的 Command/Event 交互，不接触 quinn/SDK 类型。
+- **不接管默认路由**：只添加虚拟子网路由；不修改 DNS，不启用转发。
+
+## 结构
+
+```text
+TUN (net-core::tun) ⇄ 包路由/泵 (net-core::engine) ⇄ PacketLink (net-core::link)
+                                                          │
+                                                          └─ QuicDatagramLink ⇄ p2p-sdk ⇄ QUIC DATAGRAM
+```
+
+- `net-core`：配置、TUN 生命周期、虚拟 IP/路由、peer 会话、数据面包路径、诊断。
+- `net-cli`：v0.1 唯一界面；参数解析与 Event 渲染。
+- 后续：`net-tui`/`net-gui`（v0.3）、`android/`（v0.2，自有 VpnService App + JNI core）。
+
+## 数据面
+
+- 一条 QUIC DATAGRAM 承载一个完整 IPv4 包，v0.1 不加应用头、不分片、不重组。
+- 每 peer 一条托管 link；TUN 按目的虚拟 IP 查表，队列有界，满时丢弃并计数。
+- 链路断开时 TUN 保持，由 SDK managed link 重连；generation 变化时重置统计与队列。
+
+## 平台路线
+
+- v0.1：Linux x86_64 ↔ Linux x86_64，CLI。
+- v0.2：p2p-net 自有 Android VpnService App（Kotlin + Compose + JNI core），无 root、无 Termux TUN。
+- v0.3：桌面 TUI + GUI；Windows/macOS 在其后。
+
+## 里程碑
+
+M0 workspace/CI/配置骨架 → M1 TUN + MockLink → M2 真实 SDK 两机直连 → M3 失败/MTU/清理 → M4 CLI 完整。详细验收见 [SPEC.md](SPEC.md) §12–13。
+
+## 非目标
+
+L2/TAP、广播/组播、LAN 自动发现、中继/TURN/HTTP 代理、中心数据节点、信令服务器、DHCP、v0.1 的持久身份、IPv6、应用层分片/FEC、自定义加密 UDP 后端。详见 [SPEC.md](SPEC.md) §1.3。

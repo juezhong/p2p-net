@@ -1,0 +1,21 @@
+# p2p-net：新会话 Agent 开发入口
+
+**必读顺序：** `AGENTS.md` → `docs/WORKFLOW.md` → `docs/STATUS.md` → `docs/SPEC.md` → `docs/ARCHITECTURE.md`，随后查看 main、分支、未合并 PR 和 CI。
+
+`docs/SPEC.md` 是唯一实现规格。`docs/ARCHITECTURE.md` 只保留高层结构与不变量；两者冲突时以 SPEC 为准。规格里标为【未验证】的能力，在实测并写入 STATUS 前不得声称完成。
+
+## 不可违反
+
+- 所有新业务代码使用 **Rust**，Tokio；桌面界面最终交付 CLI/TUI/GUI 三端，业务逻辑共享一个 `net-core`；v0.1 只交付 CLI。
+- STUN/ICE/IPv6/IPv4/NAT/端口映射/Quinn/身份加密/诊断由 `juezhong/p2p-sdk` 统一实现，本仓库不得自行复制。
+- **禁止**业务数据中继；不允许自动退回 TURN、HTTP 代理或服务器转发；连接无直连可用路径时明确报 `NoDirectPath` 并失败。
+- 不引入信令/协调服务器；只做手工两两配对。
+- 只做 L3 TUN；不承诺 L2/TAP、以太网广播/组播、LAN 自动发现。
+- 在独立 `feat/` 分支开发、通过测试后提交中文 PR；状态写入 `docs/STATUS.md`。
+- 明确区分“文档规划”“有源码”“经过 CI/手工真实双机验证”，不虚报已完成功能。
+- 不修改旧 Go `p2p-friend` 仓库；Go v0.16.4 仅为 Transfer 的只读参考。
+- 跨仓库修改必须检查 SDK 当前真实代码、主分支与尚未合并的功能 PR；SDK 的规格/实现票落在 `p2p-sdk`，本仓库只保留依赖记录。
+
+## 新会话用法
+
+用户只需说：“读取 `p2p-net` 仓库状态并继续开发”，Agent 就应当按上面的顺序自主寻找任务、核实 CI、按 `docs/SPEC.md` 的里程碑推进，而不是等待用户重复整个历史。
