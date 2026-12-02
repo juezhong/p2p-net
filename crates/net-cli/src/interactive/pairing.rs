@@ -51,18 +51,31 @@ fn handle_response(response: &ControlResponse) -> Result<PairingTexts, String> {
             Event::PeerState { peer, state } => {
                 println!("peer {peer}: {}", session_state_zh(*state));
             }
-            Event::IntroductionStarted { peer, introducer } => {
-                println!("peer {peer}: 开始介绍配对（介绍人 {introducer}，信任介绍人，自动确认）");
+            Event::IntroductionStarted {
+                peer,
+                introducer,
+                session_id,
+            } => {
+                println!(
+                    "peer {peer}: 开始介绍配对（介绍人 {introducer}，会话 {session_id}，信任介绍人，自动确认）"
+                );
             }
-            Event::IntroductionSucceeded { peer, introducer } => {
-                println!("peer {peer}: 介绍配对成功（介绍人 {introducer}）");
+            Event::IntroductionSucceeded {
+                peer,
+                introducer,
+                session_id,
+            } => {
+                println!("peer {peer}: 介绍配对成功（介绍人 {introducer}，会话 {session_id}）");
             }
             Event::IntroductionFailed {
                 peer,
                 introducer,
+                session_id,
                 error,
             } => {
-                eprintln!("peer {peer}: 介绍配对失败（介绍人 {introducer}）: {error}");
+                eprintln!(
+                    "peer {peer}: 介绍配对失败（介绍人 {introducer}，会话 {session_id}）: {error}"
+                );
             }
             Event::Error(error) => eprintln!("错误: {error}"),
             _ => {}

@@ -242,19 +242,32 @@ fn print_event(event: &Event, redaction: &Redaction) {
             }
         }
         Event::Log(record) => println!("[{}] {}", record.level, record.message),
-        Event::IntroductionStarted { peer, introducer } => {
-            println!("peer {peer}: 开始介绍配对（介绍人 {introducer}，信任介绍人，自动确认）");
+        Event::IntroductionStarted {
+            peer,
+            introducer,
+            session_id,
+        } => {
+            println!(
+                "peer {peer}: 开始介绍配对（介绍人 {introducer}，会话 {session_id}，信任介绍人，自动确认）"
+            );
         }
-        Event::IntroductionSucceeded { peer, introducer } => {
-            println!("peer {peer}: 介绍配对成功（介绍人 {introducer}，已自动确认）");
+        Event::IntroductionSucceeded {
+            peer,
+            introducer,
+            session_id,
+        } => {
+            println!(
+                "peer {peer}: 介绍配对成功（介绍人 {introducer}，会话 {session_id}，已自动确认）"
+            );
         }
         Event::IntroductionFailed {
             peer,
             introducer,
+            session_id,
             error,
         } => {
             eprintln!(
-                "peer {peer}: 介绍配对失败（介绍人 {introducer}）: {}",
+                "peer {peer}: 介绍配对失败（介绍人 {introducer}，会话 {session_id}）: {}",
                 redaction.text(&error.to_string())
             );
         }
