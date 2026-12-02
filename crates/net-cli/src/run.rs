@@ -138,7 +138,7 @@ async fn run_engine(config: NetworkConfig, redaction: Redaction) -> ExitCode {
         Ok(bound) => bound,
         Err(error) => {
             eprintln!(
-                "run: failed to bind control socket {}: {error}",
+                "run: 绑定控制 socket {} 失败: {error}",
                 socket_path.display()
             );
             return ExitCode::from(3);
