@@ -34,6 +34,9 @@ pub enum ConfigError {
     /// More than [`crate::config::MAX_PEERS`] peers were configured.
     #[error("too many peers: {0} (maximum 8)")]
     TooManyPeers(usize),
+    /// The sequential address space after `.254` is exhausted.
+    #[error("virtual address space exhausted: no address after .254 (253 available)")]
+    AddressExhausted,
     /// The prefix length was not 24.
     #[error("unsupported prefix length {0}; v0.1 requires /24")]
     UnsupportedPrefixLen(u8),
@@ -45,6 +48,9 @@ pub enum ConfigError {
         "invalid tun interface name {0:?}: must be 1..=15 characters without '/' or whitespace"
     )]
     InvalidTunName(String),
+    /// A configuration or pending file path was unsafe (for example a symlink).
+    #[error("unsafe configuration path: {0}")]
+    UnsafePath(String),
 }
 
 impl ConfigError {

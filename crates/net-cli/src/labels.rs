@@ -3,7 +3,18 @@
 //! The domain enums stay presentation-free: `as_str()` and serde output are the
 //! stable machine interface, while the CLI owns the human strings here.
 
+use net_core::config_path::ConfigSource;
 use net_core::domain::{EngineState, SessionState};
+
+/// Chinese label for a config path source (SPEC §8.2, §11.2).
+pub fn config_source_zh(source: ConfigSource) -> &'static str {
+    match source {
+        ConfigSource::Env => "环境变量 P2P_NET_CONFIG",
+        ConfigSource::Explicit => "显式 --config",
+        ConfigSource::SudoCaller => "sudo 调用者",
+        ConfigSource::CurrentUser => "当前用户",
+    }
+}
 
 /// Chinese label for a peer session state.
 pub fn session_state_zh(state: SessionState) -> &'static str {

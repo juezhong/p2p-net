@@ -2,6 +2,7 @@
 //! `disconnect`, `config check` and `doctor`.
 
 mod client;
+mod config_cmd;
 mod doctor;
 mod interactive;
 mod labels;
@@ -13,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{ArgGroup, Parser, Subcommand};
-use net_core::config::{default_config_path, load_config, VirtualIp};
+use net_core::config::VirtualIp;
 use net_core::domain::PairAction;
 
 #[derive(Debug, Parser)]
@@ -111,11 +112,17 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum ConfigCommands {
+    /// 选择创建/加入并生成配置与一次性待办（无需 root）。
+    Init,
+    /// 打印当前配置绝对路径、来源与待办路径。
+    Path,
+    /// 打印配置内容（不显示 INVITE/REPLY 或待办内容）。
+    Show,
     /// 校验配置文件。
     ///
     /// 配置有效时退出码为 0，无效时为 2。
     Check {
-        /// config.toml 的路径；默认为 XDG 配置路径。
+        /// config.toml 的路径；默认依次取 P2P_NET_CONFIG、sudo 调用者或当前用户的 XDG 路径。
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
     },
@@ -126,7 +133,10 @@ fn main() -> ExitCode {
     match cli.command {
         None => interactive::run(),
         Some(Commands::Config { action }) => match action {
-            ConfigCommands::Check { config } => config_check(config),
+            ConfigCommands::Init => config_cmd::init(),
+            ConfigCommands::Path => config_cmd::path(),
+            ConfigCommands::Show => config_cmd::show(),
+            ConfigCommands::Check { config } => config_cmd::check(config),
         },
         Some(Commands::Run {
             config,
@@ -201,31 +211,6 @@ fn read_text(value: String) -> Result<String, String> {
         .read_to_string(&mut text)
         .map_err(|err| format!("无法从 stdin 读取配对文本: {err}"))?;
     Ok(text.trim().to_string())
-}
-
-fn config_check(config: Option<PathBuf>) -> ExitCode {
-    let path = match config.or_else(default_config_path) {
-        Some(path) => path,
-        None => {
-            eprintln!("config: 未提供配置路径，且未设置 XDG_CONFIG_HOME 或 HOME");
-            return ExitCode::from(2);
-        }
-    };
-
-    match load_config(&path) {
-        Ok(config) => {
-            println!(
-                "配置有效：{}（{} 个 peer）",
-                config.name,
-                config.peers.len()
-            );
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("config: {error}");
-            ExitCode::from(2)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -391,6 +376,37 @@ mod tests {
                 assert_eq!(peer, None);
                 assert!(all);
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn config_subcommands_parse() {
+        assert!(matches!(
+            parse(&["p2p-net", "config", "init"]).unwrap().command,
+            Some(Commands::Config {
+                action: ConfigCommands::Init
+            })
+        ));
+        assert!(matches!(
+            parse(&["p2p-net", "config", "path"]).unwrap().command,
+            Some(Commands::Config {
+                action: ConfigCommands::Path
+            })
+        ));
+        assert!(matches!(
+            parse(&["p2p-net", "config", "show"]).unwrap().command,
+            Some(Commands::Config {
+                action: ConfigCommands::Show
+            })
+        ));
+        match parse(&["p2p-net", "config", "check", "--config", "/tmp/c.toml"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Config {
+                action: ConfigCommands::Check { config },
+            }) => assert_eq!(config, Some(PathBuf::from("/tmp/c.toml"))),
             other => panic!("unexpected command: {other:?}"),
         }
     }

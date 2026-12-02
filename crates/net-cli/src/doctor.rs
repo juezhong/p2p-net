@@ -10,7 +10,8 @@
 use std::path::PathBuf;
 
 use net_core::actor::{PeerStatus, StatusSnapshot};
-use net_core::config::{default_config_path, load_config, NetworkConfig, MIN_MTU};
+use net_core::config::{load_config, NetworkConfig, MIN_MTU};
+use net_core::config_path::resolve_config_path;
 use net_core::control::default_socket_path;
 use net_core::domain::{Command, SessionState};
 use net_core::tun::{caps_have_net_admin, interface_exists, read_cap_eff, TUN_DEV_PATH};
@@ -123,7 +124,9 @@ pub struct DoctorEnv {
 impl DoctorEnv {
     /// Collect the real host inputs.
     pub fn production() -> Self {
-        let config_path = default_config_path();
+        // Same resolver as `run`, `config check` and the interactive CLI: env,
+        // explicit (none here), sudo caller, then current user (ticket 018).
+        let config_path = resolve_config_path(None).map(|resolved| resolved.path);
         let config = config_path
             .as_deref()
             .map(|path| load_config(path).map_err(|error| error.to_string()));
@@ -163,6 +166,7 @@ pub fn diagnose(env: &DoctorEnv) -> Report {
         interface_check(env),
         daemon_check(env),
         datagram_check(env),
+        control_channel_check(env),
     ];
     let exit_code = checks
         .iter()
@@ -323,6 +327,54 @@ fn daemon_check(env: &DoctorEnv) -> Check {
                 snapshot.peers.len()
             ),
         },
+    }
+}
+
+/// Report whether connected peers expose an authenticated control channel
+/// (needed for peer introduction, ticket 021).
+fn control_channel_check(env: &DoctorEnv) -> Check {
+    const LABEL: &str = "控制通道";
+    let DaemonProbe::Snapshot(snapshot) = &env.daemon else {
+        return Check {
+            label: LABEL,
+            result: CheckResult::Info,
+            detail: "需已连接 peer 才能验证控制通道".to_string(),
+        };
+    };
+    let connected: Vec<&PeerStatus> = snapshot
+        .peers
+        .iter()
+        .filter(|peer| peer.state == SessionState::Connected)
+        .collect();
+    if connected.is_empty() {
+        return Check {
+            label: LABEL,
+            result: CheckResult::Info,
+            detail: "需已连接 peer 才能验证控制通道".to_string(),
+        };
+    }
+    let available: Vec<String> = connected
+        .iter()
+        .filter(|peer| peer.control_available)
+        .map(|peer| peer.peer.to_string())
+        .collect();
+    if available.len() == connected.len() {
+        Check {
+            label: LABEL,
+            result: CheckResult::Pass,
+            detail: format!(
+                "peer {}: 控制通道可用（可用于介绍配对）",
+                available.join(", ")
+            ),
+        }
+    } else {
+        // Introduction is optional; losing it must not fail an otherwise
+        // healthy session.
+        Check {
+            label: LABEL,
+            result: CheckResult::Info,
+            detail: "部分已连接 peer 没有控制通道；介绍配对不可用，数据面不受影响".to_string(),
+        }
     }
 }
 
@@ -497,9 +549,13 @@ mod tests {
                     effective_mtu,
                     ..LinkStats::default()
                 },
+                origin: net_core::domain::PairingOrigin::Manual,
+                introduced_by: None,
+                control_available: false,
             }],
             drop_unknown_destination: 0,
             drop_invalid: 0,
+            introduction: net_core::actor::IntroductionStatus::default(),
         }
     }
 

@@ -2,6 +2,29 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：v0.1.0-rc.3 发布准备
+
+- 集成基线：`feat/v0.1-rc3-intro` @ `baa980e`。票 017–021 与 rc.3 审查修复均已合入；本文档提交前会再 `git merge feat/v0.1-rc3-intro` 确认快进。
+- 已合入能力：
+  - **配置先行**：普通用户先运行 `p2p-net config init`（唯一角色选择点），再运行 `sudo p2p-net` 启动引擎；无调用者配置的 `sudo p2p-net` 只打印引导，不写 root 或 `/etc` 配置；创建/加入待办只在引擎可达且首次动作成功后消费一次。
+  - **单层交互**：`config init` 选择创建/加入后直接生成配置与一次性待办；`sudo p2p-net` 首次启动直接进入 INVITE 或 REPLY/比较码流程，不再二次选择；命令式菜单启动时打印一次。
+  - **配置免 root / XDG**：`config init/path/show` 写 `$XDG_CONFIG_HOME/p2p-net/`（默认 `~/.config/p2p-net/`）；`sudo` 通过 `SUDO_UID` 读取调用者 home 的 `~/.config/p2p-net/config.toml`；不存在 `/etc/p2p-net` 默认路径；root 只用于启动引擎/创建 TUN。
+  - **顺序地址**：邀请方从持久地址簿分配 `.2/.3/.4…`，离线保留、永不复用，INVITE 携带 `assigned_ip` 与 `roster`；`.1` 固定为创建方，`.2`–`.254` 共 253 个可加入地址，地址簿含自身最多 254 个；目标 2–5 台，硬上限 8 个 peer；INVITE v2 与 legacy 兼容。
+  - **peer 介绍**：A-B、A-C 直连后，A 通过已认证 QUIC 控制流把 C 介绍给 B，B-C 自动直连；A 只单跳转发配对信令，不转发数据。介绍配对自动确认、信任介绍人；首次手工配对仍须人工核对比较码。
+  - **rc.3 审查修复**（`5378543`/`1bd6c66`/`c4238f7`/`75d04bc`/`ef1448f`/`baa980e`）：待办成功后才清理；配置写回只替换 `[[peers]]` 并保留文件段；介绍步骤超时清理与重试、roster 合并、控制通道有界/并发/读超时；介绍事件补 `session_id`；删除恒 0 的 `data_relayed`。
+- 自动化证据（2026-12-02，Linux 5.4 x86_64，先 `source env.sh`）：
+  - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo build --locked --release --workspace` 均通过。
+  - 唯一用例 299 个（net-core 单元 215、net-cli 单元 65、`config_check` 4、`config_commands` 8、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 3），0 failed / 0 ignored。
+  - 三节点 actor 模拟：A-B、A-C 手工配对后 B 经 A 自动介绍与 C 直连；A 的数据面收发计数为 0，断开 A 后 B-C 仍直连。
+  - 真实 SDK 三节点 QUIC loopback：已认证控制流与 DATAGRAM 数据面共存，B-C 独立直连。
+- `netns_e2e` 的超大包子断言仍按既有原因 SKIP（内核分片/拒绝，由 003 组件测试覆盖），不计为通过。
+- 已知风险：
+  - **信任介绍人**：介绍配对可被介绍人冒充或替换成员；只应在自己控制的介绍人网络中使用。
+  - `send_control` 在 actor 内等待发送，慢链路或对端不读时可能阻塞该 actor 的其他事件。
+  - 控制通道的压力/洪泛尚无基准测试，仅有队列上限与并发上限的组件测试。
+  - 真实 NAT、真实三机介绍建链、断开介绍人后的数据可用性仍未验证，归票 015。
+- 发布动作：tag `v0.1.0-rc.3`、GitHub Release、资产下载与 SHA256 校验均**尚未执行**；票 022 保持 in-progress。
+
 ## 2026-12-02：v0.1.0-rc.2 发布准备
 
 - 交互式 UX（票 010–013）：无子命令 `p2p-net` 进入中文交互菜单；已可达引擎则附着，否则在 root 下启动 `p2p-net run --config` 子进程；菜单动作失败打印 `错误: …` 并继续，不再因一次无效 INVITE/REPLY 退出会话或停止引擎；`q`/SIGINT/SIGTERM 只对本次拉起的引擎发送 SIGTERM 并走清理路径。
@@ -9,7 +32,9 @@
 - 运行时目录回退（票 010/012）：非空 `$XDG_RUNTIME_DIR` → root 的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（或 `/tmp`）下的 `p2p-net-<uid>`；已存在目录须属于当前 euid；socket 0600、目录 0700；`run`/`pair`/`status`/`disconnect`/`doctor` 共用。
 - 中文人类输出（票 011）：状态中文名集中在 `net-cli/src/labels.rs`，`net-core` 只保留 `as_str()` 与稳定的 serde 字段。
 - 服务管理器 unit 已由票 016 完全移除，v0.1 默认按需运行；README/docs/crates 中不再保留相关文档或打包内容。
-- 预期发布 tag：`v0.1.0-rc.2`（prerelease）。**本记录只说明发布准备，尚未验证 rc.2 的 GitHub Release 或任何发布资产。**
+- 发布 tag：`v0.1.0-rc.2`（prerelease）；Release 工作流成功，资产为 `p2p-net-v0.1.0-rc.2-linux-x86_64-{musl,gnu}` + `SHA256SUMS`。发布页：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.2>
+- 发布资产已下载复验：`sha256sum -c SHA256SUMS` 全部 OK；musl 静态产物直接运行 `--version` 输出 `p2p-net 0.1.0`；gnu 在本地旧 glibc 上按预期报 `GLIBC_2.38` 缺失，旧主机请用 musl。
+- 本地复验（`main` `d7b54a5`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（**187 唯一用例通过**）、`cargo build --locked --release --workspace` 全部通过。GitHub CI run `46794682072`、Release run `46794828613` 均成功。
 - 仍未验证：真实两台 Linux 的 v0.1 Gate（SPEC §12.2）未执行；交互式两机创建/加入端到端流程归票 015，仍为未验证项。
 
 ## 2026-12-02：v0.1.0-rc.1 发布准备（SDK 已发布，CI/Release 接入）
@@ -25,9 +50,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 分支 | `feat/v0.1-ux-interactive` @ `62ae40e`（含 `fix/code-review` 评审修复；待合入 `main`） |
-| 验收基线 tip | `62ae40e`；最近已发布版本仍为 tag `v0.1.0-rc.1` |
-| 阶段 | **v0.1 代码完成，自动化测试通过；rc.2 发布准备中；真实双机手工 Gate 未执行。** |
+| 分支 | 集成分支 `feat/v0.1-rc3-intro` @ `baa980e`（017–021 与审查修复已合入） |
+| 验收基线 tip | `v0.1.0-rc.3` 候选 = `baa980e`；上一发布 tag `v0.1.0-rc.2`（指向 `d7b54a5`） |
+| 阶段 | **rc.3 发布准备，待 tag/Release；真实多机 Gate 未执行。** |
 | 验证环境 | Linux 5.4.0-150-generic x86_64；rustc 1.100.0；cargo 1.100.0；GitHub Actions `ubuntu-latest`（CI/Release） |
 | SDK | `p2p-sdk` **0.2.0** @ `e2f5cfb`，GitHub（`https://github.com/juezhong/p2p-sdk`） |
 
@@ -120,7 +145,7 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 
 1. ~~SDK 未发布~~：已推送并合入 `p2p-sdk` `main`（`e2f5cfb`），其 GitHub CI 全绿。
 2. ~~CI 无法运行~~：依赖已改为 GitHub URL + 固定 `rev`，干净 checkout 可构建。
-3. ~~代码分支未推送~~：`feat/v0.1-implementation` 已合并到 `main`，tag `v0.1.0-rc.1` 通过 GitHub Actions 发布。
+3. ~~代码分支未推送~~：`feat/v0.1-implementation` 已合并到 `main`，tag `v0.1.0-rc.1` 通过 GitHub Actions 发布；rc.2 已在 `main` `d7b54a5` 上以 tag `v0.1.0-rc.2` 发布并通过 CI/Release。
 4. **v0.1 Gate 未闭环**：SPEC §1.2/§12.2 的真实双机手工项尚未执行（见下节）。
 
 ## 7. 手工验收清单（SPEC §12.2，均未勾选）
@@ -150,6 +175,19 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [007](../issues/007-failure-mtu-reconnect.md) | M3 | 失败语义、MTU/ICMP、重连缓冲、清理 | closed |
 | [008](../issues/008-cli-complete-packaging.md) | M4 | CLI 补全、doctor/日志脱敏 | closed |
 | [009](../issues/009-acceptance-status.md) | Gate | 验收、状态与交接 | closed |
+| [010](../issues/010-runtime-dir-fallback.md) | UX | 运行时目录回退 | closed |
+| [011](../issues/011-chinese-cli-help.md) | UX | CLI 中文帮助与输出 | closed |
+| [012](../issues/012-interactive-cli.md) | UX | 无子命令交互式 CLI | closed |
+| [013](../issues/013-zero-handwritten-config.md) | UX | 零手写配置与自动虚拟 IP | closed |
+| [014](../issues/014-release-rc2.md) | 发布 | rc.2 构建与发布 | closed |
+| [015](../issues/015-real-two-machine-acceptance.md) | Gate | 真实多机手工验收（rc.3） | open（用户执行） |
+| 016 | UX | 完全移除服务管理器交付 | closed |
+| [017](../issues/017-spec-v01-introduction.md) | 规格 | 单层交互、XDG、顺序地址、介绍 | closed（`2d1bd69`） |
+| [018](../issues/018-config-path-privilege.md) | UX | 配置路径与免 root | closed（`e4d402a`） |
+| [019](../issues/019-interactive-single-layer.md) | UX | 单层交互与命令菜单 | closed（`451d650`） |
+| [020](../issues/020-sequential-address-roster.md) | 多节点 | 顺序地址与地址簿 | closed（`1b29cd7`） |
+| [021](../issues/021-peer-introduction.md) | 多节点 | 介绍与自动建链 | closed（`3408340`，审查修复 `c4238f7`/`75d04bc`） |
+| [022](../issues/022-release-rc3.md) | 发布 | rc.3 构建与发布 | in-progress（发布中；待 tag/Release） |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 

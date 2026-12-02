@@ -7,7 +7,9 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{broadcast, watch};
 
 use net_core::actor::ActorHandle;
-use net_core::config::{default_config_path, load_config, NetworkConfig, VirtualIp};
+use net_core::config::{load_config, NetworkConfig, VirtualIp};
+use net_core::config_path::{resolve_config_path, sudo_owner};
+use net_core::config_store::Owner;
 use net_core::control::{bind_listener, default_socket_path, serve_with_shutdown};
 use net_core::domain::Event;
 use net_core::engine::spawn_data_plane;
@@ -38,8 +40,8 @@ pub struct RunArgs {
 pub fn run(args: RunArgs) -> ExitCode {
     logging::init(args.verbose);
     let redaction = Redaction::new(args.verbose);
-    let config = match resolve_config(&args) {
-        Ok(config) => config,
+    let (config, config_path) = match resolve_config(&args) {
+        Ok(resolved) => resolved,
         Err(code) => return code,
     };
     if args.dry_run {
@@ -56,20 +58,20 @@ pub fn run(args: RunArgs) -> ExitCode {
             return ExitCode::from(7);
         }
     };
-    runtime.block_on(run_engine(config, redaction))
+    runtime.block_on(run_engine(config, config_path, sudo_owner(), redaction))
 }
 
-fn resolve_config(args: &RunArgs) -> Result<NetworkConfig, ExitCode> {
-    let path = args
-        .config
-        .clone()
-        .or_else(default_config_path)
-        .ok_or_else(|| {
-            eprintln!("run: 未提供配置路径，且未设置 XDG_CONFIG_HOME 或 HOME");
-            ExitCode::from(2)
-        })?;
-    let config = load_config(&path).map_err(|error| {
-        eprintln!("config: {error}");
+fn resolve_config(args: &RunArgs) -> Result<(NetworkConfig, std::path::PathBuf), ExitCode> {
+    let resolved = resolve_config_path(args.config.as_deref()).ok_or_else(|| {
+        eprintln!("run: 无法确定配置路径；请设置 P2P_NET_CONFIG，或先运行 `p2p-net config init`");
+        ExitCode::from(2)
+    })?;
+    let config = load_config(&resolved.path).map_err(|error| {
+        eprintln!(
+            "config: {}（{}）: {error}",
+            resolved.path.display(),
+            resolved.source.as_str()
+        );
         ExitCode::from(2)
     })?;
     let config = apply_overrides(config, args);
@@ -77,7 +79,7 @@ fn resolve_config(args: &RunArgs) -> Result<NetworkConfig, ExitCode> {
         eprintln!("config: {error}");
         ExitCode::from(2)
     })?;
-    Ok(config)
+    Ok((config, resolved.path))
 }
 
 /// Apply the CLI overrides allowed by SPEC §8.2.
@@ -113,7 +115,12 @@ fn dry_run(config: &NetworkConfig) -> ExitCode {
     }
 }
 
-async fn run_engine(config: NetworkConfig, redaction: Redaction) -> ExitCode {
+async fn run_engine(
+    config: NetworkConfig,
+    config_path: std::path::PathBuf,
+    owner: Option<Owner>,
+    redaction: Redaction,
+) -> ExitCode {
     // Install SIGINT/SIGTERM handlers before creating any resource: the TUN
     // interface becomes visible before startup finishes, so an early signal
     // must already enter the normal cleanup path (SPEC §7.4).
@@ -157,7 +164,10 @@ async fn run_engine(config: NetworkConfig, redaction: Redaction) -> ExitCode {
 
     let (events, _events_rx) = broadcast::channel(256);
     let data_plane = spawn_data_plane(&config, source, sink, events.clone());
-    let actor = ActorHandle::spawn(config.clone(), data_plane, events);
+    // The actor is the single configuration writer: runtime peer
+    // registration (ticket 020) rewrites this exact path atomically.
+    let actor =
+        ActorHandle::spawn_persistent(config.clone(), data_plane, events, config_path, owner);
     let mut event_rx = actor.subscribe();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -232,6 +242,35 @@ fn print_event(event: &Event, redaction: &Redaction) {
             }
         }
         Event::Log(record) => println!("[{}] {}", record.level, record.message),
+        Event::IntroductionStarted {
+            peer,
+            introducer,
+            session_id,
+        } => {
+            println!(
+                "peer {peer}: 开始介绍配对（介绍人 {introducer}，会话 {session_id}，信任介绍人，自动确认）"
+            );
+        }
+        Event::IntroductionSucceeded {
+            peer,
+            introducer,
+            session_id,
+        } => {
+            println!(
+                "peer {peer}: 介绍配对成功（介绍人 {introducer}，会话 {session_id}，已自动确认）"
+            );
+        }
+        Event::IntroductionFailed {
+            peer,
+            introducer,
+            session_id,
+            error,
+        } => {
+            eprintln!(
+                "peer {peer}: 介绍配对失败（介绍人 {introducer}，会话 {session_id}）: {}",
+                redaction.text(&error.to_string())
+            );
+        }
         // Pairing text is printed exactly once by the `pair` client, and
         // periodic link statistics are surfaced by `status`.
         Event::LinkStats { .. } | Event::PairingPrompt(_) => {}

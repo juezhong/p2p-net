@@ -7,9 +7,11 @@
 
 use std::net::Ipv4Addr;
 
+use tracing::warn;
+
 use crate::config::{NetworkConfig, PeerConfig, VirtualIp};
 use crate::error::{ConfigError, PairingError};
-use crate::pairing::decode_pairing_text;
+use crate::pairing::decode_envelope;
 
 /// Default network name written by first-run initialization.
 pub const DEFAULT_NETWORK_NAME: &str = "p2p";
@@ -44,23 +46,45 @@ pub enum ConfigInitError {
     InvalidConfig(#[from] ConfigError),
 }
 
-/// Default two-node config for the INVITE creator: `.1` with peer `.2`.
+/// Initial config for the INVITE creator: `.1` with no peers yet.
+///
+/// Ticket 020 removes the pre-filled `.2`: the first invite allocates the
+/// joiner's address from the address book and persists it (SPEC §8.1).
 pub fn config_for_creator() -> NetworkConfig {
-    config_with_peers(
-        default_ip(DEFAULT_CREATOR_IP),
-        vec![default_ip(DEFAULT_JOINER_IP)],
-    )
+    config_with_peers(default_ip(DEFAULT_CREATOR_IP), Vec::new())
 }
 
 /// Build the joining side's validated config from the creator's INVITE.
 ///
-/// The INVITE envelope supplies the creator's virtual IP; this side derives a
-/// free host address in the same /24. The INVITE text itself is not returned
-/// and callers must keep it only in memory (SPEC §9.1 forbids writing pairing
-/// text to disk).
+/// A v2 INVITE supplies the address the creator assigned (`assigned_ip`) and
+/// the creator's address book (`roster`); this side uses the assigned address
+/// directly and takes the roster, minus itself, as its peer list. A legacy
+/// INVITE (no v2 fields) falls back to the old `creator ± 1` rule and peers
+/// with the creator only. The INVITE text itself is not returned and callers
+/// must keep it only in memory (SPEC §9.1 forbids writing pairing text to
+/// disk).
 pub fn config_for_invite(invite: &str) -> Result<NetworkConfig, ConfigInitError> {
-    let (_, remote_ip) = decode_pairing_text(invite)?;
-    let config = config_with_peers(derive_self_ip(remote_ip), vec![remote_ip]);
+    let envelope = decode_envelope(invite)?;
+    envelope.validate()?;
+    let (self_ip, roster) = match (envelope.assigned_ip, envelope.roster) {
+        (Some(assigned), Some(roster)) => (assigned, roster),
+        _ => {
+            warn!(
+                event = "legacy_invite",
+                category = "pairing",
+                "legacy INVITE without assigned_ip/roster; deriving the joiner address"
+            );
+            (derive_self_ip(envelope.ip), vec![envelope.ip])
+        }
+    };
+    let mut peers: Vec<VirtualIp> = Vec::with_capacity(roster.len());
+    for peer in roster {
+        if peer == self_ip || peers.contains(&peer) {
+            continue;
+        }
+        peers.push(peer);
+    }
+    let config = config_with_peers(self_ip, peers);
     config.validate()?;
     Ok(config)
 }
@@ -101,7 +125,7 @@ fn config_with_peers(self_ip: VirtualIp, peers: Vec<VirtualIp>) -> NetworkConfig
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pairing::encode_pairing_text;
+    use crate::pairing::{encode_invite_v2, encode_pairing_text};
 
     fn ip(text: &str) -> VirtualIp {
         text.parse().expect("valid test ip")
@@ -135,11 +159,12 @@ mod tests {
     }
 
     #[test]
-    fn creator_config_uses_the_default_pair() {
+    fn creator_config_contains_only_the_creator() {
+        // Ticket 020: the creator no longer pre-fills `.2`; the first invite
+        // allocates and persists the joiner's address.
         let config = config_for_creator();
         assert_eq!(config.virtual_ip, ip(DEFAULT_CREATOR_IP));
-        assert_eq!(config.peers.len(), 1);
-        assert_eq!(config.peers[0].virtual_ip, ip(DEFAULT_JOINER_IP));
+        assert!(config.peers.is_empty());
         assert_eq!(config.prefix_len, 24);
         assert_eq!(config.mtu, DEFAULT_MTU);
         assert_eq!(config.tun_name, DEFAULT_TUN_NAME);
@@ -154,6 +179,35 @@ mod tests {
         assert_eq!(config.peers.len(), 1);
         assert_eq!(config.peers[0].virtual_ip, ip("10.77.0.1"));
         config.validate().expect("joiner config validates");
+    }
+
+    #[test]
+    fn joiner_config_reads_v2_assigned_ip_and_roster() {
+        let invite = encode_invite_v2(
+            "sdk-invite",
+            ip("10.77.0.1"),
+            ip("10.77.0.4"),
+            &[ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.4")],
+        );
+        let config = config_for_invite(&invite).expect("joiner init from v2");
+        assert_eq!(config.virtual_ip, ip("10.77.0.4"));
+        // The roster becomes the peer list with this node's own address
+        // removed; the creator and earlier joiners are kept.
+        let peers: Vec<VirtualIp> = config.peers.iter().map(|peer| peer.virtual_ip).collect();
+        assert_eq!(peers, vec![ip("10.77.0.1"), ip("10.77.0.2")]);
+        config.validate().expect("v2 joiner config validates");
+    }
+
+    #[test]
+    fn joiner_config_rejects_duplicate_roster_entries() {
+        let invite = encode_invite_v2(
+            "sdk-invite",
+            ip("10.77.0.1"),
+            ip("10.77.0.3"),
+            &[ip("10.77.0.1"), ip("10.77.0.1"), ip("10.77.0.3")],
+        );
+        let err = config_for_invite(&invite).unwrap_err();
+        assert!(matches!(err, ConfigInitError::InvalidInvite(_)), "{err}");
     }
 
     #[test]
@@ -212,10 +266,9 @@ mod tests {
             vec![ip(DEFAULT_CREATOR_IP)],
         );
         assert_eq!(joiner.virtual_ip, ip(DEFAULT_JOINER_IP));
-        assert!(creator
-            .peers
-            .iter()
-            .any(|peer| peer.virtual_ip == joiner.virtual_ip));
+        assert!(creator.peers.is_empty(), "creator starts with no peers");
+        assert_eq!(joiner.peers.len(), 1);
+        assert_eq!(joiner.peers[0].virtual_ip, creator.virtual_ip);
         creator.validate().expect("creator config");
         joiner.validate().expect("joiner config");
     }

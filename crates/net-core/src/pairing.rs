@@ -19,6 +19,7 @@ use p2p_sdk::{
     TransportTuning,
 };
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::config::VirtualIp;
 use crate::error::{NetError, PairingError, TransportError};
@@ -32,60 +33,185 @@ pub const PAIRING_ENVELOPE_PREFIX: &str = "p2pnet1:";
 /// (the CLI actor enforces its own 120 s step timeout).
 const INVITE_VALIDITY_SECS: u64 = 1200;
 
-/// JSON payload carried inside the envelope.
+/// JSON payload carried inside the envelope (wire form).
+///
+/// Ticket 020 adds the optional `assigned_ip` and `roster` fields. Both are
+/// omitted from legacy envelopes so the original `{"sdk", "ip"}` shape stays
+/// byte-for-byte stable.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Envelope {
+struct WireEnvelope {
     /// Raw SDK INVITE or REPLY text.
     sdk: String,
     /// Virtual IP of the side that generated this text.
     ip: VirtualIp,
+    /// Address the creator assigned to the joining side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assigned_ip: Option<VirtualIp>,
+    /// Creator's address book, including the creator itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roster: Option<Vec<VirtualIp>>,
 }
 
-/// Wrap raw SDK pairing text in the `p2pnet1` envelope.
-pub fn encode_pairing_text(sdk_text: &str, ip: VirtualIp) -> String {
-    let envelope = Envelope {
-        sdk: sdk_text.to_owned(),
-        ip,
+/// Decoded `p2pnet1` envelope (v2, or a legacy envelope without the new
+/// fields).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingEnvelope {
+    /// Raw SDK INVITE or REPLY text.
+    pub sdk: String,
+    /// Virtual IP of the side that generated this text.
+    pub ip: VirtualIp,
+    /// Address assigned to the joining side (v2 only).
+    pub assigned_ip: Option<VirtualIp>,
+    /// Creator's address book (v2 only).
+    pub roster: Option<Vec<VirtualIp>>,
+}
+
+impl PairingEnvelope {
+    /// Validate a v2 envelope against SPEC §9.1.
+    ///
+    /// Legacy envelopes (both fields absent) are valid. A v2 envelope must
+    /// carry both fields, keep every roster entry unique and inside the
+    /// creator's /24, include the creator, and assign a distinct host address
+    /// in the same /24. The assigned address may appear in the roster: the
+    /// creator registers the joiner before building the book (SPEC example).
+    pub fn validate(&self) -> Result<(), PairingError> {
+        match (&self.assigned_ip, &self.roster) {
+            (None, None) => Ok(()),
+            (Some(assigned), Some(roster)) => {
+                if !self.ip.is_same_subnet(*assigned) {
+                    return Err(PairingError::InvalidText(format!(
+                        "assigned IP {assigned} is outside the creator's /24"
+                    )));
+                }
+                if *assigned == self.ip {
+                    return Err(PairingError::Conflict(self.ip));
+                }
+                let mut seen: Vec<VirtualIp> = Vec::with_capacity(roster.len());
+                for entry in roster {
+                    if !self.ip.is_same_subnet(*entry) {
+                        return Err(PairingError::InvalidText(format!(
+                            "roster entry {entry} is outside the creator's /24"
+                        )));
+                    }
+                    if seen.contains(entry) {
+                        return Err(PairingError::InvalidText(format!(
+                            "duplicate roster entry {entry}"
+                        )));
+                    }
+                    seen.push(*entry);
+                }
+                if !seen.contains(&self.ip) {
+                    return Err(PairingError::InvalidText(
+                        "roster does not include the creator's virtual IP".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(PairingError::InvalidText(
+                "assigned_ip and roster must appear together".to_string(),
+            )),
+        }
+    }
+
+    /// Whether this is a legacy envelope with no v2 fields.
+    pub fn is_legacy(&self) -> bool {
+        self.assigned_ip.is_none() && self.roster.is_none()
+    }
+}
+
+fn encode_envelope(envelope: PairingEnvelope) -> String {
+    let wire = WireEnvelope {
+        sdk: envelope.sdk,
+        ip: envelope.ip,
+        assigned_ip: envelope.assigned_ip,
+        roster: envelope.roster,
     };
-    let json = serde_json::to_vec(&envelope).expect("pairing envelope is always serializable");
+    let json = serde_json::to_vec(&wire).expect("pairing envelope is always serializable");
     format!("{PAIRING_ENVELOPE_PREFIX}{}", STANDARD.encode(json))
 }
 
-/// Decode a `p2pnet1` envelope into `(raw SDK text, sender virtual IP)`.
+/// Wrap raw SDK pairing text in the legacy `p2pnet1` envelope (`sdk` + `ip`).
+pub fn encode_pairing_text(sdk_text: &str, ip: VirtualIp) -> String {
+    encode_envelope(PairingEnvelope {
+        sdk: sdk_text.to_owned(),
+        ip,
+        assigned_ip: None,
+        roster: None,
+    })
+}
+
+/// Wrap raw SDK INVITE text in a v2 envelope carrying the assigned address
+/// and the creator's address book (SPEC §9.1).
+pub fn encode_invite_v2(
+    sdk_text: &str,
+    ip: VirtualIp,
+    assigned_ip: VirtualIp,
+    roster: &[VirtualIp],
+) -> String {
+    encode_envelope(PairingEnvelope {
+        sdk: sdk_text.to_owned(),
+        ip,
+        assigned_ip: Some(assigned_ip),
+        roster: Some(roster.to_vec()),
+    })
+}
+
+/// Decode a `p2pnet1` envelope, keeping the v2 fields when present.
 ///
 /// A wrong prefix, invalid base64, malformed JSON and an invalid virtual IP
 /// all map to [`PairingError::InvalidText`].
-pub fn decode_pairing_text(text: &str) -> Result<(String, VirtualIp), PairingError> {
+pub fn decode_envelope(text: &str) -> Result<PairingEnvelope, PairingError> {
     let encoded = text.strip_prefix(PAIRING_ENVELOPE_PREFIX).ok_or_else(|| {
         PairingError::InvalidText(format!("missing {PAIRING_ENVELOPE_PREFIX} prefix"))
     })?;
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|err| PairingError::InvalidText(format!("invalid base64: {err}")))?;
-    let envelope: Envelope = serde_json::from_slice(&bytes)
+    let wire: WireEnvelope = serde_json::from_slice(&bytes)
         .map_err(|err| PairingError::InvalidText(format!("invalid JSON: {err}")))?;
+    Ok(PairingEnvelope {
+        sdk: wire.sdk,
+        ip: wire.ip,
+        assigned_ip: wire.assigned_ip,
+        roster: wire.roster,
+    })
+}
+
+/// Decode a `p2pnet1` envelope into `(raw SDK text, sender virtual IP)`.
+pub fn decode_pairing_text(text: &str) -> Result<(String, VirtualIp), PairingError> {
+    let envelope = decode_envelope(text)?;
     Ok((envelope.sdk, envelope.ip))
 }
 
 /// Decode an envelope and check it against this side's virtual IP and the peer
 /// IP the user asked to pair with.
+///
+/// A v2 envelope must assign exactly this side's virtual IP.
 fn decode_for_peer(
     text: &str,
     self_ip: VirtualIp,
     peer: VirtualIp,
-) -> Result<String, PairingError> {
-    let (sdk_text, remote_ip) = decode_pairing_text(text)?;
-    if remote_ip == self_ip {
-        return Err(PairingError::Conflict(remote_ip));
+) -> Result<PairingEnvelope, PairingError> {
+    let envelope = decode_envelope(text)?;
+    envelope.validate()?;
+    if envelope.ip == self_ip {
+        return Err(PairingError::Conflict(envelope.ip));
     }
-    if remote_ip != peer {
+    if envelope.ip != peer {
         return Err(PairingError::PeerMismatch {
             expected: peer,
-            actual: remote_ip,
+            actual: envelope.ip,
         });
     }
-    Ok(sdk_text)
+    if let Some(assigned) = envelope.assigned_ip {
+        if assigned != self_ip {
+            return Err(PairingError::InvalidText(format!(
+                "assigned IP {assigned} does not match this node's virtual IP {self_ip}"
+            )));
+        }
+    }
+    Ok(envelope)
 }
 
 /// In-progress pairing session for one peer.
@@ -161,6 +287,51 @@ impl Pairing {
         Ok((pairing, text))
     }
 
+    /// Generate a v2 INVITE assigning `assigned_ip` to the joiner, using
+    /// automatic interface and STUN discovery.
+    pub async fn create_assigning(
+        peer: VirtualIp,
+        self_ip: VirtualIp,
+        assigned_ip: VirtualIp,
+        roster: Vec<VirtualIp>,
+    ) -> Result<(Self, String), NetError> {
+        let interfaces = discover_local_interfaces()?;
+        let stun = p2p_sdk::direct_peer::discover_default_stun().await;
+        Self::create_assigning_with(peer, self_ip, assigned_ip, roster, &interfaces, &stun).await
+    }
+
+    /// Generate a v2 INVITE with explicit local interfaces and STUN servers.
+    pub async fn create_assigning_with(
+        peer: VirtualIp,
+        self_ip: VirtualIp,
+        assigned_ip: VirtualIp,
+        roster: Vec<VirtualIp>,
+        local_interfaces: &[SocketAddr],
+        stun: &[SocketAddr],
+    ) -> Result<(Self, String), NetError> {
+        // Validate the v2 fields before touching the network.
+        PairingEnvelope {
+            sdk: String::new(),
+            ip: self_ip,
+            assigned_ip: Some(assigned_ip),
+            roster: Some(roster.clone()),
+        }
+        .validate()?;
+        let (pending, invite) =
+            begin_creator(local_interfaces, stun, unix_now()?, INVITE_VALIDITY_SECS)
+                .await
+                .map_err(map_direct_peer_error)?;
+        let text = encode_invite_v2(&invite, self_ip, assigned_ip, &roster);
+        let pairing = Self {
+            peer,
+            self_ip,
+            state: Some(State::AwaitingReply(pending)),
+            confirmation: None,
+            comparison_code: None,
+        };
+        Ok((pairing, text))
+    }
+
     /// Join an INVITE with explicit local interfaces and STUN servers.
     pub async fn join_with(
         invite: &str,
@@ -169,7 +340,15 @@ impl Pairing {
         local_interfaces: &[SocketAddr],
         stun: &[SocketAddr],
     ) -> Result<(Self, String), NetError> {
-        let sdk_invite = decode_for_peer(invite, self_ip, peer)?;
+        let envelope = decode_for_peer(invite, self_ip, peer)?;
+        if envelope.is_legacy() {
+            warn!(
+                event = "legacy_invite",
+                category = "pairing",
+                "legacy INVITE without assigned_ip/roster; deriving the joiner address"
+            );
+        }
+        let sdk_invite = envelope.sdk;
         let (ready, reply) = begin_joiner(&sdk_invite, local_interfaces, stun, unix_now()?)
             .await
             .map_err(map_direct_peer_error)?;
@@ -200,7 +379,7 @@ impl Pairing {
                     }
                 };
                 let ready = pending
-                    .receive_reply_now(&sdk_reply)
+                    .receive_reply_now(&sdk_reply.sdk)
                     .map_err(map_direct_peer_error)?;
                 self.state = Some(State::ReadyCreator(ready));
                 self.finish_ready()
@@ -336,6 +515,148 @@ mod tests {
         addr.parse().expect("valid test virtual ip")
     }
 
+    fn v2() -> String {
+        encode_invite_v2(
+            "INVITE-raw-text",
+            ip("10.77.0.1"),
+            ip("10.77.0.4"),
+            &[ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.4")],
+        )
+    }
+
+    #[test]
+    fn v2_envelope_roundtrips_assigned_ip_and_roster() {
+        let envelope = decode_envelope(&v2()).expect("valid v2 envelope");
+        assert_eq!(envelope.sdk, "INVITE-raw-text");
+        assert_eq!(envelope.ip, ip("10.77.0.1"));
+        assert_eq!(envelope.assigned_ip, Some(ip("10.77.0.4")));
+        assert_eq!(
+            envelope.roster,
+            Some(vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.4")])
+        );
+        envelope.validate().expect("valid envelope");
+    }
+
+    #[test]
+    fn v2_json_shape_is_stable() {
+        let text = v2();
+        let payload = text
+            .strip_prefix(PAIRING_ENVELOPE_PREFIX)
+            .expect("prefix present");
+        let bytes = STANDARD.decode(payload).expect("valid base64");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("valid json");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "sdk": "INVITE-raw-text",
+                "ip": "10.77.0.1",
+                "assigned_ip": "10.77.0.4",
+                "roster": ["10.77.0.1", "10.77.0.2", "10.77.0.4"]
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_envelopes_decode_without_the_v2_fields() {
+        let envelope =
+            decode_envelope(&encode_pairing_text("sdk", ip("10.77.0.1"))).expect("legacy");
+        assert_eq!(envelope.assigned_ip, None);
+        assert_eq!(envelope.roster, None);
+        envelope.validate().expect("legacy envelope is valid");
+    }
+
+    #[test]
+    fn v2_validation_rejects_duplicate_roster_entries() {
+        let envelope = PairingEnvelope {
+            sdk: "sdk".into(),
+            ip: ip("10.77.0.1"),
+            assigned_ip: Some(ip("10.77.0.4")),
+            roster: Some(vec![ip("10.77.0.1"), ip("10.77.0.1")]),
+        };
+        assert!(matches!(
+            envelope.validate(),
+            Err(PairingError::InvalidText(_))
+        ));
+    }
+
+    #[test]
+    fn v2_validation_requires_the_roster_to_include_the_creator() {
+        let envelope = PairingEnvelope {
+            sdk: "sdk".into(),
+            ip: ip("10.77.0.1"),
+            assigned_ip: Some(ip("10.77.0.4")),
+            roster: Some(vec![ip("10.77.0.2"), ip("10.77.0.4")]),
+        };
+        assert!(matches!(
+            envelope.validate(),
+            Err(PairingError::InvalidText(_))
+        ));
+    }
+
+    #[test]
+    fn v2_validation_rejects_invalid_assigned_addresses() {
+        // Equal to the creator.
+        let equal = PairingEnvelope {
+            sdk: "sdk".into(),
+            ip: ip("10.77.0.1"),
+            assigned_ip: Some(ip("10.77.0.1")),
+            roster: Some(vec![ip("10.77.0.1")]),
+        };
+        assert!(equal.validate().is_err());
+
+        // Outside the /24.
+        let outside = PairingEnvelope {
+            sdk: "sdk".into(),
+            ip: ip("10.77.0.1"),
+            assigned_ip: Some(ip("10.88.0.4")),
+            roster: Some(vec![ip("10.77.0.1")]),
+        };
+        assert!(outside.validate().is_err());
+    }
+
+    #[test]
+    fn v2_assigned_and_roster_must_appear_together() {
+        let assigned_only = PairingEnvelope {
+            sdk: "sdk".into(),
+            ip: ip("10.77.0.1"),
+            assigned_ip: Some(ip("10.77.0.4")),
+            roster: None,
+        };
+        assert!(assigned_only.validate().is_err());
+
+        let roster_only = PairingEnvelope {
+            sdk: "sdk".into(),
+            ip: ip("10.77.0.1"),
+            assigned_ip: None,
+            roster: Some(vec![ip("10.77.0.1")]),
+        };
+        assert!(roster_only.validate().is_err());
+    }
+
+    #[test]
+    fn v2_validation_rejects_a_roster_entry_outside_the_subnet() {
+        let envelope = PairingEnvelope {
+            sdk: "sdk".into(),
+            ip: ip("10.77.0.1"),
+            assigned_ip: Some(ip("10.77.0.4")),
+            roster: Some(vec![ip("10.77.0.1"), ip("10.88.0.2")]),
+        };
+        assert!(envelope.validate().is_err());
+    }
+
+    #[test]
+    fn v2_reserved_assigned_address_may_appear_in_the_roster() {
+        // SPEC §9.1 example: the creator registers the assigned peer before
+        // building the roster, so `.4` appears there as its own reserved slot.
+        let envelope = PairingEnvelope {
+            sdk: "sdk".into(),
+            ip: ip("10.77.0.1"),
+            assigned_ip: Some(ip("10.77.0.4")),
+            roster: Some(vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.4")]),
+        };
+        envelope.validate().expect("reserved address is allowed");
+    }
+
     #[test]
     fn envelope_roundtrips() {
         let self_ip = ip("10.77.0.1");
@@ -411,7 +732,10 @@ mod tests {
         let self_ip = ip("10.77.0.1");
         let peer = ip("10.77.0.2");
         let text = encode_pairing_text("sdk-text", peer);
-        assert_eq!(decode_for_peer(&text, self_ip, peer).unwrap(), "sdk-text");
+        assert_eq!(
+            decode_for_peer(&text, self_ip, peer).unwrap().sdk,
+            "sdk-text"
+        );
     }
 
     #[test]

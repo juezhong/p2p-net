@@ -3,10 +3,14 @@
 //! Only type definitions live here in M0; `MockLink` (003) and
 //! `QuicDatagramLink` (005) provide implementations.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+
+use crate::introduction::ControlTransport;
 
 /// Lifecycle of one [`PacketLink`]. A changed `generation` means the
 /// underlying connection was rebuilt.
@@ -124,6 +128,14 @@ pub trait PacketLink: Send + Sync {
 
     /// Snapshot current counters.
     fn stats(&self) -> LinkStats;
+
+    /// Whether this link also exposes an authenticated control stream.
+    ///
+    /// The control channel is separate from the DATAGRAM data plane
+    /// (SPEC §9.6.1). Implementations without one keep the default.
+    fn control(&self) -> Option<Arc<dyn ControlTransport>> {
+        None
+    }
 
     /// Close the link and release resources.
     async fn shutdown(&self);
