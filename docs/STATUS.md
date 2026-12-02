@@ -2,9 +2,9 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
-## 2026-12-02：v0.1.0-rc.3 发布准备
+## 2026-12-02：v0.1.0-rc.3 发布
 
-- 集成基线：`feat/v0.1-rc3-intro` @ `baa980e`。票 017–021 与 rc.3 审查修复均已合入；本文档提交前会再 `git merge feat/v0.1-rc3-intro` 确认快进。
+- 发布基线：`main` @ `d4b52d8`（tag `v0.1.0-rc.3`）。票 017–021 与 rc.3 审查修复均已合入。
 - 已合入能力：
   - **配置先行**：普通用户先运行 `p2p-net config init`（唯一角色选择点），再运行 `sudo p2p-net` 启动引擎；无调用者配置的 `sudo p2p-net` 只打印引导，不写 root 或 `/etc` 配置；创建/加入待办只在引擎可达且首次动作成功后消费一次。
   - **单层交互**：`config init` 选择创建/加入后直接生成配置与一次性待办；`sudo p2p-net` 首次启动直接进入 INVITE 或 REPLY/比较码流程，不再二次选择；命令式菜单启动时打印一次。
@@ -23,7 +23,11 @@
   - `send_control` 在 actor 内等待发送，慢链路或对端不读时可能阻塞该 actor 的其他事件。
   - 控制通道的压力/洪泛尚无基准测试，仅有队列上限与并发上限的组件测试。
   - 真实 NAT、真实三机介绍建链、断开介绍人后的数据可用性仍未验证，归票 015。
-- 发布动作：tag `v0.1.0-rc.3`、GitHub Release、资产下载与 SHA256 校验均**尚未执行**；票 022 保持 in-progress。
+- 发布结果（2026-12-02）：
+  - tag `v0.1.0-rc.3` 指向 `d4b52d8`，已推送；GitHub Release（prerelease）：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.3>
+  - CI main run `46810508343`、tag CI run `46810535525`、Release run `46810535528` 均成功。
+  - 资产已下载并 `sha256sum -c SHA256SUMS` 全部 OK；musl 产物直接运行 `--version` 输出 `p2p-net 0.1.0`，`--help` 正常；gnu 在本地旧 glibc 上按预期报 `GLIBC_2.38` 缺失，旧主机请用 musl。SHA256：musl `38169ff3622401f6b96f3a350fe291c9efbbdd7bd66163d799f72627e8291a8f`，gnu `4db65550c35609ba94b2404f0456dafacef05c6e6bae72f78c38917e4830b372`。
+  - 票 022 已关闭；真实双机/三机与真实 NAT 仍由票 015 手工验收，本文不把自动化证据扩写为真实 Gate。
 
 ## 2026-12-02：v0.1.0-rc.2 发布准备
 
@@ -50,9 +54,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 分支 | 集成分支 `feat/v0.1-rc3-intro` @ `baa980e`（017–021 与审查修复已合入） |
-| 验收基线 tip | `v0.1.0-rc.3` 候选 = `baa980e`；上一发布 tag `v0.1.0-rc.2`（指向 `d7b54a5`） |
-| 阶段 | **rc.3 发布准备，待 tag/Release；真实多机 Gate 未执行。** |
+| 分支 | `main` @ `d4b52d8`（017–021 与审查修复已合入） |
+| 验收基线 tip | tag `v0.1.0-rc.3`（指向 `d4b52d8`）；上一发布 tag `v0.1.0-rc.2`（指向 `d7b54a5`） |
+| 阶段 | **rc.3 预编译产物已发布（prerelease）；真实多机 Gate 未执行。** |
 | 验证环境 | Linux 5.4.0-150-generic x86_64；rustc 1.100.0；cargo 1.100.0；GitHub Actions `ubuntu-latest`（CI/Release） |
 | SDK | `p2p-sdk` **0.2.0** @ `e2f5cfb`，GitHub（`https://github.com/juezhong/p2p-sdk`） |
 
@@ -187,7 +191,7 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [019](../issues/019-interactive-single-layer.md) | UX | 单层交互与命令菜单 | closed（`451d650`） |
 | [020](../issues/020-sequential-address-roster.md) | 多节点 | 顺序地址与地址簿 | closed（`1b29cd7`） |
 | [021](../issues/021-peer-introduction.md) | 多节点 | 介绍与自动建链 | closed（`3408340`，审查修复 `c4238f7`/`75d04bc`） |
-| [022](../issues/022-release-rc3.md) | 发布 | rc.3 构建与发布 | in-progress（发布中；待 tag/Release） |
+| [022](../issues/022-release-rc3.md) | 发布 | rc.3 构建与发布 | closed（tag `v0.1.0-rc.3`，Release run `46810535528`） |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 
