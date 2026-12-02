@@ -29,6 +29,18 @@ pub enum SessionState {
     Closed,
 }
 
+/// How a peer session was established (ticket 021, SPEC §9.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingOrigin {
+    /// The user exchanged INVITE/REPLY and checked the comparison code.
+    #[default]
+    Manual,
+    /// An already authenticated peer introduced the two sides; the
+    /// comparison code was auto-accepted, so security rests on the introducer.
+    Introduced,
+}
+
 /// Whole-engine state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -162,6 +174,29 @@ pub enum Event {
     },
     /// Pairing text or comparison code for the user.
     PairingPrompt(PairingPrompt),
+    /// An introduced pairing flow started.
+    IntroductionStarted {
+        /// Peer being introduced.
+        peer: VirtualIp,
+        /// Authenticated peer relaying the pairing signalling.
+        introducer: VirtualIp,
+    },
+    /// An introduced pairing established a direct link.
+    IntroductionSucceeded {
+        /// Peer that became directly connected.
+        peer: VirtualIp,
+        /// Authenticated peer that relayed the pairing signalling.
+        introducer: VirtualIp,
+    },
+    /// An introduced pairing failed; a later roster/connection event may retry.
+    IntroductionFailed {
+        /// Peer being introduced.
+        peer: VirtualIp,
+        /// Authenticated peer that was asked to relay the signalling.
+        introducer: VirtualIp,
+        /// Failure reason.
+        error: NetError,
+    },
     /// Periodic per-peer link statistics.
     LinkStats {
         /// Peer the statistics belong to.
@@ -253,6 +288,53 @@ mod tests {
                     "rtt_ms": 6
                 }
             }})
+        );
+    }
+
+    #[test]
+    fn introduction_event_json_fields_are_stable() {
+        let event = Event::IntroductionSucceeded {
+            peer: ip("10.77.0.3"),
+            introducer: ip("10.77.0.2"),
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({"IntroductionSucceeded": {"peer": "10.77.0.3", "introducer": "10.77.0.2"}})
+        );
+
+        let event = Event::IntroductionFailed {
+            peer: ip("10.77.0.3"),
+            introducer: ip("10.77.0.2"),
+            error: NetError::Transport(TransportError::NoDirectPath),
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            json!({"IntroductionFailed": {
+                "peer": "10.77.0.3",
+                "introducer": "10.77.0.2",
+                "error": {"transport": "no_direct_path"}
+            }})
+        );
+        assert_eq!(
+            serde_json::from_value::<Event>(serde_json::to_value(event).unwrap()).unwrap(),
+            Event::IntroductionFailed {
+                peer: ip("10.77.0.3"),
+                introducer: ip("10.77.0.2"),
+                error: NetError::Transport(TransportError::NoDirectPath),
+            }
+        );
+    }
+
+    #[test]
+    fn pairing_origin_defaults_to_manual_and_serializes_snake_case() {
+        assert_eq!(PairingOrigin::default(), PairingOrigin::Manual);
+        assert_eq!(
+            serde_json::to_value(PairingOrigin::Manual).unwrap(),
+            json!("manual")
+        );
+        assert_eq!(
+            serde_json::to_value(PairingOrigin::Introduced).unwrap(),
+            json!("introduced")
         );
     }
 

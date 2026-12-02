@@ -377,9 +377,13 @@ mod tests {
                 generation: None,
                 rtt_ms: None,
                 stats: LinkStats::default(),
+                origin: crate::domain::PairingOrigin::Manual,
+                introduced_by: None,
+                control_available: false,
             }],
             drop_unknown_destination: 0,
             drop_invalid: 0,
+            introduction: crate::actor::IntroductionStatus::default(),
         }
     }
 

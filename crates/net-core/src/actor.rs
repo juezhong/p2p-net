@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,19 +24,122 @@ use tracing::{debug, info, warn};
 use crate::config::{NetworkConfig, VirtualIp};
 use crate::config_store::{write_config_atomic, Owner};
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
-use crate::domain::{Command, EngineState, Event, PairAction, PairingPrompt, SessionState};
+use crate::domain::{
+    Command, EngineState, Event, PairAction, PairingOrigin, PairingPrompt, SessionState,
+};
 use crate::engine::DataPlaneHandle;
 use crate::error::{NetError, PairingError};
-use crate::link::LinkStats;
+use crate::introduction::{
+    is_deterministic_creator, select_introducer, validate_pair_offer, ControlBody, ControlDedup,
+    ControlMessage, ControlTransport,
+};
+use crate::link::{LinkStats, PacketLink};
 use crate::pairing::{decode_envelope, Pairing};
 use crate::roster;
-use crate::sdk_link::{transport_tuning, QuicDatagramLink};
+use crate::sdk_link::transport_tuning;
 use crate::util::catch_panic;
 
 /// Default pairing step timeout (SPEC §9.1).
 pub const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 /// Capacity of the actor command channel.
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
+/// Maximum automatic introduction attempts per target between success/failure.
+const MAX_INTRODUCTIONS: u32 = 3;
+/// Base retry delay after a failed introduction (grows linearly, capped).
+const INTRODUCTION_BACKOFF: Duration = Duration::from_millis(250);
+
+/// One in-flight pairing session, abstracted so tests can replace the SDK.
+///
+/// Production uses [`Pairing`]; the actor only sees envelope text, the
+/// comparison code and the resulting [`PacketLink`].
+#[async_trait]
+pub(crate) trait PairingFlow: Send + Sync {
+    /// Submit the remote REPLY; returns the comparison code when ready.
+    fn submit_reply(&mut self, reply: &str) -> Result<Option<String>, NetError>;
+
+    /// Current comparison code, if both sides are ready.
+    fn comparison_code(&self) -> Option<&str>;
+
+    /// Record the comparison-code decision.
+    fn confirm(&mut self) -> Result<(), NetError>;
+
+    /// Establish the authenticated transport and wrap it as a packet link.
+    async fn connect(self: Box<Self>) -> Result<Box<dyn PacketLink>, NetError>;
+}
+
+/// Creates pairing flows and their out-of-band text.
+#[async_trait]
+pub(crate) trait PairingBackend: Send + Sync {
+    /// Creator side. `assignment` carries the v2 assigned address and roster.
+    async fn create(
+        &self,
+        peer: VirtualIp,
+        self_ip: VirtualIp,
+        assignment: Option<(VirtualIp, Vec<VirtualIp>)>,
+    ) -> Result<(Box<dyn PairingFlow>, String), NetError>;
+
+    /// Joiner side.
+    async fn join(
+        &self,
+        invite: &str,
+        peer: VirtualIp,
+        self_ip: VirtualIp,
+    ) -> Result<(Box<dyn PairingFlow>, String), NetError>;
+}
+
+/// Production backend wrapping [`Pairing`] and [`QuicDatagramLink`].
+struct SdkPairingBackend;
+
+#[async_trait]
+impl PairingBackend for SdkPairingBackend {
+    async fn create(
+        &self,
+        peer: VirtualIp,
+        self_ip: VirtualIp,
+        assignment: Option<(VirtualIp, Vec<VirtualIp>)>,
+    ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+        let (pairing, text) = match assignment {
+            Some((assigned, book)) => {
+                Pairing::create_assigning(peer, self_ip, assigned, book).await?
+            }
+            None => Pairing::create(peer, self_ip).await?,
+        };
+        Ok((Box::new(pairing), text))
+    }
+
+    async fn join(
+        &self,
+        invite: &str,
+        peer: VirtualIp,
+        self_ip: VirtualIp,
+    ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+        let (pairing, text) = Pairing::join(invite, peer, self_ip).await?;
+        Ok((Box::new(pairing), text))
+    }
+}
+
+#[async_trait]
+impl PairingFlow for Pairing {
+    fn submit_reply(&mut self, reply: &str) -> Result<Option<String>, NetError> {
+        Pairing::submit_reply(self, reply)?;
+        Ok(self.comparison_code().map(str::to_owned))
+    }
+
+    fn comparison_code(&self) -> Option<&str> {
+        Pairing::comparison_code(self)
+    }
+
+    fn confirm(&mut self) -> Result<(), NetError> {
+        Pairing::confirm(self)
+    }
+
+    async fn connect(self: Box<Self>) -> Result<Box<dyn PacketLink>, NetError> {
+        let tuning = transport_tuning();
+        let transport = Pairing::connect(*self, tuning.clone()).await?;
+        let link = crate::sdk_link::QuicDatagramLink::new(&transport, &tuning).await?;
+        Ok(Box::new(link) as Box<dyn PacketLink>)
+    }
+}
 
 /// Status of one configured peer in a [`StatusSnapshot`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,6 +154,55 @@ pub struct PeerStatus {
     pub rtt_ms: Option<f64>,
     /// Per-link counters and effective MTU; zeroed when no link exists.
     pub stats: LinkStats,
+    /// Whether this session was manual or introduced (ticket 021).
+    #[serde(default, skip_serializing_if = "is_manual_origin")]
+    pub origin: PairingOrigin,
+    /// Introducer when `origin` is introduced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introduced_by: Option<VirtualIp>,
+    /// Whether an authenticated control stream is available for this peer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub control_available: bool,
+}
+
+fn is_manual_origin(origin: &PairingOrigin) -> bool {
+    *origin == PairingOrigin::Manual
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Aggregate introduction activity for `status`/`doctor` (ticket 021).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct IntroductionStatus {
+    /// Introduction flows started as the deterministic creator or target.
+    #[serde(default)]
+    pub started: u64,
+    /// Introduced pairings that reached `Connected`.
+    #[serde(default)]
+    pub succeeded: u64,
+    /// Introduction flows that failed or were rejected.
+    #[serde(default)]
+    pub failed: u64,
+    /// PairOffer/PairAnswer/PairCommit/PairReject messages forwarded one hop.
+    #[serde(default)]
+    pub forwarded: u64,
+    /// Incoming control messages rejected by target validation or dedup.
+    #[serde(default)]
+    pub rejected: u64,
+    /// Control frames rejected for size/framing/JSON errors.
+    #[serde(default)]
+    pub malformed: u64,
+    /// Business data forwarded by the introduction path; always zero.
+    #[serde(default)]
+    pub data_relayed: u64,
+}
+
+impl IntroductionStatus {
+    fn is_empty(&self) -> bool {
+        *self == IntroductionStatus::default()
+    }
 }
 
 /// Point-in-time snapshot returned by `QueryStatus` (SPEC §6.2, §10.3).
@@ -64,6 +217,10 @@ pub struct StatusSnapshot {
     /// Data-plane-wide count of malformed packets (SPEC §5.3).
     #[serde(default)]
     pub drop_invalid: u64,
+    /// Introduction counters; omitted while untouched so existing JSON stays
+    /// byte-for-byte stable (ticket 021).
+    #[serde(default, skip_serializing_if = "IntroductionStatus::is_empty")]
+    pub introduction: IntroductionStatus,
 }
 
 /// Result of one [`ActorHandle::execute`] call.
@@ -119,7 +276,34 @@ impl ActorHandle {
         events: broadcast::Sender<Event>,
         pairing_timeout: Duration,
     ) -> Self {
-        Self::spawn_inner(config, data_plane, events, pairing_timeout, None, None)
+        Self::spawn_inner(
+            config,
+            data_plane,
+            events,
+            pairing_timeout,
+            None,
+            None,
+            Arc::new(SdkPairingBackend),
+        )
+    }
+
+    /// Spawn with an injected pairing backend (tests simulate the SDK).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn spawn_with_backend(
+        config: NetworkConfig,
+        data_plane: DataPlaneHandle,
+        events: broadcast::Sender<Event>,
+        backend: Arc<dyn PairingBackend>,
+    ) -> Self {
+        Self::spawn_inner(
+            config,
+            data_plane,
+            events,
+            PAIRING_TIMEOUT,
+            None,
+            None,
+            backend,
+        )
     }
 
     /// Spawn the actor with a writable configuration path (ticket 020).
@@ -142,6 +326,7 @@ impl ActorHandle {
             PAIRING_TIMEOUT,
             Some(config_path),
             owner,
+            Arc::new(SdkPairingBackend),
         )
     }
 
@@ -152,6 +337,7 @@ impl ActorHandle {
         pairing_timeout: Duration,
         config_path: Option<PathBuf>,
         owner: Option<Owner>,
+        backend: Arc<dyn PairingBackend>,
     ) -> Self {
         let (commands, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (feedback_tx, feedback_rx) = mpsc::unbounded_channel();
@@ -171,6 +357,16 @@ impl ActorHandle {
             engine: EngineState::Starting,
             sessions: SessionTable::new(),
             pairing_timeout,
+            backend,
+            controls: HashMap::new(),
+            rosters: HashMap::new(),
+            introduced_by: HashMap::new(),
+            introductions: HashMap::new(),
+            dedup: ControlDedup::default(),
+            intro_stats: IntroductionStatus::default(),
+            intro_attempts: HashMap::new(),
+            intro_next_at: HashMap::new(),
+            message_counter: 1,
         };
         tokio::spawn(async move {
             if let Err(message) = catch_panic(actor.run()).await {
@@ -255,29 +451,50 @@ enum PromptKind {
     Reply,
 }
 
+/// Parameters for one (manual or introduced) pairing flow.
+struct PairingStart {
+    peer: VirtualIp,
+    kind: PromptKind,
+    invite: Option<String>,
+    assignment: Option<(VirtualIp, Vec<VirtualIp>)>,
+    origin: PairingOrigin,
+    introduced_by: Option<VirtualIp>,
+    reply: Option<oneshot::Sender<CommandOutcome>>,
+}
+
 enum Feedback {
     PairingCreated {
         peer: VirtualIp,
         pairing_id: u64,
         kind: PromptKind,
-        result: Result<(Box<Pairing>, String), NetError>,
+        result: Result<(Box<dyn PairingFlow>, String), NetError>,
     },
     Connected {
         peer: VirtualIp,
         pairing_id: u64,
-        result: Result<QuicDatagramLink, NetError>,
+        result: Result<Box<dyn PacketLink>, NetError>,
+    },
+    /// One decoded control frame arrived from `channel_from`'s authenticated
+    /// control stream.
+    Control {
+        channel_from: VirtualIp,
+        message: ControlMessage,
     },
 }
 
 struct PeerRecord {
     state: SessionState,
     pairing_id: u64,
-    pairing: Option<Pairing>,
+    pairing: Option<Box<dyn PairingFlow>>,
     job: Option<JoinHandle<()>>,
     deadline: Option<Instant>,
     /// When this peer's pairing flow started, for `duration_ms` audit logs.
     started_at: Option<Instant>,
     pending: Option<oneshot::Sender<CommandOutcome>>,
+    /// Manual pairing or introduced pairing.
+    origin: PairingOrigin,
+    /// Introducer for an introduced session.
+    introduced_by: Option<VirtualIp>,
 }
 
 impl PeerRecord {
@@ -290,6 +507,8 @@ impl PeerRecord {
             deadline: None,
             started_at: None,
             pending: None,
+            origin: PairingOrigin::Manual,
+            introduced_by: None,
         }
     }
 
@@ -364,6 +583,8 @@ impl SessionTable {
                 deadline: Some(deadline),
                 started_at: Some(Instant::now()),
                 pending: None,
+                origin: PairingOrigin::Manual,
+                introduced_by: None,
             },
         );
         Ok((pairing_id, previous))
@@ -428,6 +649,33 @@ fn ensure_configured(config: &NetworkConfig, peer: VirtualIp) -> Result<(), NetE
     }
 }
 
+/// Which half of an introduced pairing this node is running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IntroSession {
+    /// Deterministic creator; sends the offer and later the commit.
+    Creator {
+        target: VirtualIp,
+        introducer: VirtualIp,
+        session_id: String,
+    },
+    /// Target; joins the INVITE and waits for the commit before connecting.
+    Target {
+        creator: VirtualIp,
+        introducer: VirtualIp,
+        session_id: String,
+    },
+}
+
+impl IntroSession {
+    fn introducer(&self) -> VirtualIp {
+        match self {
+            IntroSession::Creator { introducer, .. } | IntroSession::Target { introducer, .. } => {
+                *introducer
+            }
+        }
+    }
+}
+
 struct Actor {
     config: NetworkConfig,
     /// Writable configuration path; `None` keeps registration in memory only.
@@ -443,6 +691,24 @@ struct Actor {
     engine: EngineState,
     sessions: SessionTable,
     pairing_timeout: Duration,
+    backend: Arc<dyn PairingBackend>,
+    /// Authenticated control stream per connected peer.
+    controls: HashMap<VirtualIp, Arc<dyn ControlTransport>>,
+    /// Latest address book received from each peer.
+    rosters: HashMap<VirtualIp, Vec<VirtualIp>>,
+    /// Peers successfully introduced by an authenticated introducer.
+    introduced_by: HashMap<VirtualIp, VirtualIp>,
+    /// In-flight introduced pairing per peer (creator or target side).
+    introductions: HashMap<VirtualIp, IntroSession>,
+    /// Bounded `(from, msg_id)` replay filter.
+    dedup: ControlDedup,
+    intro_stats: IntroductionStatus,
+    /// Automatic introduction attempts per target since the last reset.
+    intro_attempts: HashMap<VirtualIp, u32>,
+    /// Earliest time the next automatic attempt may start.
+    intro_next_at: HashMap<VirtualIp, Instant>,
+    /// Sender-unique message id sequence.
+    message_counter: u64,
 }
 
 impl Actor {
@@ -483,7 +749,7 @@ impl Actor {
                 },
                 feedback = self.feedback_rx.recv() => {
                     if let Some(feedback) = feedback {
-                        self.handle_feedback(feedback);
+                        self.handle_feedback(feedback).await;
                     }
                 }
                 event = self.engine_events.recv() => match event {
@@ -538,13 +804,15 @@ impl Actor {
                 }
                 let assigned = peer;
                 let book = roster::address_book(&self.config);
-                self.start_pairing(
+                let _ = self.start_pairing(PairingStart {
                     peer,
-                    PromptKind::Invite,
-                    None,
-                    Some((assigned, book)),
-                    reply,
-                )
+                    kind: PromptKind::Invite,
+                    invite: None,
+                    assignment: Some((assigned, book)),
+                    origin: PairingOrigin::Manual,
+                    introduced_by: None,
+                    reply: Some(reply),
+                });
             }
             PairAction::JoinInvite { invite } => {
                 let candidates = match self.merge_invite_roster(&invite, peer) {
@@ -554,7 +822,15 @@ impl Actor {
                 if let Err(error) = self.merge_peers_and_persist(&candidates) {
                     return fail_command(&self.events, error, reply);
                 }
-                self.start_pairing(peer, PromptKind::Reply, Some(invite), None, reply)
+                let _ = self.start_pairing(PairingStart {
+                    peer,
+                    kind: PromptKind::Reply,
+                    invite: Some(invite),
+                    assignment: None,
+                    origin: PairingOrigin::Manual,
+                    introduced_by: None,
+                    reply: Some(reply),
+                });
             }
             PairAction::SubmitReply { reply: text } => {
                 if let Err(error) = ensure_configured(&self.config, peer) {
@@ -620,23 +896,32 @@ impl Actor {
         Ok(())
     }
 
-    fn start_pairing(
-        &mut self,
-        peer: VirtualIp,
-        kind: PromptKind,
-        invite: Option<String>,
-        assignment: Option<(VirtualIp, Vec<VirtualIp>)>,
-        reply: oneshot::Sender<CommandOutcome>,
-    ) {
+    fn start_pairing(&mut self, start: PairingStart) -> bool {
+        let PairingStart {
+            peer,
+            kind,
+            invite,
+            assignment,
+            origin,
+            introduced_by,
+            reply,
+        } = start;
         let deadline = Instant::now() + self.pairing_timeout;
         let (pairing_id, previous) = match self.sessions.start_pairing(peer, deadline) {
             Ok(started) => started,
             Err(error) => {
-                return fail_command(&self.events, error, reply);
+                if let Some(reply) = reply {
+                    fail_command(&self.events, error, reply);
+                } else {
+                    let _ = self.events.send(Event::Error(error));
+                }
+                return false;
             }
         };
         if let Some(record) = self.sessions.get_mut(peer) {
-            record.pending = Some(reply);
+            record.pending = reply;
+            record.origin = origin;
+            record.introduced_by = introduced_by;
         }
         if let Some(mut previous) = previous {
             previous.abort_job();
@@ -648,6 +933,7 @@ impl Actor {
             peer = %peer,
             event = "pairing_started",
             category = "pairing",
+            origin = ?origin,
             "pairing flow started"
         );
         let _ = self.events.send(Event::PeerState {
@@ -657,20 +943,19 @@ impl Actor {
 
         let feedback = self.feedback_tx.clone();
         let self_ip = self.config.virtual_ip;
+        let backend = Arc::clone(&self.backend);
         let job = tokio::spawn(async move {
             let result = match (kind, invite, assignment) {
                 // Ticket 020: the creator's INVITE carries the address
                 // assigned to this peer plus the full address book.
-                (PromptKind::Invite, _, Some((assigned, book))) => {
-                    Pairing::create_assigning(peer, self_ip, assigned, book).await
+                (PromptKind::Invite, _, assignment) => {
+                    backend.create(peer, self_ip, assignment).await
                 }
-                (PromptKind::Invite, _, None) => Pairing::create(peer, self_ip).await,
-                (PromptKind::Reply, Some(invite), _) => Pairing::join(&invite, peer, self_ip).await,
+                (PromptKind::Reply, Some(invite), _) => backend.join(&invite, peer, self_ip).await,
                 (PromptKind::Reply, None, _) => {
                     Err(NetError::Internal("missing invite text".to_string()))
                 }
-            }
-            .map(|(pairing, text)| (Box::new(pairing), text));
+            };
             let _ = feedback.send(Feedback::PairingCreated {
                 peer,
                 pairing_id,
@@ -681,6 +966,7 @@ impl Actor {
         if let Some(record) = self.sessions.get_mut(peer) {
             record.job = Some(job);
         }
+        true
     }
 
     fn submit_reply(
@@ -689,29 +975,7 @@ impl Actor {
         text: String,
         reply: oneshot::Sender<CommandOutcome>,
     ) {
-        let result = {
-            let Some(record) = self.sessions.get_mut(peer) else {
-                let error = NetError::Internal("no pairing in progress".to_string());
-                return fail_command(&self.events, error, reply);
-            };
-            if record.state != SessionState::Pairing {
-                let error = NetError::Internal("no pairing in progress".to_string());
-                return fail_command(&self.events, error, reply);
-            }
-            let Some(pairing) = record.pairing.as_mut() else {
-                let error = NetError::Internal("pairing text is not ready yet".to_string());
-                return fail_command(&self.events, error, reply);
-            };
-            match pairing.submit_reply(&text) {
-                Ok(()) => {
-                    record.deadline = Some(Instant::now() + self.pairing_timeout);
-                    Ok(pairing.comparison_code().map(str::to_owned))
-                }
-                Err(error) => Err(error),
-            }
-        };
-
-        match result {
+        match self.submit_reply_inner(peer, &text) {
             Ok(code) => {
                 let mut events = Vec::new();
                 if let Some(code) = code {
@@ -725,98 +989,137 @@ impl Actor {
         }
     }
 
+    /// Submit a REPLY without a CLI waiter (introduced pairing).
+    fn submit_reply_inner(
+        &mut self,
+        peer: VirtualIp,
+        text: &str,
+    ) -> Result<Option<String>, NetError> {
+        let Some(record) = self.sessions.get_mut(peer) else {
+            return Err(NetError::Internal("no pairing in progress".to_string()));
+        };
+        if record.state != SessionState::Pairing {
+            return Err(NetError::Internal("no pairing in progress".to_string()));
+        }
+        let Some(pairing) = record.pairing.as_mut() else {
+            return Err(NetError::Internal(
+                "pairing text is not ready yet".to_string(),
+            ));
+        };
+        let code = pairing.submit_reply(text)?;
+        record.deadline = Some(Instant::now() + self.pairing_timeout);
+        Ok(code)
+    }
+
     fn confirm_pairing(
         &mut self,
         peer: VirtualIp,
         accept: bool,
         reply: oneshot::Sender<CommandOutcome>,
     ) {
+        let mut reply = Some(reply);
+        if let Err(error) = self.confirm_pairing_inner(peer, accept, &mut reply) {
+            match reply.take() {
+                Some(reply) => fail_command(&self.events, error, reply),
+                None => {
+                    let _ = self.events.send(Event::Error(error));
+                }
+            }
+        }
+    }
+
+    /// Confirm (or reject) a pairing. `reply` is the CLI command waiter; it is
+    /// absent for automatically introduced pairings.
+    fn confirm_pairing_inner(
+        &mut self,
+        peer: VirtualIp,
+        accept: bool,
+        reply: &mut Option<oneshot::Sender<CommandOutcome>>,
+    ) -> Result<(), NetError> {
         let idle_event = Event::PeerState {
             peer,
             state: SessionState::Idle,
         };
-        {
-            let Some(record) = self.sessions.get_mut(peer) else {
-                let error = NetError::Internal("no pairing in progress".to_string());
-                return fail_command(&self.events, error, reply);
-            };
-            if record.state != SessionState::Pairing {
-                let error = NetError::Internal("no pairing in progress".to_string());
-                return fail_command(&self.events, error, reply);
-            }
-            if !accept {
-                info!(
-                    peer = %peer,
-                    event = "pairing_rejected",
-                    category = "pairing",
-                    "operator rejected the comparison code"
-                );
-                record.abort_job();
-                record.resolve(CommandOutcome::failure(NetError::Internal(
-                    "pairing rejected".to_string(),
-                )));
-                record.pairing = None;
-                record.deadline = None;
-                record.state = SessionState::Idle;
-                let _ = self.events.send(idle_event.clone());
-                let _ = reply.send(CommandOutcome::success(vec![idle_event]));
-                return;
-            }
-            let Some(mut pairing) = record.pairing.take() else {
-                let error = NetError::Internal("pairing text is not ready yet".to_string());
-                return fail_command(&self.events, error, reply);
-            };
-            if pairing.comparison_code().is_none() {
-                record.pairing = Some(pairing);
-                let error = NetError::Internal("comparison code is not ready yet".to_string());
-                return fail_command(&self.events, error, reply);
-            }
-            if let Err(error) = pairing.confirm() {
-                record.state = SessionState::Failed;
-                record.deadline = None;
-                let _ = self.events.send(Event::PeerState {
-                    peer,
-                    state: SessionState::Failed,
-                });
-                return fail_command(&self.events, error, reply);
-            }
-
+        let Some(record) = self.sessions.get_mut(peer) else {
+            return Err(NetError::Internal("no pairing in progress".to_string()));
+        };
+        if record.state != SessionState::Pairing {
+            return Err(NetError::Internal("no pairing in progress".to_string()));
+        }
+        if !accept {
             info!(
                 peer = %peer,
-                event = "pairing_confirmed",
+                event = "pairing_rejected",
                 category = "pairing",
-                "comparison code accepted; connecting transport"
+                "operator rejected the comparison code"
             );
             record.abort_job();
-            record.state = SessionState::Connecting;
-            record.deadline = Some(Instant::now() + self.pairing_timeout);
-            record.pending = Some(reply);
-            let pairing_id = record.pairing_id;
+            record.resolve(CommandOutcome::failure(NetError::Internal(
+                "pairing rejected".to_string(),
+            )));
+            record.pairing = None;
+            record.deadline = None;
+            record.state = SessionState::Idle;
+            let _ = self.events.send(idle_event.clone());
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(CommandOutcome::success(vec![idle_event]));
+            }
+            return Ok(());
+        }
+        let Some(mut pairing) = record.pairing.take() else {
+            return Err(NetError::Internal(
+                "pairing text is not ready yet".to_string(),
+            ));
+        };
+        if pairing.comparison_code().is_none() {
+            record.pairing = Some(pairing);
+            return Err(NetError::Internal(
+                "comparison code is not ready yet".to_string(),
+            ));
+        }
+        if let Err(error) = pairing.confirm() {
+            record.state = SessionState::Failed;
+            record.deadline = None;
             let _ = self.events.send(Event::PeerState {
                 peer,
-                state: SessionState::Connecting,
+                state: SessionState::Failed,
             });
-
-            let feedback = self.feedback_tx.clone();
-            let tuning = transport_tuning();
-            let job = tokio::spawn(async move {
-                let result = async {
-                    let transport = pairing.connect(tuning.clone()).await?;
-                    // The SDK worker keeps its own `Arc`; the actor only needs
-                    // the link and never stores an SDK type (SPEC §4.2).
-                    QuicDatagramLink::new(&transport, &tuning).await
-                }
-                .await;
-                let _ = feedback.send(Feedback::Connected {
-                    peer,
-                    pairing_id,
-                    result,
-                });
-            });
-            if let Some(record) = self.sessions.get_mut(peer) {
-                record.job = Some(job);
-            }
+            return Err(error);
         }
+
+        info!(
+            peer = %peer,
+            event = "pairing_confirmed",
+            category = "pairing",
+            "comparison code accepted; connecting transport"
+        );
+        record.abort_job();
+        record.state = SessionState::Connecting;
+        record.deadline = Some(Instant::now() + self.pairing_timeout);
+        if let Some(reply) = reply.take() {
+            record.pending = Some(reply);
+        }
+        let pairing_id = record.pairing_id;
+        let _ = self.events.send(Event::PeerState {
+            peer,
+            state: SessionState::Connecting,
+        });
+
+        let feedback = self.feedback_tx.clone();
+        let job = tokio::spawn(async move {
+            // The SDK worker keeps its own `Arc`; the actor only sees the
+            // packet link and never stores an SDK type (SPEC §4.2).
+            let result = pairing.connect().await;
+            let _ = feedback.send(Feedback::Connected {
+                peer,
+                pairing_id,
+                result,
+            });
+        });
+        if let Some(record) = self.sessions.get_mut(peer) {
+            record.job = Some(job);
+        }
+        Ok(())
     }
 
     fn handle_cancel_pairing(&mut self, peer: VirtualIp, reply: oneshot::Sender<CommandOutcome>) {
@@ -918,6 +1221,8 @@ impl Actor {
                 "session closed".to_string(),
             )));
         }
+        self.controls.remove(&peer);
+        self.introductions.remove(&peer);
         if let Some(plane) = self.data_plane.as_ref() {
             plane.remove_peer(peer);
         }
@@ -926,7 +1231,7 @@ impl Actor {
         self.sessions.records.insert(peer, record);
     }
 
-    fn handle_feedback(&mut self, feedback: Feedback) {
+    async fn handle_feedback(&mut self, feedback: Feedback) {
         match feedback {
             Feedback::PairingCreated {
                 peer,
@@ -940,6 +1245,12 @@ impl Actor {
                 if !current {
                     return;
                 }
+                let origin = self
+                    .sessions
+                    .records
+                    .get(&peer)
+                    .map(|record| record.origin)
+                    .unwrap_or_default();
                 match result {
                     Ok((pairing, text)) => {
                         debug!(
@@ -949,25 +1260,36 @@ impl Actor {
                             "pairing text is ready (text is never logged)"
                         );
                         let code = pairing.comparison_code().map(str::to_owned);
-                        let mut events = Vec::new();
-                        let prompt = match kind {
-                            PromptKind::Invite => PairingPrompt::Invite { peer, text },
-                            PromptKind::Reply => PairingPrompt::Reply { peer, text },
-                        };
-                        let prompt_event = Event::PairingPrompt(prompt);
-                        events.push(prompt_event.clone());
-                        let _ = self.events.send(prompt_event);
-                        if let Some(code) = code {
-                            let event =
-                                Event::PairingPrompt(PairingPrompt::ComparisonCode { peer, code });
-                            events.push(event.clone());
-                            let _ = self.events.send(event);
-                        }
-                        if let Some(record) = self.sessions.get_mut(peer) {
-                            record.pairing = Some(*pairing);
-                            record.job = None;
-                            record.deadline = Some(Instant::now() + self.pairing_timeout);
-                            record.resolve(CommandOutcome::success(events));
+                        if origin == PairingOrigin::Manual {
+                            let mut events = Vec::new();
+                            let prompt = match kind {
+                                PromptKind::Invite => PairingPrompt::Invite { peer, text },
+                                PromptKind::Reply => PairingPrompt::Reply { peer, text },
+                            };
+                            let prompt_event = Event::PairingPrompt(prompt);
+                            events.push(prompt_event.clone());
+                            let _ = self.events.send(prompt_event);
+                            if let Some(code) = code {
+                                let event = Event::PairingPrompt(PairingPrompt::ComparisonCode {
+                                    peer,
+                                    code,
+                                });
+                                events.push(event.clone());
+                                let _ = self.events.send(event);
+                            }
+                            if let Some(record) = self.sessions.get_mut(peer) {
+                                record.pairing = Some(pairing);
+                                record.job = None;
+                                record.deadline = Some(Instant::now() + self.pairing_timeout);
+                                record.resolve(CommandOutcome::success(events));
+                            }
+                        } else {
+                            if let Some(record) = self.sessions.get_mut(peer) {
+                                record.pairing = Some(pairing);
+                                record.job = None;
+                                record.deadline = Some(Instant::now() + self.pairing_timeout);
+                            }
+                            self.dispatch_introduced_text(peer, kind, text).await;
                         }
                     }
                     Err(error) => {
@@ -980,18 +1302,23 @@ impl Actor {
                             error = %error,
                             "pairing failed"
                         );
-                        let _ = self.events.send(Event::Error(error.clone()));
-                        let _ = self.events.send(Event::PeerState {
-                            peer,
-                            state: SessionState::Failed,
-                        });
                         if let Some(record) = self.sessions.get_mut(peer) {
                             record.abort_job();
                             record.pairing = None;
                             record.job = None;
                             record.deadline = None;
                             record.state = SessionState::Failed;
-                            record.resolve(CommandOutcome::failure(error));
+                            record.resolve(CommandOutcome::failure(error.clone()));
+                        }
+                        if origin == PairingOrigin::Introduced {
+                            let introducer = self.control_introducer(peer);
+                            self.fail_introduction(peer, introducer, error);
+                        } else {
+                            let _ = self.events.send(Event::Error(error.clone()));
+                            let _ = self.events.send(Event::PeerState {
+                                peer,
+                                state: SessionState::Failed,
+                            });
                         }
                     }
                 }
@@ -1009,10 +1336,22 @@ impl Actor {
                     // shuts its managed worker down.
                     return;
                 }
+                let (origin, introduced_by) = self
+                    .sessions
+                    .records
+                    .get(&peer)
+                    .map(|record| (record.origin, record.introduced_by))
+                    .unwrap_or((PairingOrigin::Manual, None));
                 match result {
                     Ok(link) => {
+                        // Ticket 021: take the control handle before the link
+                        // moves into the data-plane task.
+                        let control = link.control();
                         if let Some(plane) = self.data_plane.as_ref() {
-                            plane.add_peer(peer, Box::new(link));
+                            plane.add_peer(peer, link);
+                        }
+                        if let Some(control) = control {
+                            self.attach_control(peer, control);
                         }
                         let generation = self
                             .data_plane
@@ -1027,6 +1366,7 @@ impl Actor {
                             event = "connected",
                             category = "session",
                             duration_ms,
+                            origin = ?origin,
                             "peer connected"
                         );
                         if let Some(record) = self.sessions.get_mut(peer) {
@@ -1041,6 +1381,30 @@ impl Actor {
                                 state: SessionState::Connected,
                             }]));
                         }
+                        self.introductions.remove(&peer);
+                        self.intro_attempts.remove(&peer);
+                        self.intro_next_at.remove(&peer);
+                        if origin == PairingOrigin::Introduced {
+                            let introducer =
+                                introduced_by.unwrap_or_else(|| self.control_introducer(peer));
+                            {
+                                self.introduced_by.insert(peer, introducer);
+                                self.intro_stats.succeeded =
+                                    self.intro_stats.succeeded.saturating_add(1);
+                                info!(
+                                    peer = %peer,
+                                    introducer = %introducer,
+                                    event = "introduction_succeeded",
+                                    category = "introduction",
+                                    "introduced peer connected; comparison code auto-accepted (trust the introducer)"
+                                );
+                                let _ = self
+                                    .events
+                                    .send(Event::IntroductionSucceeded { peer, introducer });
+                            }
+                        }
+                        self.broadcast_roster().await;
+                        self.evaluate_introductions().await;
                     }
                     Err(error) => {
                         let duration_ms = self.sessions.elapsed_ms(peer).unwrap_or(0);
@@ -1052,21 +1416,561 @@ impl Actor {
                             error = %error,
                             "peer connection failed"
                         );
-                        let _ = self.events.send(Event::Error(error.clone()));
-                        let _ = self.events.send(Event::PeerState {
-                            peer,
-                            state: SessionState::Failed,
-                        });
                         if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Failed;
                             record.job = None;
                             record.deadline = None;
-                            record.resolve(CommandOutcome::failure(error));
+                            record.resolve(CommandOutcome::failure(error.clone()));
+                        }
+                        if origin == PairingOrigin::Introduced {
+                            let introducer =
+                                introduced_by.unwrap_or_else(|| self.control_introducer(peer));
+                            self.fail_introduction(peer, introducer, error);
+                        } else {
+                            let _ = self.events.send(Event::Error(error.clone()));
+                            let _ = self.events.send(Event::PeerState {
+                                peer,
+                                state: SessionState::Failed,
+                            });
                         }
                     }
                 }
             }
+            Feedback::Control {
+                channel_from,
+                message,
+            } => {
+                self.handle_control(channel_from, message).await;
+            }
         }
+    }
+
+    /// The introducer recorded for an in-flight/successful introduction.
+    fn control_introducer(&self, peer: VirtualIp) -> VirtualIp {
+        self.introductions
+            .get(&peer)
+            .map(IntroSession::introducer)
+            .or_else(|| self.introduced_by.get(&peer).copied())
+            .unwrap_or(peer)
+    }
+
+    /// Send the appropriate control message after pairing text is ready.
+    async fn dispatch_introduced_text(&mut self, peer: VirtualIp, kind: PromptKind, text: String) {
+        let Some(session) = self.introductions.get(&peer).cloned() else {
+            return;
+        };
+        match (kind, session) {
+            (
+                PromptKind::Invite,
+                IntroSession::Creator {
+                    target,
+                    introducer,
+                    session_id,
+                },
+            ) if target == peer => {
+                let message = self.next_message(
+                    target,
+                    ControlBody::PairOffer {
+                        session_id,
+                        invite: text,
+                        roster: roster::address_book(&self.config),
+                    },
+                );
+                if self.send_control(introducer, &message).await.is_err() {
+                    let error = NetError::Internal(
+                        "could not send the pair offer to the introducer".to_string(),
+                    );
+                    self.fail_introduction(target, introducer, error);
+                }
+            }
+            (
+                PromptKind::Reply,
+                IntroSession::Target {
+                    creator,
+                    introducer,
+                    session_id,
+                },
+            ) if creator == peer => {
+                let message = self.next_message(
+                    creator,
+                    ControlBody::PairAnswer {
+                        session_id,
+                        reply: text,
+                    },
+                );
+                if self.send_control(introducer, &message).await.is_err() {
+                    let error = NetError::Internal("could not send the pair answer".to_string());
+                    self.fail_introduction(creator, introducer, error);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_control(&mut self, channel_from: VirtualIp, message: ControlMessage) {
+        if !self.dedup.record(message.from, &message.msg_id) {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            return;
+        }
+        let self_ip = self.config.virtual_ip;
+        if message.from == self_ip {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            return;
+        }
+        if ensure_configured(&self.config, message.from).is_err() {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            return;
+        }
+
+        // Introducer role: forward exactly once to the final recipient.
+        if message.to != self_ip {
+            self.forward_control(channel_from, message).await;
+            return;
+        }
+
+        match message.body.clone() {
+            ControlBody::Roster { members, .. } => {
+                if channel_from != message.from {
+                    self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+                    return;
+                }
+                self.handle_roster(message.from, members).await;
+            }
+            ControlBody::PairOffer { .. } => {
+                self.handle_pair_offer(channel_from, message).await;
+            }
+            ControlBody::PairAnswer { .. } => {
+                self.handle_pair_answer(channel_from, message).await;
+            }
+            ControlBody::PairCommit { .. } => {
+                self.handle_pair_commit(channel_from, message).await;
+            }
+            ControlBody::PairReject { reason, .. } => {
+                self.handle_pair_reject(channel_from, message, reason);
+            }
+        }
+    }
+
+    async fn forward_control(&mut self, channel_from: VirtualIp, message: ControlMessage) {
+        if !message.is_forwardable() {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            return;
+        }
+        if self.controls.contains_key(&message.to) {
+            match self.send_control(message.to, &message).await {
+                Ok(()) => {
+                    self.intro_stats.forwarded = self.intro_stats.forwarded.saturating_add(1);
+                }
+                Err(_) => {
+                    self.intro_stats.failed = self.intro_stats.failed.saturating_add(1);
+                }
+            }
+            return;
+        }
+        // No path to the target: tell the author so it can back off instead
+        // of waiting for the pairing timeout.
+        if let Some(session_id) = message.session_id().map(str::to_owned) {
+            let reject = self.next_message(
+                message.from,
+                ControlBody::PairReject {
+                    session_id,
+                    reason: "introducer has no path to the target".to_string(),
+                },
+            );
+            let _ = self.send_control(channel_from, &reject).await;
+        }
+        self.intro_stats.failed = self.intro_stats.failed.saturating_add(1);
+    }
+
+    async fn handle_roster(&mut self, from: VirtualIp, members: Vec<VirtualIp>) {
+        if let Err(error) = self.merge_peers_and_persist(&members) {
+            warn!(
+                peer = %from,
+                event = "roster_merge_failed",
+                category = "introduction",
+                error = %error,
+                "could not merge the received roster"
+            );
+            return;
+        }
+        self.rosters.insert(from, members);
+        self.evaluate_introductions().await;
+    }
+
+    async fn handle_pair_offer(&mut self, introducer: VirtualIp, message: ControlMessage) {
+        let book = roster::address_book(&self.config);
+        let validated =
+            match validate_pair_offer(&message, introducer, self.config.virtual_ip, &book) {
+                Ok(validated) => validated,
+                Err(error) => {
+                    self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+                    warn!(
+                        peer = %message.from,
+                        introducer = %introducer,
+                        event = "introduction_rejected",
+                        category = "introduction",
+                        reason = %error,
+                        "rejected an introduced pair offer"
+                    );
+                    let session_id = message.session_id().unwrap_or_default().to_owned();
+                    let reason = error.to_string();
+                    self.send_reject(message.from, introducer, session_id, reason)
+                        .await;
+                    return;
+                }
+            };
+
+        let state = self.sessions.state(validated.creator);
+        let retryable = matches!(state, SessionState::Idle | SessionState::Failed);
+        if !retryable || self.controls.contains_key(&validated.creator) {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            let reason = format!("peer {} is already active ({state:?})", validated.creator);
+            self.send_reject(
+                validated.creator,
+                introducer,
+                validated.session_id.clone(),
+                reason,
+            )
+            .await;
+            return;
+        }
+
+        self.intro_stats.started = self.intro_stats.started.saturating_add(1);
+        self.introduced_by
+            .insert(validated.creator, validated.introducer);
+        self.introductions.insert(
+            validated.creator,
+            IntroSession::Target {
+                creator: validated.creator,
+                introducer,
+                session_id: validated.session_id.clone(),
+            },
+        );
+        info!(
+            peer = %validated.creator,
+            introducer = %introducer,
+            session = %validated.session_id,
+            event = "introduction_started",
+            category = "introduction",
+            "joining an introduced pairing (comparison code will be auto-accepted)"
+        );
+        let _ = self.events.send(Event::IntroductionStarted {
+            peer: validated.creator,
+            introducer,
+        });
+        let started = self.start_pairing(PairingStart {
+            peer: validated.creator,
+            kind: PromptKind::Reply,
+            invite: Some(validated.invite),
+            assignment: None,
+            origin: PairingOrigin::Introduced,
+            introduced_by: Some(introducer),
+            reply: None,
+        });
+        if !started {
+            self.introductions.remove(&validated.creator);
+        }
+    }
+
+    async fn handle_pair_answer(&mut self, channel_from: VirtualIp, message: ControlMessage) {
+        let ControlBody::PairAnswer { session_id, reply } = &message.body else {
+            return;
+        };
+        let Some(IntroSession::Creator {
+            target,
+            introducer,
+            session_id: expected,
+        }) = self.introductions.get(&message.from).cloned()
+        else {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            return;
+        };
+        if channel_from != introducer || session_id != &expected || message.from != target {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            return;
+        }
+        match self.submit_reply_inner(target, reply) {
+            Ok(_) => {
+                let commit = self.next_message(
+                    target,
+                    ControlBody::PairCommit {
+                        session_id: expected.clone(),
+                    },
+                );
+                if self.send_control(introducer, &commit).await.is_err() {
+                    let error = NetError::Internal(
+                        "could not send the pair commit to the introducer".to_string(),
+                    );
+                    self.fail_introduction(target, introducer, error);
+                    return;
+                }
+                if let Err(error) = self.confirm_pairing_inner(target, true, &mut None) {
+                    self.fail_introduction(target, introducer, error);
+                }
+            }
+            Err(error) => {
+                self.send_reject(target, introducer, expected.clone(), error.to_string())
+                    .await;
+                self.fail_introduction(target, introducer, error);
+            }
+        }
+    }
+
+    async fn handle_pair_commit(&mut self, channel_from: VirtualIp, message: ControlMessage) {
+        let ControlBody::PairCommit { session_id } = &message.body else {
+            return;
+        };
+        let Some(IntroSession::Target {
+            creator,
+            introducer,
+            session_id: expected,
+        }) = self.introductions.get(&message.from).cloned()
+        else {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            return;
+        };
+        if channel_from != introducer || session_id != &expected || message.from != creator {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            return;
+        }
+        if let Err(error) = self.confirm_pairing_inner(creator, true, &mut None) {
+            self.fail_introduction(creator, introducer, error);
+        }
+    }
+
+    fn handle_pair_reject(
+        &mut self,
+        channel_from: VirtualIp,
+        message: ControlMessage,
+        reason: String,
+    ) {
+        let Some(introducer) = self
+            .introductions
+            .get(&message.from)
+            .map(IntroSession::introducer)
+        else {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            return;
+        };
+        if channel_from != introducer {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            return;
+        }
+        let error = NetError::Pairing(PairingError::Rejected);
+        warn!(
+            peer = %message.from,
+            introducer = %introducer,
+            event = "introduction_rejected",
+            category = "introduction",
+            reason,
+            "introduced pairing was rejected"
+        );
+        self.fail_introduction(message.from, introducer, error);
+    }
+
+    async fn send_reject(
+        &mut self,
+        to: VirtualIp,
+        introducer: VirtualIp,
+        session_id: String,
+        reason: String,
+    ) {
+        let message = self.next_message(to, ControlBody::PairReject { session_id, reason });
+        let _ = self.send_control(introducer, &message).await;
+    }
+
+    /// Mark an introduction failed, clean its pairing state and emit the event.
+    fn fail_introduction(&mut self, peer: VirtualIp, introducer: VirtualIp, error: NetError) {
+        self.introductions.remove(&peer);
+        if let Some(record) = self.sessions.get_mut(peer) {
+            if record.origin == PairingOrigin::Introduced {
+                record.abort_job();
+                record.pairing = None;
+                record.job = None;
+                record.deadline = None;
+                if record.state == SessionState::Pairing {
+                    record.state = SessionState::Failed;
+                }
+                record.resolve(CommandOutcome::failure(error.clone()));
+            }
+        }
+        self.intro_stats.failed = self.intro_stats.failed.saturating_add(1);
+        let attempts = self.intro_attempts.entry(peer).or_insert(0);
+        *attempts = attempts.saturating_add(1);
+        let delay = INTRODUCTION_BACKOFF.saturating_mul((*attempts).min(4));
+        self.intro_next_at.insert(peer, Instant::now() + delay);
+        warn!(
+            peer = %peer,
+            introducer = %introducer,
+            event = "introduction_failed",
+            category = error.category(),
+            error = %error,
+            "introduced pairing failed; waiting for the next roster/connection event"
+        );
+        let _ = self.events.send(Event::IntroductionFailed {
+            peer,
+            introducer,
+            error,
+        });
+    }
+
+    /// Send a Roster to every connected peer after a direct connection.
+    async fn broadcast_roster(&mut self) {
+        let members = roster::address_book(&self.config);
+        let epoch = self.message_counter;
+        let peers: Vec<VirtualIp> = self.controls.keys().copied().collect();
+        for peer in peers {
+            let message = self.next_message(
+                peer,
+                ControlBody::Roster {
+                    members: members.clone(),
+                    epoch,
+                },
+            );
+            let _ = self.send_control(peer, &message).await;
+        }
+    }
+
+    /// Deterministically start introductions for address-book peers that are
+    /// not connected yet (smaller virtual IP initiates).
+    async fn evaluate_introductions(&mut self) {
+        if self.engine != EngineState::Running {
+            return;
+        }
+        let self_ip = self.config.virtual_ip;
+        let targets: Vec<VirtualIp> = self
+            .config
+            .peers
+            .iter()
+            .map(|peer| peer.virtual_ip)
+            .collect();
+        for target in targets {
+            if !is_deterministic_creator(self_ip, target) {
+                continue;
+            }
+            if self.controls.contains_key(&target) {
+                continue;
+            }
+            if self.introductions.contains_key(&target) {
+                continue;
+            }
+            let state = self.sessions.state(target);
+            let origin = self
+                .sessions
+                .records
+                .get(&target)
+                .map(|record| record.origin)
+                .unwrap_or_default();
+            let retryable = matches!(state, SessionState::Idle)
+                || (state == SessionState::Failed && origin == PairingOrigin::Introduced);
+            if !retryable {
+                continue;
+            }
+            let attempts = self.intro_attempts.get(&target).copied().unwrap_or(0);
+            if attempts >= MAX_INTRODUCTIONS {
+                continue;
+            }
+            if self
+                .intro_next_at
+                .get(&target)
+                .is_some_and(|next| Instant::now() < *next)
+            {
+                continue;
+            }
+            let connected: Vec<VirtualIp> = self.controls.keys().copied().collect();
+            let roster = self.rosters.get(&target).map(Vec::as_slice);
+            let Some(introducer) = select_introducer(target, &connected, roster) else {
+                continue;
+            };
+            self.start_introduction(target, introducer);
+        }
+    }
+
+    fn start_introduction(&mut self, target: VirtualIp, introducer: VirtualIp) {
+        let attempts = self.intro_attempts.entry(target).or_insert(0);
+        *attempts = attempts.saturating_add(1);
+        let delay = INTRODUCTION_BACKOFF.saturating_mul((*attempts).min(4));
+        self.intro_next_at.insert(target, Instant::now() + delay);
+        let session_id = format!(
+            "{}-{}-{}",
+            self.config.virtual_ip, target, self.message_counter
+        );
+        self.message_counter = self.message_counter.saturating_add(1);
+        self.introductions.insert(
+            target,
+            IntroSession::Creator {
+                target,
+                introducer,
+                session_id: session_id.clone(),
+            },
+        );
+        self.introduced_by.insert(target, introducer);
+        self.intro_stats.started = self.intro_stats.started.saturating_add(1);
+        info!(
+            peer = %target,
+            introducer = %introducer,
+            session = %session_id,
+            event = "introduction_started",
+            category = "introduction",
+            "starting introduced pairing (comparison code will be auto-accepted)"
+        );
+        let _ = self.events.send(Event::IntroductionStarted {
+            peer: target,
+            introducer,
+        });
+        let book = roster::address_book(&self.config);
+        let started = self.start_pairing(PairingStart {
+            peer: target,
+            kind: PromptKind::Invite,
+            invite: None,
+            // The target keeps its already assigned address.
+            assignment: Some((target, book)),
+            origin: PairingOrigin::Introduced,
+            introduced_by: Some(introducer),
+            reply: None,
+        });
+        if !started {
+            self.introductions.remove(&target);
+        }
+    }
+
+    fn next_message(&mut self, to: VirtualIp, body: ControlBody) -> ControlMessage {
+        let id = format!("{}-{}", self.config.virtual_ip, self.message_counter);
+        self.message_counter = self.message_counter.saturating_add(1);
+        ControlMessage::new(id, self.config.virtual_ip, to, body)
+    }
+
+    async fn send_control(&self, via: VirtualIp, message: &ControlMessage) -> Result<(), NetError> {
+        let Some(control) = self.controls.get(&via).cloned() else {
+            return Err(NetError::Internal(format!(
+                "no authenticated control channel to {via}"
+            )));
+        };
+        control
+            .send_control(message)
+            .await
+            .map_err(|error| NetError::Internal(format!("control send to {via} failed: {error}")))
+    }
+
+    /// Keep the peer's control receiver pumping into the actor feedback queue.
+    fn attach_control(&mut self, peer: VirtualIp, control: Arc<dyn ControlTransport>) {
+        if let Some(mut incoming) = control.take_incoming() {
+            let feedback = self.feedback_tx.clone();
+            tokio::spawn(async move {
+                while let Some(message) = incoming.recv().await {
+                    if feedback
+                        .send(Feedback::Control {
+                            channel_from: peer,
+                            message,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        self.controls.insert(peer, control);
     }
 
     fn observe_engine_event(&mut self, event: Event) {
@@ -1130,6 +2034,7 @@ impl Actor {
             record.deadline = None;
         }
         if state == SessionState::Closed {
+            self.controls.remove(&peer);
             if let Some(plane) = self.data_plane.as_ref() {
                 plane.remove_peer(peer);
             }
@@ -1206,15 +2111,33 @@ impl Actor {
                 // RTT comes from the data plane's link snapshot, so the actor
                 // never needs to hold an SDK transport type (SPEC §4.2).
                 let rtt_ms = stats.and_then(|stats| stats.rtt_ms).map(f64::from);
+                let origin = self
+                    .sessions
+                    .records
+                    .get(&peer)
+                    .map(|record| record.origin)
+                    .unwrap_or_default();
                 PeerStatus {
                     peer,
                     state,
                     generation,
                     rtt_ms,
                     stats: stats.unwrap_or_default(),
+                    origin,
+                    introduced_by: self.introduced_by.get(&peer).copied(),
+                    control_available: self.controls.contains_key(&peer),
                 }
             })
             .collect();
+        let mut introduction = self.intro_stats;
+        let malformed = self
+            .controls
+            .values()
+            .map(|control| control.stats().malformed)
+            .sum();
+        introduction.malformed = malformed;
+        // Business data is never relayed by the introduction path.
+        introduction.data_relayed = 0;
         StatusSnapshot {
             engine: self.engine,
             peers,
@@ -1228,6 +2151,7 @@ impl Actor {
                 .as_ref()
                 .map(DataPlaneHandle::drop_invalid)
                 .unwrap_or(0),
+            introduction,
         }
     }
 
@@ -1672,5 +2596,627 @@ mod tests {
         assert_eq!(status.peers[0].stats.rtt_ms, Some(MOCK_RTT_MS));
         assert_eq!(status.peers[0].rtt_ms, Some(f64::from(MOCK_RTT_MS)));
         handle.shutdown().await;
+    }
+
+    // ---- Three-node introduction simulation (ticket 021) -------------------
+    //
+    // These tests replace the SDK pairing backend with in-memory links and
+    // control channels. They prove the actor-level control flow and automatic
+    // B-C pairing; they are NOT evidence of a real three-machine deployment
+    // (ticket 015 owns that).
+
+    use crate::introduction::{ControlSendError, ControlStats};
+    use crate::mock_link::MockLink;
+    use crate::pairing::{decode_envelope, encode_invite_v2, encode_pairing_text};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Default)]
+    struct MockNet {
+        mailboxes: std::sync::Mutex<
+            HashMap<(VirtualIp, VirtualIp), mpsc::UnboundedSender<ControlMessage>>,
+        >,
+        halves: std::sync::Mutex<HashMap<(VirtualIp, VirtualIp), MockControlLink>>,
+    }
+
+    struct MockControlTransport {
+        net: Arc<MockNet>,
+        owner: VirtualIp,
+        remote: VirtualIp,
+        incoming: std::sync::Mutex<Option<mpsc::UnboundedReceiver<ControlMessage>>>,
+        sent: AtomicU64,
+        received: AtomicU64,
+    }
+
+    impl MockControlTransport {
+        fn new(net: Arc<MockNet>, owner: VirtualIp, remote: VirtualIp) -> Arc<Self> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            net.mailboxes
+                .lock()
+                .expect("mock mailbox lock")
+                .insert((owner, remote), tx);
+            Arc::new(Self {
+                net,
+                owner,
+                remote,
+                incoming: std::sync::Mutex::new(Some(rx)),
+                sent: AtomicU64::new(0),
+                received: AtomicU64::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ControlTransport for MockControlTransport {
+        async fn send_control(&self, message: &ControlMessage) -> Result<(), ControlSendError> {
+            let mailboxes = self.net.mailboxes.lock().expect("mock mailbox lock");
+            // Route over this authenticated channel (owner -> remote); the
+            // body's `to`/`from` describe the signalling endpoints and may be
+            // a forwarded pair, not this channel's owner.
+            let Some(target) = mailboxes.get(&(self.remote, self.owner)) else {
+                return Err(ControlSendError::Closed);
+            };
+            target
+                .send(message.clone())
+                .map_err(|_| ControlSendError::Closed)?;
+            self.sent.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn take_incoming(&self) -> Option<mpsc::UnboundedReceiver<ControlMessage>> {
+            self.incoming.lock().expect("mock incoming lock").take()
+        }
+
+        fn stats(&self) -> ControlStats {
+            ControlStats {
+                sent: self.sent.load(Ordering::Relaxed),
+                received: self.received.load(Ordering::Relaxed),
+                ..ControlStats::default()
+            }
+        }
+    }
+
+    impl MockNet {
+        async fn connect_pair(
+            self: &Arc<Self>,
+            self_ip: VirtualIp,
+            peer: VirtualIp,
+        ) -> MockControlLink {
+            loop {
+                {
+                    let mut halves = self.halves.lock().expect("mock halves lock");
+                    if let Some(half) = halves.remove(&(self_ip, peer)) {
+                        return half;
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        halves.entry((peer, self_ip))
+                    {
+                        let (mine, theirs, my_state, their_state) = MockLink::pair(1160);
+                        let their_control =
+                            MockControlTransport::new(Arc::clone(self), peer, self_ip);
+                        entry.insert(MockControlLink {
+                            inner: theirs,
+                            control: their_control,
+                            _state: their_state,
+                        });
+                        let my_control = MockControlTransport::new(Arc::clone(self), self_ip, peer);
+                        return MockControlLink {
+                            inner: mine,
+                            control: my_control,
+                            _state: my_state,
+                        };
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    struct MockControlLink {
+        inner: MockLink,
+        control: Arc<MockControlTransport>,
+        /// Keeps the link-state watch sender alive for the link's lifetime.
+        _state: crate::mock_link::MockControls,
+    }
+
+    #[async_trait]
+    impl PacketLink for MockControlLink {
+        fn max_packet_size(&self) -> usize {
+            self.inner.max_packet_size()
+        }
+        fn try_send(&self, packet: bytes::Bytes) -> Result<(), crate::link::SendError> {
+            self.inner.try_send(packet)
+        }
+        async fn recv(&mut self) -> Result<bytes::Bytes, crate::link::LinkError> {
+            self.inner.recv().await
+        }
+        fn subscribe_state(&self) -> tokio::sync::watch::Receiver<crate::link::LinkState> {
+            self.inner.subscribe_state()
+        }
+        fn stats(&self) -> LinkStats {
+            self.inner.stats()
+        }
+        fn control(&self) -> Option<Arc<dyn ControlTransport>> {
+            Some(Arc::clone(&self.control) as Arc<dyn ControlTransport>)
+        }
+        async fn shutdown(&self) {
+            self.inner.shutdown().await;
+        }
+    }
+
+    struct MockPairingBackend {
+        net: Arc<MockNet>,
+    }
+
+    struct MockPairingFlow {
+        net: Arc<MockNet>,
+        self_ip: VirtualIp,
+        peer: VirtualIp,
+        confirmed: bool,
+    }
+
+    #[async_trait]
+    impl PairingFlow for MockPairingFlow {
+        fn submit_reply(&mut self, reply: &str) -> Result<Option<String>, NetError> {
+            let envelope = decode_envelope(reply)
+                .map_err(|error| NetError::Pairing(PairingError::InvalidText(error.to_string())))?;
+            if envelope.ip != self.peer {
+                return Err(PairingError::PeerMismatch {
+                    expected: self.peer,
+                    actual: envelope.ip,
+                }
+                .into());
+            }
+            Ok(Some("000000".to_string()))
+        }
+
+        fn comparison_code(&self) -> Option<&str> {
+            Some("000000")
+        }
+
+        fn confirm(&mut self) -> Result<(), NetError> {
+            self.confirmed = true;
+            Ok(())
+        }
+
+        async fn connect(self: Box<Self>) -> Result<Box<dyn PacketLink>, NetError> {
+            if !self.confirmed {
+                return Err(NetError::Internal(
+                    "mock flow was not confirmed".to_string(),
+                ));
+            }
+            let link = self.net.connect_pair(self.self_ip, self.peer).await;
+            Ok(Box::new(link))
+        }
+    }
+
+    #[async_trait]
+    impl PairingBackend for MockPairingBackend {
+        async fn create(
+            &self,
+            peer: VirtualIp,
+            self_ip: VirtualIp,
+            assignment: Option<(VirtualIp, Vec<VirtualIp>)>,
+        ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+            let (assigned, roster) = assignment.unwrap_or((peer, vec![self_ip, peer]));
+            let token = format!("mock-invite:{self_ip}:{peer}");
+            let text = encode_invite_v2(&token, self_ip, assigned, &roster);
+            Ok((
+                Box::new(MockPairingFlow {
+                    net: Arc::clone(&self.net),
+                    self_ip,
+                    peer,
+                    confirmed: false,
+                }),
+                text,
+            ))
+        }
+
+        async fn join(
+            &self,
+            invite: &str,
+            peer: VirtualIp,
+            self_ip: VirtualIp,
+        ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+            let envelope = decode_envelope(invite)
+                .map_err(|error| NetError::Pairing(PairingError::InvalidText(error.to_string())))?;
+            if envelope.ip != peer {
+                return Err(PairingError::PeerMismatch {
+                    expected: peer,
+                    actual: envelope.ip,
+                }
+                .into());
+            }
+            if envelope
+                .assigned_ip
+                .is_some_and(|assigned| assigned != self_ip)
+            {
+                return Err(PairingError::InvalidText(
+                    "mock invite assigns another address".to_string(),
+                )
+                .into());
+            }
+            let text = encode_pairing_text(&format!("mock-reply:{self_ip}:{peer}"), self_ip);
+            Ok((
+                Box::new(MockPairingFlow {
+                    net: Arc::clone(&self.net),
+                    self_ip,
+                    peer,
+                    confirmed: false,
+                }),
+                text,
+            ))
+        }
+    }
+
+    struct TestNode {
+        handle: ActorHandle,
+        io: MockIo,
+        ip: VirtualIp,
+    }
+
+    fn test_config(self_ip: &str, peers: &[&str]) -> NetworkConfig {
+        NetworkConfig {
+            name: "introduction-sim".to_string(),
+            virtual_ip: ip(self_ip),
+            prefix_len: 24,
+            mtu: 1160,
+            tun_name: "p2ptest0".to_string(),
+            peers: peers
+                .iter()
+                .map(|peer| PeerConfig {
+                    virtual_ip: ip(peer),
+                    label: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn spawn_node(net: &Arc<MockNet>, config: NetworkConfig) -> TestNode {
+        let self_ip = config.virtual_ip;
+        let io = MockIo::new();
+        let (events, _events_rx) = broadcast::channel(256);
+        let plane = spawn_data_plane(
+            &config,
+            Box::new(io.clone()),
+            Arc::new(io.clone()),
+            events.clone(),
+        );
+        let backend = Arc::new(MockPairingBackend {
+            net: Arc::clone(net),
+        });
+        let handle = ActorHandle::spawn_with_backend(config, plane, events, backend);
+        TestNode {
+            handle,
+            io,
+            ip: self_ip,
+        }
+    }
+
+    fn extract_prompt(outcome: &CommandOutcome, want: &str) -> String {
+        for event in &outcome.events {
+            if let Event::PairingPrompt(prompt) = event {
+                match (want, prompt) {
+                    ("invite", PairingPrompt::Invite { text, .. }) => return text.clone(),
+                    ("reply", PairingPrompt::Reply { text, .. }) => return text.clone(),
+                    _ => {}
+                }
+            }
+        }
+        panic!("no {want} prompt in {outcome:?}");
+    }
+
+    async fn wait_until<F>(what: &str, mut condition: F)
+    where
+        F: FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if condition().await {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn status_of_handle(handle: &ActorHandle) -> StatusSnapshot {
+        handle
+            .execute(Command::QueryStatus)
+            .await
+            .status
+            .expect("status snapshot")
+    }
+
+    async fn status_of(node: &TestNode) -> StatusSnapshot {
+        status_of_handle(&node.handle).await
+    }
+
+    async fn wait_connected(node: &TestNode, peer: VirtualIp) {
+        let what = format!("{} -> {peer} connected", node.ip);
+        let handle = node.handle.clone();
+        wait_until(&what, move || {
+            let handle = handle.clone();
+            Box::pin(async move {
+                status_of_handle(&handle)
+                    .await
+                    .peers
+                    .iter()
+                    .any(|entry| entry.peer == peer && entry.state == SessionState::Connected)
+            })
+        })
+        .await;
+    }
+
+    async fn manual_pair(a: &TestNode, b: &TestNode) -> (String, String) {
+        let invite = extract_prompt(
+            &a.handle
+                .execute(Command::Pair {
+                    peer: b.ip,
+                    action: PairAction::CreateInvite,
+                })
+                .await,
+            "invite",
+        );
+        let reply = extract_prompt(
+            &b.handle
+                .execute(Command::Pair {
+                    peer: a.ip,
+                    action: PairAction::JoinInvite {
+                        invite: invite.clone(),
+                    },
+                })
+                .await,
+            "reply",
+        );
+        a.handle
+            .execute(Command::Pair {
+                peer: b.ip,
+                action: PairAction::SubmitReply {
+                    reply: reply.clone(),
+                },
+            })
+            .await;
+        let (first, second) = tokio::join!(
+            a.handle.execute(Command::Pair {
+                peer: b.ip,
+                action: PairAction::Confirm { accept: true },
+            }),
+            b.handle.execute(Command::Pair {
+                peer: a.ip,
+                action: PairAction::Confirm { accept: true },
+            }),
+        );
+        assert!(first.error.is_none(), "creator confirm: {:?}", first.error);
+        assert!(second.error.is_none(), "joiner confirm: {:?}", second.error);
+        wait_connected(a, b.ip).await;
+        wait_connected(b, a.ip).await;
+        (invite, reply)
+    }
+
+    fn ipv4_packet(source: VirtualIp, destination: VirtualIp, payload_len: usize) -> bytes::Bytes {
+        let total = 20 + payload_len;
+        let mut packet = vec![0u8; total];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&source.get().octets());
+        packet[16..20].copy_from_slice(&destination.get().octets());
+        packet.into()
+    }
+
+    #[tokio::test]
+    async fn three_nodes_introduce_the_missing_edge_without_relaying_data() {
+        let net = Arc::new(MockNet::default());
+        let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        let b = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1", "10.77.0.3"]));
+        let c = spawn_node(&net, test_config("10.77.0.3", &["10.77.0.1", "10.77.0.2"]));
+
+        // Start A-B manually but delay its confirmation while A-C completes,
+        // so C is already reachable through A when B evaluates introductions.
+        let invite_ab = extract_prompt(
+            &a.handle
+                .execute(Command::Pair {
+                    peer: b.ip,
+                    action: PairAction::CreateInvite,
+                })
+                .await,
+            "invite",
+        );
+        let reply_ab = extract_prompt(
+            &b.handle
+                .execute(Command::Pair {
+                    peer: a.ip,
+                    action: PairAction::JoinInvite {
+                        invite: invite_ab.clone(),
+                    },
+                })
+                .await,
+            "reply",
+        );
+        a.handle
+            .execute(Command::Pair {
+                peer: b.ip,
+                action: PairAction::SubmitReply { reply: reply_ab },
+            })
+            .await;
+
+        manual_pair(&a, &c).await;
+
+        let (first, second) = tokio::join!(
+            a.handle.execute(Command::Pair {
+                peer: b.ip,
+                action: PairAction::Confirm { accept: true },
+            }),
+            b.handle.execute(Command::Pair {
+                peer: a.ip,
+                action: PairAction::Confirm { accept: true },
+            }),
+        );
+        assert!(first.error.is_none(), "A confirm B: {:?}", first.error);
+        assert!(second.error.is_none(), "B confirm A: {:?}", second.error);
+        wait_connected(&a, b.ip).await;
+        wait_connected(&b, a.ip).await;
+
+        // B (smaller address) introduces C through A automatically.
+        wait_connected(&b, c.ip).await;
+        wait_connected(&c, b.ip).await;
+
+        let b_status = status_of(&b).await;
+        let c_peer = b_status
+            .peers
+            .iter()
+            .find(|peer| peer.peer == c.ip)
+            .expect("B lists C");
+        assert_eq!(c_peer.origin, PairingOrigin::Introduced);
+        assert_eq!(c_peer.introduced_by, Some(a.ip));
+        assert!(c_peer.control_available);
+        assert_eq!(b_status.introduction.succeeded, 1);
+        assert_eq!(b_status.introduction.data_relayed, 0);
+        assert_eq!(
+            b_status.introduction.forwarded, 0,
+            "B is an endpoint, not an introducer"
+        );
+
+        let c_status = status_of(&c).await;
+        let b_peer = c_status
+            .peers
+            .iter()
+            .find(|peer| peer.peer == b.ip)
+            .expect("C lists B");
+        assert_eq!(b_peer.origin, PairingOrigin::Introduced);
+        assert_eq!(b_peer.introduced_by, Some(a.ip));
+        assert_eq!(
+            c_status.introduction.forwarded, 0,
+            "C must not re-spread forwarded signalling"
+        );
+
+        let a_status = status_of(&a).await;
+        assert!(a_status.introduction.forwarded >= 3, "{a_status:?}");
+        assert_eq!(a_status.introduction.data_relayed, 0);
+        // Control frames are not data-plane packets.
+        for peer in &a_status.peers {
+            assert_eq!(peer.stats.sent_packets, 0, "A must not relay data");
+            assert_eq!(peer.stats.received_packets, 0, "A must not relay data");
+        }
+
+        // B -> C traffic goes over the new direct link; C's mock TUN receives
+        // it and A never sees a packet.
+        let packet = ipv4_packet(b.ip, c.ip, 16);
+        b.io.inject(packet.clone());
+        wait_until("C receives B's packet", || {
+            let c_io = c.io.clone();
+            let expected = packet.clone();
+            Box::pin(async move { c_io.written().iter().any(|written| written == &expected) })
+        })
+        .await;
+        let a_after = status_of(&a).await;
+        assert_eq!(a_after.introduction.data_relayed, 0);
+        for peer in &a_after.peers {
+            assert_eq!(peer.stats.received_packets, 0, "A saw relayed data");
+        }
+
+        // Disconnecting A must not break the B-C direct link.
+        a.handle.execute(Command::DisconnectAll).await;
+        let packet = ipv4_packet(b.ip, c.ip, 20);
+        b.io.inject(packet.clone());
+        wait_until("C receives B's packet after A left", || {
+            let c_io = c.io.clone();
+            let expected = packet.clone();
+            Box::pin(async move { c_io.written().iter().any(|written| written == &expected) })
+        })
+        .await;
+        assert_eq!(
+            status_of(&b)
+                .await
+                .peers
+                .iter()
+                .find(|peer| peer.peer == c.ip)
+                .map(|peer| peer.state),
+            Some(SessionState::Connected)
+        );
+
+        for node in [&a, &b, &c] {
+            node.handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn target_rejects_a_pair_offer_that_contradicts_its_address_book() {
+        let net = Arc::new(MockNet::default());
+        let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.5"]));
+        let b = spawn_node(&net, test_config("10.77.0.5", &["10.77.0.1", "10.77.0.3"]));
+        manual_pair(&a, &b).await;
+
+        // A delivers a forged offer from C (smaller than B, so B waits rather
+        // than initiating) whose INVITE assigns an address other than B's.
+        let creator = ip("10.77.0.3");
+        let invite = encode_invite_v2("forged-invite", creator, ip("10.77.0.9"), &[creator, b.ip]);
+        let message = ControlMessage::new(
+            "forged-1",
+            creator,
+            b.ip,
+            ControlBody::PairOffer {
+                session_id: "forged-session".to_string(),
+                invite,
+                roster: vec![creator, b.ip],
+            },
+        );
+        let sender = net
+            .mailboxes
+            .lock()
+            .expect("mock mailbox lock")
+            .get(&(b.ip, a.ip))
+            .cloned()
+            .expect("B has a control mailbox for A");
+        sender.send(message).expect("inject forged offer");
+
+        wait_until("B rejects the forged offer", {
+            let handle = b.handle.clone();
+            move || {
+                let handle = handle.clone();
+                Box::pin(async move { status_of_handle(&handle).await.introduction.rejected >= 1 })
+            }
+        })
+        .await;
+
+        let status = status_of(&b).await;
+        let c_peer = status
+            .peers
+            .iter()
+            .find(|peer| peer.peer == creator)
+            .expect("C is in B's address book");
+        assert_eq!(c_peer.state, SessionState::Idle);
+        assert_eq!(status.introduction.started, 0);
+        assert_eq!(status.introduction.succeeded, 0);
+
+        for node in [&a, &b] {
+            node.handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn introduced_pairing_skips_a_connected_peer_and_never_duplicates_it() {
+        let net = Arc::new(MockNet::default());
+        let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.2"]));
+        let b = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+
+        manual_pair(&a, &b).await;
+        // Give the post-connect roster/evaluation a chance to run.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let status = status_of(&a).await;
+        assert_eq!(status.peers.len(), 1, "no duplicate address-book entry");
+        assert_eq!(status.peers[0].state, SessionState::Connected);
+        assert_eq!(status.peers[0].origin, PairingOrigin::Manual);
+        assert_eq!(status.introduction.started, 0);
+        assert_eq!(status.introduction.succeeded, 0);
+
+        for node in [&a, &b] {
+            node.handle.shutdown().await;
+        }
     }
 }
