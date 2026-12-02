@@ -332,6 +332,21 @@ impl ReservationBook {
         changed
     }
 
+    /// Clear the pending-broadcast marker for one key (after delivering it).
+    ///
+    /// Returns whether the entry changed, so the caller knows whether the file
+    /// must be rewritten.
+    pub fn mark_broadcast(&mut self, key: &ReservationKey) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|entry| &entry.key() == key) else {
+            return false;
+        };
+        if !entry.pending_broadcast {
+            return false;
+        }
+        entry.pending_broadcast = false;
+        true
+    }
+
     /// Report a pending local entry that cannot be broadcast safely.
     ///
     /// Ticket 035 fails closed instead of silently pruning or overwriting a
@@ -1289,6 +1304,16 @@ updated_at = 1
         cleared.save(&path, None).expect("save cleared entry");
         assert!(!ReservationBook::load(&path).expect("reload cleared").entries()[0]
             .pending_broadcast);
+
+        // A single broadcast clears only the entry it delivered.
+        let mut per_entry = reloaded.clone();
+        let key = reloaded.entries()[0].key();
+        assert!(per_entry.mark_broadcast(&key));
+        assert!(!per_entry.entries()[0].pending_broadcast);
+        assert!(
+            !per_entry.mark_broadcast(&key),
+            "clearing twice reports no change"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
