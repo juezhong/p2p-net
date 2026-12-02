@@ -24,9 +24,9 @@ use net_core::config_stage::{
 };
 use net_core::config_store::{write_virtual_ip_atomic, Owner};
 use net_core::credential::{JoinCredential, JoinNonce};
-use net_core::reservation::{reservation_path_for, ReservationBook};
+use net_core::reservation::{reservation_path_for, ReservationBook, ReserveMode};
 
-use crate::labels::{config_source_zh, reservation_state_zh};
+use crate::labels::{config_source_zh, reservation_line_zh, reservation_state_zh};
 
 /// Prompt for the short config-stage credential handed to a joiner.
 pub const JOIN_CREDENTIAL_PROMPT: &str = "粘贴邀请方给你的入网凭证（以 p2pjoin1: 开头）: ";
@@ -339,8 +339,8 @@ pub fn set_address(explicit: Option<&Path>, address: VirtualIp) -> ExitCode {
 /// roster/reservation-snapshot sync first. Writing the credential and the
 /// reservation file needs no root. Bare `reserve` refuses when an active local
 /// reservation already exists; `reserve new` allocates explicitly.
-pub(crate) fn reserve_offline(resolved: &ResolvedConfigPath, force_new: bool) -> ExitCode {
-    match reserve_offline_core(&resolved.path, sudo_owner(), force_new) {
+pub(crate) fn reserve_offline(resolved: &ResolvedConfigPath, mode: ReserveMode) -> ExitCode {
+    match reserve_offline_core(&resolved.path, sudo_owner(), mode) {
         Ok(outcome) => {
             let book_path = reservation_path_for(&resolved.path);
             print!("{}", offline_reserve_text(&outcome, &book_path));
@@ -443,18 +443,18 @@ fn render_reservation_book(book: &ReservationBook) -> String {
         return text;
     }
     for entry in book.entries() {
-        let scope = if entry.owner { "本机" } else { "远程" };
-        let persistence = if entry.pending_broadcast {
-            "待广播"
-        } else {
-            "已持久化"
-        };
-        text.push_str(&format!(
-            "  地址 {}: {}（{scope}，邀请方 {}，{persistence}）\n",
+        // The offline book was loaded from disk, so `persisted` is true; only
+        // the pending-broadcast marker varies. The line itself comes from the
+        // shared renderer so engine and offline listings agree.
+        text.push_str(&reservation_line_zh(
             entry.assigned,
-            reservation_state_zh(entry.state),
-            entry.inviter
+            entry.state,
+            entry.inviter,
+            entry.owner,
+            true,
+            entry.pending_broadcast,
         ));
+        text.push('\n');
     }
     text
 }
@@ -963,6 +963,10 @@ mod tests {
             2,
         );
         let text = offline_ack_text(&entry);
+        assert!(
+            text.contains("下一步（启动引擎后，连接阶段）"),
+            "the connection-stage pointer must be clearly labelled:\n{text}"
+        );
         let (config, next) = text
             .split_once("下一步")
             .expect("the follow-up connection step is separately labelled");
