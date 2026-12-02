@@ -49,6 +49,7 @@ assignee: Claude Code
 - 提交：
   - `4377bc0` `feat(net-core): 统一配置路径解析、原子写盘与一次性待办`
   - `c429c25` `feat(net-cli): config init/path/show 与免 root 配置管理`
+  - `184858c` `fix(net-cli): root 无调用者配置时只打印引导`
   - 本文档提交：`docs(issues): 填写票 018 Resolution`
 - 测试（2026-12-02，Linux 5.4 x86_64，rustc 1.100.0）：
   - `cargo fmt --all -- --check`：通过。
