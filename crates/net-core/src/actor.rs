@@ -39,8 +39,8 @@ use crate::introduction::{
 use crate::link::{LinkStats, PacketLink};
 use crate::pairing::{address_mismatch_message, decode_envelope, Pairing};
 use crate::reservation::{
-    reservation_path_for, Reservation, ReservationBook, ReservationKey, ReservationState,
-    DEFAULT_TTL,
+    reservation_path_for, reservation_write_hint, Reservation, ReservationBook, ReservationKey,
+    ReservationState, DEFAULT_TTL,
 };
 use crate::roster;
 use crate::sdk_link::transport_tuning;
@@ -1041,7 +1041,7 @@ impl Actor {
             if let Err(error) = next.save(path, self.owner) {
                 self.reconcile_reservations_from_disk(path, &entry);
                 return Err(
-                    ConfigError::ReservationStore(format!("{}: {error}", path.display())).into(),
+                    ConfigError::ReservationStore(reservation_write_hint(path, &error)).into(),
                 );
             }
         }
@@ -1096,7 +1096,7 @@ impl Actor {
             return Ok(());
         };
         self.reservations.save(path, self.owner).map_err(|error| {
-            ConfigError::ReservationStore(format!("{}: {error}", path.display())).into()
+            ConfigError::ReservationStore(reservation_write_hint(path, &error)).into()
         })
     }
 
@@ -1276,7 +1276,7 @@ impl Actor {
                 self.reconcile_reservations_from_disk(path, &entry);
                 return fail_command(
                     &self.events,
-                    ConfigError::ReservationStore(format!("{}: {error}", path.display())).into(),
+                    ConfigError::ReservationStore(reservation_write_hint(path, &error)).into(),
                     reply,
                 );
             }
@@ -1469,9 +1469,7 @@ impl Actor {
             .reservations
             .entries()
             .iter()
-            .filter(|entry| {
-                !(suppress_pending && entry.owner && entry.pending_broadcast)
-            })
+            .filter(|entry| !(suppress_pending && entry.owner && entry.pending_broadcast))
             .cloned()
             .collect();
         let mut sent = true;

@@ -23,7 +23,7 @@ use crate::config_store::Owner;
 use crate::credential::{JoinCredential, JoinNonce, JoinReceipt};
 use crate::error::ConfigError;
 use crate::reservation::{
-    reservation_path_for, Reservation, ReservationBook, ReservationError, ReservationState,
+    reservation_path_for, reservation_write_hint, Reservation, ReservationBook, ReservationState,
 };
 use crate::roster;
 
@@ -58,21 +58,15 @@ pub fn reserve_offline(
         return Err(ConfigError::TooManyPeers(occupied));
     }
 
-    let assigned =
-        roster::next_address_with_reserved(&config, &book.active_assigned())?;
-    let nonce = JoinNonce::generate()
-        .map_err(|error| ConfigError::Reservation(error.to_string()))?;
+    let assigned = roster::next_address_with_reserved(&config, &book.active_assigned())?;
+    let nonce =
+        JoinNonce::generate().map_err(|error| ConfigError::Reservation(error.to_string()))?;
     let mut credential_roster = roster::address_book(&config);
     if !credential_roster.contains(&assigned) {
         credential_roster.push(assigned);
     }
-    let credential = JoinCredential::new(
-        config.virtual_ip,
-        assigned,
-        credential_roster,
-        nonce,
-    )
-    .map_err(|error| ConfigError::Reservation(error.to_string()))?;
+    let credential = JoinCredential::new(config.virtual_ip, assigned, credential_roster, nonce)
+        .map_err(|error| ConfigError::Reservation(error.to_string()))?;
     let entry = Reservation::new(
         config.virtual_ip,
         assigned,
@@ -86,15 +80,16 @@ pub fn reserve_offline(
 
     let mut next = book;
     let outcome = next.merge(entry.clone());
-    if outcome.conflict.is_some() || next.find(&entry.key()).map(|stored| stored.state)
-        != Some(ReservationState::Offered)
+    if outcome.conflict.is_some()
+        || next.find(&entry.key()).map(|stored| stored.state) != Some(ReservationState::Offered)
     {
         return Err(ConfigError::Reservation(format!(
             "地址 {assigned} 的离线预留与现有预留冲突；请修复或显式删除 reservations.toml 后重试"
         )));
     }
-    next.save(&book_path, owner)
-        .map_err(|error| ConfigError::ReservationStore(write_failure_message(&book_path, error)))?;
+    next.save(&book_path, owner).map_err(|error| {
+        ConfigError::ReservationStore(reservation_write_hint(&book_path, &error))
+    })?;
     let stored = next.find(&entry.key()).cloned().unwrap_or(entry);
     Ok(OfflineReservation {
         reservation: stored,
@@ -152,8 +147,9 @@ pub fn acknowledge_offline(
     .with_pending_broadcast(true);
     let mut next = book;
     next.merge(updated.clone());
-    next.save(&book_path, owner)
-        .map_err(|error| ConfigError::ReservationStore(write_failure_message(&book_path, error)))?;
+    next.save(&book_path, owner).map_err(|error| {
+        ConfigError::ReservationStore(reservation_write_hint(&book_path, &error))
+    })?;
     Ok(next.find(&updated.key()).cloned().unwrap_or(updated))
 }
 
@@ -188,23 +184,12 @@ fn load_offline_book(path: &Path) -> Result<ReservationBook, ConfigError> {
         .map_err(|error| ConfigError::ReservationStore(format!("{}: {error}", path.display())))
 }
 
-fn write_failure_message(path: &Path, error: ReservationError) -> String {
-    format!(
-        "写入预留文件 {} 失败：{error}。请检查配置目录与文件的所有权/权限；\
-         必要时执行 `chown <用户>:<组> {}`、`chmod 700 <配置目录>`、`chmod 600 {}` 后重试",
-        path.display(),
-        path.display(),
-        path.display()
-    )
-}
-
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -272,8 +257,7 @@ mod tests {
         assert_eq!(outcome.reservation.state, ReservationState::Offered);
         assert!(outcome.reservation.owner);
         assert!(outcome.reservation.pending_broadcast);
-        let credential =
-            JoinCredential::decode(&outcome.credential).expect("credential decodes");
+        let credential = JoinCredential::decode(&outcome.credential).expect("credential decodes");
         assert_eq!(credential.inviter(), ip("10.77.0.1"));
         assert_eq!(credential.assigned(), ip("10.77.0.2"));
         assert!(credential.roster().contains(&ip("10.77.0.1")));
@@ -325,8 +309,8 @@ mod tests {
         ] {
             let dir = unique_dir(tag);
             let path = seed_config(&dir, &config);
-            let error = reserve_offline(&path, None)
-                .expect_err("only the initial .1 may reserve offline");
+            let error =
+                reserve_offline(&path, None).expect_err("only the initial .1 may reserve offline");
             let message = error.to_string();
             assert!(message.contains("10.77.0.1"), "{message}");
             assert!(message.contains("启动引擎"), "{message}");

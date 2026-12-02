@@ -19,8 +19,10 @@ use net_core::config_init::{
     config_for_creator, config_for_credential, config_for_joiner_address, ConfigInitError, InitRole,
 };
 use net_core::config_path::{resolve_config_target, sudo_owner, ConfigSource, ResolvedConfigPath};
+use net_core::config_stage::{acknowledge_offline, reserve_offline as reserve_offline_core};
 use net_core::config_store::{write_virtual_ip_atomic, Owner};
 use net_core::credential::{JoinCredential, JoinNonce};
+use net_core::reservation::reservation_path_for;
 
 use crate::labels::config_source_zh;
 
@@ -320,6 +322,63 @@ pub fn set_address(explicit: Option<&Path>, address: VirtualIp) -> ExitCode {
         }
         Err(error) => {
             eprintln!("config set-address: {error}");
+            ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+/// Execute `reserve` in root-less config mode (ticket 035).
+///
+/// Only the initial creator (`10.77.0.1`, empty peer table) may allocate
+/// offline; every other node is told to start the engine and finish the
+/// roster/reservation-snapshot sync first. Writing the credential and the
+/// reservation file needs no root.
+pub(crate) fn reserve_offline(resolved: &ResolvedConfigPath) -> ExitCode {
+    match reserve_offline_core(&resolved.path, sudo_owner()) {
+        Ok(outcome) => {
+            let book_path = reservation_path_for(&resolved.path);
+            println!(
+                "已写入预留：{}（Offered，待引擎启动后广播）",
+                absolute_path(&book_path).display()
+            );
+            println!("证书生成与预留写盘不需要 root；只有启动引擎（TUN/CAP_NET_ADMIN）需要 root。");
+            println!("入网凭证（配置阶段使用；请发给加入方）:");
+            println!("{}\n", outcome.credential);
+            println!("加入方步骤（无需 root）:");
+            println!("  1) 运行 `p2p-net config init`");
+            println!("  2) 选择 2（加入方）");
+            println!("  3) 粘贴上面的入网凭证，并把生成的 `p2pack1:` 回执发回");
+            println!(
+                "收到回执后，在本配置管理模式执行 `reserve ack`（或稍后由引擎执行），不需要 `invite`。"
+            );
+            println!(
+                "注意：地址簿来自上次持久化状态；启动引擎并完成 roster/预留快照同步后会重新广播。"
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("reserve: {error}");
+            ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+/// Execute `reserve ack` in root-less config mode (ticket 035).
+pub(crate) fn reserve_ack_offline(resolved: &ResolvedConfigPath, receipt: &str) -> ExitCode {
+    match acknowledge_offline(&resolved.path, receipt, sudo_owner()) {
+        Ok(entry) => {
+            println!(
+                "已确认预留：{} -> {}（Acknowledged，待引擎启动后广播）",
+                entry.inviter, entry.assigned
+            );
+            println!("回执校验与预留写盘不需要 root；只有启动引擎（TUN/CAP_NET_ADMIN）需要 root。");
+            println!(
+                "注意：地址簿来自上次持久化状态；启动引擎并完成 roster/预留快照同步后会重新广播。"
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("reserve ack: {error}");
             ExitCode::from(EXIT_USAGE)
         }
     }

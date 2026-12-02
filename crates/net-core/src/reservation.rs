@@ -352,19 +352,16 @@ impl ReservationBook {
     /// Ticket 035 fails closed instead of silently pruning or overwriting a
     /// reservation the operator has not explicitly cancelled. The returned text
     /// names the conflicting addresses and requires `reserve cancel`.
-    pub fn pending_broadcast_conflict(
-        &self,
-        persisted: &HashSet<VirtualIp>,
-    ) -> Option<String> {
+    pub fn pending_broadcast_conflict(&self, persisted: &HashSet<VirtualIp>) -> Option<String> {
         let mut addresses: Vec<VirtualIp> = Vec::new();
-        for entry in self.entries.iter().filter(|entry| {
-            entry.owner && entry.pending_broadcast && entry.is_active()
-        }) {
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.owner && entry.pending_broadcast && entry.is_active())
+        {
             let conflict_with_peer = persisted.contains(&entry.assigned);
             let conflict_with_reservation = self.entries.iter().any(|other| {
-                other.is_active()
-                    && other.assigned == entry.assigned
-                    && other.key() != entry.key()
+                other.is_active() && other.assigned == entry.assigned && other.key() != entry.key()
             });
             if (conflict_with_peer || conflict_with_reservation)
                 && !addresses.contains(&entry.assigned)
@@ -572,9 +569,8 @@ impl ReservationBook {
     /// offline reservation. Non-pending entries keep ticket 033's pruning.
     pub fn retain_unpersisted(&mut self, persisted: &HashSet<VirtualIp>) -> bool {
         let before = self.entries.len();
-        self.entries.retain(|entry| {
-            !(persisted.contains(&entry.assigned) && !entry.pending_broadcast)
-        });
+        self.entries
+            .retain(|entry| !(persisted.contains(&entry.assigned) && !entry.pending_broadcast));
         self.entries.len() != before
     }
 }
@@ -597,6 +593,21 @@ pub fn reservation_path_for(config_path: &Path) -> PathBuf {
         .parent()
         .map(|parent| parent.join(RESERVATION_FILE_NAME))
         .unwrap_or_else(|| PathBuf::from(RESERVATION_FILE_NAME))
+}
+
+/// Actionable message for a failed reservation-file write.
+///
+/// The file lives next to `config.toml` (0600, parent 0700). A failure is
+/// usually a permission/ownership problem after `sudo`, so the message names
+/// the path and the exact `chown`/`chmod` remedies required by ticket 035.
+pub fn reservation_write_hint(path: &Path, error: &ReservationError) -> String {
+    format!(
+        "写入预留文件 {} 失败：{error}。请检查配置目录与文件的所有权/权限；\
+         必要时执行 `chown <用户>:<组> {}`、`chmod 700 <配置目录>`、`chmod 600 {}` 后重试",
+        path.display(),
+        path.display(),
+        path.display()
+    )
 }
 
 // Tracks a write failure injected by a test (see `inject_write_failure`).
@@ -1302,8 +1313,12 @@ updated_at = 1
         assert!(cleared.clear_pending_broadcast());
         assert!(!cleared.entries()[0].pending_broadcast);
         cleared.save(&path, None).expect("save cleared entry");
-        assert!(!ReservationBook::load(&path).expect("reload cleared").entries()[0]
-            .pending_broadcast);
+        assert!(
+            !ReservationBook::load(&path)
+                .expect("reload cleared")
+                .entries()[0]
+                .pending_broadcast
+        );
 
         // A single broadcast clears only the entry it delivered.
         let mut per_entry = reloaded.clone();
