@@ -18,7 +18,7 @@ assignee: Claude Code
    - `cargo build --locked --release --workspace`
 2. 文档一致性：
    - `docs/SPEC.md`、`README.md`、`docs/STATUS.md`、`docs/ARTIFACTS.md` 同步新交互、XDG 配置、顺序地址、介绍与信任模型。
-   - README 写清普通用户配置创建、`sudo` 启动引擎、3 节点介绍流程；明确介绍人信任边界与“无数据中继”。
+   - README 写清“普通用户先 config init，再 sudo 启动引擎”、`config path/show`、3 节点介绍流程；明确介绍人信任边界、“无数据中继”、253 个可用地址与目标 2–5 台。
    - STATUS 记录 rc.2 真实双机结果、rc.3 自动化证据、仍未验证项。
 3. 打 tag `v0.1.0-rc.3`，由 Release 工作流构建：
    - `p2p-net-v0.1.0-rc.3-linux-x86_64-musl`（推荐）
