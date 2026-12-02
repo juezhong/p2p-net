@@ -119,7 +119,7 @@ fn snapshot_or_error(response: &ControlResponse) -> Result<&StatusSnapshot, Exit
 /// state is explicitly rendered as “未连接/未信任” so the listing never implies
 /// that a configured or idle peer is trusted (SPEC §9.2).
 pub(crate) fn peers_report(snapshot: &StatusSnapshot) -> String {
-    let mut output = format!("engine: {}\n", snapshot.engine.as_str());
+    let mut output = format!("引擎: {}\n", snapshot.engine.zh());
     if snapshot.peers.is_empty() {
         output.push_str("没有配置 peer\n");
         return output;
@@ -149,18 +149,14 @@ fn peer_details(peer: &PeerStatus) -> String {
 
 fn peer_line(peer: &PeerStatus) -> String {
     if peer.state != SessionState::Connected {
-        return format!(
-            "peer {}: 未连接/未信任（{}）",
-            peer.peer,
-            session_name(peer.state)
-        );
+        return format!("peer {}: 未连接/未信任（{}）", peer.peer, peer.state.zh());
     }
     format!("peer {}: 已连接{}", peer.peer, peer_details(peer))
 }
 
 pub(crate) fn send(command: Command) -> Result<ControlResponse, ClientError> {
     let path = default_socket_path()
-        .ok_or_else(|| ClientError::Unavailable("XDG_RUNTIME_DIR is not set".to_string()))?;
+        .ok_or_else(|| ClientError::Unavailable("无法确定控制 socket 路径".to_string()))?;
     let stream = UnixStream::connect(&path).map_err(|error| {
         ClientError::Unavailable(format!("cannot connect to {}: {error}", path.display()))
     })?;
@@ -205,7 +201,7 @@ fn report_client_error(error: ClientError) -> ExitCode {
             ExitCode::from(3)
         }
         ClientError::Protocol(detail) => {
-            eprintln!("control protocol error: {detail}");
+            eprintln!("控制协议错误: {detail}");
             ExitCode::from(7)
         }
     }
@@ -220,9 +216,9 @@ fn report_pair(response: &ControlResponse) -> ExitCode {
         match event {
             Event::PairingPrompt(prompt) => print_prompt(prompt),
             Event::PeerState { peer, state } => {
-                println!("peer {peer}: {}", session_name(*state));
+                println!("peer {peer}: {}", state.zh());
             }
-            Event::Error(error) => eprintln!("error: {error}"),
+            Event::Error(error) => eprintln!("错误: {error}"),
             _ => {}
         }
     }
@@ -232,34 +228,34 @@ fn report_pair(response: &ControlResponse) -> ExitCode {
 /// Print each pairing prompt exactly once (SPEC §9.1, §11).
 fn print_prompt(prompt: &PairingPrompt) {
     match prompt {
-        PairingPrompt::Invite { text, .. } => println!("INVITE:\n{text}"),
-        PairingPrompt::Reply { text, .. } => println!("REPLY:\n{text}"),
-        PairingPrompt::ComparisonCode { code, .. } => println!("COMPARISON CODE: {code}"),
+        PairingPrompt::Invite { text, .. } => println!("邀请码 (INVITE):\n{text}"),
+        PairingPrompt::Reply { text, .. } => println!("回复码 (REPLY):\n{text}"),
+        PairingPrompt::ComparisonCode { code, .. } => println!("比较码: {code}"),
     }
 }
 
-fn print_status(snapshot: &StatusSnapshot) {
-    println!("engine: {}", snapshot.engine.as_str());
+pub(crate) fn print_status(snapshot: &StatusSnapshot) {
+    println!("引擎: {}", snapshot.engine.zh());
     println!(
-        "unknown-destination drops: {}, invalid-packet drops: {}",
+        "未知目的丢包: {}，非法包丢包: {}",
         snapshot.drop_unknown_destination, snapshot.drop_invalid
     );
     for peer in &snapshot.peers {
         println!(
             "peer {}: {}{}",
             peer.peer,
-            session_name(peer.state),
+            peer.state.zh(),
             peer_details(peer)
         );
         println!(
-            "  sent={} packets/{} B received={} packets/{} B",
+            "  发送 {} 包/{} 字节，接收 {} 包/{} 字节",
             peer.stats.sent_packets,
             peer.stats.sent_bytes,
             peer.stats.received_packets,
             peer.stats.received_bytes
         );
         println!(
-            "  drops: queue_full={} too_large={} invalid={} reconnecting={}",
+            "  丢包: 队列满={} 过大={} 非法={} 重连中={}",
             peer.stats.drop_queue_full,
             peer.stats.drop_too_large,
             peer.stats.drop_invalid,
@@ -270,18 +266,6 @@ fn print_status(snapshot: &StatusSnapshot) {
 
 fn exit_code(error: &NetError) -> ExitCode {
     ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(1))
-}
-
-fn session_name(state: SessionState) -> &'static str {
-    match state {
-        SessionState::Idle => "idle",
-        SessionState::Pairing => "pairing",
-        SessionState::Connecting => "connecting",
-        SessionState::Connected => "connected",
-        SessionState::Reconnecting => "reconnecting",
-        SessionState::Failed => "failed",
-        SessionState::Closed => "closed",
-    }
 }
 
 #[cfg(test)]
@@ -387,7 +371,7 @@ mod tests {
             .lines()
             .find(|line| line.contains("10.77.0.3"))
             .expect("idle peer is listed");
-        assert!(unconnected.contains("未连接/未信任（idle）"), "{report}");
+        assert!(unconnected.contains("未连接/未信任（空闲）"), "{report}");
         assert!(!unconnected.contains("已连接"), "{report}");
     }
 

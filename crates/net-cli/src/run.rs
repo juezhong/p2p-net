@@ -99,7 +99,7 @@ fn dry_run(config: &NetworkConfig) -> ExitCode {
     match tun::preflight(config) {
         Ok(()) => {
             println!(
-                "dry run: configuration OK for {} ({} peer(s)); preflight passed",
+                "预检通过：配置合法，网络 {}（{} 个 peer）",
                 config.name,
                 config.peers.len()
             );
@@ -130,7 +130,7 @@ async fn run_engine(config: NetworkConfig, redaction: Redaction) -> ExitCode {
     let socket_path = match default_socket_path() {
         Some(path) => path,
         None => {
-            eprintln!("run: XDG_RUNTIME_DIR is not set; cannot place the control socket");
+            eprintln!("run: 无法确定控制 socket 路径（请检查 XDG_RUNTIME_DIR/TMPDIR）");
             return ExitCode::from(3);
         }
     };
@@ -163,7 +163,7 @@ async fn run_engine(config: NetworkConfig, redaction: Redaction) -> ExitCode {
     let server = tokio::spawn(serve_with_shutdown(listener, actor.clone(), shutdown_rx));
 
     println!(
-        "p2p-net running: network {}, virtual IP {}, TUN {}, control {}",
+        "p2p-net 已运行：网络 {}，虚拟 IP {}，TUN {}，控制 socket {}",
         config.name,
         config.virtual_ip,
         config.tun_name,
@@ -206,12 +206,12 @@ async fn pump_events(events: &mut broadcast::Receiver<Event>, redaction: &Redact
 
 fn print_event(event: &Event, redaction: &Redaction) {
     match event {
-        Event::EngineState(state) => println!("engine: {state:?}"),
-        Event::PeerState { peer, state } => println!("peer {peer}: {state:?}"),
+        Event::EngineState(state) => println!("引擎: {}", state.zh()),
+        Event::PeerState { peer, state } => println!("peer {peer}: {}", state.zh()),
         Event::Error(error) => {
             // Error text may contain a remote endpoint; redact it unless the
             // operator asked for `--verbose` (SPEC §6.5, §10.2).
-            eprintln!("error: {}", redaction.text(&error.to_string()));
+            eprintln!("错误: {}", redaction.text(&error.to_string()));
             if matches!(error, NetError::Tun(_)) {
                 tracing::error!(
                     event = "fatal_error",

@@ -29,6 +29,21 @@ pub enum SessionState {
     Closed,
 }
 
+impl SessionState {
+    /// Chinese name for human-facing CLI output.
+    pub fn zh(self) -> &'static str {
+        match self {
+            SessionState::Idle => "空闲",
+            SessionState::Pairing => "配对中",
+            SessionState::Connecting => "连接中",
+            SessionState::Connected => "已连接",
+            SessionState::Reconnecting => "重连中",
+            SessionState::Failed => "失败",
+            SessionState::Closed => "已关闭",
+        }
+    }
+}
+
 /// Whole-engine state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,13 +59,23 @@ pub enum EngineState {
 }
 
 impl EngineState {
-    /// Stable lowercase name used by the CLI.
+    /// Stable lowercase name used by the CLI and JSON output.
     pub fn as_str(self) -> &'static str {
         match self {
             EngineState::Starting => "starting",
             EngineState::Running => "running",
             EngineState::Stopping => "stopping",
             EngineState::Stopped => "stopped",
+        }
+    }
+
+    /// Chinese name for human-facing CLI output.
+    pub fn zh(self) -> &'static str {
+        match self {
+            EngineState::Starting => "启动中",
+            EngineState::Running => "运行中",
+            EngineState::Stopping => "停止中",
+            EngineState::Stopped => "已停止",
         }
     }
 }
