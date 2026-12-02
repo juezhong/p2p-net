@@ -158,7 +158,7 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [013](../issues/013-zero-handwritten-config.md) | UX | 零手写配置与自动虚拟 IP | closed |
 | [014](../issues/014-release-rc2.md) | 发布 | rc.2 构建与发布 | closed |
 | [015](../issues/015-real-two-machine-acceptance.md) | Gate | 真实双机手工验收 | open（用户执行） |
-| [016](../issues/016-no-systemd.md) | UX | 完全移除服务管理器交付 | closed |
+| 016 | UX | 完全移除服务管理器交付 | closed |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 
