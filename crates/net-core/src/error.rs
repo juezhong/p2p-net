@@ -132,10 +132,14 @@ pub enum RouteError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PairingError {
-    /// The remote side rejected pairing.
-    #[error("pairing rejected by peer")]
+    /// The remote side rejected pairing, or the operator rejected the local
+    /// confirmation.
+    #[error("配对已被拒绝；请确认双方使用同一对 INVITE/REPLY 后重试")]
     Rejected,
     /// Pairing timed out.
+    ///
+    /// Retained for wire compatibility; manual pairing no longer has an
+    /// application-level timeout, so this variant is not produced.
     #[error("pairing timed out")]
     Timeout,
     /// The comparison codes did not match.
@@ -155,6 +159,18 @@ pub enum PairingError {
         /// Virtual IP found in the pairing envelope.
         actual: VirtualIp,
     },
+    /// There is no live pairing session for this peer.
+    #[error("配对会话已取消或不存在；请重新执行 invite（邀请方）或 join（加入方）")]
+    NoActiveSession,
+    /// The session exists but the requested step is not ready yet.
+    #[error("配对尚未就绪：{0}")]
+    NotReady(String),
+    /// The peer already has an active (or connecting) session.
+    #[error("peer 已有活动会话；请先执行 disconnect，再重新配对")]
+    AlreadyConnected,
+    /// The peer has no session that could be disconnected.
+    #[error("peer 未连接；无需 disconnect。如需重新配对，请执行 invite")]
+    NotConnected,
 }
 
 /// Transport/link errors.
@@ -275,6 +291,13 @@ mod tests {
             (NetError::Pairing(PairingError::Timeout), 5),
             (NetError::Pairing(PairingError::CodeMismatch), 5),
             (NetError::Pairing(PairingError::Rejected), 5),
+            (NetError::Pairing(PairingError::NoActiveSession), 5),
+            (
+                NetError::Pairing(PairingError::NotReady("not ready".into())),
+                5,
+            ),
+            (NetError::Pairing(PairingError::AlreadyConnected), 5),
+            (NetError::Pairing(PairingError::NotConnected), 5),
             (NetError::Transport(TransportError::LinkClosed), 6),
             (NetError::Transport(TransportError::DatagramUnsupported), 6),
             (NetError::Transport(TransportError::MtuTooSmall), 6),
@@ -317,5 +340,31 @@ mod tests {
         assert_eq!(error.exit_code(), 7);
         assert!(!NetError::Internal("ordinary command failure".into()).is_fatal_panic());
         assert!(!NetError::Tun(TunError::Io("closed".into())).is_fatal_panic());
+    }
+
+    #[test]
+    fn user_correctable_pairing_errors_are_actionable_chinese() {
+        let cases = [
+            (
+                NetError::Pairing(PairingError::NoActiveSession),
+                "重新执行 invite",
+            ),
+            (
+                NetError::Pairing(PairingError::AlreadyConnected),
+                "先执行 disconnect",
+            ),
+            (NetError::Pairing(PairingError::NotConnected), "peer 未连接"),
+            (
+                NetError::Pairing(PairingError::NotReady("地址簿尚未合并".into())),
+                "地址簿尚未合并",
+            ),
+        ];
+        for (error, needle) in cases {
+            assert_eq!(error.exit_code(), 5, "{error:?}");
+            assert!(
+                error.to_string().contains(needle),
+                "{error:?} must mention {needle}"
+            );
+        }
     }
 }
