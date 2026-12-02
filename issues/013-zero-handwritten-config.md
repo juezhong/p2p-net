@@ -33,7 +33,8 @@ assignee: Claude Code
 3. `net-core` 新增配置序列化/保存 API（`NetworkConfig → ConfigFile → TOML`），
    与现有 `ConfigFile` 解析保持 roundtrip。
 4. 文档：README/SPEC 说明「交互模式无需手写配置」与默认虚拟 IP；保留手写配置
-   的高级用法和 systemd 示例。
+   的高级用法。默认按需启动、退出清理 TUN，不提供 systemd unit、也不要求常驻；
+   systemd 只在文档中作为可选高级用法一句带过，需要开机自启时由用户自行配置。
 5. 测试：IP 推导、TOML roundtrip、文件权限、无效 INVITE/冲突 IP 的错误路径。
 
 ## 验收
