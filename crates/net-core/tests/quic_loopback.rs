@@ -107,3 +107,38 @@ async fn loopback_pairing_establishes_bidirectional_datagrams() {
     .await
     .expect("loopback pairing must finish within 60 s");
 }
+
+#[tokio::test]
+async fn v2_invite_carries_the_assigned_address_and_roster() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let bind: SocketAddr = "127.0.0.1:0".parse().expect("loopback bind");
+        let creator_ip = ip("10.77.0.1");
+        let joiner_ip = ip("10.77.0.2");
+        let roster = vec![creator_ip, joiner_ip];
+
+        let (mut creator, invite) =
+            Pairing::create_assigning_with(joiner_ip, creator_ip, joiner_ip, roster, &[bind], &[])
+                .await
+                .expect("creator generates a v2 INVITE");
+
+        let envelope =
+            net_core::pairing::decode_envelope(&invite).expect("INVITE is a v2 envelope");
+        assert_eq!(envelope.ip, creator_ip);
+        assert_eq!(envelope.assigned_ip, Some(joiner_ip));
+        assert_eq!(envelope.roster, Some(vec![creator_ip, joiner_ip]));
+
+        // The joiner uses the assigned address from the envelope.
+        let (joiner, reply) = Pairing::join_with(&invite, creator_ip, joiner_ip, &[bind], &[])
+            .await
+            .expect("joiner accepts the v2 INVITE");
+        creator.submit_reply(&reply).expect("creator accepts REPLY");
+
+        assert_eq!(
+            creator.comparison_code(),
+            joiner.comparison_code(),
+            "comparison codes must match"
+        );
+    })
+    .await
+    .expect("v2 loopback pairing must finish within 60 s");
+}
