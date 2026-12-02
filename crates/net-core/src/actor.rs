@@ -22,6 +22,7 @@ use tokio::time::{sleep_until, Instant};
 use tracing::{debug, info, warn};
 
 use crate::config::{NetworkConfig, VirtualIp, MAX_PEERS};
+use crate::config_init::derive_self_ip;
 use crate::config_store::{write_peers_atomic, Owner};
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
 use crate::domain::{
@@ -34,7 +35,7 @@ use crate::introduction::{
     ControlMessage, ControlTransport,
 };
 use crate::link::{LinkStats, PacketLink};
-use crate::pairing::{decode_envelope, Pairing};
+use crate::pairing::{address_mismatch_message, decode_envelope, Pairing};
 use crate::roster;
 use crate::sdk_link::transport_tuning;
 use crate::util::catch_panic;
@@ -666,11 +667,6 @@ fn fail_command(
     let _ = reply.send(CommandOutcome::failure(error));
 }
 
-/// Last-octet display (`.3`) for actionable address messages (ticket 026).
-fn dotted_octet(ip: VirtualIp) -> String {
-    format!(".{}", ip.get().octets()[3])
-}
-
 /// Which half of an introduced pairing this node is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IntroSession {
@@ -917,9 +913,10 @@ impl Actor {
     /// Resolve the address an INVITE should assign.
     ///
     /// `None` allocates the next address from configured peers plus live
-    /// reservations. An explicit address is reused when it is already
-    /// configured or already reserved (repeated invite / `invite <IP>`), and
-    /// otherwise becomes a new temporary reservation.
+    /// reservations. An explicit address (ticket 026 `invite <IP>`) is only
+    /// for an already configured peer or an existing reservation; a brand-new
+    /// member must use bare `invite`, otherwise any same-subnet address could
+    /// be "reserved" and silently skip the address book.
     fn resolve_invite_address(
         &self,
         requested: Option<VirtualIp>,
@@ -940,11 +937,10 @@ impl Actor {
                 if !self.config.virtual_ip.is_same_subnet(peer) {
                     return Err(ConfigError::PeerNotInSubnet(peer.get()).into());
                 }
-                if !self.reservations.contains(&peer) {
-                    self.ensure_may_allocate_new_address()?;
-                    self.ensure_invite_capacity()?;
+                if self.reservations.contains(&peer) {
+                    return Ok((peer, true));
                 }
-                Ok((peer, true))
+                Err(ConfigError::PeerNotConfigured(peer.get()).into())
             }
             None => {
                 self.ensure_may_allocate_new_address()?;
@@ -958,7 +954,8 @@ impl Actor {
     }
 
     /// Reject a new invitation when the persisted peers plus live reservations
-    /// already fill the hard peer limit.
+    /// already fill the hard peer limit. This is a configuration-category
+    /// error (exit 2), not an internal failure.
     fn ensure_invite_capacity(&self) -> Result<(), NetError> {
         let occupied = self
             .config
@@ -966,25 +963,25 @@ impl Actor {
             .len()
             .saturating_add(self.reservations.len());
         if occupied >= MAX_PEERS {
-            return Err(NetError::Internal(format!(
-                "peer 已达上限 {MAX_PEERS}，无法分配新地址"
-            )));
+            return Err(ConfigError::TooManyPeers(occupied).into());
         }
         Ok(())
     }
 
-    /// A node may hand out a brand-new address only with a fresh address
-    /// book: either it is the initial `.1` creator with no peers, or it is
-    /// connected to at least one peer (authenticated control stream up).
+    /// A node may hand out a brand-new address only with a merged address
+    /// book: either it is the initial `.1` creator with no peers, or it has a
+    /// connected control stream **and** has received at least one roster from
+    /// that peer. A control stream alone is not enough—it may still carry a
+    /// stale book.
     fn ensure_may_allocate_new_address(&self) -> Result<(), NetError> {
-        if !self.controls.is_empty() {
+        if !self.controls.is_empty() && !self.rosters.is_empty() {
             return Ok(());
         }
         if self.config.peers.is_empty() && self.config.virtual_ip.to_string() == "10.77.0.1" {
             return Ok(());
         }
         Err(NetError::Internal(
-            "本机已有 peer 但当前没有已连接并完成地址簿同步的 peer；请先连接后再分配新地址"
+            "本机已有 peer（或不是初始 .1），但地址簿尚未合并（还没有收到已连接 peer 的 roster）；请先连接并完成地址簿同步后再分配新地址"
                 .to_string(),
         ))
     }
@@ -1007,13 +1004,22 @@ impl Actor {
         }
         if let Some(assigned) = envelope.assigned_ip {
             if assigned != self.config.virtual_ip {
-                // Actionable mismatch: the user can correct the local address
-                // before joining, because the peer table is still empty.
+                return Err(PairingError::InvalidText(address_mismatch_message(
+                    assigned,
+                    self.config.virtual_ip,
+                ))
+                .into());
+            }
+        } else {
+            // SPEC §9.1: legacy INVITEs are decode-only. The old rule derived
+            // the joiner address from the creator's address; this node does
+            // not change its address here, it requires the configuration made
+            // by `config init` to already match that rule.
+            let expected = derive_self_ip(envelope.ip);
+            if expected != self.config.virtual_ip {
                 return Err(PairingError::InvalidText(format!(
-                    "INVITE 分配给 {}，但本机配置为 {}；请先运行 config set-address {} 再重试",
-                    dotted_octet(assigned),
-                    dotted_octet(self.config.virtual_ip),
-                    assigned
+                    "旧版 INVITE 未携带 assigned_ip/roster；按 legacy 规则本机地址应为 {expected}，但当前配置为 {}。请退出正在运行的引擎，运行 config set-address {expected} 后重新启动，或让邀请方生成新版 INVITE",
+                    self.config.virtual_ip
                 ))
                 .into());
             }
@@ -2619,17 +2625,12 @@ mod tests {
         let path = dir.join("config.toml");
         seed_config_file(&path, &creator_config());
         let node = spawn_node_persistent(&net, creator_config(), &path);
-        let peer = ip("10.77.0.2");
 
-        let invite = node
-            .handle
-            .execute(Command::Pair {
-                peer,
-                action: PairAction::CreateInvite,
-            })
-            .await;
+        let invite = node.handle.execute(Command::CreateNewInvite).await;
         assert!(invite.error.is_none());
         let _invite_text = invite_text(&invite);
+        let peer = invite_peer(&invite);
+        assert_eq!(peer, ip("10.77.0.2"));
         assert!(
             crate::config::load_config(&path)
                 .expect("load after invite")
@@ -2696,16 +2697,11 @@ level = "debug"
         };
         let net = Arc::new(MockNet::default());
         let node = spawn_node_persistent(&net, runtime, &path);
-        let peer = ip("10.77.0.2");
 
-        let invite = node
-            .handle
-            .execute(Command::Pair {
-                peer,
-                action: PairAction::CreateInvite,
-            })
-            .await;
+        let invite = node.handle.execute(Command::CreateNewInvite).await;
         assert!(invite.error.is_none());
+        let peer = invite_peer(&invite);
+        assert_eq!(peer, ip("10.77.0.2"));
         let reply = encode_pairing_text("reply", peer);
         node.handle
             .execute(Command::Pair {
@@ -2747,16 +2743,11 @@ level = "debug"
         let net = Arc::new(MockNet::default());
         let node = spawn_node_persistent(&net, creator_config(), &path);
         let mut events = node.handle.subscribe();
-        let peer = ip("10.77.0.2");
 
-        let invite = node
-            .handle
-            .execute(Command::Pair {
-                peer,
-                action: PairAction::CreateInvite,
-            })
-            .await;
+        let invite = node.handle.execute(Command::CreateNewInvite).await;
         assert!(invite.error.is_none());
+        let peer = invite_peer(&invite);
+        assert_eq!(peer, ip("10.77.0.2"));
         let reply = encode_pairing_text("reply", peer);
         node.handle
             .execute(Command::Pair {
@@ -2858,16 +2849,11 @@ level = "debug"
         let path = dir.join("config.toml");
         seed_config_file(&path, &creator_config());
         let node = spawn_node_persistent(&net, creator_config(), &path);
-        let peer = ip("10.77.0.2");
 
-        let first = node
-            .handle
-            .execute(Command::Pair {
-                peer,
-                action: PairAction::CreateInvite,
-            })
-            .await;
+        let first = node.handle.execute(Command::CreateNewInvite).await;
         assert!(first.error.is_none());
+        let peer = invite_peer(&first);
+        assert_eq!(peer, ip("10.77.0.2"));
         assert!(crate::config::load_config(&path)
             .expect("load after invite")
             .peers
@@ -2883,17 +2869,10 @@ level = "debug"
             "a cancelled invitation must not consume an address"
         );
 
-        // The same peer can be invited again and still receives `.2`.
-        let again = node
-            .handle
-            .execute(Command::Pair {
-                peer,
-                action: PairAction::CreateInvite,
-            })
-            .await;
+        // The same address is allocated again after the cancellation.
+        let again = node.handle.execute(Command::CreateNewInvite).await;
         assert!(again.error.is_none());
-        let envelope = decode_envelope(&invite_text(&again)).expect("valid invite");
-        assert_eq!(envelope.assigned_ip, Some(peer));
+        assert_eq!(invite_peer(&again), peer);
 
         node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
@@ -3012,7 +2991,40 @@ level = "debug"
             "a confirmed address becomes a persisted peer, not a reservation"
         );
 
-        let second = node.handle.execute(Command::CreateNewInvite).await;
+        // A fresh address now requires a merged roster from a connected peer.
+        // The mock peer half sends its roster; without it the allocator must
+        // refuse (see the dedicated roster test).
+        let roster = ControlMessage::new(
+            "roster-confirm-1",
+            ip("10.77.0.2"),
+            ip("10.77.0.1"),
+            ControlBody::Roster {
+                members: vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                epoch: 1,
+            },
+        );
+        let sender = net
+            .mailboxes
+            .lock()
+            .expect("mock mailbox lock")
+            .get(&(ip("10.77.0.1"), ip("10.77.0.2")))
+            .cloned()
+            .expect("the node has a control mailbox for .2");
+        sender.send(roster).await.expect("deliver roster");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let second = loop {
+            let outcome = node.handle.execute(Command::CreateNewInvite).await;
+            if outcome.error.is_none() {
+                break outcome;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the roster was never merged: {:?}",
+                outcome.error
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         assert_eq!(
             invite_peer(&second),
             ip("10.77.0.3"),
@@ -3030,7 +3042,11 @@ level = "debug"
         let path = dir.join("config.toml");
         seed_config_file(&path, &creator_config());
         let node = spawn_node_persistent(&net, creator_config(), &path);
-        let peer = ip("10.77.0.2");
+
+        let first = node.handle.execute(Command::CreateNewInvite).await;
+        assert!(first.error.is_none(), "{:?}", first.error);
+        let peer = invite_peer(&first);
+        assert_eq!(peer, ip("10.77.0.2"));
 
         for _ in 0..2 {
             let outcome = node
@@ -3181,6 +3197,9 @@ level = "debug"
                 ip("10.77.0.9"),
             ),
         );
+        actor
+            .rosters
+            .insert(ip("10.77.0.9"), vec![ip("10.77.0.1"), ip("10.77.0.254")]);
 
         let error = actor
             .resolve_invite_address(None)
@@ -3206,14 +3225,138 @@ level = "debug"
                 ip("10.77.0.9"),
             ),
         );
+        let roster: Vec<VirtualIp> = actor
+            .config
+            .peers
+            .iter()
+            .map(|peer| peer.virtual_ip)
+            .collect();
+        actor.rosters.insert(ip("10.77.0.9"), roster);
 
         let error = actor
             .resolve_invite_address(None)
             .expect_err("the peer limit is reached");
         assert!(
-            matches!(&error, NetError::Internal(message) if message.contains("上限")),
+            matches!(error, NetError::Config(ConfigError::TooManyPeers(8))),
             "unexpected error: {error:?}"
         );
+        assert_eq!(
+            error.exit_code(),
+            2,
+            "peer-limit exhaustion is a stable config-category error"
+        );
+    }
+
+    #[test]
+    fn an_explicit_invite_only_accepts_configured_or_reserved_addresses() {
+        let config = test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]);
+        let (actor, _events) = bare_actor(config);
+
+        // `invite .2` re-pairs an existing configured peer without allocating.
+        assert_eq!(
+            actor.resolve_invite_address(Some(ip("10.77.0.2"))).unwrap(),
+            (ip("10.77.0.2"), false)
+        );
+
+        // An arbitrary same-subnet address is not a new-member invitation.
+        let error = actor
+            .resolve_invite_address(Some(ip("10.77.0.9")))
+            .expect_err("unconfigured addresses must be rejected");
+        assert!(
+            matches!(
+                error,
+                NetError::Config(ConfigError::PeerNotConfigured(address))
+                    if address == ip("10.77.0.9").get()
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_new_address_requires_a_merged_roster_not_just_a_control_stream() {
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        actor.controls.insert(
+            ip("10.77.0.2"),
+            MockControlTransport::new(
+                Arc::new(MockNet::default()),
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+            ),
+        );
+
+        let error = actor
+            .resolve_invite_address(None)
+            .expect_err("a control stream without a roster is not a fresh book");
+        assert!(
+            matches!(&error, NetError::Internal(message) if message.contains("地址簿尚未合并")),
+            "unexpected error: {error:?}"
+        );
+
+        actor
+            .handle_roster(ip("10.77.0.2"), vec![ip("10.77.0.1"), ip("10.77.0.2")])
+            .await;
+        let (assigned, needs_commit) = actor
+            .resolve_invite_address(None)
+            .expect("after a roster merge, allocation is allowed");
+        assert_eq!(assigned, ip("10.77.0.3"));
+        assert!(needs_commit);
+    }
+
+    #[tokio::test]
+    async fn legacy_invite_join_requires_the_configured_address_to_match_the_old_rule() {
+        let net = Arc::new(MockNet::default());
+        let config = NetworkConfig {
+            virtual_ip: ip("10.77.0.5"),
+            peers: Vec::new(),
+            ..creator_config()
+        };
+        let node = spawn_node(&net, config);
+        let invite = encode_pairing_text("sdk-invite", ip("10.77.0.1"));
+
+        let outcome = node
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite { invite },
+            })
+            .await;
+        match outcome.error {
+            Some(NetError::Pairing(PairingError::InvalidText(message))) => {
+                assert!(message.contains("旧版 INVITE"), "{message}");
+                assert!(message.contains("本机地址应为 10.77.0.2"), "{message}");
+                assert!(message.contains("当前配置为 10.77.0.5"), "{message}");
+                assert!(
+                    message.contains("config set-address 10.77.0.2"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a legacy mismatch rejection, got {other:?}"),
+        }
+        node.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_invite_join_proceeds_when_the_configured_address_matches() {
+        let net = Arc::new(MockNet::default());
+        let config = NetworkConfig {
+            virtual_ip: ip("10.77.0.2"),
+            peers: Vec::new(),
+            ..creator_config()
+        };
+        let node = spawn_node(&net, config);
+        let invite = encode_pairing_text("sdk-invite", ip("10.77.0.1"));
+
+        let outcome = node
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite { invite },
+            })
+            .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        node.handle.shutdown().await;
     }
 
     #[tokio::test]

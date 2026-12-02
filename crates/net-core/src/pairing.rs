@@ -37,6 +37,31 @@ const INVITE_VALIDITY_SECS: u64 = 1200;
 /// Fixed `10.77.0` prefix of the v0.1 virtual network (SPEC §8.1).
 const VIRTUAL_PREFIX: [u8; 3] = [10, 77, 0];
 
+/// Format a virtual IP as its last octet (`.3`).
+///
+/// Ticket 026 shows addresses this way in human-facing pairing output; the
+/// actor, the interactive CLI and the INVITE summary share this helper so the
+/// format cannot drift.
+pub fn dotted_octet(ip: VirtualIp) -> String {
+    format!(".{}", ip.get().octets()[3])
+}
+
+/// Actionable error for an INVITE that assigns a different address than the
+/// one this node registered with `config init`.
+///
+/// The running engine snapshots the configuration at startup, so editing the
+/// file alone has no effect: the user must stop the engine, run
+/// `config set-address`, and restart (SPEC §9.1). Both the actor and the CLI
+/// use this exact text.
+pub fn address_mismatch_message(assigned: VirtualIp, configured: VirtualIp) -> String {
+    format!(
+        "INVITE 分配给 {}，但本机配置为 {}；请退出正在运行的引擎，运行 config set-address {}，然后重新启动 p2p-net 再重试",
+        dotted_octet(assigned),
+        dotted_octet(configured),
+        assigned
+    )
+}
+
 /// One address on the wire: the last octet of the fixed `10.77.0.0/24` subnet.
 ///
 /// Ticket 026 drops the repeated `10.77.0` prefix from the pairwise envelope;
@@ -48,14 +73,6 @@ const VIRTUAL_PREFIX: [u8; 3] = [10, 77, 0];
 struct WireAddress(VirtualIp);
 
 impl WireAddress {
-    fn from_virtual(ip: VirtualIp) -> Self {
-        Self(ip)
-    }
-
-    fn to_virtual(self) -> VirtualIp {
-        self.0
-    }
-
     fn from_last_octet(last: u8) -> Result<Self, String> {
         let ip = VirtualIp::new(Ipv4Addr::new(
             VIRTUAL_PREFIX[0],
@@ -256,17 +273,16 @@ impl PairingEnvelope {
     pub fn address_summary(&self) -> Option<String> {
         let assigned = self.assigned_ip?;
         let roster = self.roster.as_deref()?;
-        let octet = |ip: VirtualIp| format!(".{}", ip.get().octets()[3]);
         let used = roster
             .iter()
-            .map(|ip| octet(*ip))
+            .map(|ip| dotted_octet(*ip))
             .collect::<Vec<_>>()
             .join(", ");
         Some(format!(
             "本机: {}\n已用: {}\n给你的地址: {}",
-            octet(self.ip),
+            dotted_octet(self.ip),
             used,
-            octet(assigned)
+            dotted_octet(assigned)
         ))
     }
 }
@@ -274,11 +290,11 @@ impl PairingEnvelope {
 fn encode_envelope(envelope: PairingEnvelope) -> String {
     let wire = WireEnvelope {
         sdk: envelope.sdk,
-        ip: WireAddress::from_virtual(envelope.ip),
-        assigned_ip: envelope.assigned_ip.map(WireAddress::from_virtual),
+        ip: WireAddress(envelope.ip),
+        assigned_ip: envelope.assigned_ip.map(WireAddress),
         roster: envelope
             .roster
-            .map(|roster| roster.into_iter().map(WireAddress::from_virtual).collect()),
+            .map(|roster| roster.into_iter().map(WireAddress).collect()),
     };
     let json = serde_json::to_vec(&wire).expect("pairing envelope is always serializable");
     format!("{PAIRING_ENVELOPE_PREFIX}{}", STANDARD.encode(json))
@@ -325,11 +341,11 @@ pub fn decode_envelope(text: &str) -> Result<PairingEnvelope, PairingError> {
         .map_err(|err| PairingError::InvalidText(format!("invalid JSON: {err}")))?;
     Ok(PairingEnvelope {
         sdk: wire.sdk,
-        ip: wire.ip.to_virtual(),
-        assigned_ip: wire.assigned_ip.map(WireAddress::to_virtual),
+        ip: wire.ip.0,
+        assigned_ip: wire.assigned_ip.map(|address| address.0),
         roster: wire
             .roster
-            .map(|roster| roster.into_iter().map(WireAddress::to_virtual).collect()),
+            .map(|roster| roster.into_iter().map(|address| address.0).collect()),
     })
 }
 
@@ -500,7 +516,7 @@ impl Pairing {
             warn!(
                 event = "legacy_invite",
                 category = "pairing",
-                "legacy INVITE without assigned_ip/roster; deriving the joiner address"
+                "legacy INVITE without assigned_ip/roster; the local configured address must already match the legacy derivation"
             );
         }
         let sdk_invite = envelope.sdk;
@@ -922,6 +938,22 @@ mod tests {
             decode_for_peer(&text, self_ip, peer).unwrap().sdk,
             "sdk-text"
         );
+    }
+
+    #[test]
+    fn dotted_octet_and_the_mismatch_message_are_shared() {
+        assert_eq!(dotted_octet(ip("10.77.0.1")), ".1");
+        assert_eq!(dotted_octet(ip("10.77.0.254")), ".254");
+
+        let message = address_mismatch_message(ip("10.77.0.3"), ip("10.77.0.2"));
+        assert!(message.contains("INVITE 分配给 .3"), "{message}");
+        assert!(message.contains("本机配置为 .2"), "{message}");
+        assert!(message.contains("退出正在运行的引擎"), "{message}");
+        assert!(
+            message.contains("config set-address 10.77.0.3"),
+            "{message}"
+        );
+        assert!(message.contains("重新启动"), "{message}");
     }
 
     #[test]

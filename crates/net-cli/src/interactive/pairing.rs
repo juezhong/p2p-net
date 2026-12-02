@@ -7,7 +7,7 @@ use net_core::actor::StatusSnapshot;
 use net_core::config::{NetworkConfig, VirtualIp};
 use net_core::control::ControlResponse;
 use net_core::domain::{Command as CoreCommand, Event, PairAction, PairingPrompt};
-use net_core::pairing::decode_envelope;
+use net_core::pairing::{address_mismatch_message, decode_envelope};
 
 use crate::client::{self, ClientError};
 use crate::labels::session_state_zh;
@@ -109,8 +109,24 @@ fn select_peer(config: &NetworkConfig) -> Result<VirtualIp, String> {
     }
 }
 
+/// Explicit outcome of the comparison-code prompt.
+///
+/// Accepting and rejecting both complete the command successfully, but only an
+/// accepted pairing may report that the INVITE roster was imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    Accepted,
+    Rejected,
+}
+
+impl Confirmation {
+    fn accepted(self) -> bool {
+        matches!(self, Confirmation::Accepted)
+    }
+}
+
 /// Ask the user to compare the 6-digit code and send the confirmation.
-fn confirm_pairing(peer: VirtualIp) -> Result<(), String> {
+fn confirm_pairing(peer: VirtualIp) -> Result<Confirmation, String> {
     let accept = ask_yes_no("两边显示的 6 位比较码一致吗？[y/N]: ", false)?;
     let response = send_command(CoreCommand::Pair {
         peer,
@@ -119,10 +135,11 @@ fn confirm_pairing(peer: VirtualIp) -> Result<(), String> {
     handle_response(&response)?;
     if accept {
         println!("配对确认完成。");
+        Ok(Confirmation::Accepted)
     } else {
         println!("已拒绝本次配对。");
+        Ok(Confirmation::Rejected)
     }
-    Ok(())
 }
 
 /// Bare `invite`: ask the actor to allocate the next temporary address.
@@ -130,7 +147,7 @@ fn confirm_pairing(peer: VirtualIp) -> Result<(), String> {
 /// Ticket 027 removed CLI-side allocation: the actor is the single writer and
 /// holds the live reservation table, so two concurrent invites cannot receive
 /// the same address from a stale status snapshot.
-pub(super) fn pair_create(_config: &NetworkConfig) -> Result<(), String> {
+pub(super) fn pair_create() -> Result<(), String> {
     let response = send_command(CoreCommand::CreateNewInvite)?;
     let texts = handle_response(&response)?;
     let Some(peer) = texts.peer else {
@@ -187,12 +204,7 @@ fn continue_invite(peer: VirtualIp, invite: &str) -> Result<(), String> {
         let _ = send_command(CoreCommand::CancelPairing { peer });
         return Err("引擎没有返回比较码".to_string());
     }
-    confirm_pairing(peer)
-}
-
-/// Last-octet display (`.3`) used by the actionable address-mismatch error.
-fn dotted(ip: VirtualIp) -> String {
-    format!(".{}", ip.get().octets()[3])
+    confirm_pairing(peer).map(|_| ())
 }
 
 pub(super) fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), String> {
@@ -207,12 +219,7 @@ pub(super) fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), Stri
     let remote_ip = envelope.ip;
     if let Some(assigned) = envelope.assigned_ip {
         if assigned != config.virtual_ip {
-            return Err(format!(
-                "INVITE 分配给 {}，但本机配置为 {}；请先运行 config set-address {} 再重试",
-                dotted(assigned),
-                dotted(config.virtual_ip),
-                assigned
-            ));
+            return Err(address_mismatch_message(assigned, config.virtual_ip));
         }
     }
     let response = send_command(CoreCommand::Pair {
@@ -226,8 +233,9 @@ pub(super) fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), Stri
         return Err("引擎没有返回 REPLY".to_string());
     }
     println!("把上面的 REPLY 发给对方。");
-    confirm_pairing(remote_ip)?;
-    println!("地址簿已从 INVITE 导入。");
+    if confirm_pairing(remote_ip)?.accepted() {
+        println!("地址簿已从 INVITE 导入。");
+    }
     Ok(())
 }
 
@@ -304,13 +312,13 @@ mod tests {
     }
 
     #[test]
-    fn dotted_addresses_use_only_the_last_octet() {
-        assert_eq!(dotted(ip("10.77.0.1")), ".1");
-        assert_eq!(dotted(ip("10.77.0.254")), ".254");
+    fn only_an_accepted_confirmation_reports_the_import() {
+        assert!(Confirmation::Accepted.accepted());
+        assert!(!Confirmation::Rejected.accepted());
     }
 
     #[test]
-    fn join_with_a_mismatched_assigned_address_points_at_config_set_address() {
+    fn join_with_a_mismatched_assigned_address_points_at_restarting_the_engine() {
         let config = config("10.77.0.2", &[]);
         let invite = encode_invite_v2(
             "sdk-invite",
@@ -321,7 +329,9 @@ mod tests {
         let error = pair_join(&config, &invite).unwrap_err();
         assert_eq!(
             error,
-            "INVITE 分配给 .3，但本机配置为 .2；请先运行 config set-address 10.77.0.3 再重试"
+            address_mismatch_message(ip("10.77.0.3"), ip("10.77.0.2"))
         );
+        assert!(error.contains("退出正在运行的引擎"), "{error}");
+        assert!(error.contains("config set-address 10.77.0.3"), "{error}");
     }
 }

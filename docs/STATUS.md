@@ -2,6 +2,30 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：rc.5 审查修复（`fix/rc5-review`，不发布）
+
+- 基线与范围：`fix/rc5-review`，基于 `feat/rc5-config-address` @ `28dfcf8`（票 025–028）。按两轴审查修复实现与文档，不改变票状态、不创建 tag、不发布 Release。
+- 硬性/规格修复：
+  - 删除 SPEC §8.2“待办文件始终与最终配置文件同目录”的过期表述。
+  - SPEC §6.2 补 `Command::CreateNewInvite` 及对应 serde JSON 形态（`{"type":"create_new_invite"}`）。
+  - 新地址分配要求“已连接控制流 + 至少收到并合并一次 roster”；只有控制连接、尚未收到 roster 时拒绝分配；初始 `.1` 无 peer 仍可直接邀请第一个成员。
+  - peer 上限改用 `ConfigError::TooManyPeers(occupied)`（稳定配置类，退出码 2），不再报 internal。
+  - `invite <IP>` 只接受已有配置 peer 或当前会话预留地址；未配置的显式地址返回 `ConfigError::PeerNotConfigured`（退出码 2），新成员必须用裸 `invite`，不能静默预占任意同子网地址。
+  - legacy INVITE 仅解码兼容；`join` 要求本机配置地址等于旧的“对方 IP `+1`（`.254` 时 `-1`）”推导值，匹配才继续，不匹配返回可操作错误，不自动改地址。
+- CLI 修复：
+  - 比较码确认结果显式化；只有接受且连接成功才打印“地址簿已从 INVITE 导入”，拒绝不再误报。
+  - 地址不匹配提示改为“退出正在运行的引擎 → `config set-address` → 重新启动”，并说明运行中的引擎不热加载配置；actor 与 CLI 共用同一文案。
+  - 移除 `pair_create` 未使用参数；末段地址格式化与不匹配文案集中到 `net-core::pairing`，并移除 `WireAddress` 的薄包装。
+- 文档/票据：SPEC §8.1/§9.1/§11/§12.1/§16、README、票 028（一次粘贴、`blocks: [015]`）同步；票 027/028 增补审查备注，票状态未变。
+- 自动化（Linux x86_64，先 `source env.sh`）：
+  - `cargo fmt --all -- --check` → 退出码 0，无输出。
+  - `cargo clippy --workspace --all-targets -- -D warnings` → 退出码 0。
+  - `cargo test --workspace` → 退出码 0，唯一用例 **333**（net-core 单元 239、net-cli 单元 71、`config_check` 4、`config_commands` 12、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 3），0 failed / 0 ignored。`cleanup`/`run_dry_run`/`netns_e2e` 经 `unshare -Urn` 重入，日志中同一用例出现外层/内层两行 `test result`，不是额外用例。新增覆盖：控制流无 roster 拒绝且收到 roster 后可分配；显式未配置地址拒绝；peer 上限为配置类错误；legacy join 匹配/不匹配；集中文案与确认结果。
+- 已知限制（本轮不伪造修复）：
+  - 附着引擎（非本次交互进程拉起）在配对提示处 Ctrl+C 时，CLI 直接退出且不发送 `CancelPairing`；临时预留最多保留到 120 s 步骤超时，不是立即释放。由本次交互拉起的引擎仍走 SIGTERM 正常清理。
+  - 新 CLI 的裸 `invite` 使用 `CreateNewInvite`，旧引擎不认识；升级后必须先停止旧引擎再启动新引擎，不承诺跨版本互通。
+- 真实双机/三机与真实 NAT 仍未验证，归票 015；本轮不创建 tag、不发布 Release。
+
 ## 2026-12-02：票 028 本地验证（rc.5 分支，不发布）
 
 - 基线：`feat/rc5-config-address` @ `4fe4cf8`（含票 025/026/027）；验证分支 `feat/028-local-verify`。未创建 tag、未发布 GitHub Release、未下载或修改 Release 资产。

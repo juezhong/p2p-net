@@ -3,7 +3,7 @@ id: 028
 title: 本地验证配置与启动修复（不发布）
 status: open
 blocked_by: [025, 026, 027]
-blocks: []
+blocks: [015]
 ---
 
 # 本地验证配置与启动修复（不发布）
@@ -29,7 +29,7 @@ blocks: []
    - `config path`/`config show`/启动头不再出现“待办”。
 3. **文档与票据**
    - 把验证命令、日期、结果写入 `docs/STATUS.md`；明确标注“单机/loopback 模拟，不是真实双机”。
-   - 更新票 015：阻塞依赖改为 028，验证命令改为本地 `target/release/p2p-net`（或修复后的 rc 产物），删除待办步骤，改为“启动后菜单 invite/join、加入方二次粘贴”。
+   - 更新票 015：阻塞依赖改为 028，验证命令改为本地 `target/release/p2p-net`（或修复后的 rc 产物），删除待办步骤，改为“启动后菜单 invite/join、加入方粘贴一次 INVITE”。
    - 不创建 tag、不发布 GitHub Release、不修改 Release 资产。
 4. **自动化**
    - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿。
@@ -39,3 +39,8 @@ blocks: []
 - 本地构建与自动化测试通过。
 - 配置目录、默认启动、地址回收三类问题在本地流程中不再复现。
 - 仓库没有新 tag、没有新 Release 资产；真实多机证据仍等待票 015。
+
+## 审查修复备注（rc.5）
+
+- 附着的引擎在配对提示处 Ctrl+C 不会立即取消配对，临时预留最多保留到 120 s 超时；本地验证只覆盖正常取消/退出路径，不声称附着路径立即释放。
+- 新 CLI 的裸 `invite` 使用 `CreateNewInvite`，不兼容已在运行的旧引擎；升级后必须先停止旧引擎再启动新引擎，不验证也不承诺跨版本互通。
