@@ -59,17 +59,24 @@
 
 配置写在用户自己的 XDG 目录：`$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `~/.config/p2p-net/config.toml`）；`sudo p2p-net` 通过 `SUDO_UID` 读取调用者配置，不写 `/etc` 或 root 配置。文件 0600、新建目录 0700、属主为调用者。路径优先级为 `P2P_NET_CONFIG` > 显式 `--config` > sudo 调用者 XDG > 当前用户 XDG。
 
-需要把配置放到别的目录（例如迁移）时，配置命令和交互模式都支持全局 `--config PATH`：
+需要把配置放到别的目录（例如迁移）时，配置命令和交互模式都支持全局 `--config PATH`。`PATH` 可以是配置文件，也可以是目录：
 
 ```bash
+# 指向目录：写入 /data/p2p-net/config.toml（目录不存在时按尾随 / 创建）
+p2p-net config init --config /data/p2p-net/
+p2p-net config path --config /data/p2p-net/
+sudo p2p-net --config /data/p2p-net/
+
+# 指向文件：行为与 rc.4 相同
 p2p-net config init --config /data/p2p-net/config.toml
-p2p-net config path --config /data/p2p-net/config.toml
 sudo p2p-net --config /data/p2p-net/config.toml
 ```
 
+目录判定规则：基准路径已存在且是目录，或以 `/` 结尾（即使目录尚不存在），解析为 `<路径>/config.toml`；已存在的普通文件，或不存在但未以 `/` 结尾的路径，视为配置文件本身。已存在但既不是普通文件也不是目录的路径（FIFO、socket、设备等）会明确报“路径类型不支持”，不会落到“配置已存在”。目录内已有 `config.toml` 时仍拒绝静默覆盖。`config init` 打印最终配置文件绝对路径；发生目录规范化时额外打印一行 `配置目录: … → 配置文件: …`。
+
 配置目录迁移**只需移动 `config.toml`**；不再有 `pending-*` 文件。`P2P_NET_CONFIG` 仍可作为环境变量覆盖，但通过 `sudo` 时是否保留取决于 sudo 配置，推荐显式 `--config`。
 
-`p2p-net config path` 打印当前配置路径与来源；`p2p-net config show` 打印配置内容（不含 INVITE/REPLY）；`p2p-net config check` 复查。需要自定义参数时，仍可手写配置并用 `p2p-net run --config PATH` 启动（见下方「从源码构建」与 [docs/SPEC.md](docs/SPEC.md) §8.2）。
+`p2p-net config path` 分别打印配置目录与配置文件（含来源）；`p2p-net config show` 打印配置内容（不含 INVITE/REPLY）；`p2p-net config check` 复查。需要自定义参数时，仍可手写配置并用 `p2p-net run --config PATH` 启动（见下方「从源码构建」与 [docs/SPEC.md](docs/SPEC.md) §8.2）。
 
 ## 安装
 

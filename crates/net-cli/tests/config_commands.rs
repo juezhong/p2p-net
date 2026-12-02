@@ -392,3 +392,44 @@ fn config_show_missing_file_exits_two_with_the_next_step() {
     assert!(stderr.contains("config init"), "{stderr}");
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn config_init_accepts_a_directory_target_and_reports_the_file() {
+    let dir = unique_dir("dir-target");
+    let requested = format!("{}/", dir.display());
+    let config = dir.join("config.toml");
+
+    let output = run_with_stdin(
+        {
+            let mut command = p2p_net();
+            command
+                .args(["config", "init", "--config", &requested])
+                .env_remove("P2P_NET_CONFIG")
+                .env_remove("SUDO_UID")
+                .env_remove("SUDO_GID");
+            command
+        },
+        "1\n",
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(config.is_file(), "config written into the directory");
+    assert_eq!(
+        dir_entries(&dir),
+        vec!["config.toml".to_string()],
+        "config init must not leave a pending file"
+    );
+    assert!(
+        stdout.contains("配置目录:") && stdout.contains("配置文件:"),
+        "directory → file diagnostic missing: {stdout}"
+    );
+    assert!(stdout.contains(&config.display().to_string()), "{stdout}");
+    assert!(!stdout.contains("已存在"), "{stdout}");
+    fs::remove_dir_all(&dir).ok();
+}

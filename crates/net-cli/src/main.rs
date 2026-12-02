@@ -20,8 +20,9 @@ use net_core::domain::PairAction;
 #[derive(Debug, Parser)]
 #[command(name = "p2p-net", version, about = "安全的三层 P2P 虚拟网络")]
 struct Cli {
-    /// config.toml 的路径；默认依次取 P2P_NET_CONFIG、sudo 调用者或当前用户的 XDG 路径。
+    /// 配置文件或目录；目录（已存在或以 `/` 结尾）解析为 `<PATH>/config.toml`。
     ///
+    /// 默认依次取 P2P_NET_CONFIG、sudo 调用者或当前用户的 XDG 路径。
     /// 全局选项，可用于 `config init/path/show/check`、`run`、`doctor` 与无子命令交互模式。
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
@@ -115,12 +116,14 @@ enum Commands {
 #[derive(Debug, Subcommand)]
 enum ConfigCommands {
     /// 选择邀请方/加入方并生成本机配置（无需 root）。
+    ///
+    /// `--config` 可指向目录；目录会写入 `<目录>/config.toml`。
     Init {
         /// 加入方直接指定邀请方给出的地址（`.2`–`.254`），跳过角色选择。
         #[arg(long, value_name = "ADDR")]
         address: Option<VirtualIp>,
     },
-    /// 打印当前配置绝对路径与来源。
+    /// 打印当前配置绝对路径与来源（`--config` 为目录时显示目录与最终文件）。
     Path,
     /// 打印配置内容（不显示 INVITE/REPLY）。
     Show,

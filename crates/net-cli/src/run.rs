@@ -8,7 +8,7 @@ use tokio::sync::{broadcast, watch};
 
 use net_core::actor::ActorHandle;
 use net_core::config::{load_config, NetworkConfig, VirtualIp};
-use net_core::config_path::{resolve_config_path, sudo_owner};
+use net_core::config_path::{resolve_config_target, sudo_owner};
 use net_core::config_store::Owner;
 use net_core::control::{bind_listener, default_socket_path, serve_with_shutdown};
 use net_core::domain::Event;
@@ -62,10 +62,17 @@ pub fn run(args: RunArgs) -> ExitCode {
 }
 
 fn resolve_config(args: &RunArgs) -> Result<(NetworkConfig, std::path::PathBuf), ExitCode> {
-    let resolved = resolve_config_path(args.config.as_deref()).ok_or_else(|| {
-        eprintln!("run: 无法确定配置路径；请设置 P2P_NET_CONFIG，或先运行 `p2p-net config init`");
-        ExitCode::from(2)
-    })?;
+    let resolved = resolve_config_target(args.config.as_deref())
+        .map_err(|error| {
+            eprintln!("run: {error}");
+            ExitCode::from(2)
+        })?
+        .ok_or_else(|| {
+            eprintln!(
+                "run: 无法确定配置路径；请设置 P2P_NET_CONFIG，或先运行 `p2p-net config init`"
+            );
+            ExitCode::from(2)
+        })?;
     let config = load_config(&resolved.path).map_err(|error| {
         eprintln!(
             "config: {}（{}）: {error}",

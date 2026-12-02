@@ -127,11 +127,14 @@ fn plan_session(action: StartupAction, config_exists: bool) -> StartupPlan {
 
 fn run_inner(explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
     let action = plan_startup(daemon::socket_reachable(), effective_uid());
-    let resolved = config_path::resolve_config_path(explicit).ok_or_else(|| {
-        Fatal::Usage(
-            "无法确定配置路径：请设置 P2P_NET_CONFIG，或设置 XDG_CONFIG_HOME/HOME。".to_string(),
-        )
-    })?;
+    let resolved = config_path::resolve_config_target(explicit)
+        .map_err(|error| Fatal::Usage(error.to_string()))?
+        .ok_or_else(|| {
+            Fatal::Usage(
+                "无法确定配置路径：请设置 P2P_NET_CONFIG，或设置 XDG_CONFIG_HOME/HOME。"
+                    .to_string(),
+            )
+        })?;
     let config_exists = resolved.path.exists();
 
     if action == StartupAction::ConfigOnly {
