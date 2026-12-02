@@ -46,6 +46,10 @@
 | [031](031-manual-pairing-timeout-and-reply.md) | 配对：取消超时与 6 位码 |
 | [032](032-pairing-persistence-and-control-consistency.md) | 一致性：持久化与控制面 |
 | [033](033-address-reservation-ack-and-broadcast.md) | 地址：预留持久化、回执与广播 |
+| [034](034-invite-reuses-reservation-address.md) | 地址：连接阶段复用配置阶段预留 |
+| [035](035-config-mode-reserve.md) | UX：config 模式生成短入网凭证 |
+| [036](036-reserve-cli-syntax-and-help.md) | UX：reserve 语法、帮助与分阶段文案 |
+| [037](037-simplify-pairing-flow.md) | UX：简化配对流程 |
 
 ## SDK 基线
 
