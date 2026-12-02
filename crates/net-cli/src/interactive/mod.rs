@@ -19,9 +19,8 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::{Child, ExitCode};
 
-use net_core::config::NetworkConfig;
+use net_core::config::{NetworkConfig, VirtualIp};
 use net_core::config_path::{self, ResolvedConfigPath};
-use net_core::pending::{self, PendingAction};
 use net_core::sys::effective_uid;
 
 use crate::config_cmd;
@@ -102,41 +101,27 @@ fn plan_startup(socket_reachable: bool, euid: u32) -> StartupAction {
     }
 }
 
-/// The concrete first step for this process, including the one-shot pending
-/// action `config init` may have left behind (ticket 019, SPEC §11.1).
+/// The concrete first step for this process (ticket 026, SPEC §11.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StartupPlan {
     /// `sudo p2p-net` without a caller config: print guidance and exit.
     GuideNoCallerConfig,
     /// Enter root-less configuration management.
     ConfigManagement,
-    /// No pending action: go straight to the command menu.
+    /// Go straight to the command menu; startup never allocates an address or
+    /// prints an INVITE (ticket 026).
     Menu,
-    /// Creator pending marker: generate the first INVITE automatically.
-    CreateInvite,
-    /// Joining pending INVITE: join automatically.
-    JoinInvite(String),
 }
 
-/// Decide the first step from the startup action, config existence and the
-/// pending action read from the caller's config directory.
+/// Decide the first step from the startup action and config existence.
 ///
-/// Pending actions are only consumed for an engine session (attach or spawn).
-/// The role is never asked again here: a creator marker maps directly to the
-/// `invite` action and a joining INVITE maps directly to the `join` action.
-fn plan_session(
-    action: StartupAction,
-    config_exists: bool,
-    pending: Option<PendingAction>,
-) -> StartupPlan {
+/// There is no one-shot pending action any more: `sudo p2p-net` always opens
+/// the command menu, where the user chooses `invite` or `join`.
+fn plan_session(action: StartupAction, config_exists: bool) -> StartupPlan {
     match action {
         StartupAction::ConfigOnly => StartupPlan::ConfigManagement,
         StartupAction::Spawn if !config_exists => StartupPlan::GuideNoCallerConfig,
-        StartupAction::Attach | StartupAction::Spawn => match pending {
-            None => StartupPlan::Menu,
-            Some(PendingAction::CreateInvite) => StartupPlan::CreateInvite,
-            Some(PendingAction::JoinInvite(invite)) => StartupPlan::JoinInvite(invite),
-        },
+        StartupAction::Attach | StartupAction::Spawn => StartupPlan::Menu,
     }
 }
 
@@ -168,24 +153,16 @@ fn run_inner(explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
         StartupAction::ConfigOnly => unreachable!("handled above"),
         StartupAction::Attach => {
             let config = load_optional_config(&resolved.path)?;
-            // Attaching never starts a second engine. A pending action left by
-            // `config init` is read (not yet consumed) on this engine exactly
-            // like the spawn path (SPEC §11.1/§11.3).
-            let pending = read_pending_action(&resolved.path);
-            let plan = plan_session(action, config_exists, pending);
+            let plan = plan_session(action, config_exists);
             let mut daemon = None;
-            session(config.as_ref(), &mut daemon, plan, &resolved.path, explicit)
+            session(config.as_ref(), &mut daemon, plan, explicit)
         }
         StartupAction::Spawn => {
             let config = init::load_valid_config(&resolved.path)?;
             println!("未发现运行中的引擎，正在启动…");
             let mut daemon = Some(daemon::spawn_daemon(&resolved.path)?);
-            // Read the pending action only after the engine is reachable, and
-            // consume it only after the first action succeeds, so a failed
-            // attempt keeps the INVITE marker/file for the next try.
-            let pending = read_pending_action(&resolved.path);
-            let plan = plan_session(action, config_exists, pending);
-            let result = session(Some(&config), &mut daemon, plan, &resolved.path, explicit);
+            let plan = plan_session(action, config_exists);
+            let result = session(Some(&config), &mut daemon, plan, explicit);
             if result.is_err() {
                 // Do not leave an engine (and its TUN) behind when the
                 // interactive session fails after this process started it.
@@ -197,52 +174,13 @@ fn run_inner(explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
     }
 }
 
-/// Read the pending action without deleting it.
-///
-/// The pending file is consumed only after the first action succeeds (see
-/// [`finish_pending`]), so a failed join keeps the INVITE for the next start.
-/// A corrupt or unreadable pending file is warned about (never its content)
-/// and cleared so the session is not blocked forever by the same bad file.
-fn read_pending_action(config_path: &Path) -> Option<PendingAction> {
-    match pending::read_pending(config_path) {
-        Ok(action) => action,
-        Err(error) => {
-            eprintln!("警告: 待办读取失败，已忽略：{error}");
-            let _ = pending::clear_pending(config_path);
-            None
-        }
-    }
-}
-
-/// Consume the pending action after a successful first action.
-///
-/// A failed first action (`Err`) leaves the pending action untouched so the
-/// next `sudo p2p-net` can retry it. `had_pending` is false when the startup
-/// plan did not come from a pending file, making this a no-op.
-fn finish_pending(config_path: &Path, had_pending: bool, result: &Result<(), String>) {
-    if !had_pending || result.is_err() {
-        return;
-    }
-    if let Err(error) = pending::clear_pending(config_path) {
-        // Deleting the pending file must not abort the session (ticket 018).
-        eprintln!("警告: 待办删除失败：{error}");
-    }
-}
-
-/// Print `配置: <path>（<source>）` and the pending path when one exists
-/// (SPEC §11.2).
+/// Print `配置: <path>（<source>）` (SPEC §11.2).
 fn print_config_header(resolved: &ResolvedConfigPath) {
     println!(
         "配置: {}（{}）",
         config_cmd::absolute_path(&resolved.path).display(),
         config_source_zh(resolved.source)
     );
-    if let Some((_, pending_path)) = pending::active_pending(&resolved.path) {
-        println!(
-            "待办: {}",
-            config_cmd::absolute_path(&pending_path).display()
-        );
-    }
 }
 
 fn load_optional_config(path: &std::path::Path) -> Result<Option<NetworkConfig>, Fatal> {
@@ -265,7 +203,7 @@ fn config_mode(explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
     println!("未发现运行中的引擎；启动引擎需要 root，请使用 `sudo p2p-net`。");
     println!("已进入配置管理模式（无需 root）。");
     println!(
-        "可用命令：config path | config show | config init | doctor | help | quit；\
+        "可用命令：config path | config show | config init | config set-address <ADDR> | doctor | help | quit；\
          status/peers/invite/join/disconnect 需要引擎。"
     );
     loop {
@@ -278,7 +216,10 @@ fn config_mode(explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
                 let _ = config_cmd::show(explicit);
             }
             ConfigModeCommand::ConfigInit => {
-                let _ = config_cmd::init(explicit);
+                let _ = config_cmd::init(explicit, None);
+            }
+            ConfigModeCommand::ConfigSetAddress(address) => {
+                let _ = config_cmd::set_address(explicit, address);
             }
             ConfigModeCommand::Doctor => {
                 let _ = doctor::run(explicit);
@@ -301,6 +242,7 @@ enum ConfigModeCommand {
     ConfigPath,
     ConfigShow,
     ConfigInit,
+    ConfigSetAddress(VirtualIp),
     Doctor,
     Help,
     Quit,
@@ -323,6 +265,10 @@ fn parse_config_mode(input: &str) -> ConfigModeCommand {
             [] | ["path"] => ConfigModeCommand::ConfigPath,
             ["show"] => ConfigModeCommand::ConfigShow,
             ["init"] => ConfigModeCommand::ConfigInit,
+            ["set-address", address] => address
+                .parse()
+                .map(ConfigModeCommand::ConfigSetAddress)
+                .unwrap_or(ConfigModeCommand::Unknown),
             _ => ConfigModeCommand::Unknown,
         },
         "doctor" | "诊断" if rest.is_empty() => ConfigModeCommand::Doctor,
@@ -347,10 +293,11 @@ fn parse_config_mode(input: &str) -> ConfigModeCommand {
 
 fn print_config_mode_help() {
     println!("配置管理命令：");
-    println!("  config path   显示当前配置路径、来源与待办路径");
-    println!("  config show   显示配置内容（不含 INVITE/REPLY）");
-    println!("  config init   选择创建/加入并生成配置与一次性待办");
-    println!("  doctor        诊断 TUN、权限、配置与控制 socket");
+    println!("  config path                  显示当前配置路径与来源");
+    println!("  config show                  显示配置内容（不含 INVITE/REPLY）");
+    println!("  config init                  选择邀请方/加入方并生成本机配置");
+    println!("  config set-address <ADDR>    尚未加入时纠正本机地址");
+    println!("  doctor                       诊断 TUN、权限、配置与控制 socket");
     println!("  help          显示本帮助");
     println!("  quit          退出");
     println!("需要引擎的命令请用 `sudo p2p-net` 启动。");
@@ -360,22 +307,14 @@ fn session(
     config: Option<&NetworkConfig>,
     daemon: &mut Option<Child>,
     plan: StartupPlan,
-    config_path: &Path,
     explicit: Option<&Path>,
 ) -> Result<ExitCode, Fatal> {
-    // Run the one-shot pending action before the menu, so a first run sees
-    // INVITE or REPLY/comparison code directly instead of another role prompt.
-    // The pending file is consumed only when this action succeeds; on failure
-    // it stays on disk for the next startup and the menu is still available.
-    let had_pending = matches!(plan, StartupPlan::CreateInvite | StartupPlan::JoinInvite(_));
-    let first = run_first_action(config, &plan);
-    finish_pending(config_path, had_pending, &first);
-    if let Err(error) = first {
-        println!("错误: {error}");
-        if matches!(plan, StartupPlan::JoinInvite(_)) {
-            println!("提示：待办保留到下次启动；现在也可用 `join` 重新粘贴 INVITE 重试。");
-        }
-    }
+    // Ticket 026: startup never allocates an address or prints an INVITE. The
+    // user picks `invite` or `join` from the menu after the engine is up.
+    debug_assert!(matches!(
+        plan,
+        StartupPlan::Menu | StartupPlan::ConfigManagement | StartupPlan::GuideNoCallerConfig
+    ));
 
     println!("已连接引擎。");
     // Printed exactly once at startup; `help` reprints it on demand.
@@ -396,30 +335,6 @@ fn session(
             // A failed menu action must not end the session or stop the
             // engine; print the error and stay in the menu.
             Err(error) => println!("错误: {error}"),
-        }
-    }
-}
-
-/// Execute the first-run pending action on the already running engine.
-///
-/// A failure is returned to [`session`] so it can be printed and the menu can
-/// still be entered; the engine is never torn down for a pairing failure.
-fn run_first_action(config: Option<&NetworkConfig>, plan: &StartupPlan) -> Result<(), String> {
-    match plan {
-        StartupPlan::CreateInvite => {
-            let config = require_config(config)?;
-            println!("开始首次配对（创建邀请）…");
-            pairing::pair_create(config)
-        }
-        StartupPlan::JoinInvite(invite) => {
-            // Only the local identity is needed; the creator is registered from
-            // the INVITE (ticket 020).
-            require_config(config)?;
-            println!("开始首次配对（加入邀请）…");
-            pairing::pair_join(invite)
-        }
-        StartupPlan::Menu | StartupPlan::ConfigManagement | StartupPlan::GuideNoCallerConfig => {
-            Ok(())
         }
     }
 }
@@ -452,11 +367,11 @@ fn handle_menu_action(
             }
         }
         menu::MenuAction::Join => {
-            // Only the local node's identity is needed; the creator is
-            // registered from the INVITE itself (ticket 020).
-            require_config(config)?;
+            // Ticket 026: paste the INVITE exactly once; the engine imports
+            // the roster after validating the assigned address.
+            let config = require_config(config)?;
             let invite = prompt("粘贴对方的 INVITE: ")?;
-            pairing::pair_join(&invite)?;
+            pairing::pair_join(config, &invite)?;
         }
         menu::MenuAction::Disconnect { target } => match target {
             menu::DisconnectTarget::All => pairing::disconnect_all()?,
@@ -474,7 +389,7 @@ fn handle_menu_action(
                 let _ = config_cmd::show(explicit);
             }
             menu::ConfigAction::Init => {
-                let _ = config_cmd::init(explicit);
+                let _ = config_cmd::init(explicit, None);
             }
         },
         menu::MenuAction::Help => menu::print_help(),
@@ -519,7 +434,6 @@ fn ask_yes_no(label: &str, default: bool) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
     fn startup_attaches_when_a_socket_exists_and_spawns_only_as_root() {
@@ -530,71 +444,19 @@ mod tests {
     }
 
     #[test]
-    fn pending_actions_map_directly_to_the_first_action_without_a_role_prompt() {
-        let invite = "p2pnet1:test-invite".to_string();
-
-        // The creator marker becomes the invite action; the joining INVITE
-        // becomes the join action. There is no second role-selection step.
-        assert_eq!(
-            plan_session(
-                StartupAction::Spawn,
-                true,
-                Some(PendingAction::CreateInvite)
-            ),
-            StartupPlan::CreateInvite
-        );
-        assert_eq!(
-            plan_session(
-                StartupAction::Spawn,
-                true,
-                Some(PendingAction::JoinInvite(invite.clone()))
-            ),
-            StartupPlan::JoinInvite(invite.clone())
-        );
-        assert_eq!(
-            plan_session(StartupAction::Spawn, true, None),
-            StartupPlan::Menu
-        );
-
-        // Attaching to an existing engine consumes the same pending action and
-        // never starts a second engine; with no pending it goes to the menu.
-        assert_eq!(
-            plan_session(
-                StartupAction::Attach,
-                true,
-                Some(PendingAction::CreateInvite)
-            ),
-            StartupPlan::CreateInvite
-        );
-        assert_eq!(
-            plan_session(
-                StartupAction::Attach,
-                false,
-                Some(PendingAction::JoinInvite(invite.clone()))
-            ),
-            StartupPlan::JoinInvite(invite)
-        );
-        assert_eq!(
-            plan_session(StartupAction::Attach, true, None),
-            StartupPlan::Menu
-        );
+    fn startup_goes_straight_to_the_menu_without_allocating_or_prompting() {
+        // Ticket 026: there is no one-shot pending action. With a config the
+        // engine session starts at the command menu; `invite`/`join` do the
+        // work only when the user asks.
+        assert_eq!(plan_session(StartupAction::Spawn, true), StartupPlan::Menu);
+        assert_eq!(plan_session(StartupAction::Attach, true), StartupPlan::Menu);
     }
 
     #[test]
     fn non_root_without_an_engine_enters_configuration_management() {
         for config_exists in [false, true] {
             assert_eq!(
-                plan_session(StartupAction::ConfigOnly, config_exists, None),
-                StartupPlan::ConfigManagement
-            );
-            // Pending actions need an engine; config-only mode never consumes
-            // them, so they are still waiting for `sudo p2p-net`.
-            assert_eq!(
-                plan_session(
-                    StartupAction::ConfigOnly,
-                    config_exists,
-                    Some(PendingAction::CreateInvite)
-                ),
+                plan_session(StartupAction::ConfigOnly, config_exists),
                 StartupPlan::ConfigManagement
             );
         }
@@ -603,133 +465,13 @@ mod tests {
     #[test]
     fn root_without_a_caller_config_only_gets_the_guide() {
         assert_eq!(
-            plan_session(StartupAction::Spawn, false, None),
-            StartupPlan::GuideNoCallerConfig
-        );
-        // Even a leftover pending file cannot make the guide path ask a role or
-        // create a root config.
-        assert_eq!(
-            plan_session(
-                StartupAction::Spawn,
-                false,
-                Some(PendingAction::CreateInvite)
-            ),
+            plan_session(StartupAction::Spawn, false),
             StartupPlan::GuideNoCallerConfig
         );
         assert!(GUIDE_NO_CALLER_CONFIG.contains("config init"));
         assert!(GUIDE_NO_CALLER_CONFIG.contains("sudo p2p-net"));
         assert!(!GUIDE_NO_CALLER_CONFIG.contains("/etc"));
         assert!(!GUIDE_NO_CALLER_CONFIG.contains("/root"));
-    }
-
-    #[test]
-    fn first_action_failures_are_values_so_the_session_keeps_the_engine() {
-        // With no config the pending actions fail as values, not by unwinding:
-        // the caller prints the error and still enters the menu.
-        assert!(run_first_action(None, &StartupPlan::CreateInvite)
-            .expect_err("create needs a config")
-            .contains("config init"));
-        assert!(
-            run_first_action(None, &StartupPlan::JoinInvite("invite".into()))
-                .expect_err("join needs a config")
-                .contains("config init")
-        );
-
-        for plan in [
-            StartupPlan::Menu,
-            StartupPlan::ConfigManagement,
-            StartupPlan::GuideNoCallerConfig,
-        ] {
-            assert_eq!(run_first_action(None, &plan), Ok(()), "{plan:?}");
-        }
-    }
-
-    fn temp_config_path(tag: &str) -> std::path::PathBuf {
-        static SEQUENCE: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "p2p-net-019-{tag}-{}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir.join("p2p-net").join("config.toml")
-    }
-
-    #[test]
-    fn pending_is_read_without_being_consumed_before_the_first_action() {
-        let config_path = temp_config_path("read-only");
-        pending::write_pending_join(&config_path, "p2pnet1:secret-invite", None)
-            .expect("write pending invite");
-
-        // Reading must not delete: a failed first action keeps the pending
-        // action for the next `sudo p2p-net` (ticket 019).
-        assert_eq!(
-            read_pending_action(&config_path),
-            Some(PendingAction::JoinInvite(
-                "p2pnet1:secret-invite".to_string()
-            ))
-        );
-        assert_eq!(
-            read_pending_action(&config_path),
-            Some(PendingAction::JoinInvite(
-                "p2pnet1:secret-invite".to_string()
-            )),
-            "the pending action survives until the action succeeds"
-        );
-
-        let dir = config_path.parent().unwrap().parent().unwrap();
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn pending_is_cleared_only_after_a_successful_first_action() {
-        let config_path = temp_config_path("clear-on-success");
-        pending::write_pending_join(&config_path, "p2pnet1:secret-invite", None)
-            .expect("write pending invite");
-
-        finish_pending(&config_path, true, &Err("join failed".to_string()));
-        assert!(
-            pending::read_pending(&config_path)
-                .expect("read after failure")
-                .is_some(),
-            "a failed first action must keep the pending action"
-        );
-
-        finish_pending(&config_path, true, &Ok(()));
-        assert_eq!(
-            pending::read_pending(&config_path).expect("read after success"),
-            None,
-            "a successful first action consumes the pending action"
-        );
-
-        // Without a pending plan the helper is a no-op.
-        finish_pending(&config_path, false, &Ok(()));
-        assert_eq!(pending::read_pending(&config_path).expect("read"), None);
-
-        let dir = config_path.parent().unwrap().parent().unwrap();
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn corrupt_pending_is_warned_about_and_cleared() {
-        let config_path = temp_config_path("corrupt");
-        pending::write_pending_join(&config_path, "small", None).expect("write pending");
-        let pending_path = pending::pending_paths(&config_path).join;
-        std::fs::write(
-            &pending_path,
-            vec![b'a'; pending::MAX_PENDING_BYTES as usize + 1],
-        )
-        .expect("oversize pending");
-
-        assert_eq!(read_pending_action(&config_path), None);
-        assert_eq!(
-            pending::read_pending(&config_path).expect("read after clearing"),
-            None,
-            "a corrupt pending file must not block the next startup"
-        );
-
-        let dir = config_path.parent().unwrap().parent().unwrap();
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -747,6 +489,10 @@ mod tests {
         assert_eq!(
             parse_config_mode(" config init "),
             ConfigModeCommand::ConfigInit
+        );
+        assert_eq!(
+            parse_config_mode("config set-address 10.77.0.3"),
+            ConfigModeCommand::ConfigSetAddress("10.77.0.3".parse().unwrap())
         );
         assert_eq!(parse_config_mode("doctor"), ConfigModeCommand::Doctor);
         assert_eq!(parse_config_mode("help"), ConfigModeCommand::Help);
@@ -783,6 +529,10 @@ mod tests {
         );
         assert_eq!(parse_config_mode("frobnicate"), ConfigModeCommand::Unknown);
         assert_eq!(parse_config_mode("config frob"), ConfigModeCommand::Unknown);
+        assert_eq!(
+            parse_config_mode("config set-address nope"),
+            ConfigModeCommand::Unknown
+        );
     }
 
     #[test]

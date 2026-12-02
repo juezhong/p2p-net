@@ -115,18 +115,27 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum ConfigCommands {
-    /// 选择创建/加入并生成配置与一次性待办（无需 root）。
+    /// 选择邀请方/加入方并生成本机配置（无需 root）。
     ///
     /// `--config` 可指向目录；目录会写入 `<目录>/config.toml`。
-    Init,
-    /// 打印当前配置绝对路径、来源与待办路径。
+    Init {
+        /// 加入方直接指定邀请方给出的地址（`.2`–`.254`），跳过角色选择。
+        #[arg(long, value_name = "ADDR")]
+        address: Option<VirtualIp>,
+    },
+    /// 打印当前配置绝对路径与来源（`--config` 为目录时显示目录与最终文件）。
     Path,
-    /// 打印配置内容（不显示 INVITE/REPLY 或待办内容）。
+    /// 打印配置内容（不显示 INVITE/REPLY）。
     Show,
     /// 校验配置文件。
     ///
     /// 配置有效时退出码为 0，无效时为 2。
     Check,
+    /// 在尚未加入（peer 表为空）时纠正本机地址。
+    SetAddress {
+        /// 邀请方给出的地址（`.2`–`.254`）。
+        address: VirtualIp,
+    },
 }
 
 fn main() -> ExitCode {
@@ -134,10 +143,13 @@ fn main() -> ExitCode {
     match command {
         None => interactive::run(config.as_deref()),
         Some(Commands::Config { action }) => match action {
-            ConfigCommands::Init => config_cmd::init(config.as_deref()),
+            ConfigCommands::Init { address } => config_cmd::init(config.as_deref(), address),
             ConfigCommands::Path => config_cmd::path(config.as_deref()),
             ConfigCommands::Show => config_cmd::show(config.as_deref()),
             ConfigCommands::Check => config_cmd::check(config.as_deref()),
+            ConfigCommands::SetAddress { address } => {
+                config_cmd::set_address(config.as_deref(), address)
+            }
         },
         Some(Commands::Run {
             tun_name,
@@ -385,8 +397,24 @@ mod tests {
         assert!(matches!(
             parse(&["p2p-net", "config", "init"]).unwrap().command,
             Some(Commands::Config {
-                action: ConfigCommands::Init
+                action: ConfigCommands::Init { address: None }
             })
+        ));
+        assert!(matches!(
+            parse(&["p2p-net", "config", "init", "--address", "10.77.0.3"])
+                .unwrap()
+                .command,
+            Some(Commands::Config {
+                action: ConfigCommands::Init { address: Some(addr) }
+            }) if addr.to_string() == "10.77.0.3"
+        ));
+        assert!(matches!(
+            parse(&["p2p-net", "config", "set-address", "10.77.0.4"])
+                .unwrap()
+                .command,
+            Some(Commands::Config {
+                action: ConfigCommands::SetAddress { address }
+            }) if address.to_string() == "10.77.0.4"
         ));
         assert!(matches!(
             parse(&["p2p-net", "config", "path"]).unwrap().command,
@@ -445,7 +473,7 @@ mod tests {
                 config: Some(config),
                 command:
                     Some(Commands::Config {
-                        action: ConfigCommands::Init,
+                        action: ConfigCommands::Init { address: None },
                     }),
             } => assert_eq!(config, PathBuf::from("/data/p2p/config.toml")),
             other => panic!("unexpected command: {other:?}"),

@@ -16,11 +16,11 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{
     load_config, read_config_file, render_config, render_config_file, NetworkConfig, PeerConfig,
-    PeerSection,
+    PeerSection, VirtualIp,
 };
 use crate::error::ConfigError;
 
-/// File mode for configuration and pending files.
+/// File mode for configuration and secret files.
 pub const SECRET_FILE_MODE: u32 = 0o600;
 /// Directory mode for a newly created `p2p-net` directory.
 pub const CONFIG_DIR_MODE: u32 = 0o700;
@@ -95,7 +95,32 @@ pub fn write_peers_atomic(
     Ok(())
 }
 
-/// Write arbitrary secret bytes (a config or a pending INVITE) atomically.
+/// Replace only `[network].virtual_ip` in an existing configuration file.
+///
+/// `config set-address` uses this so a handwritten `[log]` section and the
+/// file's other network values survive the correction. The new address is
+/// validated against the peer table before anything is written.
+pub fn write_virtual_ip_atomic(
+    path: &Path,
+    virtual_ip: VirtualIp,
+    owner: Option<Owner>,
+) -> Result<(), ConfigError> {
+    let mut file = read_config_file(path)?;
+    file.network.virtual_ip = virtual_ip;
+    let expected = file.clone().into_network_config()?;
+    let text = render_config_file(&file)?;
+    write_secret_file(path, text.as_bytes(), owner)?;
+
+    let reloaded = read_config_file(path)?.into_network_config()?;
+    if reloaded != expected {
+        return Err(ConfigError::Io(
+            "address write-back did not roundtrip through TOML".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Write arbitrary secret bytes (a config or a secret file) atomically.
 ///
 /// The target file is 0600; a missing parent directory is created with mode
 /// 0700 and, when `owner` is set, chowned to the caller. An existing parent is

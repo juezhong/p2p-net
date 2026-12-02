@@ -6,7 +6,8 @@
 //! and lets each side verify that the peer IP matches the one it was asked to
 //! pair with. It carries no extra capability and does not modify the SDK text.
 
-use std::net::SocketAddr;
+use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,24 +34,140 @@ pub const PAIRING_ENVELOPE_PREFIX: &str = "p2pnet1:";
 /// (the CLI actor enforces its own 120 s step timeout).
 const INVITE_VALIDITY_SECS: u64 = 1200;
 
+/// Fixed `10.77.0` prefix of the v0.1 virtual network (SPEC §8.1).
+const VIRTUAL_PREFIX: [u8; 3] = [10, 77, 0];
+
+/// One address on the wire: the last octet of the fixed `10.77.0.0/24` subnet.
+///
+/// Ticket 026 drops the repeated `10.77.0` prefix from the pairwise envelope;
+/// a value is serialized as the small integer (`1`, `2`, ...) and decoded back
+/// into `10.77.0.<n>`. Decoding still accepts the legacy full-IP string
+/// (`"10.77.0.1"`) and a dotted last octet (`".1"`) so INVITEs produced by
+/// rc.4 keep working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WireAddress(VirtualIp);
+
+impl WireAddress {
+    fn from_virtual(ip: VirtualIp) -> Self {
+        Self(ip)
+    }
+
+    fn to_virtual(self) -> VirtualIp {
+        self.0
+    }
+
+    fn from_last_octet(last: u8) -> Result<Self, String> {
+        let ip = VirtualIp::new(Ipv4Addr::new(
+            VIRTUAL_PREFIX[0],
+            VIRTUAL_PREFIX[1],
+            VIRTUAL_PREFIX[2],
+            last,
+        ))
+        .map_err(|error| error.to_string())?;
+        Ok(Self(ip))
+    }
+}
+
+impl Serialize for WireAddress {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let octets = self.0.get().octets();
+        if octets[..3] == VIRTUAL_PREFIX {
+            // v0.1 is fixed to 10.77.0.0/24; only the last octet is carried.
+            serializer.serialize_u8(octets[3])
+        } else {
+            // Defensive fallback for a malformed/non-v0.1 address used in
+            // tests: keep the full text so validation can still reject it.
+            serializer.serialize_str(&self.0.to_string())
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WireAddress {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct AddressVisitor;
+
+        impl serde::de::Visitor<'_> for AddressVisitor {
+            type Value = WireAddress;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a last-octet number, a dotted octet or a virtual IP")
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let last = u8::try_from(value)
+                    .map_err(|_| E::custom(format!("address octet {value} is out of range")))?;
+                WireAddress::from_last_octet(last).map_err(E::custom)
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let last = u8::try_from(value)
+                    .map_err(|_| E::custom(format!("address octet {value} is out of range")))?;
+                WireAddress::from_last_octet(last).map_err(E::custom)
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                parse_wire_address(value).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(AddressVisitor)
+    }
+}
+
+/// Decode a wire address from a JSON number, a dotted octet (`".3"`), a bare
+/// octet (`"3"`) or a legacy full virtual IP (`"10.77.0.3"`).
+fn parse_wire_address(text: &str) -> Result<WireAddress, String> {
+    let text = text.trim();
+    let last = if let Some(rest) = text.strip_prefix('.') {
+        rest.parse::<u8>()
+            .map_err(|_| format!("invalid address octet {text:?}"))?
+    } else if let Ok(addr) = text.parse::<Ipv4Addr>() {
+        if addr.octets()[..3] != VIRTUAL_PREFIX {
+            return Err(format!(
+                "address {addr} is outside the fixed 10.77.0.0/24 v0.1 network"
+            ));
+        }
+        addr.octets()[3]
+    } else {
+        text.parse::<u8>()
+            .map_err(|_| format!("invalid address {text:?}"))?
+    };
+    WireAddress::from_last_octet(last)
+}
+
 /// JSON payload carried inside the envelope (wire form).
 ///
-/// Ticket 020 adds the optional `assigned_ip` and `roster` fields. Both are
-/// omitted from legacy envelopes so the original `{"sdk", "ip"}` shape stays
-/// byte-for-byte stable.
+/// Ticket 020 adds the optional `assigned_ip` and `roster` fields. Ticket 026
+/// switches the address fields to last-octet encoding (see [`WireAddress`]);
+/// both fields are still omitted for legacy envelopes.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireEnvelope {
     /// Raw SDK INVITE or REPLY text.
     sdk: String,
     /// Virtual IP of the side that generated this text.
-    ip: VirtualIp,
+    ip: WireAddress,
     /// Address the creator assigned to the joining side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    assigned_ip: Option<VirtualIp>,
+    assigned_ip: Option<WireAddress>,
     /// Creator's address book, including the creator itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    roster: Option<Vec<VirtualIp>>,
+    roster: Option<Vec<WireAddress>>,
 }
 
 /// Decoded `p2pnet1` envelope (v2, or a legacy envelope without the new
@@ -106,6 +223,13 @@ impl PairingEnvelope {
                         "roster does not include the creator's virtual IP".to_string(),
                     ));
                 }
+                // Ticket 026: the address book must also name the freshly
+                // assigned slot so the joiner imports a complete roster.
+                if !seen.contains(assigned) {
+                    return Err(PairingError::InvalidText(
+                        "roster does not include the assigned address".to_string(),
+                    ));
+                }
                 Ok(())
             }
             _ => Err(PairingError::InvalidText(
@@ -118,14 +242,43 @@ impl PairingEnvelope {
     pub fn is_legacy(&self) -> bool {
         self.assigned_ip.is_none() && self.roster.is_none()
     }
+
+    /// Human-readable last-octet summary shown next to a generated INVITE
+    /// (ticket 026):
+    ///
+    /// ```text
+    /// 本机: .1
+    /// 已用: .1, .2
+    /// 给你的地址: .3
+    /// ```
+    ///
+    /// Returns `None` for a legacy envelope that has no assigned address.
+    pub fn address_summary(&self) -> Option<String> {
+        let assigned = self.assigned_ip?;
+        let roster = self.roster.as_deref()?;
+        let octet = |ip: VirtualIp| format!(".{}", ip.get().octets()[3]);
+        let used = roster
+            .iter()
+            .map(|ip| octet(*ip))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "本机: {}\n已用: {}\n给你的地址: {}",
+            octet(self.ip),
+            used,
+            octet(assigned)
+        ))
+    }
 }
 
 fn encode_envelope(envelope: PairingEnvelope) -> String {
     let wire = WireEnvelope {
         sdk: envelope.sdk,
-        ip: envelope.ip,
-        assigned_ip: envelope.assigned_ip,
-        roster: envelope.roster,
+        ip: WireAddress::from_virtual(envelope.ip),
+        assigned_ip: envelope.assigned_ip.map(WireAddress::from_virtual),
+        roster: envelope
+            .roster
+            .map(|roster| roster.into_iter().map(WireAddress::from_virtual).collect()),
     };
     let json = serde_json::to_vec(&wire).expect("pairing envelope is always serializable");
     format!("{PAIRING_ENVELOPE_PREFIX}{}", STANDARD.encode(json))
@@ -172,9 +325,11 @@ pub fn decode_envelope(text: &str) -> Result<PairingEnvelope, PairingError> {
         .map_err(|err| PairingError::InvalidText(format!("invalid JSON: {err}")))?;
     Ok(PairingEnvelope {
         sdk: wire.sdk,
-        ip: wire.ip,
-        assigned_ip: wire.assigned_ip,
-        roster: wire.roster,
+        ip: wire.ip.to_virtual(),
+        assigned_ip: wire.assigned_ip.map(WireAddress::to_virtual),
+        roster: wire
+            .roster
+            .map(|roster| roster.into_iter().map(WireAddress::to_virtual).collect()),
     })
 }
 
@@ -545,15 +700,49 @@ mod tests {
             .expect("prefix present");
         let bytes = STANDARD.decode(payload).expect("valid base64");
         let value: serde_json::Value = serde_json::from_slice(&bytes).expect("valid json");
+        // Ticket 026: only the last octet is carried on the wire.
         assert_eq!(
             value,
             serde_json::json!({
                 "sdk": "INVITE-raw-text",
-                "ip": "10.77.0.1",
-                "assigned_ip": "10.77.0.4",
-                "roster": ["10.77.0.1", "10.77.0.2", "10.77.0.4"]
+                "ip": 1,
+                "assigned_ip": 4,
+                "roster": [1, 2, 4]
             })
         );
+    }
+
+    #[test]
+    fn legacy_full_ip_and_dotted_octet_addresses_still_decode() {
+        let payload = br#"{"sdk":"legacy","ip":"10.77.0.1","assigned_ip":".4","roster":["10.77.0.1","10.77.0.2",4]}"#;
+        let text = format!("{PAIRING_ENVELOPE_PREFIX}{}", STANDARD.encode(payload));
+        let envelope = decode_envelope(&text).expect("mixed wire forms decode");
+        assert_eq!(envelope.ip, ip("10.77.0.1"));
+        assert_eq!(envelope.assigned_ip, Some(ip("10.77.0.4")));
+        assert_eq!(
+            envelope.roster,
+            Some(vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.4")])
+        );
+        envelope.validate().expect("valid envelope");
+    }
+
+    #[test]
+    fn a_full_ip_outside_10_77_0_is_rejected() {
+        let payload = br#"{"sdk":"legacy","ip":"10.88.0.1"}"#;
+        let text = format!("{PAIRING_ENVELOPE_PREFIX}{}", STANDARD.encode(payload));
+        let err = decode_envelope(&text).unwrap_err();
+        assert!(matches!(err, PairingError::InvalidText(_)), "{err:?}");
+    }
+
+    #[test]
+    fn address_summary_uses_last_octets_and_includes_everyone() {
+        let envelope = decode_envelope(&v2()).expect("valid v2 envelope");
+        assert_eq!(
+            envelope.address_summary().as_deref(),
+            Some("本机: .1\n已用: .1, .2, .4\n给你的地址: .4")
+        );
+        let legacy = decode_envelope(&encode_pairing_text("sdk", ip("10.77.0.1"))).expect("legacy");
+        assert_eq!(legacy.address_summary(), None);
     }
 
     #[test]
@@ -675,10 +864,7 @@ mod tests {
             .expect("prefix present");
         let bytes = STANDARD.decode(payload).expect("valid base64");
         let value: serde_json::Value = serde_json::from_slice(&bytes).expect("valid json");
-        assert_eq!(
-            value,
-            serde_json::json!({"sdk": "sdk-text", "ip": "10.77.0.2"})
-        );
+        assert_eq!(value, serde_json::json!({"sdk": "sdk-text", "ip": 2}));
     }
 
     #[test]
