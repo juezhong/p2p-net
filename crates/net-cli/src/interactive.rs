@@ -1,4 +1,4 @@
-//! 无子命令交互式 CLI（tickets 012/013）。
+//! 无子命令交互式 CLI（ticket 012；配置生成对接 ticket 013）。
 //!
 //! The interactive mode keeps the existing daemon + control-socket model. It
 //! generates a config file when missing, starts `p2p-net run` as a child when
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use net_core::actor::StatusSnapshot;
 use net_core::config::{
-    default_config_path, load_config, render_config, NetworkConfig, PeerConfig, VirtualIp,
+    config_path_from, load_config, render_config, NetworkConfig, PeerConfig, VirtualIp,
 };
 use net_core::control::{default_runtime_dir, ControlResponse};
 use net_core::domain::{Command as CoreCommand, Event, PairAction, PairingPrompt};
@@ -25,14 +25,27 @@ use crate::client::{self, ClientError};
 use crate::doctor;
 
 const CONFIG_ENV: &str = "P2P_NET_CONFIG";
+const ROOT_CONFIG_PATH: &str = "/etc/p2p-net/config.toml";
 const DEFAULT_NETWORK: &str = "p2p";
 const DEFAULT_TUN: &str = "p2pnet0";
 const DEFAULT_MTU: u16 = 1160;
 const DEFAULT_SELF: &str = "10.77.0.1";
 const DEFAULT_PEER: &str = "10.77.0.2";
 const SOCKET_WAIT: Duration = Duration::from_secs(8);
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+const LOG_TAIL_BYTES: usize = 4000;
 
-/// PID of a daemon started by this process, for the SIGINT handler.
+/// Exit code for "run requires root" (SPEC §11).
+const EXIT_UNAVAILABLE: u8 = 3;
+/// Exit code for local usage/config errors.
+const EXIT_USAGE: u8 = 2;
+
+/// Hint printed when interactive mode cannot start an engine as a non-root
+/// user. Interactive mode is the only entry that needs to create a TUN.
+const NON_ROOT_HINT: &str =
+    "交互模式需要 root（TUN 需要 CAP_NET_ADMIN）。请用 `sudo p2p-net` 重新运行。";
+
+/// PID of a daemon started by this process, for the SIGINT/SIGTERM handler.
 static DAEMON_PID: AtomicI32 = AtomicI32::new(0);
 
 /// Enter the interactive CLI.
@@ -40,104 +53,270 @@ pub fn run() -> ExitCode {
     install_signal_handlers();
     match run_inner() {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("{message}");
-            ExitCode::from(2)
+        Err(fatal) => {
+            eprintln!("{}", fatal.message());
+            ExitCode::from(fatal.exit_code())
         }
     }
 }
 
-fn run_inner() -> Result<ExitCode, String> {
+/// A fatal interactive error carrying the exit code required by SPEC §11.
+#[derive(Debug, PartialEq, Eq)]
+enum Fatal {
+    /// Local usage or configuration failure.
+    Usage(String),
+    /// The engine is unreachable and this process is not root.
+    NotRoot,
+}
+
+impl Fatal {
+    fn exit_code(&self) -> u8 {
+        match self {
+            Fatal::Usage(_) => EXIT_USAGE,
+            Fatal::NotRoot => EXIT_UNAVAILABLE,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Fatal::Usage(message) => message,
+            Fatal::NotRoot => NON_ROOT_HINT,
+        }
+    }
+}
+
+impl From<String> for Fatal {
+    fn from(message: String) -> Self {
+        Fatal::Usage(message)
+    }
+}
+
+/// What the interactive process must do with the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupAction {
+    /// An engine is already reachable; never start a second one.
+    Attach,
+    /// No engine is reachable and this process may start one.
+    Spawn,
+}
+
+/// Decide whether to attach or spawn. Non-root users cannot create a TUN, so
+/// they get the `sudo` hint and exit code 3 instead of a failed spawn.
+fn plan_startup(socket_reachable: bool, euid: u32) -> Result<StartupAction, Fatal> {
+    if socket_reachable {
+        Ok(StartupAction::Attach)
+    } else if euid == 0 {
+        Ok(StartupAction::Spawn)
+    } else {
+        Err(Fatal::NotRoot)
+    }
+}
+
+fn run_inner() -> Result<ExitCode, Fatal> {
+    let action = plan_startup(socket_reachable(), effective_uid())?;
     let path = config_path()?;
-    let attached = socket_reachable();
-    if !attached && effective_uid() != 0 {
-        return Err(
-            "交互模式需要 root（TUN 需要 CAP_NET_ADMIN）。请用 `sudo p2p-net` 重新运行。"
-                .to_string(),
+
+    // Only generate a config when this process is about to start the engine.
+    // In attach mode a missing config must not block status/peers.
+    let (config, pending_join) = if path.exists() {
+        (Some(load_valid_config(&path)?), None)
+    } else if action == StartupAction::Spawn {
+        let pending = ensure_config(&path)?;
+        (Some(load_valid_config(&path)?), pending)
+    } else {
+        println!(
+            "提示：未找到配置 {}；状态查询仍可用，配对操作不可用。",
+            path.display()
         );
-    }
+        (None, None)
+    };
 
-    let pending_join = ensure_config(&path)?;
     let mut daemon = None;
-    if !socket_reachable() {
+    if action == StartupAction::Spawn {
         println!("未发现运行中的引擎，正在启动…");
-        let child = spawn_daemon(&path)?;
-        DAEMON_PID.store(child.id() as i32, Ordering::SeqCst);
-        daemon = Some(child);
+        daemon = Some(spawn_daemon(&path)?);
     }
 
-    let config = load_config(&path).map_err(|error| format!("配置错误: {error}"))?;
-    println!("已连接引擎。输入 help 查看命令。");
+    let result = session(config.as_ref(), pending_join, &mut daemon);
+    if result.is_err() {
+        // Do not leave an engine (and its TUN) behind when the interactive
+        // session fails after starting it.
+        stop_daemon_on_error(&mut daemon);
+    }
+    result
+}
+
+fn session(
+    config: Option<&NetworkConfig>,
+    pending_join: Option<String>,
+    daemon: &mut Option<Child>,
+) -> Result<ExitCode, Fatal> {
+    println!("已连接引擎。");
+    print_menu();
     show_status()?;
 
     if let Some(invite) = pending_join {
         println!("正在使用刚粘贴的 INVITE 加入…");
-        pair_join(&config, &invite)?;
+        pair_join(require_config(config)?, &invite)?;
     }
 
     loop {
         let input = prompt("p2p-net> ")?;
-        match input.as_str() {
-            "" | "s" | "status" => show_status()?,
-            "p" | "peers" => show_peers()?,
-            "c" | "create" => pair_create(&config)?,
-            "j" | "join" => {
+        match parse_menu(&input) {
+            Some(MenuAction::Status) => show_status()?,
+            Some(MenuAction::Peers) => show_peers()?,
+            Some(MenuAction::CreateInvite) => pair_create(require_config(config)?)?,
+            Some(MenuAction::JoinInvite) => {
                 let invite = prompt("粘贴对方的 INVITE: ")?;
-                pair_join(&config, &invite)?;
+                pair_join(require_config(config)?, &invite)?;
             }
-            "d" | "disconnect" => disconnect(&config)?,
-            "doctor" => {
+            Some(MenuAction::DisconnectPeer) => disconnect(require_config(config)?)?,
+            Some(MenuAction::DisconnectAll) => disconnect_all()?,
+            Some(MenuAction::Doctor) => {
                 let _ = doctor::run();
             }
-            "h" | "help" | "?" => print_help(),
-            "q" | "quit" | "exit" => {
-                stop_owned_daemon(&mut daemon)?;
+            Some(MenuAction::Help) => print_help(),
+            Some(MenuAction::Quit) => {
+                stop_owned_daemon(daemon)?;
                 return Ok(ExitCode::SUCCESS);
             }
-            other => println!("未知命令：{other}（输入 help 查看帮助）"),
+            None => println!("未知命令：{input}（输入 help 查看帮助）"),
         }
     }
+}
+
+fn require_config(config: Option<&NetworkConfig>) -> Result<&NetworkConfig, String> {
+    config.ok_or_else(|| {
+        "未找到配置，无法执行该操作；请以 root 运行 `p2p-net` 生成配置。".to_string()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 菜单
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    Status,
+    Peers,
+    CreateInvite,
+    JoinInvite,
+    DisconnectPeer,
+    DisconnectAll,
+    Doctor,
+    Help,
+    Quit,
+}
+
+/// Parse one menu line. Accepts numbers, English aliases and Chinese labels;
+/// an empty line refreshes the status. Returns `None` for unknown input so the
+/// caller can echo it back.
+fn parse_menu(input: &str) -> Option<MenuAction> {
+    let input = input.trim().to_lowercase();
+    let action = match input.as_str() {
+        "" | "1" | "s" | "status" | "状态" => MenuAction::Status,
+        "2" | "p" | "peer" | "peers" => MenuAction::Peers,
+        "3" | "c" | "create" | "invite" | "创建" | "创建邀请" => MenuAction::CreateInvite,
+        "4" | "j" | "join" | "加入" | "加入邀请" => MenuAction::JoinInvite,
+        "5" | "d" | "disconnect" | "断开" | "断开peer" => MenuAction::DisconnectPeer,
+        "6" | "a" | "all" | "disconnect-all" | "disconnect_all" | "全部断开" => {
+            MenuAction::DisconnectAll
+        }
+        "7" | "doctor" | "诊断" => MenuAction::Doctor,
+        "8" | "h" | "help" | "?" | "帮助" => MenuAction::Help,
+        "9" | "q" | "quit" | "exit" | "退出" => MenuAction::Quit,
+        _ => return None,
+    };
+    Some(action)
+}
+
+fn print_menu() {
+    println!(
+        "\
+交互菜单（数字或别名均可，help 查看全部别名）：
+  1) 状态            查看引擎与 peer 状态
+  2) peers           列出已配置 peer
+  3) 创建邀请        INVITE → 粘贴 REPLY → 核对 6 位比较码
+  4) 加入邀请        粘贴 INVITE → REPLY → 核对 6 位比较码
+  5) 断开 peer       断开一个 peer
+  6) 全部断开        断开所有 peer（不停止引擎）
+  7) doctor          诊断 TUN、权限、配置与控制 socket
+  8) 帮助            显示命令别名
+  9) 退出            若引擎由本次启动，会询问是否停止"
+    );
 }
 
 fn print_help() {
     println!(
         "\
-命令：
-  s, status       查看引擎与 peer 状态
-  p, peers        列出已配置 peer
-  c, create       创建邀请：生成 INVITE → 粘贴 REPLY → 核对比较码
-  j, join         加入：粘贴 INVITE → 生成 REPLY → 核对比较码
-  d, disconnect   断开一个 peer
-  doctor          诊断 TUN、权限、配置与控制 socket
-  h, help         显示本帮助
-  q, quit         退出（若引擎由本次启动，会询问是否停止）"
+命令（数字或别名均可）：
+  1, s, status           查看引擎与 peer 状态
+  2, p, peers            列出已配置 peer
+  3, c, create           创建邀请：生成 INVITE → 粘贴 REPLY → 核对比较码
+  4, j, join             加入：粘贴 INVITE → 生成 REPLY → 核对比较码
+  5, d, disconnect       断开一个 peer
+  6, a, all              断开全部 peer
+  7, doctor              诊断 TUN、权限、配置与控制 socket
+  8, h, help, ?          显示本帮助
+  9, q, quit, exit       退出（若引擎由本次启动，会询问是否停止）"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 配置：缺失时自动生成（ticket 013）
+// 配置：路径选择与缺失时自动生成（ticket 013）
 // ---------------------------------------------------------------------------
 
-fn config_path() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os(CONFIG_ENV).filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(path));
+/// Resolve the config path from explicit inputs. `P2P_NET_CONFIG` always wins;
+/// root defaults to `/etc/p2p-net/config.toml`, other users to the XDG path.
+fn select_config_path(
+    override_path: Option<&Path>,
+    euid: u32,
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = override_path {
+        return Ok(path.to_path_buf());
     }
-    if effective_uid() == 0 {
-        return Ok(PathBuf::from("/etc/p2p-net/config.toml"));
+    if euid == 0 {
+        return Ok(PathBuf::from(ROOT_CONFIG_PATH));
     }
-    default_config_path().ok_or_else(|| {
-        "无法确定配置路径：请设置 P2P_NET_CONFIG，或同时设置 XDG_CONFIG_HOME/HOME".to_string()
+    config_path_from(xdg_config_home, home).ok_or_else(|| {
+        format!("无法确定配置路径：请设置 {CONFIG_ENV}，或同时设置 XDG_CONFIG_HOME/HOME")
     })
+}
+
+fn config_path() -> Result<PathBuf, Fatal> {
+    let override_path = std::env::var_os(CONFIG_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    select_config_path(
+        override_path.as_deref(),
+        effective_uid(),
+        xdg.as_deref(),
+        home.as_deref(),
+    )
+    .map_err(Fatal::from)
+}
+
+fn load_valid_config(path: &Path) -> Result<NetworkConfig, String> {
+    let config = load_config(path).map_err(|error| format!("配置错误: {error}"))?;
+    config
+        .validate()
+        .map_err(|error| format!("配置错误: {error}"))?;
+    Ok(config)
 }
 
 /// Ensure a valid config exists. Returns an INVITE to join automatically when
 /// the user chose the joining role.
 fn ensure_config(path: &Path) -> Result<Option<String>, String> {
     if path.exists() {
-        let config = load_config(path).map_err(|error| format!("配置错误: {error}"))?;
-        config
-            .validate()
-            .map_err(|error| format!("配置错误: {error}"))?;
+        load_valid_config(path)?;
         return Ok(None);
     }
 
@@ -148,7 +327,10 @@ fn ensure_config(path: &Path) -> Result<Option<String>, String> {
     let choice = prompt("选择 [1/2]: ")?;
 
     let (config, pending) = match choice.as_str() {
-        "1" => (config_with_peers(parse_ip(DEFAULT_SELF)?, vec![parse_ip(DEFAULT_PEER)?]), None),
+        "1" => (
+            config_with_peers(parse_ip(DEFAULT_SELF)?, vec![parse_ip(DEFAULT_PEER)?]),
+            None,
+        ),
         "2" => {
             let invite = prompt("粘贴对方的 INVITE（整段粘贴后回车）: ")?;
             let (_, remote_ip) =
@@ -160,7 +342,9 @@ fn ensure_config(path: &Path) -> Result<Option<String>, String> {
         _ => return Err("请选择 1 或 2".to_string()),
     };
 
-    config.validate().map_err(|error| format!("配置错误: {error}"))?;
+    config
+        .validate()
+        .map_err(|error| format!("配置错误: {error}"))?;
     save_config(path, &config)?;
     println!("已写入配置：{}", path.display());
     Ok(pending)
@@ -184,7 +368,7 @@ fn config_with_peers(self_ip: VirtualIp, peers: Vec<VirtualIp>) -> NetworkConfig
 }
 
 /// Pick the other side's address inside the same /24: prefer `.2` for a `.1`
-/// creator, otherwise step to a free-looking neighbour.
+/// creator, otherwise step to a free-looking neighbour (never .0 or .255).
 fn derive_self_ip(peer: VirtualIp) -> VirtualIp {
     let mut octets = peer.get().octets();
     let last = octets[3];
@@ -218,7 +402,8 @@ fn save_config(path: &Path, config: &NetworkConfig) -> Result<(), String> {
 }
 
 fn parse_ip(text: &str) -> Result<VirtualIp, String> {
-    text.parse().map_err(|error| format!("虚拟 IP {text} 无效: {error}"))
+    text.parse()
+        .map_err(|error| format!("虚拟 IP {text} 无效: {error}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -226,14 +411,13 @@ fn parse_ip(text: &str) -> Result<VirtualIp, String> {
 // ---------------------------------------------------------------------------
 
 fn socket_reachable() -> bool {
-    net_core::control::default_socket_path().is_some_and(|path| {
-        std::os::unix::net::UnixStream::connect(path).is_ok()
-    })
+    net_core::control::default_socket_path()
+        .is_some_and(|path| std::os::unix::net::UnixStream::connect(path).is_ok())
 }
 
 fn spawn_daemon(config: &Path) -> Result<Child, String> {
     if effective_uid() != 0 {
-        return Err("需要 root：请用 `sudo p2p-net` 启动".to_string());
+        return Err(NON_ROOT_HINT.to_string());
     }
     let exe = std::env::current_exe().map_err(|error| format!("无法定位可执行文件: {error}"))?;
     let runtime = default_runtime_dir().ok_or_else(|| "无法确定运行时目录".to_string())?;
@@ -262,22 +446,34 @@ fn spawn_daemon(config: &Path) -> Result<Child, String> {
         .spawn()
         .map_err(|error| format!("启动引擎失败: {error}"))?;
 
+    // Publish the PID immediately: Ctrl+C during the wait must still stop the
+    // engine this process started (SPEC §11).
+    DAEMON_PID.store(child.id() as i32, Ordering::SeqCst);
+
     let deadline = Instant::now() + SOCKET_WAIT;
     loop {
         if socket_reachable() {
             return Ok(child);
         }
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| format!("查询引擎状态失败: {error}"))?
-        {
-            return Err(format!(
-                "引擎提前退出（{status}）。日志 {}：\n{}",
-                log_path.display(),
-                log_tail(&log_path)
-            ));
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                DAEMON_PID.store(0, Ordering::SeqCst);
+                return Err(format!(
+                    "引擎提前退出（{status}）。日志 {}：\n{}",
+                    log_path.display(),
+                    log_tail(&log_path)
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                DAEMON_PID.store(0, Ordering::SeqCst);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("查询引擎状态失败: {error}"));
+            }
         }
         if Instant::now() >= deadline {
+            DAEMON_PID.store(0, Ordering::SeqCst);
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
@@ -291,45 +487,94 @@ fn spawn_daemon(config: &Path) -> Result<Child, String> {
 }
 
 fn log_tail(path: &Path) -> String {
-    fs::read_to_string(path)
-        .map(|text| {
-            let start = text.len().saturating_sub(4000);
-            text[start..].to_string()
-        })
-        .unwrap_or_else(|_| "(无法读取日志)".to_string())
+    match fs::read_to_string(path) {
+        Ok(text) => tail_utf8(&text, LOG_TAIL_BYTES).to_string(),
+        Err(_) => "(无法读取日志)".to_string(),
+    }
 }
 
-fn stop_owned_daemon(child: &mut Option<Child>) -> Result<(), String> {
-    let Some(mut child) = child.take() else {
+/// Keep the last `max_bytes` of `text`, moving forward to a UTF-8 boundary so
+/// Chinese log lines are never split in the middle of a character.
+fn tail_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let start = text.len() - max_bytes;
+    let start = text
+        .char_indices()
+        .find_map(|(index, _)| (index >= start).then_some(index))
+        .unwrap_or(text.len());
+    &text[start..]
+}
+
+/// Ask whether to stop a daemon started by this process. Attached engines are
+/// never touched (the handle is `None`).
+fn stop_owned_daemon(daemon: &mut Option<Child>) -> Result<(), String> {
+    let Some(mut child) = daemon.take() else {
         return Ok(());
     };
-    DAEMON_PID.store(0, Ordering::SeqCst);
     if !ask_yes_no("停止本次启动的引擎？[Y/n]: ", true)? {
+        DAEMON_PID.store(0, Ordering::SeqCst);
         println!("引擎继续在后台运行。");
         return Ok(());
     }
-    // SAFETY: the pid is an active child of this process; SIGTERM lets the
-    // engine run its RAII cleanup path.
+    DAEMON_PID.store(0, Ordering::SeqCst);
+    terminate_child(&mut child);
+    println!("引擎已停止。");
+    Ok(())
+}
+
+/// Stop a daemon without asking, used when the interactive session fails.
+fn stop_daemon_on_error(daemon: &mut Option<Child>) {
+    let Some(mut child) = daemon.take() else {
+        return;
+    };
+    DAEMON_PID.store(0, Ordering::SeqCst);
+    terminate_child(&mut child);
+}
+
+/// Send SIGTERM and wait for the engine's RAII cleanup, escalating to SIGKILL
+/// so a stuck engine cannot leave a TUN behind.
+fn terminate_child(child: &mut Child) {
+    // SAFETY: the pid belongs to an active child of this process; SIGTERM lets
+    // the engine run its normal cleanup path.
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }
-    let _ = child.wait();
-    println!("引擎已停止。");
-    Ok(())
+    let deadline = Instant::now() + SHUTDOWN_WAIT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
 }
 
 fn install_signal_handlers() {
     // SAFETY: the handler only calls async-signal-safe `kill`/`_exit`.
     unsafe {
-        libc::signal(libc::SIGINT, handle_signal as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handle_signal as libc::sighandler_t);
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
     }
 }
 
 extern "C" fn handle_signal(_: libc::c_int) {
     let pid = DAEMON_PID.load(Ordering::SeqCst);
     if pid > 0 {
-        // SAFETY: async-signal-safe.
+        // SAFETY: async-signal-safe; stop only the engine this process started.
         unsafe {
             libc::kill(pid, libc::SIGTERM);
         }
@@ -390,7 +635,7 @@ fn handle_response(response: &ControlResponse) -> Result<PairingTexts, String> {
     Ok(texts)
 }
 
-fn pair_peer(config: &NetworkConfig) -> Result<VirtualIp, String> {
+fn select_peer(config: &NetworkConfig) -> Result<VirtualIp, String> {
     match config.peers.as_slice() {
         [] => Err("配置里没有 peer；请删除配置后重新运行 `p2p-net` 初始化".to_string()),
         [only] => Ok(only.virtual_ip),
@@ -412,7 +657,7 @@ fn pair_peer(config: &NetworkConfig) -> Result<VirtualIp, String> {
 }
 
 fn pair_create(config: &NetworkConfig) -> Result<(), String> {
-    let peer = pair_peer(config)?;
+    let peer = select_peer(config)?;
     let response = send_command(CoreCommand::Pair {
         peer,
         action: PairAction::CreateInvite,
@@ -424,7 +669,7 @@ fn pair_create(config: &NetworkConfig) -> Result<(), String> {
     println!("把上面的 INVITE 发给对方。");
     let reply = prompt("对方回复后粘贴 REPLY（直接回车跳过）: ")?;
     if reply.is_empty() {
-        println!("已生成 INVITE；稍后可再执行 create。");
+        println!("已生成 INVITE；稍后可再执行创建邀请。");
         return Ok(());
     }
     let response = send_command(CoreCommand::Pair {
@@ -452,11 +697,7 @@ fn pair_create(config: &NetworkConfig) -> Result<(), String> {
 fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), String> {
     let (_, remote_ip) =
         decode_pairing_text(invite).map_err(|error| format!("邀请码无效: {error}"))?;
-    if !config
-        .peers
-        .iter()
-        .any(|peer| peer.virtual_ip == remote_ip)
-    {
+    if !config.peers.iter().any(|peer| peer.virtual_ip == remote_ip) {
         return Err(format!(
             "邀请码来自 {remote_ip}，但本机配置没有该 peer；请删除配置后重新初始化"
         ));
@@ -487,10 +728,17 @@ fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), String> {
 }
 
 fn disconnect(config: &NetworkConfig) -> Result<(), String> {
-    let peer = pair_peer(config)?;
+    let peer = select_peer(config)?;
     let response = send_command(CoreCommand::Disconnect { peer })?;
     handle_response(&response)?;
     println!("peer {peer} 已断开。");
+    Ok(())
+}
+
+fn disconnect_all() -> Result<(), String> {
+    let response = send_command(CoreCommand::DisconnectAll)?;
+    handle_response(&response)?;
+    println!("已断开全部 peer（引擎与 TUN 继续运行）。");
     Ok(())
 }
 
@@ -556,9 +804,138 @@ fn ask_yes_no(label: &str, default: bool) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn ip(text: &str) -> VirtualIp {
         text.parse().expect("valid test ip")
+    }
+
+    #[test]
+    fn menu_accepts_numbers_aliases_and_chinese() {
+        let cases = [
+            ("", MenuAction::Status),
+            ("1", MenuAction::Status),
+            ("s", MenuAction::Status),
+            ("status", MenuAction::Status),
+            ("状态", MenuAction::Status),
+            ("2", MenuAction::Peers),
+            ("p", MenuAction::Peers),
+            ("peers", MenuAction::Peers),
+            ("3", MenuAction::CreateInvite),
+            ("c", MenuAction::CreateInvite),
+            ("create", MenuAction::CreateInvite),
+            ("创建邀请", MenuAction::CreateInvite),
+            ("4", MenuAction::JoinInvite),
+            ("j", MenuAction::JoinInvite),
+            ("join", MenuAction::JoinInvite),
+            ("加入邀请", MenuAction::JoinInvite),
+            ("5", MenuAction::DisconnectPeer),
+            ("d", MenuAction::DisconnectPeer),
+            ("disconnect", MenuAction::DisconnectPeer),
+            ("断开", MenuAction::DisconnectPeer),
+            ("6", MenuAction::DisconnectAll),
+            ("a", MenuAction::DisconnectAll),
+            ("all", MenuAction::DisconnectAll),
+            ("disconnect-all", MenuAction::DisconnectAll),
+            ("全部断开", MenuAction::DisconnectAll),
+            ("7", MenuAction::Doctor),
+            ("doctor", MenuAction::Doctor),
+            ("诊断", MenuAction::Doctor),
+            ("8", MenuAction::Help),
+            ("h", MenuAction::Help),
+            ("help", MenuAction::Help),
+            ("?", MenuAction::Help),
+            ("帮助", MenuAction::Help),
+            ("9", MenuAction::Quit),
+            ("q", MenuAction::Quit),
+            ("quit", MenuAction::Quit),
+            ("exit", MenuAction::Quit),
+            ("退出", MenuAction::Quit),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(parse_menu(input), Some(expected), "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn menu_is_trimmed_case_insensitive_and_rejects_unknown() {
+        assert_eq!(parse_menu("  STATUS  "), Some(MenuAction::Status));
+        assert_eq!(parse_menu("\tQuIt\n"), Some(MenuAction::Quit));
+        assert_eq!(parse_menu("0"), None);
+        assert_eq!(parse_menu("10"), None);
+        assert_eq!(parse_menu("status please"), None);
+        assert_eq!(parse_menu("frobnicate"), None);
+    }
+
+    #[test]
+    fn startup_attaches_when_a_socket_exists_and_spawns_only_as_root() {
+        assert_eq!(plan_startup(true, 0), Ok(StartupAction::Attach));
+        assert_eq!(plan_startup(true, 1000), Ok(StartupAction::Attach));
+        assert_eq!(plan_startup(false, 0), Ok(StartupAction::Spawn));
+        assert_eq!(plan_startup(false, 1000), Err(Fatal::NotRoot));
+    }
+
+    #[test]
+    fn non_root_hint_exits_with_three() {
+        let fatal = plan_startup(false, 1000).expect_err("non-root cannot spawn");
+        assert_eq!(fatal.exit_code(), EXIT_UNAVAILABLE);
+        assert_eq!(fatal.exit_code(), 3);
+        assert!(fatal.message().contains("sudo"), "{}", fatal.message());
+        assert_eq!(
+            Fatal::Usage("bad config".to_string()).exit_code(),
+            EXIT_USAGE
+        );
+    }
+
+    #[test]
+    fn config_override_wins_for_root_and_user() {
+        let override_path = Path::new("/tmp/custom/config.toml");
+        assert_eq!(
+            select_config_path(Some(override_path), 0, None, None).unwrap(),
+            override_path
+        );
+        assert_eq!(
+            select_config_path(
+                Some(override_path),
+                1000,
+                Some(Path::new("/xdg")),
+                Some(Path::new("/home/u"))
+            )
+            .unwrap(),
+            override_path
+        );
+    }
+
+    #[test]
+    fn root_config_path_is_etc_even_with_xdg_set() {
+        assert_eq!(
+            select_config_path(None, 0, None, None).unwrap(),
+            PathBuf::from(ROOT_CONFIG_PATH)
+        );
+        assert_eq!(
+            select_config_path(None, 0, Some(Path::new("/xdg")), Some(Path::new("/home/u")))
+                .unwrap(),
+            PathBuf::from("/etc/p2p-net/config.toml")
+        );
+    }
+
+    #[test]
+    fn user_config_path_prefers_xdg_then_home() {
+        assert_eq!(
+            select_config_path(
+                None,
+                1000,
+                Some(Path::new("/xdg")),
+                Some(Path::new("/home/u"))
+            )
+            .unwrap(),
+            PathBuf::from("/xdg/p2p-net/config.toml")
+        );
+        assert_eq!(
+            select_config_path(None, 1000, None, Some(Path::new("/home/u"))).unwrap(),
+            PathBuf::from("/home/u/.config/p2p-net/config.toml")
+        );
+        assert!(select_config_path(None, 1000, None, None).is_err());
     }
 
     #[test]
@@ -583,10 +960,7 @@ mod tests {
     #[test]
     fn default_two_node_roles_are_consistent() {
         let creator = config_with_peers(ip(DEFAULT_SELF), vec![ip(DEFAULT_PEER)]);
-        let joiner = config_with_peers(
-            derive_self_ip(ip(DEFAULT_SELF)),
-            vec![ip(DEFAULT_SELF)],
-        );
+        let joiner = config_with_peers(derive_self_ip(ip(DEFAULT_SELF)), vec![ip(DEFAULT_SELF)]);
         assert_eq!(joiner.virtual_ip, ip(DEFAULT_PEER));
         assert!(creator
             .peers
@@ -594,5 +968,15 @@ mod tests {
             .any(|peer| peer.virtual_ip == joiner.virtual_ip));
         creator.validate().expect("creator config");
         joiner.validate().expect("joiner config");
+    }
+
+    #[test]
+    fn log_tail_never_splits_a_utf8_character() {
+        let text = "日志".repeat(3000);
+        let tail = tail_utf8(&text, LOG_TAIL_BYTES);
+        assert!(tail.len() <= LOG_TAIL_BYTES);
+        assert!(text.ends_with(tail));
+        assert!(tail.starts_with('日') || tail.starts_with('志'));
+        assert_eq!(tail_utf8("short", LOG_TAIL_BYTES), "short");
     }
 }
