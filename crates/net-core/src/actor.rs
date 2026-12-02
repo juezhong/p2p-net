@@ -525,6 +525,12 @@ struct PairingStart {
     origin: PairingOrigin,
     introduced_by: Option<VirtualIp>,
     reply: Option<oneshot::Sender<CommandOutcome>>,
+    /// Events produced earlier in the same command that must travel with the
+    /// pairing outcome. Ticket 037 uses this so one `reserve ack` command
+    /// reports the config-stage acknowledgement **and** the generated
+    /// connection-stage INVITE (or the acknowledgement plus an actionable
+    /// error when INVITE generation fails).
+    success_prefix: Vec<Event>,
 }
 
 enum Feedback {
@@ -561,6 +567,9 @@ struct PeerRecord {
     origin: PairingOrigin,
     /// Introducer for an introduced session.
     introduced_by: Option<VirtualIp>,
+    /// Earlier-stage events returned together with the generated text (ticket
+    /// 037).
+    success_prefix: Vec<Event>,
 }
 
 impl PeerRecord {
@@ -575,6 +584,7 @@ impl PeerRecord {
             commit: None,
             origin: PairingOrigin::Manual,
             introduced_by: None,
+            success_prefix: Vec::new(),
         }
     }
 
@@ -643,6 +653,7 @@ impl SessionTable {
                 commit: None,
                 origin: PairingOrigin::Manual,
                 introduced_by: None,
+                success_prefix: Vec::new(),
             },
         );
         Ok((pairing_id, previous))
@@ -902,6 +913,7 @@ impl Actor {
                     origin: PairingOrigin::Manual,
                     introduced_by: None,
                     reply: Some(reply),
+                    success_prefix: Vec::new(),
                 });
             }
             PairAction::SubmitReply { reply: text } => self.submit_reply(peer, text, reply),
@@ -926,6 +938,21 @@ impl Actor {
             Ok(assigned) => assigned,
             Err(error) => return fail_command(&self.events, error, reply),
         };
+        self.start_connection_invite(assigned, Vec::new(), reply);
+    }
+
+    /// Start the connection-stage INVITE for an address that is already
+    /// configured or reserved (ticket 034/037). It never allocates.
+    ///
+    /// `success_prefix` carries earlier-stage events from the same command
+    /// (the `reserve ack` acknowledgement) so they are returned together with
+    /// the INVITE, or with an actionable error if generation fails.
+    fn start_connection_invite(
+        &mut self,
+        assigned: VirtualIp,
+        success_prefix: Vec<Event>,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
         // The INVITE roster names the inviter, every known member and the
         // reused reservation address (ticket 034). It never carries the
         // address as a recommendation on the wire.
@@ -949,6 +976,7 @@ impl Actor {
             origin: PairingOrigin::Manual,
             introduced_by: None,
             reply: Some(reply),
+            success_prefix,
         });
     }
 
@@ -1164,7 +1192,10 @@ impl Actor {
         }
         if entry.state == ReservationState::Acknowledged {
             let event = self.reservation_event(&entry, self.reservation_persisted(&entry));
-            let _ = reply.send(CommandOutcome::success(vec![event]));
+            // Ticket 037: a repeated acknowledgement still returns the
+            // connection-stage INVITE for the same address (it never
+            // allocates or rolls the reservation back).
+            self.start_connection_invite(entry.assigned, vec![event], reply);
             return;
         }
         let updated =
@@ -1172,8 +1203,11 @@ impl Actor {
         match self.commit_owner_entry(updated) {
             Ok(stored) => {
                 self.broadcast_reservation(&stored).await;
+                // Ticket 037: after the acknowledgement is durably written and
+                // broadcast, generate the connection-stage INVITE for that
+                // same address. Never allocate a new one.
                 let event = self.reservation_event(&stored, true);
-                let _ = reply.send(CommandOutcome::success(vec![event]));
+                self.start_connection_invite(stored.assigned, vec![event], reply);
             }
             Err(error) => fail_command(&self.events, error, reply),
         }
@@ -1843,12 +1877,21 @@ impl Actor {
             origin,
             introduced_by,
             reply,
+            success_prefix,
         } = start;
         let (pairing_id, previous) = match self.sessions.start_pairing(peer) {
             Ok(started) => started,
             Err(error) => {
+                // Ticket 037: a command that already reported a config-stage
+                // success (e.g. `reserve ack`) still reports that success and
+                // fails closed with the pairing error.
                 if let Some(reply) = reply {
-                    fail_command(&self.events, error, reply);
+                    let _ = self.events.send(Event::Error(error.clone()));
+                    let _ = reply.send(CommandOutcome {
+                        events: success_prefix,
+                        error: Some(error),
+                        status: None,
+                    });
                 } else {
                     let _ = self.events.send(Event::Error(error));
                 }
@@ -1860,6 +1903,7 @@ impl Actor {
             record.commit = commit;
             record.origin = origin;
             record.introduced_by = introduced_by;
+            record.success_prefix = success_prefix;
         }
         if let Some(mut previous) = previous {
             previous.abort_job();
@@ -2205,7 +2249,12 @@ impl Actor {
                             if let Some(record) = self.sessions.get_mut(peer) {
                                 record.pairing = Some(pairing);
                                 record.job = None;
-                                record.resolve(CommandOutcome::success(events));
+                                // Ticket 037: prefix with earlier-stage events
+                                // from the same command (e.g. the `reserve
+                                // ack` acknowledgement).
+                                let mut all = std::mem::take(&mut record.success_prefix);
+                                all.extend(events);
+                                record.resolve(CommandOutcome::success(all));
                             }
                         } else {
                             if let Some(record) = self.sessions.get_mut(peer) {
@@ -2231,7 +2280,25 @@ impl Actor {
                             record.job = None;
                             record.commit = None;
                             record.state = SessionState::Failed;
-                            record.resolve(CommandOutcome::failure(error.clone()));
+                            // Ticket 037: when the failed pairing belonged to
+                            // a command that already persisted a config-stage
+                            // success (`reserve ack`), keep that success in the
+                            // outcome and make the error actionable.
+                            let prefix = std::mem::take(&mut record.success_prefix);
+                            if prefix.is_empty() {
+                                record.resolve(CommandOutcome::failure(error.clone()));
+                            } else {
+                                let actionable = ConfigError::Reservation(format!(
+                                    "预留已确认并写入文件，但连接 INVITE 生成失败：{error}；\
+                                     请确认引擎已启动并完成 roster/预留快照同步，再执行 invite {} 生成连接 INVITE。",
+                                    peer
+                                ));
+                                record.resolve(CommandOutcome {
+                                    events: prefix,
+                                    error: Some(actionable.into()),
+                                    status: None,
+                                });
+                            }
                         }
                         if origin == PairingOrigin::Introduced {
                             let introducer = self.control_introducer(peer);
@@ -2853,6 +2920,7 @@ impl Actor {
             origin: PairingOrigin::Introduced,
             introduced_by: Some(introducer),
             reply: None,
+            success_prefix: Vec::new(),
         });
         if !started {
             self.introductions.remove(&validated.creator);
@@ -3136,6 +3204,7 @@ impl Actor {
             origin: PairingOrigin::Introduced,
             introduced_by: Some(introducer),
             reply: None,
+            success_prefix: Vec::new(),
         });
         if !started {
             self.introductions.remove(&target);
@@ -5552,6 +5621,217 @@ level = "debug"
         assert!(status.reservations[0].persisted);
 
         node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ticket 037: a successful engine-mode `reserve ack` also generates the
+    /// connection-stage INVITE for the same acknowledged address. It must not
+    /// allocate another address (the old flow handed out `.4` here).
+    #[tokio::test]
+    async fn reserve_ack_generates_the_connection_invite_without_reallocating() {
+        let dir = unique_dir("ack-invite");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let net = Arc::new(MockNet::default());
+        let creator = spawn_node_persistent(&net, creator_config(), &path);
+
+        // A reserve(.2) -> C config(.2) -> A reserve ack.
+        let reserved = creator.handle.execute(Command::Reserve).await;
+        assert!(reserved.error.is_none(), "{:?}", reserved.error);
+        let (assigned, text) = credential_event(&reserved);
+        assert_eq!(assigned, ip("10.77.0.2"));
+        let credential = JoinCredential::decode(&text).expect("short credential decodes");
+        let receipt = credential.receipt(JoinNonce::from_bytes([9; 8]));
+        let acked = creator
+            .handle
+            .execute(Command::ReserveAck {
+                receipt: receipt.encode(),
+            })
+            .await;
+        assert!(acked.error.is_none(), "{:?}", acked.error);
+
+        // The config-stage acknowledgement is still reported...
+        let acknowledged = acked.events.iter().find_map(|event| match event {
+            Event::ReservationState {
+                assigned,
+                state: ReservationState::Acknowledged,
+                owner: true,
+                ..
+            } => Some(*assigned),
+            _ => None,
+        });
+        assert_eq!(acknowledged, Some(assigned));
+
+        // ... and the same outcome carries the connection-stage INVITE.
+        assert_eq!(invite_peer(&acked), assigned);
+        let invite = invite_text(&acked);
+        let envelope = decode_envelope(&invite).expect("valid invite");
+        assert_eq!(envelope.assigned_ip, None);
+        assert_eq!(envelope.ip, ip("10.77.0.1"));
+        assert_eq!(
+            envelope.roster,
+            Some(vec![ip("10.77.0.1"), ip("10.77.0.2")])
+        );
+
+        // No new address: one acknowledgement, no persisted peer, no `.4`.
+        let status = status_of(&creator).await;
+        assert_eq!(status.reservations.len(), 1);
+        assert_eq!(status.reservations[0].state, ReservationState::Acknowledged);
+        assert!(status.reservations[0].owner);
+        assert!(crate::config::load_config(&path)
+            .expect("load after ack")
+            .peers
+            .is_empty());
+        let book = load_book(&path);
+        assert_eq!(book.entries().len(), 1);
+        assert!(book.find_local(ip("10.77.0.4")).is_none());
+
+        // C joins with the INVITE printed by `reserve ack`; no separate invite.
+        let joiner_config = NetworkConfig {
+            virtual_ip: assigned,
+            peers: vec![crate::config::PeerConfig {
+                virtual_ip: ip("10.77.0.1"),
+                label: None,
+            }],
+            ..creator_config()
+        };
+        let joiner = spawn_node(&net, joiner_config);
+        let joined = joiner
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite {
+                    invite: invite.clone(),
+                },
+            })
+            .await;
+        assert!(joined.error.is_none(), "{:?}", joined.error);
+        let reply = joined
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::PairingPrompt(PairingPrompt::Reply { text, .. }) => Some(text.clone()),
+                _ => None,
+            })
+            .expect("the joiner replies");
+        assert!(creator
+            .handle
+            .execute(Command::Pair {
+                peer: assigned,
+                action: PairAction::SubmitReply { reply },
+            })
+            .await
+            .error
+            .is_none());
+        assert!(creator
+            .handle
+            .execute(Command::Pair {
+                peer: assigned,
+                action: PairAction::Confirm { accept: true },
+            })
+            .await
+            .error
+            .is_none());
+        assert!(joiner
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::Confirm { accept: true },
+            })
+            .await
+            .error
+            .is_none());
+
+        creator.handle.shutdown().await;
+        joiner.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ticket 037: if INVITE generation fails after the acknowledgement was
+    /// persisted, report the acknowledgement plus an actionable error and do
+    /// not roll the reservation back.
+    #[tokio::test]
+    async fn reserve_ack_keeps_the_acknowledgement_when_invite_generation_fails() {
+        let dir = unique_dir("ack-invite-fail");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+
+        struct FailingCreateBackend;
+        #[async_trait]
+        impl PairingBackend for FailingCreateBackend {
+            async fn create(
+                &self,
+                _peer: VirtualIp,
+                _self_ip: VirtualIp,
+                _roster: Vec<VirtualIp>,
+            ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+                Err(NetError::Internal("sdk create failed".to_string()))
+            }
+            async fn join(
+                &self,
+                _invite: &str,
+                _peer: VirtualIp,
+                _self_ip: VirtualIp,
+            ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+                Err(NetError::Internal("unused".to_string()))
+            }
+        }
+
+        let config = creator_config();
+        let io = MockIo::new();
+        let (events, _events_rx) = broadcast::channel(64);
+        let plane = spawn_data_plane(&config, Box::new(io.clone()), Arc::new(io), events.clone());
+        let creator = ActorHandle::spawn_inner(
+            config,
+            plane,
+            events,
+            Some(path.clone()),
+            None,
+            Arc::new(FailingCreateBackend),
+        );
+
+        let reserved = creator.execute(Command::Reserve).await;
+        let (assigned, text) = credential_event(&reserved);
+        let credential = JoinCredential::decode(&text).expect("short credential decodes");
+        let receipt = credential.receipt(JoinNonce::from_bytes([9; 8]));
+        let acked = creator
+            .execute(Command::ReserveAck {
+                receipt: receipt.encode(),
+            })
+            .await;
+
+        // The acknowledgement is reported even though the INVITE failed.
+        let acknowledged = acked.events.iter().find_map(|event| match event {
+            Event::ReservationState {
+                assigned,
+                state: ReservationState::Acknowledged,
+                owner: true,
+                ..
+            } => Some(*assigned),
+            _ => None,
+        });
+        assert_eq!(acknowledged, Some(assigned));
+        let error = acked.error.expect("invite failure is reported");
+        let message = error.to_string();
+        assert!(message.contains("已确认"), "{message}");
+        assert!(message.contains("INVITE"), "{message}");
+        assert!(message.contains("invite"), "{message}");
+        assert!(
+            !message.contains("reserve ack"),
+            "the follow-up must be the connection-stage invite: {message}"
+        );
+
+        // Never rolled back and never reallocated.
+        let book = load_book(&path);
+        let entry = book.find_local(assigned).expect("ack stays persisted");
+        assert_eq!(entry.state, ReservationState::Acknowledged);
+        assert_eq!(book.entries().len(), 1);
+        assert!(crate::config::load_config(&path)
+            .expect("config loads")
+            .peers
+            .is_empty());
+
+        creator.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }
 
