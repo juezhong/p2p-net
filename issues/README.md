@@ -35,6 +35,8 @@
 | [020](020-sequential-address-roster.md) | 多节点：顺序地址与地址簿 |
 | [021](021-peer-introduction.md) | 多节点：介绍与自动建链 |
 | [022](022-release-rc3.md) | 发布 rc.3 |
+| [023](023-explicit-config-path-and-join-guidance.md) | UX：显式配置路径与加入提示 |
+| [024](024-release-rc4.md) | 发布 rc.4 |
 
 ## SDK 基线
 
