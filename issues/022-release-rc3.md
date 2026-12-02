@@ -1,7 +1,7 @@
 ---
 id: 022
 title: v0.1.0-rc.3 构建与发布
-status: in-progress
+status: closed
 blocked_by: [017, 018, 019, 020, 021]
 blocks: [015]
 assignee: Claude Code
@@ -46,9 +46,14 @@ assignee: Claude Code
 - 文档一致性检查：
   - 统一地址措辞为“`.1` 固定创建方；`.2`–`.254` 共 253 个可加入地址；地址簿含自身最多 254 个；目标 2–5 台，硬上限 8 个 peer”，覆盖 README、SPEC §1.3/§3.1/§8.1/§12.1/§16、STATUS 与票 017/020/022。
   - `rg -n "/etc/p2p-net|可用地址为 .*\.1.*\.254.*253|开发中|票 021 已实现于" docs README.md issues` 逐条核对：剩余命中均为对 `/etc` 默认路径的明确否定、历史票面或运行时目录回退说明，无矛盾表述。
-  - README 顶部标为“v0.1.0-rc.3 发布准备；rc.2 双机通过；rc.3 三机介绍/真实 NAT 未验证”，未写成已发布；核对配置先行、`sudo` 只启动引擎、无 `/etc` 默认、介绍人信任边界、无数据中继、3 节点流程与 musl 推荐。
+  - 发布前 README 顶部标为“v0.1.0-rc.3 发布准备；rc.2 双机通过；rc.3 三机介绍/真实 NAT 未验证”，未提前声称已发布；核对配置先行、`sudo` 只启动引擎、无 `/etc` 默认、介绍人信任边界、无数据中继、3 节点流程与 musl 推荐。发布完成后已更新为“已发布（prerelease）”。
   - SPEC 确认 §6.3 已列 `PacketLink::control()`，§8.2 `sudo` 使用调用者 home，§11.3 待办在引擎可达且首次动作成功后才删除。
   - `docs/ARTIFACTS.md` 无需改动：现有 `<binary>-<tag>-<platform>` 规则在 tag `v0.1.0-rc.3` 下生成 `p2p-net-v0.1.0-rc.3-linux-x86_64-{musl,gnu}` + `SHA256SUMS`。
   - `git diff --check`：通过。
-- 票状态：017–021 标 closed（合并 SHA 见 STATUS 票表与各自 Resolution）；本票保持 in-progress。
-- **尚未执行**：打 tag `v0.1.0-rc.3`、push、创建 GitHub Release、下载资产并校验 SHA256/`--version`/`--help`。上述发布动作失败或未完成前，不得把 rc.3 写成已发布。
+- 票状态：017–021 标 closed（合并 SHA 见 STATUS 票表与各自 Resolution）；本票已关闭。
+- 发布执行（2026-12-02）：
+  - `main` 快进到 `d4b52d8` 并推送到 `origin/main`；tag `v0.1.0-rc.3`（annotated，指向 `d4b52d8`）已推送。
+  - CI main run `46810508343`、tag CI run `46810535525`、Release run `46810535528` 均成功；GitHub Release（prerelease）：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.3>。
+  - 资产下载并校验：`sha256sum -c SHA256SUMS` 两个产物均 OK；musl `--version` 输出 `p2p-net 0.1.0`、`--help` 正常；gnu 在本地旧 glibc 上按预期报 `GLIBC_2.38` 缺失，旧主机使用 musl。
+  - SHA256：musl `38169ff3622401f6b96f3a350fe291c9efbbdd7bd66163d799f72627e8291a8f`；gnu `4db65550c35609ba94b2404f0456dafacef05c6e6bae72f78c38917e4830b372`。
+- 发布后仍未验证：真实双机/三机、真实 NAT、`NoDirectPath`、重连与清理，归票 015 由用户执行。

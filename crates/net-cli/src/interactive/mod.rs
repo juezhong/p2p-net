@@ -41,9 +41,9 @@ const GUIDE_NO_CALLER_CONFIG: &str =
 const NON_ROOT_HINT: &str = "启动引擎需要 root（TUN 需要 CAP_NET_ADMIN）。请使用 `sudo p2p-net`。";
 
 /// Enter the interactive CLI.
-pub fn run() -> ExitCode {
+pub fn run(explicit: Option<&Path>) -> ExitCode {
     daemon::install_signal_handlers();
-    match run_inner() {
+    match run_inner(explicit) {
         Ok(code) => code,
         Err(fatal) => {
             eprintln!("{}", fatal.message());
@@ -140,9 +140,9 @@ fn plan_session(
     }
 }
 
-fn run_inner() -> Result<ExitCode, Fatal> {
+fn run_inner(explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
     let action = plan_startup(daemon::socket_reachable(), effective_uid());
-    let resolved = config_path::resolve_config_path(None).ok_or_else(|| {
+    let resolved = config_path::resolve_config_path(explicit).ok_or_else(|| {
         Fatal::Usage(
             "无法确定配置路径：请设置 P2P_NET_CONFIG，或设置 XDG_CONFIG_HOME/HOME。".to_string(),
         )
@@ -151,7 +151,7 @@ fn run_inner() -> Result<ExitCode, Fatal> {
 
     if action == StartupAction::ConfigOnly {
         print_config_header(&resolved);
-        return config_mode();
+        return config_mode(explicit);
     }
     if action == StartupAction::Spawn && !config_exists {
         // SPEC §11.1(5): with no caller config, print only the guidance; do
@@ -171,7 +171,7 @@ fn run_inner() -> Result<ExitCode, Fatal> {
             let pending = read_pending_action(&resolved.path);
             let plan = plan_session(action, config_exists, pending);
             let mut daemon = None;
-            session(config.as_ref(), &mut daemon, plan, &resolved.path)
+            session(config.as_ref(), &mut daemon, plan, &resolved.path, explicit)
         }
         StartupAction::Spawn => {
             let config = init::load_valid_config(&resolved.path)?;
@@ -182,7 +182,7 @@ fn run_inner() -> Result<ExitCode, Fatal> {
             // attempt keeps the INVITE marker/file for the next try.
             let pending = read_pending_action(&resolved.path);
             let plan = plan_session(action, config_exists, pending);
-            let result = session(Some(&config), &mut daemon, plan, &resolved.path);
+            let result = session(Some(&config), &mut daemon, plan, &resolved.path, explicit);
             if result.is_err() {
                 // Do not leave an engine (and its TUN) behind when the
                 // interactive session fails after this process started it.
@@ -258,7 +258,7 @@ fn load_optional_config(path: &std::path::Path) -> Result<Option<NetworkConfig>,
 
 /// Root-less configuration management (ticket 018; the full command menu is
 /// ticket 019).
-fn config_mode() -> Result<ExitCode, Fatal> {
+fn config_mode(explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
     println!("未发现运行中的引擎；启动引擎需要 root，请使用 `sudo p2p-net`。");
     println!("已进入配置管理模式（无需 root）。");
     println!(
@@ -269,16 +269,16 @@ fn config_mode() -> Result<ExitCode, Fatal> {
         let input = prompt("p2p-net> ")?;
         match parse_config_mode(&input) {
             ConfigModeCommand::ConfigPath => {
-                let _ = config_cmd::path();
+                let _ = config_cmd::path(explicit);
             }
             ConfigModeCommand::ConfigShow => {
-                let _ = config_cmd::show();
+                let _ = config_cmd::show(explicit);
             }
             ConfigModeCommand::ConfigInit => {
-                let _ = config_cmd::init();
+                let _ = config_cmd::init(explicit);
             }
             ConfigModeCommand::Doctor => {
-                let _ = doctor::run();
+                let _ = doctor::run(explicit);
             }
             ConfigModeCommand::Help => print_config_mode_help(),
             ConfigModeCommand::Quit => return Ok(ExitCode::SUCCESS),
@@ -358,6 +358,7 @@ fn session(
     daemon: &mut Option<Child>,
     plan: StartupPlan,
     config_path: &Path,
+    explicit: Option<&Path>,
 ) -> Result<ExitCode, Fatal> {
     // Run the one-shot pending action before the menu, so a first run sees
     // INVITE or REPLY/comparison code directly instead of another role prompt.
@@ -386,7 +387,7 @@ fn session(
             println!("未知命令：{input}（输入 help 查看帮助）");
             continue;
         };
-        match handle_menu_action(action, config, daemon) {
+        match handle_menu_action(action, config, daemon, explicit) {
             Ok(MenuOutcome::Continue) => {}
             Ok(MenuOutcome::Quit) => return Ok(ExitCode::SUCCESS),
             // A failed menu action must not end the session or stop the
@@ -433,6 +434,7 @@ fn handle_menu_action(
     action: menu::MenuAction,
     config: Option<&NetworkConfig>,
     daemon: &mut Option<Child>,
+    explicit: Option<&Path>,
 ) -> Result<MenuOutcome, String> {
     match action {
         menu::MenuAction::Status => pairing::show_status()?,
@@ -459,17 +461,17 @@ fn handle_menu_action(
             menu::DisconnectTarget::Peer(peer) => pairing::disconnect_peer(peer)?,
         },
         menu::MenuAction::Doctor => {
-            let _ = doctor::run();
+            let _ = doctor::run(explicit);
         }
         menu::MenuAction::Config { action } => match action {
             menu::ConfigAction::Path => {
-                let _ = config_cmd::path();
+                let _ = config_cmd::path(explicit);
             }
             menu::ConfigAction::Show => {
-                let _ = config_cmd::show();
+                let _ = config_cmd::show(explicit);
             }
             menu::ConfigAction::Init => {
-                let _ = config_cmd::init();
+                let _ = config_cmd::init(explicit);
             }
         },
         menu::MenuAction::Help => menu::print_help(),
@@ -799,18 +801,18 @@ mod tests {
                 target: menu::DisconnectTarget::Select,
             },
         ] {
-            let error = handle_menu_action(action.clone(), None, &mut daemon)
+            let error = handle_menu_action(action.clone(), None, &mut daemon, None)
                 .expect_err("config-requiring action fails without a config");
             assert!(error.contains("config init"), "{action:?}: {error}");
             assert!(daemon.is_none(), "no engine was spawned for {action:?}");
         }
 
         assert!(matches!(
-            handle_menu_action(menu::MenuAction::Help, None, &mut daemon),
+            handle_menu_action(menu::MenuAction::Help, None, &mut daemon, None),
             Ok(MenuOutcome::Continue)
         ));
         assert!(matches!(
-            handle_menu_action(menu::MenuAction::Quit, None, &mut daemon),
+            handle_menu_action(menu::MenuAction::Quit, None, &mut daemon, None),
             Ok(MenuOutcome::Quit)
         ));
     }

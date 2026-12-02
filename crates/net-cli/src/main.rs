@@ -20,6 +20,11 @@ use net_core::domain::PairAction;
 #[derive(Debug, Parser)]
 #[command(name = "p2p-net", version, about = "安全的三层 P2P 虚拟网络")]
 struct Cli {
+    /// config.toml 的路径；默认依次取 P2P_NET_CONFIG、sudo 调用者或当前用户的 XDG 路径。
+    ///
+    /// 全局选项，可用于 `config init/path/show/check`、`run`、`doctor` 与无子命令交互模式。
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
     /// 子命令；省略时进入交互模式（SPEC §11）。
     #[command(subcommand)]
     command: Option<Commands>,
@@ -34,9 +39,6 @@ enum Commands {
     },
     /// 在前台运行隧道，并提供本地控制 socket 服务。
     Run {
-        /// config.toml 的路径；默认为 XDG 配置路径。
-        #[arg(long, value_name = "PATH")]
-        config: Option<PathBuf>,
         /// 覆盖 TUN 接口名。
         #[arg(long, value_name = "NAME")]
         tun_name: Option<String>,
@@ -121,25 +123,20 @@ enum ConfigCommands {
     /// 校验配置文件。
     ///
     /// 配置有效时退出码为 0，无效时为 2。
-    Check {
-        /// config.toml 的路径；默认依次取 P2P_NET_CONFIG、sudo 调用者或当前用户的 XDG 路径。
-        #[arg(long, value_name = "PATH")]
-        config: Option<PathBuf>,
-    },
+    Check,
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match cli.command {
-        None => interactive::run(),
+    let Cli { config, command } = Cli::parse();
+    match command {
+        None => interactive::run(config.as_deref()),
         Some(Commands::Config { action }) => match action {
-            ConfigCommands::Init => config_cmd::init(),
-            ConfigCommands::Path => config_cmd::path(),
-            ConfigCommands::Show => config_cmd::show(),
-            ConfigCommands::Check { config } => config_cmd::check(config),
+            ConfigCommands::Init => config_cmd::init(config.as_deref()),
+            ConfigCommands::Path => config_cmd::path(config.as_deref()),
+            ConfigCommands::Show => config_cmd::show(config.as_deref()),
+            ConfigCommands::Check => config_cmd::check(config.as_deref()),
         },
         Some(Commands::Run {
-            config,
             tun_name,
             mtu,
             virtual_ip,
@@ -170,7 +167,7 @@ fn main() -> ExitCode {
         Some(Commands::Peers) => client::peers(),
         Some(Commands::Status { json }) => client::status(json),
         Some(Commands::Disconnect { peer, all }) => client::disconnect(peer, all),
-        Some(Commands::Doctor) => doctor::run(),
+        Some(Commands::Doctor) => doctor::run(config.as_deref()),
     }
 }
 
@@ -400,15 +397,59 @@ mod tests {
                 action: ConfigCommands::Show
             })
         ));
-        match parse(&["p2p-net", "config", "check", "--config", "/tmp/c.toml"])
-            .unwrap()
-            .command
-        {
-            Some(Commands::Config {
-                action: ConfigCommands::Check { config },
-            }) => assert_eq!(config, Some(PathBuf::from("/tmp/c.toml"))),
+        match parse(&["p2p-net", "config", "check", "--config", "/tmp/c.toml"]).unwrap() {
+            Cli {
+                config: Some(config),
+                command:
+                    Some(Commands::Config {
+                        action: ConfigCommands::Check,
+                    }),
+            } => assert_eq!(config, PathBuf::from("/tmp/c.toml")),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn global_config_parses_before_and_after_the_subcommand() {
+        match parse(&[
+            "p2p-net",
+            "--config",
+            "/data/p2p/config.toml",
+            "config",
+            "path",
+        ])
+        .unwrap()
+        {
+            Cli {
+                config: Some(config),
+                command:
+                    Some(Commands::Config {
+                        action: ConfigCommands::Path,
+                    }),
+            } => assert_eq!(config, PathBuf::from("/data/p2p/config.toml")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&[
+            "p2p-net",
+            "config",
+            "init",
+            "--config",
+            "/data/p2p/config.toml",
+        ])
+        .unwrap()
+        {
+            Cli {
+                config: Some(config),
+                command:
+                    Some(Commands::Config {
+                        action: ConfigCommands::Init,
+                    }),
+            } => assert_eq!(config, PathBuf::from("/data/p2p/config.toml")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = parse(&["p2p-net", "--config", "/data/p2p/config.toml"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.config, Some(PathBuf::from("/data/p2p/config.toml")));
     }
 
     #[test]

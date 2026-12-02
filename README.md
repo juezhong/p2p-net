@@ -2,7 +2,7 @@
 
 安全 P2P 虚拟网络（L3 TUN / 游戏）
 
-> **状态：v0.1.0-rc.3 发布准备；rc.2 双机通过；rc.3 三机介绍/真实 NAT 未验证。** rc.3 的 tag 与 GitHub Release 尚未执行，本文不声称 rc.3 已发布。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
+> **状态：v0.1.0-rc.4 发布准备；rc.3 已发布（prerelease）；rc.2 双机通过；rc.4/rc.3 三机介绍与真实 NAT 未验证。** rc.4 新增全局 `--config PATH` 与加入邀请前置提示；Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.3>（rc.4 待发布）。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
 
 ## 产品目标
 
@@ -34,7 +34,7 @@ rc.3 起采用**配置先行、单层交互**：普通用户先运行 `p2p-net c
    sudo p2p-net            # 消费待办，自动 JoinInvite
    ```
 
-   加入方读取邀请中的 `assigned_ip`/`roster` 生成本机地址与地址簿；INVITE 暂存为配置目录下的 0600 一次性待办文件（路径由 `config path` 与启动提示显示），首次创建/加入动作成功后删除（失败保留），不写日志。
+   加入方必须先取得创建方运行 `sudo p2p-net` 后生成的 INVITE；还没有 INVITE 时按 `Ctrl+C` 退出，取得后重新运行。加入方读取邀请中的 `assigned_ip`/`roster` 生成本机地址与地址簿；INVITE 暂存为配置目录下的 0600 一次性待办文件（路径由 `config path` 与启动提示显示），首次创建/加入动作成功后删除（失败保留），不写日志。
 
 3. 双方按提示交换 REPLY、核对 6 位比较码并确认。`sudo p2p-net` 启动时只消费待办，不再询问角色；待办只在首次创建/加入动作成功后删除，失败时保留到下次启动，也可在命令菜单用 `invite`/`join` 重试。
 
@@ -43,6 +43,16 @@ rc.3 起采用**配置先行、单层交互**：普通用户先运行 `p2p-net c
 创建方按地址簿顺序分配 `.2`、`.3`…，永不复用离线地址；加入方不得自行推导地址。`.1` 固定为创建方，`.2`–`.254` 共 253 个可加入地址，地址簿含自身最多 254 个；目标 2–5 台、硬上限 8 个 peer，可加入地址用尽后明确报错。
 
 配置写在用户自己的 XDG 目录：`$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `~/.config/p2p-net/config.toml`）；`sudo p2p-net` 通过 `SUDO_UID` 读取调用者配置，不写 `/etc` 或 root 配置。文件 0600、新建目录 0700、属主为调用者。路径优先级为 `P2P_NET_CONFIG` > 显式 `--config` > sudo 调用者 XDG > 当前用户 XDG。
+
+需要把配置放到别的目录（例如迁移）时，配置命令和交互模式都支持全局 `--config PATH`：
+
+```bash
+p2p-net config init --config /data/p2p-net/config.toml
+p2p-net config path --config /data/p2p-net/config.toml
+sudo p2p-net --config /data/p2p-net/config.toml
+```
+
+待办文件（`pending-create`/`pending-join.txt`）与配置同目录；迁移时把两者一起移动。`P2P_NET_CONFIG` 仍可作为环境变量覆盖，但通过 `sudo` 时是否保留取决于 sudo 配置，推荐显式 `--config`。
 
 `p2p-net config path` 打印当前配置路径、来源与待办路径；`p2p-net config show` 打印配置内容（不含 INVITE/REPLY）；`p2p-net config check` 复查。需要自定义参数时，仍可手写配置并用 `p2p-net run --config PATH` 启动（见下方「从源码构建」与 [docs/SPEC.md](docs/SPEC.md) §8.2）。
 
@@ -55,7 +65,7 @@ rc.3 起采用**配置先行、单层交互**：普通用户先运行 `p2p-net c
 从 GitHub Release 下载对应产物。`musl` 为静态链接，不依赖目标机 glibc：
 
 ```bash
-VERSION=v0.1.0-rc.2   # 最新已发布版本；rc.3 资产在 tag/Release 完成后可用
+VERSION=v0.1.0-rc.3   # 最新已发布版本（prerelease）
 # 较新的发行版（glibc ≥ 2.38；旧发行版请用下面的 musl）
 curl -LO "https://github.com/juezhong/p2p-net/releases/download/${VERSION}/p2p-net-${VERSION}-linux-x86_64-gnu"
 # 任意 Linux x86_64（静态，推荐）
