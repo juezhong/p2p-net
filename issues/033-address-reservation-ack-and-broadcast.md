@@ -1,7 +1,7 @@
 ---
 id: 033
 title: 地址预留回执、持久化与全网广播
-status: open
+status: closed
 blocked_by: [030, 031]
 blocks: [015]
 assignee: Claude Code
@@ -181,3 +181,12 @@ AddressReservation {
 
 - 依赖票 030（短凭证/回执格式）与票 031（连接成功后的提交/无超时/无 6 位码）。
 - 本票只记录 rc.5 自检与用户设计决定，未改代码。真实双机/三机验收仍归票 015。
+
+## Resolution
+
+- 分支：`ticket/033-reservation-persistence`；合并提交 `f7a8322`（`--no-ff`）合入 `feat/v0.1-rc6`；审查修复后 tip `e06ea03`。
+- 提交：`1af73b3`（`net-core::reservation`、控制面 `AddressReservation`、actor/分配器、CLI `reserve*`、状态分区）、`98670e5`（SPEC/README/STATUS）；`9315391` 为全局审查修复。
+- 结果：`reservations.toml`（0600/父目录 0700、原子写）在 owner 与每个成员落盘；三态 `Offered`/`Acknowledged`/`Released`（`Committed` 由持久 peer/roster 表示），无 `expires_at`/租约/自动过期；先写盘再广播/使用；分配器跳过持久 peer、本地与远程预留；控制面全量快照同步、epoch/状态单调合并、`Released` 墓碑、owner 权威、快照缺失不静默删除；冲突按 `(inviter_ip, nonce, epoch)` 裁决；`reserve`/`reserve ack`/`reserve cancel`/`reserve forget` 与菜单已接入；连接成功后提交为成员并删除预留。
+- 审查修复：`merge()` 改为状态秩主单调，更高 epoch 不得回退状态；`find_remote`/`forget` 以 `(inviter, assigned, nonce)` 为键，旧墓碑不遮蔽新 nonce；`commit_owner_entry` 写后回读失败从磁盘对齐，避免重复分配；新增预留写盘/回读失败注入测试；共享 `net-core::address` 校验；删除未使用 API。
+- 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 414，0 failed / 0 ignored（Linux x86_64，`source env.sh`）。
+- 残余：广播不是分布式共识，分区期间仍可能短暂冲突；冲突提示走引擎事件/日志，附着的交互 CLI 不订阅事件流；真实双机/三机、LAN/NAT、分区归票 015。

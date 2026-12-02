@@ -1,7 +1,7 @@
 ---
 id: 032
 title: 配对持久化与控制面一致性
-status: open
+status: closed
 blocked_by: []
 blocks: [015]
 assignee: Claude Code
@@ -77,3 +77,11 @@ assignee: Claude Code
 ## 备注
 
 - 本票只记录 rc.5 自检发现，未改代码。真实多机验收仍归票 015。
+
+## Resolution
+
+- 分支：`ticket/032-persistence-consistency`；合并提交 `0b27a82`（`--no-ff`）合入 `feat/v0.1-rc6`；审查修复后 tip `e06ea03`。
+- 提交：`35802b5`（原子写先校验、`config init` 原子拒绝覆盖）、`66918f9`（控制 socket 排他/guard 只删自己的 socket/accept 重试）、`7687573`（先持久化再报成功、附着配置校验、`unpersisted_peers`/`config_path`）、`9c6659a`（SPEC）、`6a4172e`（回读失败注入测试）；`9315391` 为全局审查修复。
+- 结果：`Connected` 成功路径先 `merge_peers_and_persist`，写盘失败返回 `ConfigError::Persist`（退出码 2），CLI 不打印“配对成功/导入成功”；已连接但未持久化的 peer 在 `status` 可见且不会被后续旧配置 merge 丢弃；写后回读失败从磁盘对齐；控制 socket 用锁与连接探测独占，guard 按 dev/inode 只删自己的 socket；`config init` 用 `O_EXCL` + 原子 link 不覆盖并发配置；`accept()` 瞬时错误重试；手工拒绝使用 `PairingError::Rejected`（退出码 5）。
+- 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 414，0 failed / 0 ignored（Linux x86_64，`source env.sh`）。
+- 残余：`unpersisted` 仅内存态，重启且磁盘仍不可写时该 peer 消失；旧引擎无 `config_path` 时附着校验跳过；真实多机归票 015。

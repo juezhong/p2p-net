@@ -1,7 +1,7 @@
 ---
 id: 031
 title: 手工配对：取消超时与 6 位码，改为直接连接
-status: open
+status: closed
 blocked_by: []
 blocks: [015, 033]
 assignee: Claude Code
@@ -101,3 +101,12 @@ rc.5 真实双机测试中，邀请方执行 `invite` 生成 INVITE 后在终端
 
 - 本票只记录 rc.5 自检与用户设计决定，未改代码。真实双机/三机与 NAT 仍归票 015。
 - 6 位码移除后的安全边界：手工配对信任带外交换的 INVITE/REPLY；交换渠道必须可信、私密。介绍配对仍依赖介绍人信任。
+
+## Resolution
+
+- 分支：`ticket/031-pairing-no-timeout`；合并提交 `b3aeafc`（`--no-ff`）合入 `feat/v0.1-rc6`；审查修复后 tip `e06ea03`。
+- 提交：`02de15b`（删除 `PAIRING_TIMEOUT`/`deadline`，无效 REPLY 可重试）、`43b49ef`（交互移除 6 位码、自动确认、REPLY 重试）、`143a453`（SPEC）；`9315391` 为全局审查修复。
+- 结果：无应用层配对/连接超时；手工 `invite`/`join` 不再显示或要求 6 位码，INVITE/REPLY 后自动确认并提示安全边界；`NoActiveSession`/`NotReady`/`AlreadyConnected`/`NotConnected`/`Rejected` 等可纠正错误映射退出码 5；配对取消/拒绝/连接失败/引擎退出不释放地址预留。
+- 审查修复：删除 net-core 内复制的 SDK v2 REPLY 预检与 `sha2`（遵守“不复制 SDK 实现”）。信封/对端不匹配仍保留 `AwaitingReply` 可重试；SDK 拒绝 REPLY 时 `PendingCreator` 已消耗，返回 `PairingError::FreshInviteRequired`，要求重新生成 INVITE。
+- 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 414，0 failed / 0 ignored（Linux x86_64，`source env.sh`）。
+- 残余：SDK 一次性 `PendingCreator` 限制使 SDK 层无效 REPLY 不能复用同一 INVITE；真实双机/三机与 NAT 归票 015。

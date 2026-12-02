@@ -1,7 +1,7 @@
 ---
 id: 030
 title: config init 以短入网凭证完成加入方配置
-status: open
+status: closed
 blocked_by: []
 blocks: [015, 033]
 assignee: Claude Code
@@ -141,3 +141,11 @@ payload:
 
 - 地址预留的广播、回执确认、跨节点跳过与释放见票 033；连接阶段的无 6 位码/无超时见票 031。
 - 本票只记录 rc.5 自检与用户设计决定，未改代码。真实双机验收仍归票 015。
+
+## Resolution
+
+- 分支：`ticket/030-config-credential`；合并提交 `46f10f5`（`--no-ff`）合入 `feat/v0.1-rc6`；审查修复后集成分支 tip `e06ea03`。
+- 提交：`c550bc9`（`net-core::credential` 短凭证/回执）、`4e1cb14`（`config init` 接收凭证、重试、精确启动指引、脱敏）、`43f77c5`（SPEC）；`9315391` 为全局审查修复。
+- 结果：加入方在 `config init` 粘贴 `p2pjoin1:`，写入本机地址与 roster 并打印 `p2pack1:`；非法输入重试、EOF/空行取消不写；启动指引按当前可执行文件与配置绝对路径生成；`disconnect` 拒绝序号 0；错误不再回显凭证全文。邀请方实际生成凭证由票 033 的 `reserve` 接入。
+- 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 414，0 failed / 0 ignored（Linux x86_64，`source env.sh`）。
+- 残余：配置阶段不建立信任，连接阶段仍用 SDK INVITE/REPLY；SDK 拒绝 REPLY 时需重新生成 INVITE。真实双机/三机归票 015。

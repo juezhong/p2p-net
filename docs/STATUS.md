@@ -2,9 +2,16 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：票 030–033 完成（`feat/v0.1-rc6`，未发布）
+
+- 集成分支 `feat/v0.1-rc6` tip `e06ea03`；票 030（合并 `46f10f5`）、031（`b3aeafc`）、032（`0b27a82`）、033（`f7a8322`）已全部合并并关闭；审查修复 `9315391`（合并 `e06ea03`）。
+- 结果：配置阶段短入网凭证/回执；手工配对无应用层超时、无 6 位码；先持久化再报成功与控制面独占；地址预留持久化/回执/广播，无自动过期或租约。
+- 自动化：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 414，0 failed / 0 ignored（Linux x86_64，`source env.sh`）。
+- 未推送、未创建 tag/Release；真实双机/三机、LAN/NAT、分区验收仍归票 015。
+
 ## 2026-12-02：rc.6 审查修复（`fix/rc6-review`，不发布）
 
-- 基线：`feat/v0.1-rc6` @ `f7a8322`；未推送、未创建 tag、未发布 Release、未关闭票。
+- 基线：`feat/v0.1-rc6` @ `f7a8322`；修复合并 `e06ea03`；票 030–033 已关闭；未推送、未创建 tag、未发布 Release。
 - 配对：删除 net-core 内复制的 SDK v2 REPLY 预检（前缀/摘要校验）与 `sha2` 依赖；信封/对端错误仍保留 `AwaitingReply` 可重试。SDK 拒绝 REPLY 时 `PendingCreator` 已消耗：清空会话并返回 `PairingError::FreshInviteRequired`（退出码 5），要求重新生成 INVITE；不再落到 `pairing is not ready`。`pair --reply` 不再显示 6 位比较码（仅 DEBUG 日志）。
 - 预留：`merge()` 以状态秩为主单调，更高 epoch 不得把 `Acknowledged` 退回 `Offered`；`Released` 终态；同秩仅新 epoch 刷新。`find_remote` 以 `(inviter, assigned, nonce)` 为键，`reserve forget` 删除活动远程项而不被旧墓碑遮蔽。`commit_owner_entry` 在写后回读失败时从磁盘重新加载并采用磁盘状态，避免内存/磁盘分叉与重复分配。新增写盘/回读失败注入测试。
 - 共享/清理：新增 `net-core::address` 统一 `10.77.0/24`、nonce、可加入地址与 roster 校验；`JoinNonce` 用于 `Reservation`/`ControlBody` 内部（控制面 JSON 仍为字节数组、`reservations.toml` 仍为 base64url 字符串）；删除未使用 API；CLI 预留/凭证文案与事件渲染去重。
