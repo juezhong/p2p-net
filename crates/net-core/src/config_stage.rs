@@ -41,14 +41,35 @@ pub struct OfflineReservation {
 /// Fails closed unless this node is the initial creator (`10.77.0.1`) with an
 /// empty peer table. A missing/corrupt config or reservation file is an error,
 /// never treated as "empty".
+///
+/// Ticket 036: bare `reserve` (`force_new == false`) also refuses when this
+/// node already owns an active local reservation, so a repeated command cannot
+/// silently allocate another address. `reserve new` passes `true`.
 pub fn reserve_offline(
     config_path: &Path,
     owner: Option<Owner>,
+    force_new: bool,
 ) -> Result<OfflineReservation, ConfigError> {
     let config = load_offline_config(config_path)?;
     ensure_offline_allowed(&config)?;
     let book_path = reservation_path_for(config_path);
     let book = load_offline_book(&book_path)?;
+
+    if !force_new {
+        let active: Vec<String> = book
+            .active()
+            .filter(|entry| entry.owner)
+            .map(|entry| format!("{}（{}）", entry.assigned, entry.state.as_str()))
+            .collect();
+        if !active.is_empty() {
+            return Err(ConfigError::Reservation(format!(
+                "本机已有活跃本地预留：{}；裸 `reserve` 不会重复分配。\
+                 请用 `reserve list` 查看，`reserve ack <回执>` 确认，\
+                 `reserve cancel <IP>` 释放，或显式 `reserve new` 为另一个加入方新建",
+                active.join("、")
+            )));
+        }
+    }
 
     let occupied = config
         .peers
@@ -250,7 +271,7 @@ mod tests {
         let config_dir = dir.join("p2p-net");
         let path = seed_config(&config_dir, &creator_config());
 
-        let outcome = reserve_offline(&path, None).expect("offline reserve");
+        let outcome = reserve_offline(&path, None, false).expect("offline reserve");
 
         assert_eq!(outcome.reservation.inviter, ip("10.77.0.1"));
         assert_eq!(outcome.reservation.assigned, ip("10.77.0.2"));
@@ -290,7 +311,7 @@ mod tests {
         });
         let path = seed_config(&dir, &config);
 
-        let error = reserve_offline(&path, None).expect_err("offline reserve must refuse");
+        let error = reserve_offline(&path, None, false).expect_err("offline reserve must refuse");
         let message = error.to_string();
         assert!(message.contains("启动引擎"), "{message}");
         assert!(message.contains("同步"), "{message}");
@@ -309,8 +330,8 @@ mod tests {
         ] {
             let dir = unique_dir(tag);
             let path = seed_config(&dir, &config);
-            let error =
-                reserve_offline(&path, None).expect_err("only the initial .1 may reserve offline");
+            let error = reserve_offline(&path, None, false)
+                .expect_err("only the initial .1 may reserve offline");
             let message = error.to_string();
             assert!(message.contains("10.77.0.1"), "{message}");
             assert!(message.contains("启动引擎"), "{message}");
@@ -323,7 +344,7 @@ mod tests {
     fn offline_ack_advances_the_owner_entry_to_acknowledged_pending() {
         let dir = unique_dir("ack");
         let path = seed_config(&dir, &creator_config());
-        let reserved = reserve_offline(&path, None).expect("offline reserve");
+        let reserved = reserve_offline(&path, None, false).expect("offline reserve");
         let credential = JoinCredential::decode(&reserved.credential).expect("credential");
         let receipt = credential.receipt(JoinNonce::from_bytes([9; 8]));
 
@@ -388,7 +409,7 @@ mod tests {
         ));
         book.save(&book_path, None).expect("seed reservation");
 
-        let outcome = reserve_offline(&path, None).expect("offline reserve");
+        let outcome = reserve_offline(&path, None, false).expect("offline reserve");
         assert_eq!(
             outcome.reservation.assigned,
             ip("10.77.0.3"),
@@ -398,15 +419,47 @@ mod tests {
     }
 
     #[test]
+    fn bare_offline_reserve_refuses_an_active_local_entry_but_reserve_new_allocates() {
+        let dir = unique_dir("bare-gate");
+        let path = seed_config(&dir, &creator_config());
+
+        let first = reserve_offline(&path, None, false).expect("first reserve");
+        assert_eq!(first.reservation.assigned, ip("10.77.0.2"));
+
+        let error = reserve_offline(&path, None, false)
+            .expect_err("bare reserve must not allocate a second address");
+        let message = error.to_string();
+        assert!(message.contains("10.77.0.2"), "{message}");
+        assert!(message.contains("reserve list"), "{message}");
+        assert!(message.contains("reserve ack"), "{message}");
+        assert!(message.contains("reserve cancel"), "{message}");
+        assert!(message.contains("reserve new"), "{message}");
+        let book = ReservationBook::load(&reservation_path_for(&path)).expect("book");
+        assert_eq!(
+            book.active().filter(|entry| entry.owner).count(),
+            1,
+            "a refused bare reserve adds nothing"
+        );
+
+        let second = reserve_offline(&path, None, true).expect("explicit reserve new");
+        assert_eq!(
+            second.reservation.assigned,
+            ip("10.77.0.3"),
+            "reserve new explicitly allocates another address"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn missing_config_or_corrupt_reservations_fail_closed() {
         let dir = unique_dir("fail-closed");
         let missing = dir.join("missing.toml");
-        let error = reserve_offline(&missing, None).expect_err("missing config");
+        let error = reserve_offline(&missing, None, false).expect_err("missing config");
         assert!(matches!(error, ConfigError::Io(_)), "{error:?}");
 
         let path = seed_config(&dir, &creator_config());
         std::fs::write(reservation_path_for(&path), b"not toml").expect("corrupt reservations");
-        let error = reserve_offline(&path, None).expect_err("corrupt reservations");
+        let error = reserve_offline(&path, None, false).expect_err("corrupt reservations");
         assert!(
             matches!(error, ConfigError::ReservationStore(_)),
             "{error:?}"
@@ -427,7 +480,7 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))
             .expect("make directory read-only");
 
-        let error = reserve_offline(&path, None).expect_err("write must fail closed");
+        let error = reserve_offline(&path, None, false).expect_err("write must fail closed");
         let message = error.to_string();
         assert!(message.contains("chown"), "{message}");
         assert!(message.contains("chmod"), "{message}");
@@ -446,7 +499,7 @@ mod tests {
             gid: unsafe { libc::getegid() },
         };
 
-        let reserved = reserve_offline(&path, Some(owner)).expect("reserve with owner");
+        let reserved = reserve_offline(&path, Some(owner), false).expect("reserve with owner");
         let metadata = std::fs::metadata(reservation_path_for(&path)).expect("metadata");
         use std::os::unix::fs::MetadataExt;
         assert_eq!((metadata.uid(), metadata.gid()), (owner.uid, owner.gid));

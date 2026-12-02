@@ -22,17 +22,25 @@ pub(super) enum MenuAction {
     Quit,
 }
 
-/// What `reserve` should do (ticket 033).
+/// What `reserve` should do (tickets 033/036).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ReserveAction {
-    /// Allocate, persist `Offered`, broadcast and print the short credential.
+    /// Bare `reserve`: allocate only when no active local reservation exists.
     Create,
-    /// Prompt for a `p2pack1:` receipt and advance to `Acknowledged`.
-    Ack,
+    /// Explicit `reserve new`: allocate even if a local reservation exists.
+    New,
+    /// Prompt for a `p2pack1:` receipt, or use the inline receipt verbatim.
+    Ack { receipt: Option<String> },
+    /// List local/remote active reservations (and released tombstones offline).
+    List,
     /// Explicitly release a local reservation.
     Cancel { peer: VirtualIp },
     /// Locally forget an orphan remote reservation (after confirmation).
-    Forget { inviter: VirtualIp, peer: VirtualIp },
+    Forget {
+        inviter: VirtualIp,
+        peer: VirtualIp,
+        yes: bool,
+    },
 }
 
 /// What `disconnect` should close.
@@ -83,8 +91,24 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
         description: "加入网络（粘贴 INVITE）",
     },
     CommandEntry {
-        usage: "reserve [ack|cancel|forget]",
-        description: "配置阶段地址预留（不是连接阶段 invite）",
+        usage: "reserve | reserve new",
+        description: "新建配置阶段地址预留；已有本地预留时必须用 reserve new 显式新建",
+    },
+    CommandEntry {
+        usage: "reserve ack | reserve ack <回执>",
+        description: "粘贴加入方回传的 p2pack1: 回执（内联形式保留原始大小写）",
+    },
+    CommandEntry {
+        usage: "reserve list",
+        description: "列出本机/远程活跃预留及状态",
+    },
+    CommandEntry {
+        usage: "reserve cancel <IP>",
+        description: "邀请方显式释放地址预留",
+    },
+    CommandEntry {
+        usage: "reserve forget <邀请方> <IP> [--yes]",
+        description: "本机删除一条孤儿远程预留（需确认；--yes 跳过）",
     },
     CommandEntry {
         usage: "disconnect <IP> | --all",
@@ -95,8 +119,8 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
         description: "诊断 TUN、权限、配置与控制 socket",
     },
     CommandEntry {
-        usage: "config [path|show|init]",
-        description: "查看配置路径/内容，或初始化配置",
+        usage: "config [path|show|init] | path | show",
+        description: "查看配置路径/内容，或初始化配置（path/show 可省略 config）",
     },
     CommandEntry {
         usage: "help",
@@ -114,15 +138,24 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
 /// Chinese aliases remain accepted for compatibility. An empty line refreshes
 /// the status. Unknown input, bad arguments and invalid IPs return `None` so
 /// the caller can echo them back.
+///
+/// Only the command word and keyword arguments are folded to lowercase. The
+/// inline `reserve ack <receipt>` argument keeps its original case because
+/// `p2pack1:` receipts are case-sensitive base64url text (ticket 036).
 pub(super) fn parse_menu(input: &str) -> Option<MenuAction> {
-    let input = input.trim().to_lowercase();
-    if input.is_empty() {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
         return Some(MenuAction::Status);
     }
-    let mut parts = input.split_whitespace();
+    let mut parts = trimmed.split_whitespace();
     let head = parts.next()?;
-    let rest: Vec<&str> = parts.collect();
-    match head {
+    let rest_original: Vec<&str> = parts.collect();
+    let rest_lower: Vec<String> = rest_original
+        .iter()
+        .map(|part| part.to_lowercase())
+        .collect();
+    let rest: Vec<&str> = rest_lower.iter().map(String::as_str).collect();
+    match head.to_lowercase().as_str() {
         "status" | "s" | "1" | "状态" => rest.is_empty().then_some(MenuAction::Status),
         "peers" | "peer" | "p" | "2" => rest.is_empty().then_some(MenuAction::Peers),
         "invite" | "create" | "c" | "3" | "创建" | "创建邀请" => match rest.as_slice() {
@@ -136,7 +169,7 @@ pub(super) fn parse_menu(input: &str) -> Option<MenuAction> {
         "join" | "j" | "4" | "加入" | "加入邀请" => {
             rest.is_empty().then_some(MenuAction::Join)
         }
-        "reserve" => parse_reserve(&rest),
+        "reserve" => parse_reserve(&rest_original),
         "disconnect" | "d" | "5" | "断开" | "断开peer" => parse_disconnect(&rest),
         "disconnect-all" | "disconnect_all" | "a" | "all" | "6" | "全部断开" => {
             rest.is_empty().then_some(MenuAction::Disconnect {
@@ -156,10 +189,22 @@ pub(super) fn parse_menu(input: &str) -> Option<MenuAction> {
             }),
             _ => None,
         },
+        // Ticket 036: intuitive engine-mode aliases that do not collide with
+        // another command. `init`/`set-address` stay config-mode only.
+        "path" => rest.is_empty().then_some(MenuAction::Config {
+            action: ConfigAction::Path,
+        }),
+        "show" => rest.is_empty().then_some(MenuAction::Config {
+            action: ConfigAction::Show,
+        }),
         "help" | "h" | "?" | "8" | "帮助" => rest.is_empty().then_some(MenuAction::Help),
         "quit" | "q" | "exit" | "9" | "退出" => rest.is_empty().then_some(MenuAction::Quit),
         _ => None,
     }
+}
+
+fn is_keyword(token: &str, keyword: &str) -> bool {
+    token.eq_ignore_ascii_case(keyword)
 }
 
 fn parse_disconnect(rest: &[&str]) -> Option<MenuAction> {
@@ -172,21 +217,32 @@ fn parse_disconnect(rest: &[&str]) -> Option<MenuAction> {
     Some(MenuAction::Disconnect { target })
 }
 
-/// Parse `reserve`, `reserve ack`, `reserve cancel <IP>` and
-/// `reserve forget <INVITER> <IP>`. The receipt is not accepted here because
-/// the parser lowercases input and base64url receipts are case-sensitive; the
-/// menu prompts for it after `reserve ack`.
+/// Parse every documented `reserve` form (ticket 036). Receipt text is passed
+/// through unchanged so mixed-case `p2pack1:` payloads survive.
 fn parse_reserve(rest: &[&str]) -> Option<MenuAction> {
     let action = match rest {
         [] => ReserveAction::Create,
-        ["ack"] => ReserveAction::Ack,
-        ["cancel", ip] => ReserveAction::Cancel {
+        [new] if is_keyword(new, "new") => ReserveAction::New,
+        [list] if is_keyword(list, "list") => ReserveAction::List,
+        [ack] if is_keyword(ack, "ack") => ReserveAction::Ack { receipt: None },
+        [ack, receipt] if is_keyword(ack, "ack") => ReserveAction::Ack {
+            receipt: Some((*receipt).to_string()),
+        },
+        [cancel, ip] if is_keyword(cancel, "cancel") => ReserveAction::Cancel {
             peer: ip.parse().ok()?,
         },
-        ["forget", inviter, ip] => ReserveAction::Forget {
+        [forget, inviter, ip] if is_keyword(forget, "forget") => ReserveAction::Forget {
             inviter: inviter.parse().ok()?,
             peer: ip.parse().ok()?,
+            yes: false,
         },
+        [forget, inviter, ip, yes] if is_keyword(forget, "forget") && is_keyword(yes, "--yes") => {
+            ReserveAction::Forget {
+                inviter: inviter.parse().ok()?,
+                peer: ip.parse().ok()?,
+                yes: true,
+            }
+        }
         _ => return None,
     };
     Some(MenuAction::Reserve { action })
@@ -212,7 +268,7 @@ pub(super) fn help_text() -> String {
         "提示：`invite` 为连接阶段，复用配置中的地址或已确认的地址预留，不分配新地址；`invite <IP>` 显式选择地址；`join` 粘贴一次 INVITE。\n",
     );
     text.push_str(
-        "配置阶段地址预留：`reserve` 生成短入网凭证；`reserve ack` 粘贴回执；`reserve cancel <IP>` 显式释放；`reserve forget <邀请方> <IP>` 仅删除本机远程孤儿预留（需确认）。\n",
+        "配置阶段地址预留：`reserve` 新建（本机已有活跃本地预留时不重复分配）；`reserve new` 显式为另一个加入方新建；`reserve ack` 交互粘贴回执，`reserve ack <回执>` 内联粘贴并保留回执原始大小写；`reserve list` 查看；`reserve cancel <IP>` 显式释放；`reserve forget <邀请方> <IP> [--yes]` 仅删除本机远程孤儿预留。\n",
     );
     text
 }
@@ -262,9 +318,37 @@ mod tests {
                 },
             ),
             (
+                "reserve new",
+                MenuAction::Reserve {
+                    action: ReserveAction::New,
+                },
+            ),
+            (
                 "reserve ack",
                 MenuAction::Reserve {
-                    action: ReserveAction::Ack,
+                    action: ReserveAction::Ack { receipt: None },
+                },
+            ),
+            (
+                "reserve ack p2pack1:AQEC7Lo0o06JUdyfZEIQkYEoZg",
+                MenuAction::Reserve {
+                    action: ReserveAction::Ack {
+                        receipt: Some("p2pack1:AQEC7Lo0o06JUdyfZEIQkYEoZg".to_string()),
+                    },
+                },
+            ),
+            (
+                "RESERVE ACK p2pack1:AbCdEf",
+                MenuAction::Reserve {
+                    action: ReserveAction::Ack {
+                        receipt: Some("p2pack1:AbCdEf".to_string()),
+                    },
+                },
+            ),
+            (
+                "reserve list",
+                MenuAction::Reserve {
+                    action: ReserveAction::List,
                 },
             ),
             (
@@ -281,6 +365,17 @@ mod tests {
                     action: ReserveAction::Forget {
                         inviter: ip("10.77.0.1"),
                         peer: ip("10.77.0.5"),
+                        yes: false,
+                    },
+                },
+            ),
+            (
+                "reserve forget 10.77.0.1 10.77.0.5 --yes",
+                MenuAction::Reserve {
+                    action: ReserveAction::Forget {
+                        inviter: ip("10.77.0.1"),
+                        peer: ip("10.77.0.5"),
+                        yes: true,
                     },
                 },
             ),
@@ -371,6 +466,18 @@ mod tests {
                     action: ConfigAction::Init,
                 },
             ),
+            (
+                "path",
+                MenuAction::Config {
+                    action: ConfigAction::Path,
+                },
+            ),
+            (
+                "show",
+                MenuAction::Config {
+                    action: ConfigAction::Show,
+                },
+            ),
             ("help", MenuAction::Help),
             ("h", MenuAction::Help),
             ("?", MenuAction::Help),
@@ -399,10 +506,13 @@ mod tests {
             "invite 10.77.0.5 extra",
             "join now",
             "reserve now",
-            "reserve ack extra",
+            "reserve new extra",
+            "reserve ack extra extra",
+            "reserve list extra",
             "reserve cancel",
             "reserve cancel nope",
             "reserve forget 10.77.0.1",
+            "reserve forget 10.77.0.1 10.77.0.5 maybe",
             "disconnect nope",
             "disconnect 10.77.0.5 extra",
             "config frob",
@@ -456,13 +566,21 @@ mod tests {
         }
         for needle in [
             "invite [IP]",
-            "reserve [ack|cancel|forget]",
+            "reserve | reserve new",
+            "reserve ack | reserve ack <回执>",
+            "reserve list",
+            "reserve cancel <IP>",
+            "reserve forget <邀请方> <IP> [--yes]",
+            "config [path|show|init] | path | show",
             "disconnect <IP>",
             "--all",
-            "config [path|show|init]",
         ] {
             assert!(help.contains(needle), "help missing {needle:?}:\n{help}");
         }
+        assert!(
+            !help.contains("[ack|cancel|forget]"),
+            "the vague reserve form must be gone:\n{help}"
+        );
     }
 
     #[test]

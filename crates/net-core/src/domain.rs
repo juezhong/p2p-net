@@ -96,7 +96,13 @@ pub enum Command {
     /// Config-stage address reservation: allocate the next free address,
     /// generate the short `p2pjoin1:` credential, persist `Offered` and
     /// broadcast it. This is **not** a connection-stage SDK INVITE.
+    ///
+    /// Bare `reserve` refuses when this node already owns an active local
+    /// reservation; [`Command::ReserveNew`] is the explicit opt-in (ticket 036).
     Reserve,
+    /// Explicit `reserve new`: allocate a further address even when this node
+    /// already owns an active local reservation (ticket 036).
+    ReserveNew,
     /// Acknowledge a returned `p2pack1:` receipt; advances the owner's
     /// reservation to `Acknowledged`. No roster/peer change.
     ReserveAck {
@@ -502,6 +508,7 @@ mod tests {
             Command::DisconnectAll,
             Command::QueryStatus,
             Command::Reserve,
+            Command::ReserveNew,
             Command::ReserveAck {
                 receipt: "p2pack1:xxx".to_string(),
             },

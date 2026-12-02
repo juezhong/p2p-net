@@ -20,6 +20,17 @@ use crate::labels::session_state_zh;
 pub(super) const SECURITY_WARNING: &str =
     "INVITE/REPLY 已验证；请确保两个连接码通过可信、私密渠道交换。";
 
+/// Connection-stage instruction printed right after an INVITE is generated.
+///
+/// Ticket 036: connection-stage output must not mention config-stage material
+/// (short credential, `config init`, `reserve`).
+pub(super) const INVITE_NEXT_STEP: &str =
+    "把上面的 INVITE 发给对方，让对方启动引擎后运行 `join` 粘贴。";
+
+/// Header that clearly separates the connection-stage follow-up from the
+/// config-stage acknowledgement output in `reserve ack`.
+pub(super) const RESERVE_ACK_CONNECTION_HEADER: &str = "连接阶段（与上面的配置阶段分开）：";
+
 #[derive(Default)]
 struct PairingTexts {
     peer: Option<VirtualIp>,
@@ -205,7 +216,7 @@ fn continue_invite(peer: VirtualIp) -> Result<(), String> {
     // Ticket 034: the connection stage prints only the copy/paste INVITE and
     // one line telling the peer to run `join`. No configuration address,
     // credential or config-stage wording appears here.
-    println!("把上面的 INVITE 发给对方，让对方启动引擎后运行 `join` 粘贴。");
+    println!("{INVITE_NEXT_STEP}");
     loop {
         let reply = super::prompt("对方回复后粘贴 REPLY（直接回车取消）: ")?;
         if reply.is_empty() {
@@ -280,22 +291,51 @@ pub(super) fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// `reserve`: config-stage address reservation. The engine allocates, writes
-/// `Offered`, broadcasts to connected members, and returns only the short
-/// `p2pjoin1:` credential (ticket 033).
-pub(super) fn reserve_create() -> Result<(), String> {
-    let response = send_command(CoreCommand::Reserve)?;
+/// `reserve` / `reserve new`: config-stage address reservation. The engine
+/// allocates, writes `Offered`, broadcasts to connected members, and returns
+/// only the short `p2pjoin1:` credential (tickets 033/036).
+///
+/// Bare `reserve` refuses to allocate when an active local reservation already
+/// exists; `reserve new` is the explicit opt-in for another joiner.
+pub(super) fn reserve_create(force_new: bool) -> Result<(), String> {
+    if !force_new {
+        let snapshot = fetch_snapshot()?;
+        if client::has_active_local_reservation(&snapshot) {
+            print!("{}", client::reservations_report(&snapshot));
+            println!(
+                "本机已有活跃本地预留；裸 `reserve` 不会再次分配。请用 `reserve list` 查看，\
+                 `reserve ack` 确认回执，`reserve cancel <IP>` 释放，或显式 `reserve new` 为另一个加入方新建。"
+            );
+            return Ok(());
+        }
+    }
+    let command = if force_new {
+        CoreCommand::ReserveNew
+    } else {
+        CoreCommand::Reserve
+    };
+    let response = send_command(command)?;
     handle_reservation_response(&response)
 }
 
-/// `reserve ack`: prompt for the joiner's `p2pack1:` receipt and advance the
-/// owner reservation to `Acknowledged`. Still no roster/peer change.
-pub(super) fn reserve_ack() -> Result<(), String> {
-    let receipt = super::prompt("粘贴加入方回传的 p2pack1: 回执（直接回车取消）: ")?;
-    if receipt.is_empty() {
-        println!("已取消，未确认任何回执。");
-        return Ok(());
-    }
+/// `reserve ack [<RECEIPT>]`: use an inline receipt verbatim, or prompt for
+/// the joiner's `p2pack1:` receipt and advance the owner reservation to
+/// `Acknowledged`. Still no roster/peer change.
+///
+/// Ticket 036: inline receipts keep their original case. Empty input, EOF and
+/// `q` cancel the interactive prompt without writing.
+pub(super) fn reserve_ack(receipt: Option<String>) -> Result<(), String> {
+    let receipt = match receipt {
+        Some(receipt) => receipt,
+        None => {
+            let receipt = super::prompt("粘贴加入方回传的 p2pack1: 回执（直接回车取消）: ")?;
+            if super::is_cancel_input(&receipt) {
+                println!("已取消，未确认任何回执。");
+                return Ok(());
+            }
+            receipt
+        }
+    };
     let response = send_command(CoreCommand::ReserveAck { receipt })?;
     handle_reservation_response(&response)?;
     // Ticket 034: the acknowledged address is reused by the connection stage;
@@ -311,13 +351,20 @@ pub(super) fn reserve_ack() -> Result<(), String> {
         _ => None,
     });
     if let Some(assigned) = acknowledged {
+        println!();
+        println!("{RESERVE_ACK_CONNECTION_HEADER}");
         println!(
-            "下一步（连接阶段）：对方启动引擎后，运行 `invite {assigned}` 生成连接 INVITE；它会复用该预留地址，不会重新分配。"
+            "对方启动引擎后，运行 `invite {assigned}` 生成连接 INVITE；它会复用该预留地址，不会重新分配。"
         );
-        println!(
-            "若本机有多条预留，请用 `invite <IP>` 显式选择（`reserve list` 查看），不会自动选择。"
-        );
+        println!("若本机有多条活跃预留，请用 `invite <IP>` 显式选择，不会自动选择。");
     }
+    Ok(())
+}
+
+/// `reserve list`: list active local/remote reservations.
+pub(super) fn show_reservations() -> Result<(), String> {
+    let snapshot = fetch_snapshot()?;
+    print!("{}", client::reservations_report(&snapshot));
     Ok(())
 }
 
@@ -327,19 +374,21 @@ pub(super) fn reserve_cancel(peer: VirtualIp) -> Result<(), String> {
     handle_reservation_response(&response)
 }
 
-/// `reserve forget <INVITER> <IP>`: local-only removal of an orphan remote
-/// reservation. Requires explicit confirmation because the joiner may still
-/// be using the address.
-pub(super) fn reserve_forget(inviter: VirtualIp, peer: VirtualIp) -> Result<(), String> {
-    let confirmed = super::ask_yes_no(
-        &format!(
-            "确认让本机忘记 {inviter} 对地址 {peer} 的远程预留？加入方可能仍在使用该地址 [y/N]: "
-        ),
-        false,
-    )?;
-    if !confirmed {
-        println!("已取消，未删除任何预留。");
-        return Ok(());
+/// `reserve forget <INVITER> <IP> [--yes]`: local-only removal of an orphan
+/// remote reservation. Requires explicit confirmation unless `--yes` is given,
+/// because the joiner may still be using the address.
+pub(super) fn reserve_forget(inviter: VirtualIp, peer: VirtualIp, yes: bool) -> Result<(), String> {
+    if !yes {
+        let confirmed = super::ask_yes_no(
+            &format!(
+                "确认让本机忘记 {inviter} 对地址 {peer} 的远程预留？加入方可能仍在使用该地址 [y/N]: "
+            ),
+            false,
+        )?;
+        if !confirmed {
+            println!("已取消，未删除任何预留。");
+            return Ok(());
+        }
     }
     let response = send_command(CoreCommand::ReserveForget { inviter, peer })?;
     handle_reservation_response(&response)
@@ -476,6 +525,18 @@ mod tests {
             SECURITY_WARNING,
             "INVITE/REPLY 已验证；请确保两个连接码通过可信、私密渠道交换。"
         );
+    }
+
+    #[test]
+    fn connection_stage_text_does_not_mix_in_config_stage_steps() {
+        for forbidden in ["p2pjoin1", "config init", "reserve"] {
+            assert!(
+                !INVITE_NEXT_STEP.contains(forbidden),
+                "connection-stage invite output must not mention {forbidden:?}: {INVITE_NEXT_STEP}"
+            );
+        }
+        assert!(!RESERVE_ACK_CONNECTION_HEADER.contains("config init"));
+        assert!(!RESERVE_ACK_CONNECTION_HEADER.contains("reserve"));
     }
 
     #[test]

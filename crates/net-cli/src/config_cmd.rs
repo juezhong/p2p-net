@@ -19,12 +19,14 @@ use net_core::config_init::{
     config_for_creator, config_for_credential, config_for_joiner_address, ConfigInitError, InitRole,
 };
 use net_core::config_path::{resolve_config_target, sudo_owner, ConfigSource, ResolvedConfigPath};
-use net_core::config_stage::{acknowledge_offline, reserve_offline as reserve_offline_core};
+use net_core::config_stage::{
+    acknowledge_offline, reserve_offline as reserve_offline_core, OfflineReservation,
+};
 use net_core::config_store::{write_virtual_ip_atomic, Owner};
 use net_core::credential::{JoinCredential, JoinNonce};
-use net_core::reservation::reservation_path_for;
+use net_core::reservation::{reservation_path_for, ReservationBook};
 
-use crate::labels::config_source_zh;
+use crate::labels::{config_source_zh, reservation_state_zh};
 
 /// Prompt for the short config-stage credential handed to a joiner.
 pub const JOIN_CREDENTIAL_PROMPT: &str = "粘贴邀请方给你的入网凭证（以 p2pjoin1: 开头）: ";
@@ -219,7 +221,7 @@ fn prompt_credential() -> Result<Option<JoinCredential>, String> {
         }
         if input.trim().starts_with("p2pnet1:") {
             eprintln!(
-                "config init: 这是连接阶段的 INVITE，不能用于 config init；请粘贴以 p2pjoin1: 开头的入网凭证（输入 q 取消）。"
+                "config init: 这个文本不是配置阶段的入网凭证；请粘贴以 p2pjoin1: 开头的入网凭证（输入 q 取消）。"
             );
             continue;
         }
@@ -291,15 +293,18 @@ fn finish_config_init(
 }
 
 fn print_next_step(resolved: &ResolvedConfigPath, role: InitRole) {
+    println!("{}", next_step_text(resolved, role));
+}
+
+/// Config-stage next step only. Ticket 036: never mix connection-stage
+/// instructions (`invite`/`join`/INVITE) into `config init` output.
+fn next_step_text(resolved: &ResolvedConfigPath, role: InitRole) -> String {
     match role {
-        InitRole::Creator => println!(
-            "下一步：运行 `{}` 启动引擎，在菜单用 `reserve` 生成短入网凭证并发给加入方；加入方完成 config init 后，再用连接阶段的 `invite` 配对。",
+        InitRole::Creator => format!(
+            "下一步：运行 `{}` 启动引擎，在菜单执行 `reserve` 生成短入网凭证并发给加入方。",
             start_command(resolved)
         ),
-        InitRole::Joiner => println!(
-            "下一步：运行 `{}` 启动引擎，在菜单用 `join` 粘贴连接阶段的 INVITE。",
-            start_command(resolved)
-        ),
+        InitRole::Joiner => "下一步：把上面的入网回执发回邀请方。".to_string(),
     }
 }
 
@@ -327,33 +332,18 @@ pub fn set_address(explicit: Option<&Path>, address: VirtualIp) -> ExitCode {
     }
 }
 
-/// Execute `reserve` in root-less config mode (ticket 035).
+/// Execute `reserve` / `reserve new` in root-less config mode (tickets 035/036).
 ///
 /// Only the initial creator (`10.77.0.1`, empty peer table) may allocate
 /// offline; every other node is told to start the engine and finish the
 /// roster/reservation-snapshot sync first. Writing the credential and the
-/// reservation file needs no root.
-pub(crate) fn reserve_offline(resolved: &ResolvedConfigPath) -> ExitCode {
-    match reserve_offline_core(&resolved.path, sudo_owner()) {
+/// reservation file needs no root. Bare `reserve` refuses when an active local
+/// reservation already exists; `reserve new` allocates explicitly.
+pub(crate) fn reserve_offline(resolved: &ResolvedConfigPath, force_new: bool) -> ExitCode {
+    match reserve_offline_core(&resolved.path, sudo_owner(), force_new) {
         Ok(outcome) => {
             let book_path = reservation_path_for(&resolved.path);
-            println!(
-                "已写入预留：{}（Offered，待引擎启动后广播）",
-                absolute_path(&book_path).display()
-            );
-            println!("证书生成与预留写盘不需要 root；只有启动引擎（TUN/CAP_NET_ADMIN）需要 root。");
-            println!("入网凭证（配置阶段使用；请发给加入方）:");
-            println!("{}\n", outcome.credential);
-            println!("加入方步骤（无需 root）:");
-            println!("  1) 运行 `p2p-net config init`");
-            println!("  2) 选择 2（加入方）");
-            println!("  3) 粘贴上面的入网凭证，并把生成的 `p2pack1:` 回执发回");
-            println!(
-                "收到回执后，在本配置管理模式执行 `reserve ack`（或稍后由引擎执行），不需要 `invite`。"
-            );
-            println!(
-                "注意：地址簿来自上次持久化状态；启动引擎并完成 roster/预留快照同步后会重新广播。"
-            );
+            print!("{}", offline_reserve_text(&outcome, &book_path));
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -363,7 +353,29 @@ pub(crate) fn reserve_offline(resolved: &ResolvedConfigPath) -> ExitCode {
     }
 }
 
-/// Execute `reserve ack` in root-less config mode (ticket 035).
+/// Config-stage-only reserve text. No connection-stage `invite`/`join`/INVITE.
+fn offline_reserve_text(outcome: &OfflineReservation, book_path: &Path) -> String {
+    let mut text = String::new();
+    text.push_str(&format!(
+        "已写入预留：{}（Offered，待引擎启动后广播）\n",
+        absolute_path(book_path).display()
+    ));
+    text.push_str("证书生成与预留写盘不需要 root；只有启动引擎（TUN/CAP_NET_ADMIN）需要 root。\n");
+    text.push_str("入网凭证（配置阶段使用；请发给加入方）:\n");
+    text.push_str(&outcome.credential);
+    text.push_str("\n\n");
+    text.push_str("加入方步骤（无需 root）:\n");
+    text.push_str("  1) 运行 `p2p-net config init`\n");
+    text.push_str("  2) 选择 2（加入方）\n");
+    text.push_str("  3) 粘贴上面的入网凭证，并把生成的 `p2pack1:` 回执发回\n");
+    text.push_str("收到回执后，在本配置管理模式执行 `reserve ack <回执>`（或稍后由引擎执行）。\n");
+    text.push_str(
+        "注意：地址簿来自上次持久化状态；启动引擎并完成 roster/预留快照同步后会重新广播。\n",
+    );
+    text
+}
+
+/// Execute `reserve ack [<RECEIPT>]` in root-less config mode (ticket 035).
 pub(crate) fn reserve_ack_offline(resolved: &ResolvedConfigPath, receipt: &str) -> ExitCode {
     match acknowledge_offline(&resolved.path, receipt, sudo_owner()) {
         Ok(entry) => {
@@ -372,9 +384,7 @@ pub(crate) fn reserve_ack_offline(resolved: &ResolvedConfigPath, receipt: &str) 
                 entry.inviter, entry.assigned
             );
             println!("回执校验与预留写盘不需要 root；只有启动引擎（TUN/CAP_NET_ADMIN）需要 root。");
-            println!(
-                "注意：地址簿来自上次持久化状态；启动引擎并完成 roster/预留快照同步后会重新广播。"
-            );
+            println!("可用 `reserve list` 查看本机/远程预留；启动引擎后只会补播，不会重新分配。");
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -382,6 +392,51 @@ pub(crate) fn reserve_ack_offline(resolved: &ResolvedConfigPath, receipt: &str) 
             ExitCode::from(EXIT_USAGE)
         }
     }
+}
+
+/// Execute `reserve list` in root-less config mode: read `reservations.toml`
+/// directly, including released tombstones.
+pub(crate) fn reserve_list_offline(resolved: &ResolvedConfigPath) -> ExitCode {
+    match reservation_list_text(&resolved.path) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("reserve list: {error}");
+            ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+fn reservation_list_text(config_path: &Path) -> Result<String, String> {
+    let book_path = reservation_path_for(config_path);
+    let book = ReservationBook::load(&book_path)
+        .map_err(|error| format!("读取预留文件 {} 失败: {error}", book_path.display()))?;
+    Ok(render_reservation_book(&book))
+}
+
+fn render_reservation_book(book: &ReservationBook) -> String {
+    let mut text = String::from("地址预留:\n");
+    if book.is_empty() {
+        text.push_str("没有预留\n");
+        return text;
+    }
+    for entry in book.entries() {
+        let scope = if entry.owner { "本机" } else { "远程" };
+        let persistence = if entry.pending_broadcast {
+            "待广播"
+        } else {
+            "已持久化"
+        };
+        text.push_str(&format!(
+            "  地址 {}: {}（{scope}，邀请方 {}，{persistence}）\n",
+            entry.assigned,
+            reservation_state_zh(entry.state),
+            entry.inviter
+        ));
+    }
+    text
 }
 
 /// Execute `p2p-net config path`.
@@ -874,6 +929,73 @@ mod tests {
             source,
             directory: false,
         }
+    }
+
+    #[test]
+    fn reserve_and_config_init_text_stay_in_the_config_stage() {
+        let dir = unique_dir("stage-text");
+        let path = dir.join("config.toml");
+        let resolved = resolved_at(ConfigSource::Explicit, path.clone());
+        let outcome = OfflineReservation {
+            reservation: net_core::reservation::Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+                JoinNonce::from_bytes([7; 8]),
+                net_core::reservation::ReservationState::Offered,
+                true,
+                1,
+                1,
+            ),
+            credential: "p2pjoin1:TESTCREDENTIAL".to_string(),
+        };
+
+        let reserve = offline_reserve_text(&outcome, &reservation_path_for(&path));
+        assert!(reserve.contains("p2pjoin1:TESTCREDENTIAL"), "{reserve}");
+        assert!(reserve.contains("config init"), "{reserve}");
+        for text in [
+            reserve,
+            next_step_text(&resolved, InitRole::Creator),
+            next_step_text(&resolved, InitRole::Joiner),
+        ] {
+            for forbidden in ["INVITE", "`invite`", "`join`", "连接阶段"] {
+                assert!(
+                    !text.contains(forbidden),
+                    "config-stage output must not contain {forbidden:?}:\n{text}"
+                );
+            }
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn offline_reserve_list_shows_active_and_released_tombstones() {
+        let mut book = ReservationBook::new();
+        book.merge(
+            net_core::reservation::Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+                JoinNonce::from_bytes([1; 8]),
+                net_core::reservation::ReservationState::Offered,
+                true,
+                1,
+                1,
+            )
+            .with_pending_broadcast(true),
+        );
+        book.merge(net_core::reservation::Reservation::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.4"),
+            JoinNonce::from_bytes([2; 8]),
+            net_core::reservation::ReservationState::Released,
+            true,
+            2,
+            2,
+        ));
+
+        let text = render_reservation_book(&book);
+        assert!(text.contains("地址 10.77.0.2: 半预留（本机"), "{text}");
+        assert!(text.contains("待广播"), "{text}");
+        assert!(text.contains("地址 10.77.0.4: 已释放"), "{text}");
     }
 
     fn credential() -> JoinCredential {

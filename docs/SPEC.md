@@ -678,7 +678,9 @@ p2p-net pair <PEER_IP> --join <INVITE>
 p2p-net pair <PEER_IP> --reply <REPLY>
 p2p-net pair <PEER_IP> --confirm | --reject
 p2p-net reserve
-p2p-net reserve ack <RECEIPT>
+p2p-net reserve new
+p2p-net reserve ack [<RECEIPT>]
+p2p-net reserve list
 p2p-net reserve cancel <PEER_IP>
 p2p-net reserve forget <INVITER_IP> <PEER_IP> [--yes]
 p2p-net peers
@@ -688,7 +690,7 @@ p2p-net doctor [--config PATH]
 ```
 
 - 脚本 `pair <PEER_IP> --create` 只用于已有配置 peer 的重新配对；为新成员分配地址请使用 config 阶段 `reserve`，连接阶段 `invite`/`invite <IP>` 只复用配置地址或活跃预留。未配置/未预留的显式地址返回配置类错误（退出码 2）。
-- `reserve` 系列是**配置阶段地址预留**，不是连接阶段的 SDK `invite`：裸 `reserve` 分配地址、生成短 `p2pjoin1:` 凭证、写盘并广播，只打印凭证与加入方步骤；`reserve ack` 粘贴 `p2pack1:` 回执；`reserve cancel` 显式释放；`reserve forget` 在本机删除孤儿远程预留（需确认，不广播）。无引擎的配置管理模式中，**初始 `.1` 且 peer 表为空**可直接离线执行 `reserve`/`reserve ack`（写入并标记 `pending_broadcast`，不需要 root；启动引擎后补播）；`reserve cancel`/`forget` 以及已有 peer 后的 `reserve`/`reserve ack` 需要运行中的引擎并完成 roster 与预留快照同步。
+- `reserve` 系列是**配置阶段地址预留**，不是连接阶段的 SDK `invite`：裸 `reserve` 在**没有活跃本地预留**时分配地址、生成短 `p2pjoin1:` 凭证、写盘并广播，只打印凭证与加入方步骤；已有活跃本地预留时不静默再分配，而是列出并提示 `reserve list`/`reserve ack`/`reserve cancel <IP>`/显式 `reserve new`。`reserve new` 显式为另一个加入方新建；`reserve ack [<RECEIPT>]` 交互粘贴或内联粘贴 `p2pack1:` 回执（内联保留原始大小写）；`reserve list` 列出本机/远程活跃预留；`reserve cancel` 显式释放；`reserve forget` 在本机删除孤儿远程预留（需确认，`--yes` 跳过，不广播）。无引擎的配置管理模式中，**初始 `.1` 且 peer 表为空**可直接离线执行 `reserve`/`reserve new`/`reserve ack`/`reserve list`（写入并标记 `pending_broadcast`，不需要 root；启动引擎后补播）；`reserve cancel`/`forget` 以及已有 peer 后的 `reserve`/`reserve ack` 需要运行中的引擎并完成 roster 与预留快照同步。
 
 #### 11.1 首次使用顺序
 
@@ -729,7 +731,9 @@ p2p-net doctor [--config PATH]
 #### 11.4 命令菜单
 
 - 命令：`status`、`peers`、`invite`、`join`、`reserve`、`disconnect`、`doctor`、`config`、`help`、`quit`。
-- `reserve` 子形式：`reserve`（生成凭证）、`reserve ack`（粘贴回执）、`reserve cancel <IP>`（显式释放）、`reserve forget <邀请方> <IP>`（确认后仅删除本机远程孤儿预留）。菜单会提示回执内容，不在命令参数中回显凭证/回执。
+- `reserve` 子形式：`reserve`（无活跃本地预留时生成凭证；有则列出并拒绝再分配）、`reserve new`（显式为另一个加入方新建）、`reserve ack`（交互粘贴回执）、`reserve ack <回执>`（内联粘贴，保留回执原始大小写）、`reserve list`（列出本机/远程活跃预留及状态）、`reserve cancel <IP>`（显式释放）、`reserve forget <邀请方> <IP> [--yes]`（确认后仅删除本机远程孤儿预留，`--yes` 跳过确认）。帮助逐条列出上述形式，不使用含糊的 `[ack|cancel|forget]`。
+- 配置管理模式头部/帮助直接显示 `path | show | init | set-address <ADDR> | doctor | help | quit`，同时保留 `config path/show/init/set-address` 别名；引擎模式也接受 `path`/`show` 直观别名。粘贴以 `p2pack1:` 开头的回执时提示 `reserve ack <回执>`，粘贴 `p2pjoin1:` 凭证时提示运行 `config init` 并选择加入方，输入裸 `ack` 时提示 `reserve ack`；完整凭证/回执仍脱敏。
+- 分阶段文案：`invite`/`join` 只输出连接阶段内容，不出现短凭证、`config init`、`reserve`；`reserve`/`config init` 只输出配置阶段内容，不出现 `invite`/`join`/连接 INVITE。`reserve ack` 的连接阶段后续说明必须与配置阶段结果明确分隔。
 - 启动时打印一次完整命令菜单；之后提示符为 `p2p-net> `，不再重复打印整屏；`help` 重新打印。
 - 不再显示数字选择；数字不作为主界面（解析层可保留兼容别名或直接拒绝，以实现为准）。
 - `invite` 说明为“连接阶段生成邀请（复用地址，不分配）”：`invite <IP>` 只对已有配置 peer 或本机活跃预留（`Offered`/`Acknowledged`）复用地址；裸 `invite` 只使用唯一一个已确认（`Acknowledged`）预留，多个活跃预留时列出并要求显式 `invite <IP>`，无预留时返回可操作错误并提示先 `reserve`/`reserve ack`。输出只含连接阶段可复制粘贴的 INVITE 文本与一句“让对方 `join`”，不打印 `已分配地址`/`给你的地址`/`已用`，不出现 config 阶段内容。配置阶段的短入网凭证由 `reserve` 生成，不在菜单 `invite` 中输出。`status`/`peers` 把已持久化 peer、本机半预留/半确认、远程半预留/半确认分开展示，后两者标注“未上线”，写盘失败标注“未持久化”；已连接但地址簿写盘失败的 peer 另列“已连接但未持久化”，不得隐藏。预留文件损坏时 `status` 显示错误并说明新地址分配已被阻止。
