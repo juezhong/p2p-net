@@ -365,6 +365,39 @@ level = "info"
     }
 
     #[test]
+    fn generated_configs_roundtrip_through_toml() {
+        let configs = [
+            NetworkConfig {
+                name: "p2p".to_string(),
+                virtual_ip: ip("10.77.0.1"),
+                prefix_len: 24,
+                mtu: 1160,
+                tun_name: "p2pnet0".to_string(),
+                peers: vec![],
+            },
+            NetworkConfig {
+                name: "p2p".to_string(),
+                virtual_ip: ip("10.77.0.2"),
+                prefix_len: 24,
+                mtu: 1160,
+                tun_name: "p2pnet0".to_string(),
+                peers: vec![PeerConfig {
+                    virtual_ip: ip("10.77.0.1"),
+                    label: None,
+                }],
+            },
+        ];
+        for config in configs {
+            config.validate().expect("generated config validates");
+            let text = render_config(&config).expect("render generated config");
+            assert_eq!(
+                parse_config_str(&text).expect("generated config reparses"),
+                config
+            );
+        }
+    }
+
+    #[test]
     fn accepts_config_without_optional_sections() {
         let text = r#"
 [network]

@@ -14,6 +14,25 @@
 - 高层结构与不变量：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 当前进度：[docs/STATUS.md](docs/STATUS.md)
 
+## 交互式快速开始（无需手写配置）
+
+v0.1 的无子命令入口是交互模式：首次运行时程序按默认值生成配置，**无需手写 `virtual_ip`、`prefix_len`、`mtu` 或 peer 表**。
+
+两台全新机器各自执行 `sudo p2p-net`，按提示选择角色：
+
+- **创建方**：自动写入 `virtual_ip = 10.77.0.1`、peer `10.77.0.2`。
+- **加入方**：粘贴对方 INVITE，程序从邀请中读取对方虚拟 IP，在同一 `/24` 内自动选择本机地址（创建方为 `.1` 时即 `.2`），保存 INVITE，并在引擎启动后自动加入。
+
+随后：
+
+1. 创建方选择「创建邀请」，把 INVITE 发给对方。
+2. 加入方粘贴 INVITE，把生成的 REPLY 发回。
+3. 双方核对 6 位比较码并确认。
+
+默认网络名 `p2p`、前缀 `/24`、MTU `1160`、TUN `p2pnet0`。配置文件路径优先级为 `P2P_NET_CONFIG` >（root）`/etc/p2p-net/config.toml` > `$XDG_CONFIG_HOME/p2p-net/config.toml`；生成文件权限 0600、新建目录 0700，可用 `p2p-net config check` 复查。
+
+需要自定义参数时，仍可手写配置并用 `p2p-net run --config PATH` 启动（见下方「从源码构建」与 [docs/SPEC.md](docs/SPEC.md) §8.2）。
+
 ## 安装
 
 需要 Linux x86_64、`/dev/net/tun` 与 `CAP_NET_ADMIN`。v0.1 只支持手工配对的直连 QUIC DATAGRAM，不提供中继、TURN 或信令服务器。
