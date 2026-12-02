@@ -30,14 +30,31 @@ use crate::labels::config_source_zh;
 /// Exit code for local usage/config errors.
 const EXIT_USAGE: u8 = 2;
 
-/// Guidance printed when `sudo p2p-net` finds no caller configuration
-/// (SPEC §11.1). It must never create a root or `/etc` configuration.
-const GUIDE_NO_CALLER_CONFIG: &str =
-    "未找到调用者配置。请先以普通用户运行 `p2p-net config init`，再运行 `sudo p2p-net`。";
-
 /// Hint printed if the engine spawn path is reached without root (it should
 /// not be: `plan_startup` only chooses `Spawn` for root).
 const NON_ROOT_HINT: &str = "启动引擎需要 root（TUN 需要 CAP_NET_ADMIN）。请使用 `sudo p2p-net`。";
+
+/// Maximum length echoed back for an unknown command. Credentials and pairing
+/// texts are longer (or prefixed), so they are masked instead (ticket 030).
+const MAX_ECHO_CHARS: usize = 80;
+
+/// Format an unknown-command message without leaking credentials or pairing
+/// text. Normal typos are echoed; sensitive/long input is not (ticket 030).
+pub(crate) fn unknown_command_message(input: &str) -> String {
+    if is_sensitive_input(input) {
+        "未知命令（已隐藏凭证/配对文本；输入 help 查看帮助）".to_string()
+    } else {
+        format!("未知命令：{input}（输入 help 查看帮助）")
+    }
+}
+
+fn is_sensitive_input(input: &str) -> bool {
+    let text = input.trim();
+    ["p2pjoin1:", "p2pack1:", "p2pnet1:"]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+        || text.chars().count() > MAX_ECHO_CHARS
+}
 
 /// Enter the interactive CLI.
 pub fn run(explicit: Option<&Path>) -> ExitCode {
@@ -139,12 +156,13 @@ fn run_inner(explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
 
     if action == StartupAction::ConfigOnly {
         print_config_header(&resolved);
-        return config_mode(explicit);
+        return config_mode(&resolved, explicit);
     }
     if action == StartupAction::Spawn && !config_exists {
         // SPEC §11.1(5): with no caller config, print only the guidance; do
-        // not create root/`/etc` config and do not ask for a role.
-        println!("{GUIDE_NO_CALLER_CONFIG}");
+        // not create root/`/etc` config and do not ask for a role. An explicit
+        // path/env target is reported differently from the caller's XDG path.
+        println!("{}", config_cmd::missing_config_guidance(&resolved));
         return Ok(ExitCode::SUCCESS);
     }
     print_config_header(&resolved);
@@ -155,14 +173,14 @@ fn run_inner(explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
             let config = load_optional_config(&resolved.path)?;
             let plan = plan_session(action, config_exists);
             let mut daemon = None;
-            session(config.as_ref(), &mut daemon, plan, explicit)
+            session(config.as_ref(), &mut daemon, plan, &resolved, explicit)
         }
         StartupAction::Spawn => {
             let config = init::load_valid_config(&resolved.path)?;
             println!("未发现运行中的引擎，正在启动…");
             let mut daemon = Some(daemon::spawn_daemon(&resolved.path)?);
             let plan = plan_session(action, config_exists);
-            let result = session(Some(&config), &mut daemon, plan, explicit);
+            let result = session(Some(&config), &mut daemon, plan, &resolved, explicit);
             if result.is_err() {
                 // Do not leave an engine (and its TUN) behind when the
                 // interactive session fails after this process started it.
@@ -199,8 +217,11 @@ fn load_optional_config(path: &std::path::Path) -> Result<Option<NetworkConfig>,
 
 /// Root-less configuration management (ticket 018; the full command menu is
 /// ticket 019).
-fn config_mode(explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
-    println!("未发现运行中的引擎；启动引擎需要 root，请使用 `sudo p2p-net`。");
+fn config_mode(resolved: &ResolvedConfigPath, explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
+    println!(
+        "未发现运行中的引擎；启动引擎需要 root，请使用 `{}`。",
+        config_cmd::start_command(resolved)
+    );
     println!("已进入配置管理模式（无需 root）。");
     println!(
         "可用命令：config path | config show | config init | config set-address <ADDR> | doctor | help | quit；\
@@ -221,16 +242,22 @@ fn config_mode(explicit: Option<&Path>) -> Result<ExitCode, Fatal> {
             ConfigModeCommand::ConfigSetAddress(address) => {
                 let _ = config_cmd::set_address(explicit, address);
             }
+            ConfigModeCommand::ConfigSetAddressInvalid => {
+                println!("地址无效：请提供 10.77.0.0/24 子网内的主机地址（.2–.254）。");
+            }
             ConfigModeCommand::Doctor => {
                 let _ = doctor::run(explicit);
             }
-            ConfigModeCommand::Help => print_config_mode_help(),
+            ConfigModeCommand::Help => print_config_mode_help(resolved),
             ConfigModeCommand::Quit => return Ok(ExitCode::SUCCESS),
             ConfigModeCommand::NeedsEngine(command) => {
-                println!("`{command}` 需要运行中的引擎：请使用 `sudo p2p-net` 启动引擎。");
+                println!(
+                    "`{command}` 需要运行中的引擎：请使用 `{}` 启动引擎。",
+                    config_cmd::start_command(resolved)
+                );
             }
             ConfigModeCommand::Unknown => {
-                println!("未知命令：{input}（输入 help 查看帮助）");
+                println!("{}", unknown_command_message(&input));
             }
         }
     }
@@ -243,6 +270,8 @@ enum ConfigModeCommand {
     ConfigShow,
     ConfigInit,
     ConfigSetAddress(VirtualIp),
+    /// `config set-address` with a missing or unparsable address.
+    ConfigSetAddressInvalid,
     Doctor,
     Help,
     Quit,
@@ -268,7 +297,8 @@ fn parse_config_mode(input: &str) -> ConfigModeCommand {
             ["set-address", address] => address
                 .parse()
                 .map(ConfigModeCommand::ConfigSetAddress)
-                .unwrap_or(ConfigModeCommand::Unknown),
+                .unwrap_or(ConfigModeCommand::ConfigSetAddressInvalid),
+            ["set-address"] => ConfigModeCommand::ConfigSetAddressInvalid,
             _ => ConfigModeCommand::Unknown,
         },
         "doctor" | "诊断" if rest.is_empty() => ConfigModeCommand::Doctor,
@@ -291,7 +321,7 @@ fn parse_config_mode(input: &str) -> ConfigModeCommand {
     }
 }
 
-fn print_config_mode_help() {
+fn print_config_mode_help(resolved: &ResolvedConfigPath) {
     println!("配置管理命令：");
     println!("  config path                  显示当前配置路径与来源");
     println!("  config show                  显示配置内容（不含 INVITE/REPLY）");
@@ -300,13 +330,17 @@ fn print_config_mode_help() {
     println!("  doctor                       诊断 TUN、权限、配置与控制 socket");
     println!("  help          显示本帮助");
     println!("  quit          退出");
-    println!("需要引擎的命令请用 `sudo p2p-net` 启动。");
+    println!(
+        "需要引擎的命令请用 `{}` 启动。",
+        config_cmd::start_command(resolved)
+    );
 }
 
 fn session(
     config: Option<&NetworkConfig>,
     daemon: &mut Option<Child>,
     plan: StartupPlan,
+    resolved: &ResolvedConfigPath,
     explicit: Option<&Path>,
 ) -> Result<ExitCode, Fatal> {
     // Ticket 026: startup never allocates an address or prints an INVITE. The
@@ -326,10 +360,10 @@ fn session(
     loop {
         let input = prompt("p2p-net> ")?;
         let Some(action) = menu::parse_menu(&input) else {
-            println!("未知命令：{input}（输入 help 查看帮助）");
+            println!("{}", unknown_command_message(&input));
             continue;
         };
-        match handle_menu_action(action, config, daemon, explicit) {
+        match handle_menu_action(action, config, daemon, resolved, explicit) {
             Ok(MenuOutcome::Continue) => {}
             Ok(MenuOutcome::Quit) => return Ok(ExitCode::SUCCESS),
             // A failed menu action must not end the session or stop the
@@ -352,6 +386,7 @@ fn handle_menu_action(
     action: menu::MenuAction,
     config: Option<&NetworkConfig>,
     daemon: &mut Option<Child>,
+    resolved: &ResolvedConfigPath,
     explicit: Option<&Path>,
 ) -> Result<MenuOutcome, String> {
     match action {
@@ -360,7 +395,7 @@ fn handle_menu_action(
         menu::MenuAction::Invite { peer } => {
             // The engine owns allocation; the CLI still requires a caller
             // config so the menu gives the same guidance as other actions.
-            require_config(config)?;
+            require_config(config, resolved)?;
             match peer {
                 // `invite <IP>` re-pairs with a configured peer without
                 // allocating a new address; bare `invite` allocates the next
@@ -372,13 +407,15 @@ fn handle_menu_action(
         menu::MenuAction::Join => {
             // Ticket 026: paste the INVITE exactly once; the engine imports
             // the roster after validating the assigned address.
-            let config = require_config(config)?;
+            let config = require_config(config, resolved)?;
             let invite = prompt("粘贴对方的 INVITE: ")?;
             pairing::pair_join(config, &invite)?;
         }
         menu::MenuAction::Disconnect { target } => match target {
             menu::DisconnectTarget::All => pairing::disconnect_all()?,
-            menu::DisconnectTarget::Select => pairing::disconnect(require_config(config)?)?,
+            menu::DisconnectTarget::Select => {
+                pairing::disconnect(require_config(config, resolved)?)?
+            }
             menu::DisconnectTarget::Peer(peer) => pairing::disconnect_peer(peer)?,
         },
         menu::MenuAction::Doctor => {
@@ -404,10 +441,16 @@ fn handle_menu_action(
     Ok(MenuOutcome::Continue)
 }
 
-fn require_config(config: Option<&NetworkConfig>) -> Result<&NetworkConfig, String> {
+fn require_config<'a>(
+    config: Option<&'a NetworkConfig>,
+    resolved: &ResolvedConfigPath,
+) -> Result<&'a NetworkConfig, String> {
     config.ok_or_else(|| {
-        "未找到配置，无法执行该操作；请先以普通用户运行 `p2p-net config init`，再用 `sudo p2p-net` 启动引擎。"
-            .to_string()
+        format!(
+            "未找到配置，无法执行该操作；请先以普通用户运行 `{}`，再用 `{}` 启动引擎。",
+            config_cmd::init_command(resolved),
+            config_cmd::start_command(resolved)
+        )
     })
 }
 
@@ -465,16 +508,53 @@ mod tests {
         }
     }
 
+    fn resolved_for_test(
+        source: net_core::config_path::ConfigSource,
+        path: &str,
+    ) -> ResolvedConfigPath {
+        let path = std::path::PathBuf::from(path);
+        ResolvedConfigPath {
+            requested: path.clone(),
+            path,
+            source,
+            directory: false,
+        }
+    }
+
     #[test]
     fn root_without_a_caller_config_only_gets_the_guide() {
         assert_eq!(
             plan_session(StartupAction::Spawn, false),
             StartupPlan::GuideNoCallerConfig
         );
-        assert!(GUIDE_NO_CALLER_CONFIG.contains("config init"));
-        assert!(GUIDE_NO_CALLER_CONFIG.contains("sudo p2p-net"));
-        assert!(!GUIDE_NO_CALLER_CONFIG.contains("/etc"));
-        assert!(!GUIDE_NO_CALLER_CONFIG.contains("/root"));
+        let guide = config_cmd::missing_config_guidance(&resolved_for_test(
+            net_core::config_path::ConfigSource::SudoCaller,
+            "/home/alice/.config/p2p-net/config.toml",
+        ));
+        assert!(guide.contains("config init"), "{guide}");
+        assert!(guide.contains("sudo "), "{guide}");
+        assert!(!guide.contains("/etc"), "{guide}");
+        assert!(!guide.contains("/root"), "{guide}");
+    }
+
+    #[test]
+    fn unknown_commands_hide_credentials_and_pairing_text() {
+        let credential = format!("p2pjoin1:{}", "A".repeat(60));
+        let message = unknown_command_message(&credential);
+        assert!(message.contains("已隐藏"), "{message}");
+        assert!(!message.contains("p2pjoin1"), "{message}");
+        assert!(!message.contains("AAAA"), "{message}");
+
+        let invite = "p2pnet1:SECRET";
+        assert!(!unknown_command_message(invite).contains("SECRET"));
+
+        let long = "x".repeat(MAX_ECHO_CHARS + 1);
+        assert!(!unknown_command_message(&long).contains(&long));
+
+        assert_eq!(
+            unknown_command_message("frobnicate"),
+            "未知命令：frobnicate（输入 help 查看帮助）"
+        );
     }
 
     #[test]
@@ -534,7 +614,15 @@ mod tests {
         assert_eq!(parse_config_mode("config frob"), ConfigModeCommand::Unknown);
         assert_eq!(
             parse_config_mode("config set-address nope"),
-            ConfigModeCommand::Unknown
+            ConfigModeCommand::ConfigSetAddressInvalid
+        );
+        assert_eq!(
+            parse_config_mode("config set-address"),
+            ConfigModeCommand::ConfigSetAddressInvalid
+        );
+        assert_eq!(
+            parse_config_mode("config set-address 10.77.0.300"),
+            ConfigModeCommand::ConfigSetAddressInvalid
         );
     }
 
@@ -549,6 +637,10 @@ mod tests {
     #[test]
     fn menu_action_errors_are_returned_so_the_loop_can_continue() {
         let mut daemon = None;
+        let resolved = resolved_for_test(
+            net_core::config_path::ConfigSource::SudoCaller,
+            "/home/alice/.config/p2p-net/config.toml",
+        );
 
         for action in [
             menu::MenuAction::Invite { peer: None },
@@ -557,18 +649,18 @@ mod tests {
                 target: menu::DisconnectTarget::Select,
             },
         ] {
-            let error = handle_menu_action(action.clone(), None, &mut daemon, None)
+            let error = handle_menu_action(action.clone(), None, &mut daemon, &resolved, None)
                 .expect_err("config-requiring action fails without a config");
             assert!(error.contains("config init"), "{action:?}: {error}");
             assert!(daemon.is_none(), "no engine was spawned for {action:?}");
         }
 
         assert!(matches!(
-            handle_menu_action(menu::MenuAction::Help, None, &mut daemon, None),
+            handle_menu_action(menu::MenuAction::Help, None, &mut daemon, &resolved, None),
             Ok(MenuOutcome::Continue)
         ));
         assert!(matches!(
-            handle_menu_action(menu::MenuAction::Quit, None, &mut daemon, None),
+            handle_menu_action(menu::MenuAction::Quit, None, &mut daemon, &resolved, None),
             Ok(MenuOutcome::Quit)
         ));
     }

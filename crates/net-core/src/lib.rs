@@ -7,6 +7,7 @@ pub mod config_init;
 pub mod config_path;
 pub mod config_store;
 pub mod control;
+pub mod credential;
 pub mod domain;
 pub mod engine;
 pub mod error;

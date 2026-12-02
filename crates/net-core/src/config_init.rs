@@ -1,15 +1,17 @@
 //! First-run configuration generation for the interactive CLI (ticket 013).
 //!
-//! The interactive frontend only asks for a role and, for a joiner, an INVITE.
-//! The policy that turns those answers into a validated [`NetworkConfig`] lives
-//! here so future frontends share it instead of re-implementing the defaults,
-//! the `/24` address derivation or the INVITE decoding rules.
+//! The interactive frontend asks for a role and, for a joiner, the short
+//! config-stage join credential (ticket 030). The policy that turns those
+//! answers into a validated [`NetworkConfig`] lives here so future frontends
+//! share it instead of re-implementing the defaults, the `/24` address
+//! derivation or the roster import rules.
 
 use std::net::Ipv4Addr;
 
 use tracing::warn;
 
 use crate::config::{NetworkConfig, PeerConfig, VirtualIp};
+use crate::credential::JoinCredential;
 use crate::error::{ConfigError, PairingError};
 use crate::pairing::decode_envelope;
 
@@ -78,6 +80,28 @@ pub fn validate_join_address(address: VirtualIp) -> Result<(), ConfigInitError> 
 pub fn config_for_joiner_address(address: VirtualIp) -> Result<NetworkConfig, ConfigInitError> {
     validate_join_address(address)?;
     let config = config_with_peers(address, Vec::new());
+    config.validate()?;
+    Ok(config)
+}
+
+/// Build the joining side's validated config from a short join credential.
+///
+/// The credential already passed [`JoinCredential::validate`], so this only
+/// maps its last octets onto full virtual IPs: `assigned` becomes this
+/// node's address and the roster, minus this node, becomes the peer table.
+/// The credential text itself is never stored (SPEC §9.7).
+pub fn config_for_credential(
+    credential: &JoinCredential,
+) -> Result<NetworkConfig, ConfigInitError> {
+    let self_ip = credential.assigned();
+    let mut peers: Vec<VirtualIp> = Vec::with_capacity(credential.roster().len());
+    for peer in credential.roster() {
+        if *peer == self_ip || peers.contains(peer) {
+            continue;
+        }
+        peers.push(*peer);
+    }
+    let config = config_with_peers(self_ip, peers);
     config.validate()?;
     Ok(config)
 }
@@ -210,6 +234,30 @@ mod tests {
                 "{address}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn credential_config_writes_the_assigned_address_and_deduplicated_roster() {
+        use crate::credential::{JoinCredential, JoinNonce};
+
+        let credential = JoinCredential::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.3"),
+            vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.3")],
+            JoinNonce::from_bytes([5; 8]),
+        )
+        .expect("valid credential");
+
+        let config = config_for_credential(&credential).expect("credential config");
+
+        assert_eq!(config.virtual_ip, ip("10.77.0.3"));
+        let peers: Vec<VirtualIp> = config.peers.iter().map(|peer| peer.virtual_ip).collect();
+        assert_eq!(peers, vec![ip("10.77.0.1"), ip("10.77.0.2")]);
+        assert!(
+            !peers.contains(&config.virtual_ip),
+            "a node must never list itself as a peer"
+        );
+        config.validate().expect("credential config validates");
     }
 
     #[test]

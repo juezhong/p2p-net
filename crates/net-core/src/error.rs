@@ -56,6 +56,39 @@ pub enum ConfigError {
     /// A configuration file path was unsafe (for example a symlink).
     #[error("unsafe configuration path: {0}")]
     UnsafePath(String),
+    /// Text that should have been an IPv4 address was not one.
+    ///
+    /// Deliberately carries no copy of the input: the user may have pasted a
+    /// full credential or pairing text by mistake.
+    #[error("invalid IPv4 address")]
+    InvalidAddress,
+}
+
+/// Errors from the config-stage join credential/receipt (ticket 030).
+///
+/// No variant stores the credential or receipt text: errors are shown on the
+/// terminal and may be logged, while the texts must stay out of both.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialError {
+    /// Missing prefix, bad base64url, or a payload of the wrong length.
+    #[error("malformed credential text")]
+    Malformed,
+    /// The payload version is not [`crate::credential::CREDENTIAL_VERSION`].
+    #[error("unsupported credential version {0}")]
+    UnsupportedVersion(u8),
+    /// The payload names a network other than the fixed v0.1 network.
+    #[error("unsupported credential network {0}")]
+    UnsupportedNet(u8),
+    /// An address was outside `10.77.0.0/24`, a network/broadcast address, or
+    /// an assigned address outside `.2`–`.254`.
+    #[error("invalid address in credential")]
+    InvalidAddress,
+    /// The roster was empty, too large, duplicated, or missing a required IP.
+    #[error("invalid roster: {0}")]
+    InvalidRoster(&'static str),
+    /// Reading OS randomness failed.
+    #[error("cannot read random bytes: {0}")]
+    Random(String),
 }
 
 impl ConfigError {

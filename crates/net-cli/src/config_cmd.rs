@@ -1,12 +1,13 @@
-//! `p2p-net config init|path|show|check|set-address` (ticket 018/026, SPEC §11.2).
+//! `p2p-net config init|path|show|check|set-address` (ticket 018/030, SPEC §11.2).
 //!
-//! `config init` is the single role-selection point and runs without root. It
-//! writes only the generated 0600 configuration: the inviter registers its
-//! `10.77.0.1` address, and the joiner registers the address the inviter gave
-//! it. No INVITE is pasted or stored here, and no `pending-*` file exists any
-//! more (ticket 026). `config path` shows the resolved absolute path and its
-//! source; `config show` prints only configuration content. `config set-address`
-//! corrects the local address while the peer table is still empty.
+//! `config init` is the single role-selection point and runs without root. The
+//! inviter registers its `10.77.0.1` address; the joiner pastes the short
+//! config-stage join credential (`p2pjoin1:`) and gets its assigned address
+//! plus the roster written to its peer table. The long SDK INVITE is not
+//! pasted or stored here, and no `pending-*` file exists (ticket 030). `config
+//! path` shows the resolved absolute path and its source; `config show` prints
+//! only configuration content. `config set-address` corrects the local address
+//! while the peer table is still empty.
 
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -15,19 +16,106 @@ use std::process::ExitCode;
 
 use net_core::config::{load_config, VirtualIp};
 use net_core::config_init::{
-    config_for_creator, config_for_joiner_address, ConfigInitError, InitRole,
+    config_for_creator, config_for_credential, config_for_joiner_address, ConfigInitError, InitRole,
 };
-use net_core::config_path::{resolve_config_target, sudo_owner, ResolvedConfigPath};
+use net_core::config_path::{resolve_config_target, sudo_owner, ConfigSource, ResolvedConfigPath};
 use net_core::config_store::{write_virtual_ip_atomic, Owner};
+use net_core::credential::{JoinCredential, JoinNonce};
 
 use crate::labels::config_source_zh;
 
-/// Guidance shown when no caller config exists (SPEC §11.1).
-pub const NEXT_STEP: &str = "先以普通用户运行 `p2p-net config init`，再运行 `sudo p2p-net`。";
-/// Prompt for the address the inviter handed to a joiner.
-pub const JOIN_ADDRESS_PROMPT: &str = "输入邀请方给你的地址（例如 10.77.0.2）: ";
+/// Prompt for the short config-stage credential handed to a joiner.
+pub const JOIN_CREDENTIAL_PROMPT: &str = "粘贴邀请方给你的入网凭证（以 p2pjoin1: 开头）: ";
 /// Exit code for usage/config errors (SPEC §10.1).
 const EXIT_USAGE: u8 = 2;
+
+/// Return the current executable path used in "next step" guidance.
+pub(crate) fn current_executable() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("p2p-net"))
+}
+
+/// Whether starting the engine for this config needs an explicit `--config`.
+///
+/// A default XDG path (the sudo caller's or the conventional current-user
+/// path) is reachable by plain `sudo <exe>`; `--config`/`P2P_NET_CONFIG`, a
+/// custom `XDG_CONFIG_HOME` and an explicit path are not (SPEC §11.1).
+pub(crate) fn needs_explicit_config(resolved: &ResolvedConfigPath) -> bool {
+    match resolved.source {
+        ConfigSource::Explicit | ConfigSource::Env => true,
+        ConfigSource::SudoCaller => false,
+        ConfigSource::CurrentUser => std::env::var_os("XDG_CONFIG_HOME").is_some(),
+    }
+}
+
+fn explicit_config_arg(resolved: &ResolvedConfigPath) -> String {
+    format!("--config {}", absolute_path(&resolved.path).display())
+}
+
+/// The exact command that starts the engine for this configuration.
+pub(crate) fn start_command(resolved: &ResolvedConfigPath) -> String {
+    let exe = current_executable();
+    if needs_explicit_config(resolved) {
+        format!("sudo {} {}", exe.display(), explicit_config_arg(resolved))
+    } else {
+        format!("sudo {}", exe.display())
+    }
+}
+
+/// The exact command that initializes this configuration as a normal user.
+pub(crate) fn init_command(resolved: &ResolvedConfigPath) -> String {
+    let exe = current_executable();
+    if needs_explicit_config(resolved) {
+        format!(
+            "{} config init {}",
+            exe.display(),
+            explicit_config_arg(resolved)
+        )
+    } else {
+        format!("{} config init", exe.display())
+    }
+}
+
+/// "Next step" guidance tailored to the resolved path.
+pub(crate) fn next_step(resolved: &ResolvedConfigPath) -> String {
+    format!(
+        "先以普通用户运行 `{}`，再运行 `{}`。",
+        init_command(resolved),
+        start_command(resolved)
+    )
+}
+
+/// Guidance when no path could be resolved at all.
+pub(crate) fn generic_next_step() -> String {
+    let exe = current_executable();
+    format!(
+        "先以普通用户运行 `{} config init`，再运行 `sudo {}`。",
+        exe.display(),
+        exe.display()
+    )
+}
+
+/// Guidance for a missing configuration, distinguishing an explicit/env path
+/// from the caller's/default XDG path (ticket 030, SPEC §11.1).
+pub(crate) fn missing_config_guidance(resolved: &ResolvedConfigPath) -> String {
+    match resolved.source {
+        ConfigSource::Explicit | ConfigSource::Env => format!(
+            "指定路径下没有配置：{}。请先以普通用户运行 `{}`，再运行 `{}`。",
+            absolute_path(&resolved.path).display(),
+            init_command(resolved),
+            start_command(resolved)
+        ),
+        ConfigSource::SudoCaller => format!(
+            "未找到调用者配置。请先以普通用户运行 `{}`，再运行 `{}`。",
+            init_command(resolved),
+            start_command(resolved)
+        ),
+        ConfigSource::CurrentUser => format!(
+            "未找到配置。请先以普通用户运行 `{}`，再运行 `{}`。",
+            init_command(resolved),
+            start_command(resolved)
+        ),
+    }
+}
 
 /// Execute `p2p-net config init`.
 ///
@@ -58,72 +146,158 @@ pub fn init(explicit: Option<&Path>, address: Option<VirtualIp>) -> ExitCode {
         config_source_zh(resolved.source)
     );
 
-    let (role, address) = match address {
-        Some(address) => (InitRole::Joiner, Some(address)),
-        None => {
-            println!("请选择这台机器的角色：");
-            println!("  1) 邀请方：创建网络并邀请其他机器（本机 10.77.0.1）");
-            println!("  2) 加入方：接受邀请（输入邀请方给你的地址，例如 10.77.0.2）");
-            let choice = match prompt("选择 [1/2]: ") {
-                Ok(choice) => choice,
-                Err(error) => {
-                    eprintln!("config init: {error}");
-                    return ExitCode::from(EXIT_USAGE);
-                }
-            };
-            let role = match parse_init_role(&choice) {
-                Ok(role) => role,
-                Err(error) => {
-                    eprintln!("config init: {error}");
-                    return ExitCode::from(EXIT_USAGE);
-                }
-            };
-            let address = if role == InitRole::Joiner {
-                match prompt(JOIN_ADDRESS_PROMPT).map(|text| text.parse::<VirtualIp>()) {
-                    Ok(Ok(address)) => Some(address),
-                    Ok(Err(error)) => {
-                        eprintln!("config init: 地址无效: {error}");
-                        return ExitCode::from(EXIT_USAGE);
-                    }
-                    Err(error) => {
-                        eprintln!("config init: {error}");
-                        return ExitCode::from(EXIT_USAGE);
-                    }
-                }
-            } else {
-                None
-            };
-            (role, address)
+    // `--address` remains the non-interactive script compatibility path.
+    if let Some(address) = address {
+        return finish_config_init(
+            &resolved,
+            InitRole::Joiner,
+            init_at(
+                &resolved.path,
+                InitRole::Joiner,
+                Some(address),
+                sudo_owner(),
+            ),
+        );
+    }
+
+    let role = match prompt_role() {
+        Ok(Some(role)) => role,
+        Ok(None) => return cancel_init(),
+        Err(error) => {
+            eprintln!("config init: {error}");
+            return ExitCode::from(EXIT_USAGE);
         }
     };
 
-    match init_at(&resolved.path, role, address, sudo_owner()) {
+    match role {
+        InitRole::Creator => finish_config_init(
+            &resolved,
+            role,
+            init_at(&resolved.path, role, None, sudo_owner()),
+        ),
+        InitRole::Joiner => {
+            let credential = match prompt_credential() {
+                Ok(Some(credential)) => credential,
+                Ok(None) => return cancel_init(),
+                Err(error) => {
+                    eprintln!("config init: {error}");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            };
+            finish_credential_init(&resolved, &credential)
+        }
+    }
+}
+
+fn prompt_role() -> Result<Option<InitRole>, String> {
+    println!("请选择这台机器的角色：");
+    println!("  1) 邀请方：创建网络并邀请其他机器（本机 10.77.0.1）");
+    println!("  2) 加入方：接受邀请（粘贴邀请方给你的入网凭证）");
+    loop {
+        let choice = prompt("选择 [1/2]: ")?;
+        if is_cancel(&choice) {
+            return Ok(None);
+        }
+        match parse_init_role(&choice) {
+            Ok(role) => return Ok(Some(role)),
+            Err(_) => eprintln!("config init: 请选择 1 或 2（输入 q 取消）。"),
+        }
+    }
+}
+
+/// Prompt until a valid credential arrives; empty/EOF/`q` cancels.
+///
+/// Invalid text is never echoed: the user may have pasted a full credential or
+/// INVITE by mistake (ticket 030).
+fn prompt_credential() -> Result<Option<JoinCredential>, String> {
+    loop {
+        let input = prompt(JOIN_CREDENTIAL_PROMPT)?;
+        if is_cancel(&input) {
+            return Ok(None);
+        }
+        if input.trim().starts_with("p2pnet1:") {
+            eprintln!(
+                "config init: 这是连接阶段的 INVITE，不能用于 config init；请粘贴以 p2pjoin1: 开头的入网凭证（输入 q 取消）。"
+            );
+            continue;
+        }
+        match JoinCredential::decode(&input) {
+            Ok(credential) => return Ok(Some(credential)),
+            Err(_) => eprintln!(
+                "config init: 凭证无效：请粘贴以 p2pjoin1: 开头的入网凭证（输入 q 取消）。"
+            ),
+        }
+    }
+}
+
+/// Empty line, EOF and `q`/`quit` all mean "cancel without writing".
+fn is_cancel(input: &str) -> bool {
+    matches!(
+        input.trim().to_lowercase().as_str(),
+        "" | "q" | "quit" | "exit"
+    )
+}
+
+fn cancel_init() -> ExitCode {
+    println!("已取消，未写入配置。");
+    ExitCode::SUCCESS
+}
+
+fn finish_credential_init(resolved: &ResolvedConfigPath, credential: &JoinCredential) -> ExitCode {
+    // Generate the receipt nonce before writing so a randomness failure cannot
+    // leave a config the user cannot acknowledge.
+    let joiner_nonce = match JoinNonce::generate() {
+        Ok(nonce) => nonce,
+        Err(error) => {
+            eprintln!("config init: {error}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let receipt = credential.receipt(joiner_nonce);
+    match init_credential_at(&resolved.path, credential, sudo_owner()) {
         Ok(config_path) => {
             println!("已写入配置：{}", absolute_path(&config_path).display());
-            match role {
-                InitRole::Creator => {
-                    println!(
-                        "下一步：运行 `sudo p2p-net` 启动引擎，在菜单用 `invite` 生成邀请并分配地址。"
-                    );
-                }
-                InitRole::Joiner => {
-                    println!(
-                        "下一步：运行 `sudo p2p-net` 启动引擎，在菜单用 `join` 粘贴一次 INVITE；成功后地址簿会从 INVITE 导入。"
-                    );
-                }
-            }
-            if explicit.is_some() {
-                println!(
-                    "自定义路径启动：`sudo p2p-net --config {}`",
-                    absolute_path(&config_path).display()
-                );
-            }
+            println!("本机地址：{}（来自入网凭证）", credential.assigned());
+            println!("入网回执（请发回邀请方）：");
+            println!("{}", receipt.encode());
+            print_next_step(resolved, InitRole::Joiner);
             ExitCode::SUCCESS
         }
         Err(error) => {
             eprintln!("config init: {error}");
             ExitCode::from(EXIT_USAGE)
         }
+    }
+}
+
+fn finish_config_init(
+    resolved: &ResolvedConfigPath,
+    role: InitRole,
+    result: Result<PathBuf, String>,
+) -> ExitCode {
+    match result {
+        Ok(config_path) => {
+            println!("已写入配置：{}", absolute_path(&config_path).display());
+            print_next_step(resolved, role);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("config init: {error}");
+            ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+fn print_next_step(resolved: &ResolvedConfigPath, role: InitRole) {
+    match role {
+        InitRole::Creator => println!(
+            "下一步：运行 `{}` 启动引擎，在菜单用 `invite` 生成邀请并分配地址。",
+            start_command(resolved)
+        ),
+        InitRole::Joiner => println!(
+            "下一步：运行 `{}` 启动引擎，在菜单用 `join` 粘贴连接阶段的 INVITE。",
+            start_command(resolved)
+        ),
     }
 }
 
@@ -139,7 +313,7 @@ pub fn set_address(explicit: Option<&Path>, address: VirtualIp) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
-    match set_address_at(&resolved.path, address, sudo_owner()) {
+    match set_address_at(&resolved, address, sudo_owner()) {
         Ok(()) => {
             println!("已更新本机地址：{address}（地址簿仍为空）");
             ExitCode::SUCCESS
@@ -165,7 +339,7 @@ pub fn path(explicit: Option<&Path>) -> ExitCode {
     println!("{file}");
     if !entry_exists(&resolved.path) {
         println!("状态: 尚未创建");
-        println!("下一步: {NEXT_STEP}");
+        println!("下一步: {}", next_step(&resolved));
     }
     println!("提示：迁移时只需移动 config.toml，再用 --config 指向新路径。");
     ExitCode::SUCCESS
@@ -180,7 +354,7 @@ pub fn show(explicit: Option<&Path>) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
-    match show_text(&resolved.path) {
+    match show_text(&resolved) {
         Ok(text) => {
             print!("{text}");
             if !text.ends_with('\n') {
@@ -264,16 +438,39 @@ pub(crate) fn init_at(
     Ok(path.to_path_buf())
 }
 
+/// Write the joiner's configuration from a short config-stage credential.
+///
+/// The assigned address becomes `virtual_ip` and the roster, minus self,
+/// becomes the peer table (ticket 030, SPEC §9.7). The credential text is
+/// never written.
+pub(crate) fn init_credential_at(
+    path: &Path,
+    credential: &JoinCredential,
+    owner: Option<Owner>,
+) -> Result<PathBuf, String> {
+    if entry_exists(path) {
+        return Err(format!(
+            "配置已存在：{}（拒绝静默覆盖）",
+            absolute_path(path).display()
+        ));
+    }
+    let config = config_for_credential(credential).map_err(init_error_text)?;
+    crate::interactive::init::persist_config(path, &config, owner)?;
+    Ok(path.to_path_buf())
+}
+
 /// Replace the local address while the peer table is empty.
 pub(crate) fn set_address_at(
-    path: &Path,
+    resolved: &ResolvedConfigPath,
     address: VirtualIp,
     owner: Option<Owner>,
 ) -> Result<(), String> {
+    let path = &resolved.path;
     if !entry_exists(path) {
         return Err(format!(
-            "配置不存在：{}；下一步: {NEXT_STEP}",
-            absolute_path(path).display()
+            "配置不存在：{}；下一步: {}",
+            absolute_path(path).display(),
+            next_step(resolved)
         ));
     }
     let config = load_config(path).map_err(|error| format!("配置错误: {error}"))?;
@@ -290,11 +487,13 @@ pub(crate) fn set_address_at(
 }
 
 /// Read the raw configuration text for `config show`.
-pub(crate) fn show_text(path: &Path) -> Result<String, String> {
+pub(crate) fn show_text(resolved: &ResolvedConfigPath) -> Result<String, String> {
+    let path = &resolved.path;
     if !entry_exists(path) {
         return Err(format!(
-            "配置不存在：{}；下一步: {NEXT_STEP}",
-            absolute_path(path).display()
+            "配置不存在：{}；下一步: {}",
+            absolute_path(path).display(),
+            next_step(resolved)
         ));
     }
     fs::read_to_string(path)
@@ -346,7 +545,8 @@ fn resolve_or_report(explicit: Option<&Path>) -> Result<ResolvedConfigPath, Stri
         .map_err(|error| error.to_string())?
         .ok_or_else(|| {
             format!(
-                "无法确定配置路径：请设置 P2P_NET_CONFIG，或设置 XDG_CONFIG_HOME/HOME。{NEXT_STEP}"
+                "无法确定配置路径：请设置 P2P_NET_CONFIG，或设置 XDG_CONFIG_HOME/HOME。{}",
+                generic_next_step()
             )
         })
 }
@@ -513,7 +713,8 @@ mod tests {
         let path = dir.join("p2p-net").join("config.toml");
         init_at(&path, InitRole::Joiner, Some(ip("10.77.0.2")), None).expect("init");
 
-        set_address_at(&path, ip("10.77.0.3"), None).expect("correct address");
+        let resolved = resolve_or_report(Some(&path)).expect("resolve");
+        set_address_at(&resolved, ip("10.77.0.3"), None).expect("correct address");
         assert_eq!(
             load_config(&path).expect("load").virtual_ip,
             ip("10.77.0.3")
@@ -527,7 +728,7 @@ mod tests {
         });
         net_core::config_store::write_config_atomic(&path, &config, None).expect("write peers");
 
-        let error = set_address_at(&path, ip("10.77.0.4"), None).expect_err("joined");
+        let error = set_address_at(&resolved, ip("10.77.0.4"), None).expect_err("joined");
         assert!(error.contains("加入"), "{error}");
         assert_eq!(
             load_config(&path).expect("load").virtual_ip,
@@ -541,8 +742,9 @@ mod tests {
         let dir = unique_dir("set-address-invalid");
         let path = dir.join("config.toml");
         init_at(&path, InitRole::Joiner, Some(ip("10.77.0.2")), None).expect("init");
+        let resolved = resolve_or_report(Some(&path)).expect("resolve");
         for address in ["10.77.0.1", "10.88.0.2"] {
-            let error = set_address_at(&path, ip(address), None).expect_err("rejected");
+            let error = set_address_at(&resolved, ip(address), None).expect_err("rejected");
             assert!(error.contains("地址"), "{address}: {error}");
         }
         assert_eq!(
@@ -558,7 +760,8 @@ mod tests {
         let path = dir.join("config.toml");
         fs::write(&path, "[network]\nname = \"x\"\n").expect("config");
 
-        let text = show_text(&path).expect("show");
+        let resolved = resolve_or_report(Some(&path)).expect("resolve");
+        let text = show_text(&resolved).expect("show");
 
         assert!(text.contains("[network]"));
         fs::remove_dir_all(&dir).ok();
@@ -567,7 +770,8 @@ mod tests {
     #[test]
     fn show_reports_a_missing_configuration_with_the_next_step() {
         let dir = unique_dir("show-missing");
-        let error = show_text(&dir.join("config.toml")).expect_err("missing config");
+        let resolved = resolve_or_report(Some(&dir.join("config.toml"))).expect("resolve");
+        let error = show_text(&resolved).expect_err("missing config");
         assert!(error.contains("config init"), "{error}");
         fs::remove_dir_all(&dir).ok();
     }
@@ -603,6 +807,112 @@ mod tests {
         assert_eq!(resolved.source, ConfigSource::Explicit);
         fs::remove_dir_all(&dir).ok();
     }
+
+    fn resolved_at(source: ConfigSource, path: PathBuf) -> ResolvedConfigPath {
+        ResolvedConfigPath {
+            requested: path.clone(),
+            path,
+            source,
+            directory: false,
+        }
+    }
+
+    fn credential() -> JoinCredential {
+        JoinCredential::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.3"),
+            vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.3")],
+            JoinNonce::from_bytes([4; 8]),
+        )
+        .expect("valid credential")
+    }
+
+    #[test]
+    fn credential_init_writes_assigned_address_and_roster_without_the_credential() {
+        let dir = unique_dir("credential");
+        let path = dir.join("p2p-net").join("config.toml");
+
+        init_credential_at(&path, &credential(), None).expect("credential init");
+
+        assert_eq!(dir_entries(&path), vec!["config.toml".to_string()]);
+        let config = load_config(&path).expect("load");
+        assert_eq!(config.virtual_ip, ip("10.77.0.3"));
+        let peers: Vec<VirtualIp> = config.peers.iter().map(|peer| peer.virtual_ip).collect();
+        assert_eq!(peers, vec![ip("10.77.0.1"), ip("10.77.0.2")]);
+        let text = fs::read_to_string(&path).expect("read raw");
+        assert!(!text.contains("p2pjoin1:"), "credential must not be stored");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn credential_init_refuses_to_overwrite() {
+        let dir = unique_dir("credential-exists");
+        let path = dir.join("config.toml");
+        fs::write(&path, "original").expect("seed");
+
+        let error = init_credential_at(&path, &credential(), None).expect_err("must refuse");
+
+        assert!(error.contains("已存在"), "{error}");
+        assert_eq!(fs::read_to_string(&path).expect("read"), "original");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn start_and_init_commands_use_the_current_executable_and_explicit_config() {
+        let exe = current_executable();
+        let explicit = resolved_at(
+            ConfigSource::Explicit,
+            PathBuf::from("/data/p2p/config.toml"),
+        );
+
+        let start = start_command(&explicit);
+        assert!(start.contains(&exe.display().to_string()), "{start}");
+        assert!(start.contains("--config /data/p2p/config.toml"), "{start}");
+        assert!(start.starts_with("sudo "), "{start}");
+
+        let init = init_command(&explicit);
+        assert!(init.contains(&exe.display().to_string()), "{init}");
+        assert!(init.contains("config init"), "{init}");
+        assert!(init.contains("--config /data/p2p/config.toml"), "{init}");
+        assert!(next_step(&explicit).contains("--config /data/p2p/config.toml"));
+    }
+
+    #[test]
+    fn a_default_xdg_callers_path_needs_no_explicit_config() {
+        let sudo_caller = resolved_at(
+            ConfigSource::SudoCaller,
+            PathBuf::from("/home/alice/.config/p2p-net/config.toml"),
+        );
+        let start = start_command(&sudo_caller);
+        assert_eq!(start, format!("sudo {}", current_executable().display()));
+        assert!(!start.contains("--config"), "{start}");
+    }
+
+    #[test]
+    fn missing_config_guidance_distinguishes_the_explicit_path_from_the_caller_path() {
+        let explicit = resolved_at(
+            ConfigSource::Explicit,
+            PathBuf::from("/data/p2p/config.toml"),
+        );
+        let explicit_text = missing_config_guidance(&explicit);
+        assert!(
+            explicit_text.contains("指定路径下没有配置"),
+            "{explicit_text}"
+        );
+        assert!(
+            explicit_text.contains("--config /data/p2p/config.toml"),
+            "{explicit_text}"
+        );
+
+        let caller = resolved_at(
+            ConfigSource::SudoCaller,
+            PathBuf::from("/home/alice/.config/p2p-net/config.toml"),
+        );
+        let caller_text = missing_config_guidance(&caller);
+        assert!(caller_text.contains("未找到调用者配置"), "{caller_text}");
+        assert!(!caller_text.contains("指定路径下没有配置"), "{caller_text}");
+    }
+
     #[test]
     fn a_directory_target_is_normalized_before_init_writes() {
         let dir = unique_dir("dir-target");

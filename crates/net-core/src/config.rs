@@ -66,7 +66,7 @@ impl FromStr for VirtualIp {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let addr = s
             .parse::<Ipv4Addr>()
-            .map_err(|_| ConfigError::Parse(format!("invalid IPv4 address: {s}")))?;
+            .map_err(|_| ConfigError::InvalidAddress)?;
         Self::new(addr)
     }
 }
