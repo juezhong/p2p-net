@@ -7,7 +7,8 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{broadcast, watch};
 
 use net_core::actor::ActorHandle;
-use net_core::config::{default_config_path, load_config, NetworkConfig, VirtualIp};
+use net_core::config::{load_config, NetworkConfig, VirtualIp};
+use net_core::config_path::resolve_config_path;
 use net_core::control::{bind_listener, default_socket_path, serve_with_shutdown};
 use net_core::domain::Event;
 use net_core::engine::spawn_data_plane;
@@ -60,16 +61,16 @@ pub fn run(args: RunArgs) -> ExitCode {
 }
 
 fn resolve_config(args: &RunArgs) -> Result<NetworkConfig, ExitCode> {
-    let path = args
-        .config
-        .clone()
-        .or_else(default_config_path)
-        .ok_or_else(|| {
-            eprintln!("run: 未提供配置路径，且未设置 XDG_CONFIG_HOME 或 HOME");
-            ExitCode::from(2)
-        })?;
-    let config = load_config(&path).map_err(|error| {
-        eprintln!("config: {error}");
+    let resolved = resolve_config_path(args.config.as_deref()).ok_or_else(|| {
+        eprintln!("run: 无法确定配置路径；请设置 P2P_NET_CONFIG，或先运行 `p2p-net config init`");
+        ExitCode::from(2)
+    })?;
+    let config = load_config(&resolved.path).map_err(|error| {
+        eprintln!(
+            "config: {}（{}）: {error}",
+            resolved.path.display(),
+            resolved.source.as_str()
+        );
         ExitCode::from(2)
     })?;
     let config = apply_overrides(config, args);

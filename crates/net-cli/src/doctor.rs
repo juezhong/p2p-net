@@ -10,7 +10,8 @@
 use std::path::PathBuf;
 
 use net_core::actor::{PeerStatus, StatusSnapshot};
-use net_core::config::{default_config_path, load_config, NetworkConfig, MIN_MTU};
+use net_core::config::{load_config, NetworkConfig, MIN_MTU};
+use net_core::config_path::resolve_config_path;
 use net_core::control::default_socket_path;
 use net_core::domain::{Command, SessionState};
 use net_core::tun::{caps_have_net_admin, interface_exists, read_cap_eff, TUN_DEV_PATH};
@@ -123,7 +124,9 @@ pub struct DoctorEnv {
 impl DoctorEnv {
     /// Collect the real host inputs.
     pub fn production() -> Self {
-        let config_path = default_config_path();
+        // Same resolver as `run`, `config check` and the interactive CLI: env,
+        // explicit (none here), sudo caller, then current user (ticket 018).
+        let config_path = resolve_config_path(None).map(|resolved| resolved.path);
         let config = config_path
             .as_deref()
             .map(|path| load_config(path).map_err(|error| error.to_string()));

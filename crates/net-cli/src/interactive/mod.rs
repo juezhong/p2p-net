@@ -1,16 +1,17 @@
-//! 无子命令交互式 CLI（ticket 012；配置生成对接 ticket 013）。
+//! 无子命令交互式 CLI（ticket 012；配置先行对接 ticket 018）。
 //!
-//! The interactive mode keeps the existing daemon + control-socket model. It
-//! generates a config file when missing, starts `p2p-net run` as a child when
-//! no engine is reachable, and drives pairing over the same control socket as
-//! the subcommands. No SDK type or QUIC call is duplicated here.
+//! The interactive mode keeps the existing daemon + control-socket model for a
+//! running engine. Ticket 018 adds a root-less configuration mode: when no
+//! engine is reachable and the process is not root, it no longer exits 3 but
+//! offers `config path/show/init`, `doctor`, `help` and `quit`. Commands that
+//! need an engine point the user at `sudo p2p-net`.
 //!
 //! Orchestration here is deliberately synchronous: the engine and network use
 //! Tokio inside `net-core`, while the interactive CLI is blocking terminal UI
 //! code and must not build a second runtime.
 
 mod daemon;
-mod init;
+pub(crate) mod init;
 mod menu;
 mod pairing;
 
@@ -18,19 +19,25 @@ use std::io::{self, BufRead, Write};
 use std::process::{Child, ExitCode};
 
 use net_core::config::NetworkConfig;
+use net_core::config_path::{self, ResolvedConfigPath};
+use net_core::pending;
 use net_core::sys::effective_uid;
 
+use crate::config_cmd;
 use crate::doctor;
+use crate::labels::config_source_zh;
 
-/// Exit code for "run requires root" (SPEC §11).
-const EXIT_UNAVAILABLE: u8 = 3;
 /// Exit code for local usage/config errors.
 const EXIT_USAGE: u8 = 2;
 
-/// Hint printed when interactive mode cannot start an engine as a non-root
-/// user. Interactive mode is the only entry that needs to create a TUN.
-const NON_ROOT_HINT: &str =
-    "交互模式需要 root（TUN 需要 CAP_NET_ADMIN）。请用 `sudo p2p-net` 重新运行。";
+/// Guidance printed when `sudo p2p-net` finds no caller configuration
+/// (SPEC §11.1). It must never create a root or `/etc` configuration.
+const GUIDE_NO_CALLER_CONFIG: &str =
+    "未找到调用者配置。请先以普通用户运行 `p2p-net config init`，再运行 `sudo p2p-net`。";
+
+/// Hint printed if the engine spawn path is reached without root (it should
+/// not be: `plan_startup` only chooses `Spawn` for root).
+const NON_ROOT_HINT: &str = "启动引擎需要 root（TUN 需要 CAP_NET_ADMIN）。请使用 `sudo p2p-net`。";
 
 /// Enter the interactive CLI.
 pub fn run() -> ExitCode {
@@ -44,27 +51,21 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// A fatal interactive error carrying the exit code required by SPEC §11.
+/// A fatal interactive error carrying the exit code required by SPEC §10.1.
 #[derive(Debug, PartialEq, Eq)]
 enum Fatal {
     /// Local usage or configuration failure.
     Usage(String),
-    /// The engine is unreachable and this process is not root.
-    NotRoot,
 }
 
 impl Fatal {
     fn exit_code(&self) -> u8 {
-        match self {
-            Fatal::Usage(_) => EXIT_USAGE,
-            Fatal::NotRoot => EXIT_UNAVAILABLE,
-        }
+        EXIT_USAGE
     }
 
     fn message(&self) -> &str {
         match self {
             Fatal::Usage(message) => message,
-            Fatal::NotRoot => NON_ROOT_HINT,
         }
     }
 }
@@ -75,84 +76,204 @@ impl From<String> for Fatal {
     }
 }
 
-/// What the interactive process must do with the engine.
+/// What the interactive process may do with the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartupAction {
     /// An engine is already reachable; never start a second one.
     Attach,
     /// No engine is reachable and this process may start one.
     Spawn,
+    /// No engine and not root: configuration management only.
+    ConfigOnly,
 }
 
-/// Decide whether to attach or spawn. Non-root users cannot create a TUN, so
-/// they get the `sudo` hint and exit code 3 instead of a failed spawn.
-fn plan_startup(socket_reachable: bool, euid: u32) -> Result<StartupAction, Fatal> {
+/// Decide whether to attach, spawn or enter configuration management.
+///
+/// Non-root users cannot create a TUN, but they can manage configuration, so
+/// they no longer get an immediate exit 3.
+fn plan_startup(socket_reachable: bool, euid: u32) -> StartupAction {
     if socket_reachable {
-        Ok(StartupAction::Attach)
+        StartupAction::Attach
     } else if euid == 0 {
-        Ok(StartupAction::Spawn)
+        StartupAction::Spawn
     } else {
-        Err(Fatal::NotRoot)
+        StartupAction::ConfigOnly
+    }
+}
+
+/// The concrete first step for this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupDecision {
+    /// Attach to the running engine and enter the menu.
+    AttachEngine,
+    /// Start `p2p-net run` and enter the menu.
+    SpawnEngine,
+    /// Enter root-less configuration management.
+    ConfigManagement,
+    /// `sudo p2p-net` without a caller config: print guidance and exit.
+    GuideNoCallerConfig,
+}
+
+/// Map a [`StartupAction`] plus config existence to the first step.
+fn decide_startup(action: StartupAction, config_exists: bool) -> StartupDecision {
+    match action {
+        StartupAction::Attach => StartupDecision::AttachEngine,
+        StartupAction::Spawn if config_exists => StartupDecision::SpawnEngine,
+        StartupAction::Spawn => StartupDecision::GuideNoCallerConfig,
+        StartupAction::ConfigOnly => StartupDecision::ConfigManagement,
     }
 }
 
 fn run_inner() -> Result<ExitCode, Fatal> {
-    let action = plan_startup(daemon::socket_reachable(), effective_uid())?;
-    let path = init::config_path()?;
+    let action = plan_startup(daemon::socket_reachable(), effective_uid());
+    let resolved = config_path::resolve_config_path(None).ok_or_else(|| {
+        Fatal::Usage(
+            "无法确定配置路径：请设置 P2P_NET_CONFIG，或设置 XDG_CONFIG_HOME/HOME。".to_string(),
+        )
+    })?;
+    print_config_header(&resolved);
 
-    // Only generate a config when this process is about to start the engine.
-    // In attach mode a missing config must not block status/peers.
-    let (config, pending_join) = if path.exists() {
-        (Some(init::load_valid_config(&path)?), None)
-    } else if action == StartupAction::Spawn {
-        let pending = init::ensure_config(&path)?;
-        (Some(init::load_valid_config(&path)?), pending)
+    match decide_startup(action, resolved.path.exists()) {
+        StartupDecision::GuideNoCallerConfig => {
+            println!("{GUIDE_NO_CALLER_CONFIG}");
+            Ok(ExitCode::SUCCESS)
+        }
+        StartupDecision::ConfigManagement => config_mode(),
+        StartupDecision::AttachEngine => {
+            let config = load_optional_config(&resolved.path)?;
+            let mut daemon = None;
+            session(config.as_ref(), &mut daemon)
+        }
+        StartupDecision::SpawnEngine => {
+            let config = init::load_valid_config(&resolved.path)?;
+            println!("未发现运行中的引擎，正在启动…");
+            let mut daemon = Some(daemon::spawn_daemon(&resolved.path)?);
+            let result = session(Some(&config), &mut daemon);
+            if result.is_err() {
+                // Do not leave an engine (and its TUN) behind when the
+                // interactive session fails after this process started it.
+                eprintln!("交互会话出错，正在停止本次启动的引擎…");
+                daemon::stop_daemon_on_error(&mut daemon);
+            }
+            result
+        }
+    }
+}
+
+/// Print `配置: <path>（<source>）` and the pending path when one exists
+/// (SPEC §11.2).
+fn print_config_header(resolved: &ResolvedConfigPath) {
+    println!(
+        "配置: {}（{}）",
+        config_cmd::absolute_path(&resolved.path).display(),
+        config_source_zh(resolved.source)
+    );
+    if let Some((_, pending_path)) = pending::active_pending(&resolved.path) {
+        println!(
+            "待办: {}",
+            config_cmd::absolute_path(&pending_path).display()
+        );
+    }
+}
+
+fn load_optional_config(path: &std::path::Path) -> Result<Option<NetworkConfig>, Fatal> {
+    if path.exists() {
+        init::load_valid_config(path)
+            .map(Some)
+            .map_err(Fatal::Usage)
     } else {
         println!(
             "提示：未找到配置 {}；状态查询仍可用，配对操作不可用。",
-            path.display()
+            config_cmd::absolute_path(path).display()
         );
-        (None, None)
-    };
-
-    let mut daemon = None;
-    if action == StartupAction::Spawn {
-        println!("未发现运行中的引擎，正在启动…");
-        daemon = Some(daemon::spawn_daemon(&path)?);
+        Ok(None)
     }
-
-    let result = session(config.as_ref(), pending_join, &mut daemon);
-    if result.is_err() {
-        // Do not leave an engine (and its TUN) behind when the interactive
-        // session fails after this process started it.
-        if daemon.is_some() {
-            eprintln!("交互会话出错，正在停止本次启动的引擎…");
-        }
-        daemon::stop_daemon_on_error(&mut daemon);
-    }
-    result
 }
 
-fn session(
-    config: Option<&NetworkConfig>,
-    pending_join: Option<String>,
-    daemon: &mut Option<Child>,
-) -> Result<ExitCode, Fatal> {
+/// Root-less configuration management (ticket 018; the full command menu is
+/// ticket 019).
+fn config_mode() -> Result<ExitCode, Fatal> {
+    println!("未发现运行中的引擎；启动引擎需要 root，请使用 `sudo p2p-net`。");
+    println!("已进入配置管理模式（无需 root）。");
+    println!("可用命令：config path | config show | config init | doctor | help | quit");
+    loop {
+        let input = prompt("p2p-net-config> ")?;
+        match parse_config_mode(&input) {
+            ConfigModeCommand::ConfigPath => {
+                let _ = config_cmd::path();
+            }
+            ConfigModeCommand::ConfigShow => {
+                let _ = config_cmd::show();
+            }
+            ConfigModeCommand::ConfigInit => {
+                let _ = config_cmd::init();
+            }
+            ConfigModeCommand::Doctor => {
+                let _ = doctor::run();
+            }
+            ConfigModeCommand::Help => print_config_mode_help(),
+            ConfigModeCommand::Quit => return Ok(ExitCode::SUCCESS),
+            ConfigModeCommand::NeedsEngine(command) => {
+                println!("`{command}` 需要运行中的引擎：请使用 `sudo p2p-net` 启动引擎。");
+            }
+            ConfigModeCommand::Unknown => {
+                println!("未知命令：{input}（输入 help 查看帮助）");
+            }
+        }
+    }
+}
+
+/// Commands accepted in root-less configuration management.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigModeCommand {
+    ConfigPath,
+    ConfigShow,
+    ConfigInit,
+    Doctor,
+    Help,
+    Quit,
+    NeedsEngine(&'static str),
+    Unknown,
+}
+
+/// Parse one configuration-management line (English aliases and Chinese).
+fn parse_config_mode(input: &str) -> ConfigModeCommand {
+    let input = input.trim().to_lowercase();
+    match input.as_str() {
+        "" | "config" | "config path" => ConfigModeCommand::ConfigPath,
+        "config show" => ConfigModeCommand::ConfigShow,
+        "config init" => ConfigModeCommand::ConfigInit,
+        "doctor" | "诊断" => ConfigModeCommand::Doctor,
+        "help" | "h" | "?" | "帮助" => ConfigModeCommand::Help,
+        "quit" | "q" | "exit" | "退出" => ConfigModeCommand::Quit,
+        "status" | "s" | "状态" => ConfigModeCommand::NeedsEngine("status"),
+        "peers" | "p" => ConfigModeCommand::NeedsEngine("peers"),
+        "invite" | "创建邀请" => ConfigModeCommand::NeedsEngine("invite"),
+        "join" | "加入邀请" => ConfigModeCommand::NeedsEngine("join"),
+        "disconnect" | "disconnect-all" | "disconnect --all" => {
+            ConfigModeCommand::NeedsEngine("disconnect")
+        }
+        "run" => ConfigModeCommand::NeedsEngine("run"),
+        _ => ConfigModeCommand::Unknown,
+    }
+}
+
+fn print_config_mode_help() {
+    println!("配置管理命令：");
+    println!("  config path   显示当前配置路径、来源与待办路径");
+    println!("  config show   显示配置内容（不含 INVITE/REPLY）");
+    println!("  config init   选择创建/加入并生成配置与一次性待办");
+    println!("  doctor        诊断 TUN、权限、配置与控制 socket");
+    println!("  help          显示本帮助");
+    println!("  quit          退出");
+    println!("需要引擎的命令请用 `sudo p2p-net` 启动。");
+}
+
+fn session(config: Option<&NetworkConfig>, daemon: &mut Option<Child>) -> Result<ExitCode, Fatal> {
     println!("已连接引擎。");
     menu::print_menu();
     if let Err(error) = pairing::show_status() {
         println!("错误: {error}");
-    }
-
-    if let Some(invite) = pending_join {
-        println!("正在使用刚粘贴的 INVITE 加入…");
-        let joined = require_config(config).and_then(|config| pairing::pair_join(config, &invite));
-        if let Err(error) = joined {
-            // The INVITE was kept only in memory (SPEC §9.1 forbids writing it
-            // to disk), so a failure means the user re-pastes it manually.
-            println!("错误: {error}");
-            println!("自动加入失败；稍后可选择「加入邀请」重新粘贴 INVITE。");
-        }
     }
 
     loop {
@@ -210,7 +331,8 @@ fn handle_menu_action(
 
 fn require_config(config: Option<&NetworkConfig>) -> Result<&NetworkConfig, String> {
     config.ok_or_else(|| {
-        "未找到配置，无法执行该操作；请以 root 运行 `p2p-net` 生成配置。".to_string()
+        "未找到配置，无法执行该操作；请先以普通用户运行 `p2p-net config init`，再用 `sudo p2p-net` 启动引擎。"
+            .to_string()
     })
 }
 
@@ -243,22 +365,91 @@ mod tests {
 
     #[test]
     fn startup_attaches_when_a_socket_exists_and_spawns_only_as_root() {
-        assert_eq!(plan_startup(true, 0), Ok(StartupAction::Attach));
-        assert_eq!(plan_startup(true, 1000), Ok(StartupAction::Attach));
-        assert_eq!(plan_startup(false, 0), Ok(StartupAction::Spawn));
-        assert_eq!(plan_startup(false, 1000), Err(Fatal::NotRoot));
+        assert_eq!(plan_startup(true, 0), StartupAction::Attach);
+        assert_eq!(plan_startup(true, 1000), StartupAction::Attach);
+        assert_eq!(plan_startup(false, 0), StartupAction::Spawn);
+        assert_eq!(plan_startup(false, 1000), StartupAction::ConfigOnly);
     }
 
     #[test]
-    fn non_root_hint_exits_with_three() {
-        let fatal = plan_startup(false, 1000).expect_err("non-root cannot spawn");
-        assert_eq!(fatal.exit_code(), EXIT_UNAVAILABLE);
-        assert_eq!(fatal.exit_code(), 3);
-        assert!(fatal.message().contains("sudo"), "{}", fatal.message());
+    fn non_root_without_an_engine_enters_configuration_management() {
         assert_eq!(
-            Fatal::Usage("bad config".to_string()).exit_code(),
-            EXIT_USAGE
+            decide_startup(StartupAction::ConfigOnly, false),
+            StartupDecision::ConfigManagement
         );
+        assert_eq!(
+            decide_startup(StartupAction::ConfigOnly, true),
+            StartupDecision::ConfigManagement
+        );
+    }
+
+    #[test]
+    fn root_without_a_caller_config_only_gets_the_guide() {
+        assert_eq!(
+            decide_startup(StartupAction::Spawn, false),
+            StartupDecision::GuideNoCallerConfig
+        );
+        assert!(GUIDE_NO_CALLER_CONFIG.contains("config init"));
+        assert!(GUIDE_NO_CALLER_CONFIG.contains("sudo p2p-net"));
+        assert!(!GUIDE_NO_CALLER_CONFIG.contains("/etc"));
+        assert!(!GUIDE_NO_CALLER_CONFIG.contains("/root"));
+    }
+
+    #[test]
+    fn root_with_a_config_spawns_and_sockets_always_attach() {
+        assert_eq!(
+            decide_startup(StartupAction::Spawn, true),
+            StartupDecision::SpawnEngine
+        );
+        assert_eq!(
+            decide_startup(StartupAction::Attach, false),
+            StartupDecision::AttachEngine
+        );
+        assert_eq!(
+            decide_startup(StartupAction::Attach, true),
+            StartupDecision::AttachEngine
+        );
+    }
+
+    #[test]
+    fn config_mode_parses_management_and_engine_commands() {
+        assert_eq!(parse_config_mode(""), ConfigModeCommand::ConfigPath);
+        assert_eq!(parse_config_mode("config"), ConfigModeCommand::ConfigPath);
+        assert_eq!(
+            parse_config_mode("config path"),
+            ConfigModeCommand::ConfigPath
+        );
+        assert_eq!(
+            parse_config_mode("CONFIG SHOW"),
+            ConfigModeCommand::ConfigShow
+        );
+        assert_eq!(
+            parse_config_mode(" config init "),
+            ConfigModeCommand::ConfigInit
+        );
+        assert_eq!(parse_config_mode("doctor"), ConfigModeCommand::Doctor);
+        assert_eq!(parse_config_mode("help"), ConfigModeCommand::Help);
+        assert_eq!(parse_config_mode("?"), ConfigModeCommand::Help);
+        assert_eq!(parse_config_mode("quit"), ConfigModeCommand::Quit);
+        assert_eq!(parse_config_mode("q"), ConfigModeCommand::Quit);
+        assert_eq!(
+            parse_config_mode("status"),
+            ConfigModeCommand::NeedsEngine("status")
+        );
+        assert_eq!(
+            parse_config_mode("invite"),
+            ConfigModeCommand::NeedsEngine("invite")
+        );
+        assert_eq!(parse_config_mode("frobnicate"), ConfigModeCommand::Unknown);
+        assert_eq!(parse_config_mode("config frob"), ConfigModeCommand::Unknown);
+    }
+
+    #[test]
+    fn usage_errors_exit_with_two() {
+        let fatal = Fatal::Usage("bad config".to_string());
+        assert_eq!(fatal.exit_code(), EXIT_USAGE);
+        assert_eq!(fatal.exit_code(), 2);
+        assert_eq!(fatal.message(), "bad config");
     }
 
     #[test]
@@ -272,7 +463,7 @@ mod tests {
         ] {
             let error = handle_menu_action(action, None, &mut daemon)
                 .expect_err("config-requiring action fails without a config");
-            assert!(error.contains("未找到配置"), "{action:?}: {error}");
+            assert!(error.contains("config init"), "{action:?}: {error}");
             assert!(daemon.is_none(), "no engine was spawned for {action:?}");
         }
 
