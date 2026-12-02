@@ -46,4 +46,21 @@ assignee: Claude Code
 
 ## Resolution
 
-（实现后填写：分支、提交 SHA、手工 smoke 与测试结果。）
+- 分支：`feat/019-interactive`（基于集成分支 `feat/v0.1-rc3-intro` tip `1b29cd7`；完成前 `git merge feat/v0.1-rc3-intro` 为 up to date）。
+- 提交：
+  - `ad64221` `feat(net-cli): 启动消费待办并改为命令式交互菜单`
+  - 本文件提交：`docs(issues): 填写票 019 Resolution`
+- 待办消费接口：
+  - `interactive::plan_session(StartupAction, config_exists, Option<PendingAction>) -> StartupPlan`：纯决策函数，创建待办 → `CreateInvite`，加入待办 → `JoinInvite(String)`，无待办 → `Menu`，无调用者配置 → `GuideNoCallerConfig`，非 root 无引擎 → `ConfigManagement`；不再二次询问角色。
+  - `consume_pending` 调用 `pending::take_pending`（读 + 删一次）；待办损坏时只告警并清理，绝不记录 INVITE 内容。
+  - 创建待办启动后走 `pairing::pair_create`（020 自动分配下一个地址）→ INVITE → 粘贴 REPLY → 比较码确认 → 菜单；加入待办走 `pairing::pair_join(&invite)` → REPLY/比较码确认 → 菜单。失败只打印错误并保留引擎/会话进入菜单；join 待办已消费，提示用 `join` 重新粘贴。
+  - 附着已有引擎时不重复启动；有待办按同一规则消费，否则直接菜单。
+- 菜单接口：
+  - `interactive::menu::parse_menu(&str) -> Option<MenuAction>`；动作 `Status | Peers | Invite { peer: Option<VirtualIp> } | Join | Disconnect { target: Select|Peer(VirtualIp)|All } | Doctor | Config { action: Path|Show|Init } | Help | Quit`。
+  - `menu_text()` 在启动时打印一次，`help_text()` 供 `help` 重印；数字 1–9 与旧别名仅作兼容解析，菜单与帮助只展示命令。
+- 测试（2026-12-02，Linux 5.4 x86_64，先 `source env.sh`）：
+  - `cargo fmt --all -- --check`：通过。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通过，无警告。
+  - `cargo test --workspace`：通过。net-cli 单元 61、`config_commands` 8、`config_check` 4、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1；net-core 单元 187、`quic_loopback` 2；0 failed / 0 ignored。
+  - SKIP：`netns_e2e` 的超大包子断言仍按既有原因 SKIP（内核分片/拒绝，由 003 组件测试覆盖），不计为通过。
+- 未纳入本票：地址分配与 INVITE 信封（020）、介绍控制流（021）、真实双机/三机手工验收（015）。票状态保持 open。
