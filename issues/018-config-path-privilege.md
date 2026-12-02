@@ -45,4 +45,18 @@ assignee: Claude Code
 
 ## Resolution
 
-（实现后填写：分支、提交 SHA、测试命令与结果。）
+- 分支：`feat/018-config-path`（基于 `feat/v0.1-rc3-intro` tip `2d1bd69`；完成前 `git merge feat/v0.1-rc3-intro` 为 up to date）。
+- 提交：
+  - `4377bc0` `feat(net-core): 统一配置路径解析、原子写盘与一次性待办`
+  - `c429c25` `feat(net-cli): config init/path/show 与免 root 配置管理`
+  - 本文档提交：`docs(issues): 填写票 018 Resolution`
+- 测试（2026-12-02，Linux 5.4 x86_64，rustc 1.100.0）：
+  - `cargo fmt --all -- --check`：通过。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通过，无警告。
+  - `cargo test --workspace`：通过。net-core 单元 165、net-cli 单元 51、`config_check` 4、`config_commands` 8、`cleanup`/`run_dry_run`/`tun_kernel`/`quic_loopback`/`netns_e2e` 各 1；0 failed / 0 ignored。
+  - SKIP：`netns_e2e` 的既有超大包子断言仍按原样 SKIP（内核分片/拒绝，非本票范围）；`config_store` 的 chown 失败用例在 root 环境下会 SKIP，本次以普通用户运行因此实际执行，属主正向用例用当前 euid/egid 验证。
+- 提供接口（供 019/020 消费）：
+  - `net_core::config_path::{resolve_config_path, resolve_with, sudo_owner, ConfigSource, ResolvedConfigPath, ConfigPathInputs}`；优先级 env > 显式 `--config` > sudo 调用者 > 当前用户。
+  - `net_core::config_store::{write_config_atomic, write_secret_file, Owner}`：同目录 temp + rename、0600/0700、符号链接拒绝、属主恢复。
+  - `net_core::pending::{PendingAction::{CreateInvite, JoinInvite(String)}, read_pending, clear_pending, take_pending, write_pending_create, write_pending_join}`；待办文件为 `<config_dir>/pending-create` 与 `<config_dir>/pending-join.txt`，本票不实现启动自动消费。
+- 遗留：启动自动消费待办归票 019；顺序地址与 INVITE v2 归票 020；真实 `sudo`/双机手工流程归票 015 验证。
