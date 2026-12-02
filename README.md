@@ -2,11 +2,11 @@
 
 安全 P2P 虚拟网络（L3 TUN / 游戏）
 
-> **状态：v0.1 代码完成，自动化测试通过；真实双机手工 Gate 未执行。** 实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
+> **状态：v0.1.0-rc.2 已发布；rc.3（配置先行、单层交互、顺序地址、peer 介绍）开发中。** rc.2 的真实双机手工 Gate 仍未闭环。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
 
 ## 产品目标
 
-在 Linux x86_64 上提供两节点（可扩展到 2–8 节点 full mesh）的三层虚拟私有网络：每台机器一个 L3 TUN 接口，虚拟 IPv4 包经 `p2p-sdk` 的已认证 QUIC 直连，用 **QUIC DATAGRAM** 传输。无中继、无 TURN/HTTP 代理、无中心数据节点、无信令服务器；配对由用户手工两两完成。
+在 Linux x86_64 上提供两节点（目标 2–5 台、硬上限 8 个 peer 的 full mesh）的三层虚拟私有网络：每台机器一个 L3 TUN 接口，虚拟 IPv4 包经 `p2p-sdk` 的已认证 QUIC 直连，用 **QUIC DATAGRAM** 传输。无中继、无 TURN/HTTP 代理、无中心数据节点、无信令服务器、无公网自动发现。首次成员关系由用户手工两两建立；已连接成员可通过已认证控制流介绍新成员，介绍人只单跳转发配对信令，不转发任何数据。
 
 使用 Rust + Tokio，共享 [p2p-sdk](https://github.com/juezhong/p2p-sdk) 的 ICE、NAT/IPv4/IPv6、身份认证、Quinn/QUIC、诊断能力。所有业务数据直连、端到端加密，不经信令服务器中继。界面按版本交付：v0.1 CLI，v0.2 Android 自有 VpnService App，v0.3 桌面 TUI/GUI；三种桌面界面共享同一 `net-core`。
 
@@ -14,28 +14,41 @@
 - 高层结构与不变量：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 当前进度：[docs/STATUS.md](docs/STATUS.md)
 
-## 交互式快速开始（无需手写配置）
+## 配置先行快速开始（rc.3，无需手写配置）
 
-v0.1 的无子命令入口是交互模式：首次运行时程序按默认值生成配置，**无需手写 `virtual_ip`、`prefix_len`、`mtu` 或 peer 表**。
+rc.3 起采用**配置先行、单层交互**：普通用户先运行 `p2p-net config init`（唯一的角色选择点），再运行 `sudo p2p-net` 启动引擎。无需手写 `virtual_ip`、`prefix_len`、`mtu` 或 peer 表。
 
-两台全新机器各自执行 `sudo p2p-net`，按提示选择角色：
+1. **创建方**以普通用户运行：
 
-- **创建方**：自动写入 `virtual_ip = 10.77.0.1`、peer `10.77.0.2`。
-- **加入方**：粘贴对方 INVITE，程序从邀请中读取对方虚拟 IP，在同一 `/24` 内自动选择本机地址（创建方为 `.1` 时即 `.2`），在本次运行的内存中保留 INVITE（不落盘），并在引擎启动后自动加入。若自动加入失败，交互会话继续运行，可再用「加入邀请」重新粘贴。
+   ```bash
+   p2p-net config init     # 选择“创建”
+   sudo p2p-net            # 消费“待创建邀请”标记，自动生成 INVITE
+   ```
 
-随后：
+   配置写入 `virtual_ip = 10.77.0.1`；把显示的 INVITE 通过带外渠道发给加入方。
 
-1. 创建方选择「创建邀请」，把 INVITE 发给对方。
-2. 加入方粘贴 INVITE，把生成的 REPLY 发回。
-3. 双方核对 6 位比较码并确认。
+2. **加入方**以普通用户运行，粘贴收到的 INVITE：
 
-默认网络名 `p2p`、前缀 `/24`、MTU `1160`、TUN `p2pnet0`。配置文件路径优先级为 `P2P_NET_CONFIG` >（root）`/etc/p2p-net/config.toml` > `$XDG_CONFIG_HOME/p2p-net/config.toml`；生成文件权限 0600、新建目录 0700，可用 `p2p-net config check` 复查。
+   ```bash
+   p2p-net config init     # 选择“加入”，粘贴 INVITE
+   sudo p2p-net            # 消费待办，自动 JoinInvite
+   ```
 
-需要自定义参数时，仍可手写配置并用 `p2p-net run --config PATH` 启动（见下方「从源码构建」与 [docs/SPEC.md](docs/SPEC.md) §8.2）。
+   加入方读取邀请中的 `assigned_ip`/`roster` 生成本机地址与地址簿；INVITE 暂存为配置目录下的 0600 一次性待办文件（路径由 `config path` 与启动提示显示），首次启动消费后删除，不写日志。
+
+3. 双方按提示交换 REPLY、核对 6 位比较码并确认。`sudo p2p-net` 启动时只消费待办，不再询问角色；待办只消费一次，失败后可在命令菜单用 `invite`/`join` 重试。
+
+4. 进入命令菜单后可用 `status`、`peers`、`invite`、`join`、`disconnect`、`doctor`、`config`、`help`、`quit`。菜单只在启动时打印一次，提示符为 `p2p-net> `。
+
+创建方按地址簿顺序分配 `.2`、`.3`…，永不复用离线地址；加入方不得自行推导地址。`10.77.0.0/24` 可用 `.1`–`.254` 共 253 个，目标 2–5 台、硬上限 8 个 peer，用尽后明确报错。
+
+配置写在用户自己的 XDG 目录：`$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `~/.config/p2p-net/config.toml`）；`sudo p2p-net` 通过 `SUDO_UID` 读取调用者配置，不写 `/etc` 或 root 配置。文件 0600、新建目录 0700、属主为调用者。路径优先级为 `P2P_NET_CONFIG` > 显式 `--config` > sudo 调用者 XDG > 当前用户 XDG。
+
+`p2p-net config path` 打印当前配置路径、来源与待办路径；`p2p-net config show` 打印配置内容（不含 INVITE/REPLY）；`p2p-net config check` 复查。需要自定义参数时，仍可手写配置并用 `p2p-net run --config PATH` 启动（见下方「从源码构建」与 [docs/SPEC.md](docs/SPEC.md) §8.2）。
 
 ## 安装
 
-需要 Linux x86_64、`/dev/net/tun` 与 `CAP_NET_ADMIN`。v0.1 只支持手工配对的直连 QUIC DATAGRAM，不提供中继、TURN 或信令服务器。
+需要 Linux x86_64、`/dev/net/tun` 与 `CAP_NET_ADMIN`。v0.1 只支持直连 QUIC DATAGRAM；配对由用户手工建立，已连接成员可介绍新成员，但不提供中继、TURN、信令服务器或公网自动发现。
 
 ### 下载预编译二进制（手工测试推荐）
 
@@ -64,12 +77,12 @@ sudo install -m 0755 "p2p-net-${VERSION}-linux-x86_64-musl" /usr/local/bin/p2p-n
 ```bash
 cargo build --release
 sudo install -Dm0755 target/release/p2p-net /usr/bin/p2p-net
-sudo install -d -m 0700 /etc/p2p-net
 sudo install -Dm0644 README.md /usr/share/doc/p2p-net/README.md
-sudo install -m 0600 config.toml /etc/p2p-net/config.toml
 ```
 
-`config.toml` 至少包含本节点的 `[network]`（`name`、`virtual_ip`、`prefix_len = 24`、`mtu`）、`[tun] name`，以及每个对端的 `[[peers]] ip`；各节点配置互为对端的虚拟 IP。完整字段见 [docs/SPEC.md](docs/SPEC.md) §8.2。
+不需要预先创建 `/etc/p2p-net`。首次使用时以普通用户运行 `p2p-net config init` 生成用户配置；`sudo` 只用于启动引擎与创建 TUN。
+
+配置至少包含本节点的 `[network]`（`name`、`virtual_ip`、`prefix_len = 24`、`mtu`）、`[tun] name`，以及地址簿中的每个对端 `[[peers]] ip`；各节点配置互为对端。完整字段见 [docs/SPEC.md](docs/SPEC.md) §8.2。
 
 ```toml
 [network]
@@ -90,19 +103,21 @@ label = "desktop"
 
 p2p-net 默认按需运行，不提供常驻服务，也不提供任何服务管理器 unit。TUN 设备、虚拟子网路由与控制 socket 只在进程运行期间存在；`q`、`SIGINT` 或 `SIGTERM` 退出时自动删除，不设 `TUNSETPERSIST`。
 
-交互式启动（推荐）：
+首次使用先以普通用户生成配置与待办，再启动引擎：
 
 ```bash
-sudo p2p-net
+p2p-net config init     # 唯一角色选择点：创建或加入
+sudo p2p-net            # 消费一次性待办，直接进入 INVITE/REPLY 与比较码流程
 ```
 
-交互式界面可完成配对、查看 peer 与状态；`q`/`quit` 退出时，若引擎由本次启动，会先让引擎走清理路径再退出。
+之后再次运行 `sudo p2p-net`（有待办则消费，没有则直接进入命令菜单）。交互式界面可完成配对、查看 peer 与状态；`quit`/`q` 退出时，若引擎由本次启动，会先让引擎走清理路径再退出。
 
 也可以前台运行引擎；其余子命令都通过本地控制 socket 控制这个进程：
 
 ```bash
-sudo p2p-net run --config /etc/p2p-net/config.toml
-p2p-net peers                  # 配置的 peer 与当前会话；“未连接/未信任”不等于已配对
+sudo p2p-net run                 # 默认读取调用者（SUDO_UID）的 XDG 配置
+# 或显式指定：sudo p2p-net run --config ~/.config/p2p-net/config.toml
+p2p-net peers                  # 配置地址簿与当前会话；“未连接/未信任”不等于已配对
 p2p-net status                 # 人类可读状态
 p2p-net status --json          # 稳定的 StatusSnapshot 字段，供脚本使用
 p2p-net doctor                 # TUN、CapEff、同名接口、配置、控制 socket、DATAGRAM
@@ -112,10 +127,10 @@ p2p-net disconnect --all       # 断开全部会话，TUN 与 run 保持运行
 
 控制 socket 的目录按顺序解析：非空 `$XDG_RUNTIME_DIR` → root 的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（未设置时为 `/tmp`）下的 `p2p-net-<uid>`；已存在的候选目录必须属于当前用户。socket 权限 0600、目录 0700，`run`/`pair`/`status`/`disconnect`/`doctor` 共用同一解析。管理命令需与引擎使用同一运行时目录；经 `sudo` 启动引擎时，管理命令也通过 `sudo` 执行。
 
-手工配对（两台机器反向执行；配对文本只通过用户选择的带外渠道交换）：
+手工配对（两台机器反向执行；配对文本不进入配置/日志，只通过用户选择的带外渠道交换）：
 
 ```bash
-# A
+# A（也可在交互菜单用 invite，默认自动分配下一个地址）
 p2p-net pair 10.77.0.2 --create
 # B：把 A 的 INVITE 粘贴给 --join
 p2p-net pair 10.77.0.1 --join '<INVITE>'
@@ -125,15 +140,18 @@ p2p-net pair 10.77.0.2 --reply '<REPLY>'
 p2p-net pair 10.77.0.2 --confirm
 ```
 
-`--join`/`--reply` 后接 `-` 可从 stdin 读取文本，避免进入 shell 历史。比较码不一致时必须 `--reject`；v0.1 不持久化身份或信任，进程重启后需要重新配对。
+`--join`/`--reply` 后接 `-` 可从 stdin 读取文本，避免进入 shell 历史。比较码不一致时必须 `--reject`。唯一落盘例外是加入方从 `config init` 到首次启动之间的一次性 0600 待办，消费后删除。v0.1 不持久化身份或信任，进程重启后会话需重新建立；地址簿地址持久化在配置中。
+
+三台及以上时，A-B、A-C 手工配对后，B、C 会经 A 的介绍配对自动建立直连；A 只转发配对信令，不转发数据。介绍配对自动确认并**信任介绍人**，只应在自己控制的介绍人网络中使用；首次手工配对仍须核对比较码。
 
 ## 日志与脱敏
 
-日志是 `tracing` 结构化事件，字段包括 `peer`、`session_generation`、`event`、`category`、`duration_ms`。默认不打印公网 IP/端口，也不打印配对文本；`p2p-net run --verbose` 才显示地址与端口，且始终不打印密钥、配对文本或 IP 包内容。
+日志是 `tracing` 结构化事件，字段包括 `peer`、`session_generation`、`event`、`category`、`duration_ms`。默认不打印公网 IP/端口，也不打印配对文本；`p2p-net run --verbose` 才显示地址与端口，且始终不打印密钥、配对文本、一次性待办内容或 IP 包内容。
 
 ## 常见问题
 
-- **缺少 `CAP_NET_ADMIN` / 权限不足**：运行 `p2p-net doctor`；`CapEff` 必须包含 `CAP_NET_ADMIN`。以 root（`sudo`）运行，或授予 `CAP_NET_ADMIN`；程序不会自行提权。
+- **缺少 `CAP_NET_ADMIN` / 权限不足**：运行 `p2p-net doctor`；`CapEff` 必须包含 `CAP_NET_ADMIN`。以 root（`sudo p2p-net`）运行，或授予 `CAP_NET_ADMIN`；程序不会自行提权。配置不需要 root，先以普通用户运行 `p2p-net config init`。
+- **`sudo p2p-net` 提示先运行 `p2p-net config init`**：调用者还没有配置。用普通用户完成 `config init`；程序不会代写 root 或 `/etc` 配置。
 - **`/dev/net/tun` 不存在**：加载内核模块 `sudo modprobe tun`，再重新运行 `doctor`。
 - **同名接口已存在**：`run` 不会接管他人接口。确认是遗留接口后再执行 `ip link del <NAME>`。
 - **“先运行 p2p-net run”**：控制 socket 不可达。确认 `run` 正在运行，且客户端与守护进程使用相同的 `XDG_RUNTIME_DIR`。
