@@ -535,6 +535,13 @@ p2p-net doctor
 - `pair` 的交互文本只打印一次；支持从 stdin 读取，避免进入 shell 历史。
 - `status` 默认人类可读，`--json` 输出事件/状态快照。
 - 本地 socket 不是网络服务：不监听 TCP、不跨用户、不转发业务数据。
+- 无子命令运行 `p2p-net` 进入交互模式（面向日常使用）；上面的子命令仍供脚本使用，行为不变：
+  - 控制 socket 已可达：附着到已运行的 `run`，不重复启动引擎。
+  - 控制 socket 不可达且 `euid == 0`：以 `p2p-net run --config <path>` 启动引擎，stdout/stderr 写入运行时目录下的日志，等待控制 socket 就绪；子进程提前退出或等待超时时打印日志尾部并返回失败。
+  - 控制 socket 不可达且非 root：提示用 `sudo p2p-net` 运行，退出码 3。
+- 交互菜单（中文）：状态 / peers / 创建邀请 / 加入邀请 / 断开一个 peer / 全部断开 / doctor / 帮助 / 退出。创建邀请依次显示 INVITE、请求粘贴对方 REPLY、显示 6 位比较码并确认；加入邀请依次粘贴 INVITE、显示 REPLY 与比较码并确认。配对复用控制 socket 上的同一 `Command::Pair` 流程，不复制 SDK 调用，也不跳过比较码确认。
+- 交互模式配置路径优先级：`P2P_NET_CONFIG` >（root）`/etc/p2p-net/config.toml` > `$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `$HOME/.config/p2p-net/config.toml`）。配置缺失时由交互流程按默认值引导生成；手写配置与 `run --config` 仍受支持。
+- 退出时仅当引擎由本次交互进程拉起才询问是否停止（发送 `SIGTERM`）；附着的引擎保持运行。`Ctrl+C` 对本次拉起的引擎发送 `SIGTERM` 后再退出，避免留下本进程启动的引擎或 TUN。
 
 ## 12. 测试矩阵
 
