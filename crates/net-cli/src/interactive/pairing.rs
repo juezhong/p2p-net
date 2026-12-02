@@ -98,15 +98,30 @@ fn select_peer(config: &NetworkConfig) -> Result<VirtualIp, String> {
                 println!("  {}) {}", index + 1, peer.virtual_ip);
             }
             let choice = super::prompt("序号: ")?;
-            let index = choice
-                .parse::<usize>()
-                .map_err(|_| "无效序号".to_string())?;
-            peers
-                .get(index.saturating_sub(1))
-                .map(|peer| peer.virtual_ip)
-                .ok_or_else(|| "无效序号".to_string())
+            select_peer_by_index(peers, &choice)
         }
     }
+}
+
+/// Map a 1-based menu choice to a peer, rejecting `0` and out-of-range values.
+///
+/// Ticket 030 fixes the old `saturating_sub(1)`, which silently turned `0`
+/// into the first peer.
+fn select_peer_by_index(
+    peers: &[net_core::config::PeerConfig],
+    choice: &str,
+) -> Result<VirtualIp, String> {
+    let index = choice
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| "无效序号".to_string())?;
+    let Some(index) = index.checked_sub(1) else {
+        return Err("无效序号：请从 1 开始".to_string());
+    };
+    peers
+        .get(index)
+        .map(|peer| peer.virtual_ip)
+        .ok_or_else(|| "无效序号：超出范围".to_string())
 }
 
 /// Explicit outcome of the comparison-code prompt.
@@ -156,7 +171,7 @@ pub(super) fn pair_create() -> Result<(), String> {
     let Some(invite) = texts.invite.as_deref() else {
         return Err("引擎没有返回 INVITE".to_string());
     };
-    println!("已分配地址: {peer}");
+    println!("已分配地址: {peer}（连接阶段 INVITE 已包含，加入方无需记忆 IP）");
     continue_invite(peer, invite)
 }
 
@@ -180,7 +195,10 @@ fn continue_invite(peer: VirtualIp, invite: &str) -> Result<(), String> {
             println!("{summary}\n");
         }
     }
-    println!("把上面的 INVITE 发给对方。");
+    println!("把上面的 INVITE 发给对方（连接阶段使用）。");
+    println!(
+        "提示：config 阶段的短入网凭证由邀请方的地址预留流程生成；加入方在 `config init` 粘贴该凭证，不需要输入 IP。"
+    );
     let reply = super::prompt("对方回复后粘贴 REPLY（直接回车跳过）: ")?;
     if reply.is_empty() {
         // Ticket 027: abandoning the flow releases the temporary address so a
@@ -308,6 +326,31 @@ mod tests {
                     label: None,
                 })
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn selection_rejects_zero_and_out_of_range_indexes() {
+        let peers = vec![
+            PeerConfig {
+                virtual_ip: ip("10.77.0.1"),
+                label: None,
+            },
+            PeerConfig {
+                virtual_ip: ip("10.77.0.2"),
+                label: None,
+            },
+        ];
+        assert_eq!(select_peer_by_index(&peers, "1").unwrap(), ip("10.77.0.1"));
+        assert_eq!(
+            select_peer_by_index(&peers, " 2 ").unwrap(),
+            ip("10.77.0.2")
+        );
+        for invalid in ["0", "3", "-1", "nope", ""] {
+            assert!(
+                select_peer_by_index(&peers, invalid).is_err(),
+                "{invalid:?} must be rejected"
+            );
         }
     }
 
