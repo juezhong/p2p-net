@@ -59,7 +59,7 @@
 
 - 纯 L3：只承诺“虚拟 IP 可达”，等价于一条点对点/多点的 IP 链路。
 - 默认虚拟子网 `10.77.0.0/24`；`.0` 为网络地址、`.255` 为广播地址，均不可分配。
-- 每个节点静态配置自己的虚拟 IP，以及已知 peer 的虚拟 IP；不做 DHCP/自动分配。
+- 每个节点静态配置自己的虚拟 IP，以及已知 peer 的虚拟 IP；交互模式按 §8.1 从 INVITE 生成本机地址，不做 DHCP 或运行时自动分配。
 - 路由：只添加虚拟子网路由到 TUN，**不接管默认路由**，不修改 DNS。
 - 广播/组播：TUN 是单播接口；广播依赖型 LAN 发现（mDNS/SSDP/游戏房间列表）不在承诺范围。
 - 一个进程一个虚拟网络；多网络需要多进程/多 TUN，v0.1 不支持。
@@ -348,10 +348,9 @@ pub enum NetError {
 
 ### 7.2 权限
 
-- 需要 `CAP_NET_ADMIN`（root 或 ambient capability）。
-- 推荐部署：systemd system unit + `User=p2pnet` + `AmbientCapabilities=CAP_NET_ADMIN` + `CapabilityBoundingSet=CAP_NET_ADMIN`；`DeviceAllow=/dev/net/tun rw`；不要 `PrivateDevices=yes`。
-- 不使用 setuid root；不推荐全局 root 长期运行。
-- 缺少权限时启动即失败，错误信息给出所需 capability，不尝试提权。
+- 需要 root 或 `CAP_NET_ADMIN`；程序以调用者已有的权限运行。
+- 不提供服务管理器 unit；不使用 setuid root，不自行提权。
+- 缺少权限时启动即失败，错误信息给出所需 capability。
 
 ### 7.3 地址、路由、MTU
 
@@ -371,10 +370,12 @@ ip route add 10.77.0.0/24 dev p2pnet0
 - 处理 `SIGINT`/`SIGTERM`，走同一清理路径；`SIGKILL` 无法清理时依赖“关闭 fd 内核删除接口”的语义。
 - 启动时若发现同名接口，报错并提示 `ip link del`，不自动删除（可能是其他程序）。
 
-### 7.5 服务化
+### 7.5 运行生命周期
 
-- v0.1 提供 systemd unit 示例（`packaging/p2p-net.service`），`Restart=on-failure`。
-- 日志走 stderr/stdout，由 journald 收集；不写自定义日志文件。
+- v0.1 不提供服务管理器 unit；通过交互式 `p2p-net` 或前台 `p2p-net run` 按需运行。
+- TUN 设备、路由与控制 socket 仅在进程运行期间存在；`q`/`SIGINT`/`SIGTERM` 退出时走同一 RAII 清理路径。
+- 不设 `TUNSETPERSIST`；即使异常终止，关闭 fd 后内核也会删除接口与路由。
+- `run` 的日志走 stdout/stderr；交互模式把本次拉起的子进程 stdout/stderr 追加到 `<runtime>/p2p-net/interactive.log`（0600），供启动失败时查看日志尾部。配对文本与密钥从不写入日志。
 
 ## 8. 虚拟 IP 与配置
 
@@ -382,11 +383,22 @@ ip route add 10.77.0.0/24 dev p2pnet0
 
 - 默认 `10.77.0.0/24`；v0.1 只支持 /24（校验拒绝其他前缀）。
 - 每节点静态指定自己的虚拟 IP；`.0`/`.255` 拒绝。
-- 不自动分配、不探测冲突；启动时只做本地配置校验。两端配置相同虚拟 IP 时，配对阶段检测并拒绝（比较码确认前报 `PairingError::Conflict`）。
+- 手写配置时地址完全由用户指定；交互初始化（§11）在首次运行时自动生成：
+  创建方使用 `10.77.0.1`、peer `10.77.0.2`；加入方从 INVITE 读取对方虚拟 IP，
+  在同一 /24 内把末位 `+1`（`.254` 时改为 `-1`）得到本机地址，因此默认加入方
+  为 `10.77.0.2`。推导永不产生 `.0` 或 `.255`。
+- v0.1 不做 DHCP、运行时地址分配或主动冲突探测；启动时只做本地配置校验。两端
+  配置相同虚拟 IP 时，配对阶段检测并拒绝（比较码确认前报 `PairingError::Conflict`）。
 
 ### 8.2 配置文件
 
-默认路径 `$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时 `~/.config/p2p-net/config.toml`），`--config` 覆盖。TOML：
+手写配置与交互模式共用同一 TOML 结构。`run`/`config check` 用 `--config` 指定路径（默认 XDG 路径）；交互模式按以下优先级选择路径并在缺失时自动生成：
+
+1. `P2P_NET_CONFIG` 环境变量。
+2. `euid == 0` 时：`/etc/p2p-net/config.toml`。
+3. 其余用户：`$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `~/.config/p2p-net/config.toml`）。
+
+交互模式生成的文件权限为 0600，新建父目录为 0700；保存后会重新解析并校验，失败时打印具体字段且不启动引擎。生成后的文件仍是普通 TOML 配置，可继续手工编辑。TOML：
 
 ```toml
 [network]
@@ -408,6 +420,7 @@ level = "info"        # error|warn|info|debug
 
 - CLI 参数可覆盖 `--config`、`--tun-name`、`--mtu`、`--virtual-ip`；其余以文件为准。
 - 不接受 JSON/YAML；v0.1 只有 TOML。
+- 高级用户可完全手写上述配置并用 `run --config` 启动；交互模式只负责首次生成，不锁定或隐藏该文件。
 
 ### 8.3 校验规则
 
@@ -503,7 +516,7 @@ level = "info"        # error|warn|info|debug
 
 - 配对即信任（本会话）；比较码不一致必须中止，不得“仍然继续”。
 - 数据只走 SDK 认证的直连 QUIC；任何中继/代理路径都视为错误并报 `NoDirectPath`。
-- 无监听的公网控制端口；控制面仅本机 Unix socket（0600，同用户）。
+- 无监听的公网控制端口；控制面仅本机 Unix socket（0600，同用户）。socket 所在目录按 §11 的回退顺序解析（`$XDG_RUNTIME_DIR` → root 的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（或 `/tmp`）下的 `p2p-net-<uid>`），并校验目录属于当前 euid。
 - 不实现自定义加密；不导出 SDK 会话密钥；不公开 `Endpoint`。
 - 内层源地址欺骗由“已认证 peer”边界承担：一个 peer 可以伪造其虚拟子网内的源 IP，这是 L3 隧道的固有信任模型，v0.1 明确接受并在文档声明。
 
@@ -530,11 +543,18 @@ p2p-net config check [--config PATH]
 p2p-net doctor
 ```
 
-- `run` 前台运行，创建 TUN 与本地控制 socket（`$XDG_RUNTIME_DIR/p2p-net/control.sock`，0600）；`--dry-run` 只做配置/权限检查，不建 TUN。
+- `run` 前台运行，创建 TUN 与本地控制 socket；`--dry-run` 只做配置/权限检查，不建 TUN。控制 socket 目录解析顺序：非空 `$XDG_RUNTIME_DIR` → `euid == 0` 时的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（未设置时为 `/tmp`）下的 `p2p-net-<uid>`。已存在的候选目录必须属于当前 euid（缺失目录由程序创建）；socket 为 0600，目录为 0700。`run`、`pair`、`status`、`disconnect`、`doctor` 共用同一解析。
 - 其余子命令通过本地 Unix socket 控制已运行的 `run`；socket 不存在时报“先运行 p2p-net run”（退出码 3）。
 - `pair` 的交互文本只打印一次；支持从 stdin 读取，避免进入 shell 历史。
 - `status` 默认人类可读，`--json` 输出事件/状态快照。
 - 本地 socket 不是网络服务：不监听 TCP、不跨用户、不转发业务数据。
+- 无子命令运行 `p2p-net` 进入交互模式（面向日常使用）；上面的子命令仍供脚本使用，行为不变：
+  - 控制 socket 已可达：附着到已运行的 `run`，不重复启动引擎。
+  - 控制 socket 不可达且 `euid == 0`：以 `p2p-net run --config <path>` 启动引擎，子进程 stdout/stderr 追加到运行时目录下的 `p2p-net/interactive.log`（0600），等待控制 socket 就绪；子进程提前退出或等待超时时打印日志尾部并返回失败。
+  - 控制 socket 不可达且非 root：提示用 `sudo p2p-net` 运行，退出码 3。
+- 交互菜单（中文）：状态 / peers / 创建邀请 / 加入邀请 / 断开一个 peer / 全部断开 / doctor / 帮助 / 退出。创建邀请依次显示 INVITE、请求粘贴对方 REPLY、显示 6 位比较码并确认；加入邀请依次粘贴 INVITE、显示 REPLY 与比较码并确认。配对复用控制 socket 上的同一 `Command::Pair` 流程，不复制 SDK 调用，也不跳过比较码确认。
+- 交互模式配置路径优先级：`P2P_NET_CONFIG` >（root）`/etc/p2p-net/config.toml` > `$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `$HOME/.config/p2p-net/config.toml`）。配置缺失时由交互流程按 §8.1 引导生成：创建方写 `10.77.0.1` 与 peer `10.77.0.2`；加入方粘贴 INVITE 后自动推导同一 /24 内的本机地址，INVITE 只在本次运行的内存中保留（不落盘，§9.1），引擎启动后自动执行 `JoinInvite`，无需再次粘贴。若自动加入失败，本次会话继续运行，可再用「加入邀请」重新粘贴。生成文件为 0600、新建目录为 0700，保存后重新校验。手写配置与 `run --config` 仍受支持。
+- 退出时仅当引擎由本次交互进程拉起才询问是否停止（发送 `SIGTERM`）；附着的引擎保持运行。`Ctrl+C` 对本次拉起的引擎发送 `SIGTERM` 后再退出，避免留下本进程启动的引擎或 TUN。
 
 ## 12. 测试矩阵
 
@@ -594,7 +614,7 @@ p2p-net doctor
 
 ### M4：CLI 完整
 
-- `peers/disconnect/doctor/status --json/config check`、日志脱敏、systemd 示例、发布产物。
+- `peers/disconnect/doctor/status --json/config check`、日志脱敏、发布产物。
 - 验收：v0.1 Gate 全部通过。
 
 ## 14. 版本路线（非 v0.1 交付物）
@@ -629,7 +649,7 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
 | `NoDirectPath` 的触发条件（ICE 未提名且无认证 QUIC）是否符合真实 NAT 失败形态 | 【未验证】API 已明确，真实网络未实测 | M3 NAT 实测；文案只承诺“无直连路径” |
 | 无应用层分片导致 PMTU 缩小时丢包 | 设计取舍 | M3 超大包/ICMP 测试；必要时 v0.2 引入分片 |
 | 多节点 full mesh 的配对成本与并发稳定性 | 【未验证】 | 3–5 节点实测；8 节点仅做配置上限，不承诺体验 |
-| 真机 TUN 创建与 rp_filter 行为 | 【未验证】宿主无 root，仅有无特权 userns | M1 用无特权 netns 覆盖；真实宿主（systemd/capability）仍待手工验收 |
+| 真机 TUN 创建与 rp_filter 行为 | 【未验证】宿主无 root，仅有无特权 userns | M1 用无特权 netns 覆盖；真实宿主（capability）仍待手工验收 |
 | Android VpnService/JNI 性能与后台存活 | 【未实现】 | v0.2 原型验证；本规格不承诺 |
 
 ## 17. 交付约定

@@ -15,6 +15,7 @@ use net_core::error::NetError;
 use net_core::redact::Redaction;
 use net_core::tun::{self, TunDevice};
 
+use crate::labels::{engine_state_zh, session_state_zh};
 use crate::logging;
 
 /// Options accepted by `p2p-net run`.
@@ -51,7 +52,7 @@ pub fn run(args: RunArgs) -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("run: failed to start the Tokio runtime: {error}");
+            eprintln!("run: 无法启动 Tokio 运行时: {error}");
             return ExitCode::from(7);
         }
     };
@@ -64,7 +65,7 @@ fn resolve_config(args: &RunArgs) -> Result<NetworkConfig, ExitCode> {
         .clone()
         .or_else(default_config_path)
         .ok_or_else(|| {
-            eprintln!("run: no config path given and neither XDG_CONFIG_HOME nor HOME is set");
+            eprintln!("run: 未提供配置路径，且未设置 XDG_CONFIG_HOME 或 HOME");
             ExitCode::from(2)
         })?;
     let config = load_config(&path).map_err(|error| {
@@ -99,7 +100,7 @@ fn dry_run(config: &NetworkConfig) -> ExitCode {
     match tun::preflight(config) {
         Ok(()) => {
             println!(
-                "dry run: configuration OK for {} ({} peer(s)); preflight passed",
+                "预检通过：配置合法，网络 {}（{} 个 peer）",
                 config.name,
                 config.peers.len()
             );
@@ -122,7 +123,7 @@ async fn run_engine(config: NetworkConfig, redaction: Redaction) -> ExitCode {
     ) {
         (Ok(sigint), Ok(sigterm)) => (sigint, sigterm),
         (Err(error), _) | (_, Err(error)) => {
-            eprintln!("run: failed to install signal handlers: {error}");
+            eprintln!("run: 无法安装信号处理器: {error}");
             return ExitCode::from(7);
         }
     };
@@ -130,7 +131,7 @@ async fn run_engine(config: NetworkConfig, redaction: Redaction) -> ExitCode {
     let socket_path = match default_socket_path() {
         Some(path) => path,
         None => {
-            eprintln!("run: XDG_RUNTIME_DIR is not set; cannot place the control socket");
+            eprintln!("run: 无法确定控制 socket 路径（请检查 XDG_RUNTIME_DIR/TMPDIR）");
             return ExitCode::from(3);
         }
     };
@@ -138,7 +139,7 @@ async fn run_engine(config: NetworkConfig, redaction: Redaction) -> ExitCode {
         Ok(bound) => bound,
         Err(error) => {
             eprintln!(
-                "run: failed to bind control socket {}: {error}",
+                "run: 无法绑定控制 socket {}: {error}",
                 socket_path.display()
             );
             return ExitCode::from(3);
@@ -163,7 +164,7 @@ async fn run_engine(config: NetworkConfig, redaction: Redaction) -> ExitCode {
     let server = tokio::spawn(serve_with_shutdown(listener, actor.clone(), shutdown_rx));
 
     println!(
-        "p2p-net running: network {}, virtual IP {}, TUN {}, control {}",
+        "p2p-net 已运行：网络 {}，虚拟 IP {}，TUN {}，控制 socket {}",
         config.name,
         config.virtual_ip,
         config.tun_name,
@@ -206,12 +207,14 @@ async fn pump_events(events: &mut broadcast::Receiver<Event>, redaction: &Redact
 
 fn print_event(event: &Event, redaction: &Redaction) {
     match event {
-        Event::EngineState(state) => println!("engine: {state:?}"),
-        Event::PeerState { peer, state } => println!("peer {peer}: {state:?}"),
+        Event::EngineState(state) => println!("引擎: {}", engine_state_zh(*state)),
+        Event::PeerState { peer, state } => {
+            println!("peer {peer}: {}", session_state_zh(*state));
+        }
         Event::Error(error) => {
             // Error text may contain a remote endpoint; redact it unless the
             // operator asked for `--verbose` (SPEC §6.5, §10.2).
-            eprintln!("error: {}", redaction.text(&error.to_string()));
+            eprintln!("错误: {}", redaction.text(&error.to_string()));
             if matches!(error, NetError::Tun(_)) {
                 tracing::error!(
                     event = "fatal_error",

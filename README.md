@@ -14,6 +14,25 @@
 - 高层结构与不变量：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 当前进度：[docs/STATUS.md](docs/STATUS.md)
 
+## 交互式快速开始（无需手写配置）
+
+v0.1 的无子命令入口是交互模式：首次运行时程序按默认值生成配置，**无需手写 `virtual_ip`、`prefix_len`、`mtu` 或 peer 表**。
+
+两台全新机器各自执行 `sudo p2p-net`，按提示选择角色：
+
+- **创建方**：自动写入 `virtual_ip = 10.77.0.1`、peer `10.77.0.2`。
+- **加入方**：粘贴对方 INVITE，程序从邀请中读取对方虚拟 IP，在同一 `/24` 内自动选择本机地址（创建方为 `.1` 时即 `.2`），在本次运行的内存中保留 INVITE（不落盘），并在引擎启动后自动加入。若自动加入失败，交互会话继续运行，可再用「加入邀请」重新粘贴。
+
+随后：
+
+1. 创建方选择「创建邀请」，把 INVITE 发给对方。
+2. 加入方粘贴 INVITE，把生成的 REPLY 发回。
+3. 双方核对 6 位比较码并确认。
+
+默认网络名 `p2p`、前缀 `/24`、MTU `1160`、TUN `p2pnet0`。配置文件路径优先级为 `P2P_NET_CONFIG` >（root）`/etc/p2p-net/config.toml` > `$XDG_CONFIG_HOME/p2p-net/config.toml`；生成文件权限 0600、新建目录 0700，可用 `p2p-net config check` 复查。
+
+需要自定义参数时，仍可手写配置并用 `p2p-net run --config PATH` 启动（见下方「从源码构建」与 [docs/SPEC.md](docs/SPEC.md) §8.2）。
+
 ## 安装
 
 需要 Linux x86_64、`/dev/net/tun` 与 `CAP_NET_ADMIN`。v0.1 只支持手工配对的直连 QUIC DATAGRAM，不提供中继、TURN 或信令服务器。
@@ -45,10 +64,9 @@ sudo install -m 0755 "p2p-net-${VERSION}-linux-x86_64-musl" /usr/local/bin/p2p-n
 ```bash
 cargo build --release
 sudo install -Dm0755 target/release/p2p-net /usr/bin/p2p-net
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin p2pnet
-sudo install -d -m 0750 -o root -g p2pnet /etc/p2p-net
+sudo install -d -m 0700 /etc/p2p-net
 sudo install -Dm0644 README.md /usr/share/doc/p2p-net/README.md
-sudo install -m 0640 -o root -g p2pnet config.toml /etc/p2p-net/config.toml
+sudo install -m 0600 config.toml /etc/p2p-net/config.toml
 ```
 
 `config.toml` 至少包含本节点的 `[network]`（`name`、`virtual_ip`、`prefix_len = 24`、`mtu`）、`[tun] name`，以及每个对端的 `[[peers]] ip`；各节点配置互为对端的虚拟 IP。完整字段见 [docs/SPEC.md](docs/SPEC.md) §8.2。
@@ -68,21 +86,22 @@ ip = "10.77.0.2"
 label = "desktop"
 ```
 
-systemd 服务（见 `packaging/p2p-net.service`）以 `User=p2pnet` 运行，只授予 ambient `CAP_NET_ADMIN`，允许访问 `/dev/net/tun`，日志写入 journald，失败时自动重启：
-
-```bash
-sudo install -m 0644 packaging/p2p-net.service /etc/systemd/system/p2p-net.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now p2p-net
-journalctl -u p2p-net -f
-```
-
 ## 运行与配对
 
-前台运行时，`run` 创建 TUN 设备与本地控制 socket（`$XDG_RUNTIME_DIR/p2p-net/control.sock`，权限 0600）。其余子命令都通过该 socket 控制这个进程：
+p2p-net 默认按需运行，不提供常驻服务，也不提供任何服务管理器 unit。TUN 设备、虚拟子网路由与控制 socket 只在进程运行期间存在；`q`、`SIGINT` 或 `SIGTERM` 退出时自动删除，不设 `TUNSETPERSIST`。
+
+交互式启动（推荐）：
 
 ```bash
-p2p-net run --config /etc/p2p-net/config.toml
+sudo p2p-net
+```
+
+交互式界面可完成配对、查看 peer 与状态；`q`/`quit` 退出时，若引擎由本次启动，会先让引擎走清理路径再退出。
+
+也可以前台运行引擎；其余子命令都通过本地控制 socket 控制这个进程：
+
+```bash
+sudo p2p-net run --config /etc/p2p-net/config.toml
 p2p-net peers                  # 配置的 peer 与当前会话；“未连接/未信任”不等于已配对
 p2p-net status                 # 人类可读状态
 p2p-net status --json          # 稳定的 StatusSnapshot 字段，供脚本使用
@@ -91,13 +110,9 @@ p2p-net disconnect 10.77.0.2   # 只断开该 peer
 p2p-net disconnect --all       # 断开全部会话，TUN 与 run 保持运行
 ```
 
-systemd 服务的控制 socket 位于 `/run/p2p-net/control.sock`，管理命令需使用同一 `XDG_RUNTIME_DIR`：
+控制 socket 的目录按顺序解析：非空 `$XDG_RUNTIME_DIR` → root 的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（未设置时为 `/tmp`）下的 `p2p-net-<uid>`；已存在的候选目录必须属于当前用户。socket 权限 0600、目录 0700，`run`/`pair`/`status`/`disconnect`/`doctor` 共用同一解析。管理命令需与引擎使用同一运行时目录；经 `sudo` 启动引擎时，管理命令也通过 `sudo` 执行。
 
-```bash
-sudo -u p2pnet XDG_RUNTIME_DIR=/run p2p-net status
-```
-
-手工配对（两台机器反向执行；配对文本只通过用户选择的带外渠道交换）。使用 systemd 服务时，下列命令需加 `sudo -u p2pnet XDG_RUNTIME_DIR=/run` 前缀：
+手工配对（两台机器反向执行；配对文本只通过用户选择的带外渠道交换）：
 
 ```bash
 # A
@@ -118,7 +133,7 @@ p2p-net pair 10.77.0.2 --confirm
 
 ## 常见问题
 
-- **缺少 `CAP_NET_ADMIN` / 权限不足**：运行 `p2p-net doctor`；`CapEff` 必须包含 `CAP_NET_ADMIN`。使用上面的 systemd unit，或临时以 root 运行，程序不会自行提权。
+- **缺少 `CAP_NET_ADMIN` / 权限不足**：运行 `p2p-net doctor`；`CapEff` 必须包含 `CAP_NET_ADMIN`。以 root（`sudo`）运行，或授予 `CAP_NET_ADMIN`；程序不会自行提权。
 - **`/dev/net/tun` 不存在**：加载内核模块 `sudo modprobe tun`，再重新运行 `doctor`。
 - **同名接口已存在**：`run` 不会接管他人接口。确认是遗留接口后再执行 `ip link del <NAME>`。
 - **“先运行 p2p-net run”**：控制 socket 不可达。确认 `run` 正在运行，且客户端与守护进程使用相同的 `XDG_RUNTIME_DIR`。

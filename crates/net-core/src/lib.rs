@@ -3,6 +3,7 @@
 
 pub mod actor;
 pub mod config;
+pub mod config_init;
 pub mod control;
 pub mod domain;
 pub mod engine;
@@ -16,6 +17,7 @@ pub mod packet;
 pub mod pairing;
 pub mod redact;
 pub mod sdk_link;
+pub mod sys;
 #[cfg(target_os = "linux")]
 pub mod tun;
 pub(crate) mod util;

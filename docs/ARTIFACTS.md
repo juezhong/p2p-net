@@ -52,5 +52,5 @@ SHA256SUMS
 ## 4. 手工测试提示
 
 手工双机测试推荐下载 `linux-x86_64-musl`：单个静态二进制，复制到目标机后
-`chmod +x` 即可运行。TUN 操作仍需 root 或 `CAP_NET_ADMIN`；见 README 的
-systemd 示例与 `p2p-net doctor`。
+`chmod +x` 即可运行。TUN 操作仍需 root 或 `CAP_NET_ADMIN`；以 `sudo p2p-net`
+按需运行，详见 README 与 `p2p-net doctor`。

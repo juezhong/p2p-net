@@ -44,7 +44,7 @@ pub enum EngineState {
 }
 
 impl EngineState {
-    /// Stable lowercase name used by the CLI.
+    /// Stable lowercase name used by the CLI and JSON output.
     pub fn as_str(self) -> &'static str {
         match self {
             EngineState::Starting => "starting",

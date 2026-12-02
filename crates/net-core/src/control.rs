@@ -21,6 +21,7 @@ use tokio::sync::watch;
 use crate::actor::StatusSnapshot;
 use crate::domain::{Command, Event};
 use crate::error::NetError;
+use crate::sys::effective_uid;
 
 /// Maximum accepted request/response line length (64 KiB, SPEC ticket 006).
 pub const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
@@ -92,12 +93,77 @@ pub fn control_socket_path_in(runtime_dir: Option<&Path>) -> Option<PathBuf> {
         .map(|dir| dir.join("p2p-net").join("control.sock"))
 }
 
-/// Resolve the default control socket path from `$XDG_RUNTIME_DIR`.
-pub fn default_socket_path() -> Option<PathBuf> {
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+/// Resolve the default runtime directory for the control socket.
+///
+/// Precedence:
+/// 1. a non-empty `$XDG_RUNTIME_DIR`;
+/// 2. `/run` when running as root (socket becomes `/run/p2p-net/control.sock`);
+/// 3. `/run/user/<uid>` when it already exists and is owned by the user;
+/// 4. `$TMPDIR` (or `/tmp`) plus `p2p-net-<uid>`.
+///
+/// An existing candidate must be a directory owned by the effective uid;
+/// otherwise it is skipped so a stale directory owned by another user cannot
+/// capture the socket. Missing directories are accepted because the caller
+/// creates them with mode 0700.
+pub fn default_runtime_dir() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    control_socket_path_in(runtime_dir.as_deref())
+    let tmpdir = std::env::var_os("TMPDIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let euid = effective_uid();
+    let run_user_exists = PathBuf::from(format!("/run/user/{euid}")).exists();
+    runtime_dir_from(xdg.as_deref(), euid, &tmpdir, run_user_exists, |path| {
+        runtime_dir_usable(path, euid)
+    })
+}
+
+/// Resolve the default control socket path.
+pub fn default_socket_path() -> Option<PathBuf> {
+    control_socket_path_in(default_runtime_dir().as_deref())
+}
+
+fn runtime_dir_usable(path: &Path, euid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.is_dir() && metadata.uid() == euid,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Pure precedence resolver. `run_user_exists` is injected so the priority
+/// order can be tested without depending on the host's `/run/user` layout.
+fn runtime_dir_from(
+    xdg: Option<&Path>,
+    euid: u32,
+    tmpdir: &Path,
+    run_user_exists: bool,
+    usable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(dir) = xdg {
+        if usable(dir) {
+            return Some(dir.to_path_buf());
+        }
+    }
+    if euid == 0 {
+        let run = Path::new("/run");
+        if usable(run) {
+            return Some(run.to_path_buf());
+        }
+    }
+    let run_user = PathBuf::from(format!("/run/user/{euid}"));
+    if run_user_exists && usable(&run_user) {
+        return Some(run_user);
+    }
+    let tmp = tmpdir.join(format!("p2p-net-{euid}"));
+    if usable(&tmp) {
+        return Some(tmp);
+    }
+    None
 }
 
 /// Removes the socket file when dropped, if it is still a Unix socket.
@@ -124,12 +190,9 @@ impl Drop for SocketPathGuard {
 /// An existing socket file is treated as stale and replaced. Any other file at
 /// the path is left untouched and reported as an error.
 pub fn bind_listener(path: &Path) -> io::Result<(UnixListener, SocketPathGuard)> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "control socket path has no parent directory",
-        )
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "控制 socket 路径没有父目录"))?;
     std::fs::create_dir_all(parent)?;
     set_mode(parent, CONTROL_DIR_MODE)?;
 
@@ -141,10 +204,7 @@ pub fn bind_listener(path: &Path) -> io::Result<(UnixListener, SocketPathGuard)>
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!(
-                        "control socket path {} exists and is not a socket",
-                        path.display()
-                    ),
+                    format!("控制 socket 路径 {} 已存在且不是 socket", path.display()),
                 ));
             }
         }
@@ -467,6 +527,128 @@ mod tests {
         );
         assert_eq!(control_socket_path_in(None), None);
         assert_eq!(control_socket_path_in(Some(Path::new(""))), None);
+    }
+
+    #[test]
+    fn runtime_dir_prefers_xdg() {
+        let xdg = Path::new("/run/user/1000");
+        assert_eq!(
+            runtime_dir_from(Some(xdg), 1000, Path::new("/tmp"), true, |_| true),
+            Some(xdg.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn xdg_unusable_falls_back_to_run_user() {
+        let xdg = Path::new("/run/user/1000");
+        let run_user = Path::new("/run/user/2000");
+        assert_eq!(
+            runtime_dir_from(Some(xdg), 2000, Path::new("/tmp"), true, |path| {
+                path == run_user
+            }),
+            Some(run_user.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn missing_run_user_falls_back_to_tmp() {
+        let xdg = Path::new("/run/user/1000");
+        let tmp = Path::new("/tmp/p2p-net-2000");
+        assert_eq!(
+            runtime_dir_from(Some(xdg), 2000, Path::new("/tmp"), false, |path| {
+                path == tmp
+            }),
+            Some(tmp.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn root_runtime_dir_yields_run_p2p_net_socket() {
+        let runtime = runtime_dir_from(None, 0, Path::new("/tmp"), false, |path| {
+            path == Path::new("/run")
+        })
+        .expect("root runtime dir");
+        assert_eq!(runtime, PathBuf::from("/run"));
+        assert_eq!(
+            control_socket_path_in(Some(&runtime)),
+            Some(PathBuf::from("/run/p2p-net/control.sock"))
+        );
+    }
+
+    #[test]
+    fn root_falls_back_when_run_is_unusable() {
+        let tmp = Path::new("/tmp/p2p-net-0");
+        assert_eq!(
+            runtime_dir_from(None, 0, Path::new("/tmp"), false, |path| path == tmp),
+            Some(tmp.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn non_root_runtime_dir_uses_per_uid_tmp() {
+        let uid = 4242;
+        assert_eq!(
+            runtime_dir_from(None, uid, Path::new("/tmp"), false, |path| {
+                path == Path::new("/tmp/p2p-net-4242")
+            }),
+            Some(PathBuf::from("/tmp/p2p-net-4242"))
+        );
+    }
+
+    #[test]
+    fn unresolvable_runtime_dirs_are_rejected() {
+        assert_eq!(
+            runtime_dir_from(None, 4242, Path::new("/tmp"), true, |_| false),
+            None
+        );
+    }
+
+    #[test]
+    fn runtime_dir_usable_accepts_missing_and_rejects_regular_files() {
+        let dir = unique_dir("usable-kind");
+        let missing = dir.join("missing");
+        assert!(!missing.exists());
+        assert!(runtime_dir_usable(&missing, effective_uid()));
+
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("file");
+        std::fs::write(&file, b"x").expect("write regular file");
+        assert!(!runtime_dir_usable(&file, effective_uid()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_dir_usable_rejects_a_directory_owned_by_another_euid() {
+        let dir = unique_dir("usable-owner");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let euid = effective_uid();
+        assert!(runtime_dir_usable(&dir, euid));
+        assert!(!runtime_dir_usable(&dir, euid.wrapping_add(1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_runtime_dir_always_resolves() {
+        // Missing candidates are accepted, so the per-uid tmp fallback always
+        // names a path and the default resolution must never be empty. On a
+        // host without XDG_RUNTIME_DIR (such as the sudo acceptance run) this
+        // exercises the /run or TMPDIR fallback.
+        assert!(default_runtime_dir().is_some());
+        assert!(default_socket_path().is_some());
+    }
+
+    #[test]
+    fn default_socket_path_has_the_p2p_net_control_sock_shape() {
+        let path = default_socket_path().expect("runtime dir fallback always yields a path");
+        let parent = path.parent().expect("socket path has a parent");
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("control.sock")
+        );
+        assert_eq!(
+            parent.file_name().and_then(|name| name.to_str()),
+            Some("p2p-net")
+        );
     }
 
     #[test]
