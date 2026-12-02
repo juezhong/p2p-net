@@ -157,7 +157,23 @@ fn peer_line(peer: &PeerStatus) -> String {
             session_state_zh(peer.state)
         );
     }
-    format!("peer {}: 已连接{}", peer.peer, peer_details(peer))
+    format!(
+        "peer {}: 已连接{}（{}）",
+        peer.peer,
+        peer_details(peer),
+        origin_zh(peer)
+    )
+}
+
+/// Human label distinguishing a manual pairing from an introduced one.
+fn origin_zh(peer: &PeerStatus) -> String {
+    match (peer.origin, peer.introduced_by) {
+        (net_core::domain::PairingOrigin::Introduced, Some(introducer)) => {
+            format!("介绍人 {introducer}，信任介绍人")
+        }
+        (net_core::domain::PairingOrigin::Introduced, None) => "介绍配对，信任介绍人".to_string(),
+        (net_core::domain::PairingOrigin::Manual, _) => "手工配对".to_string(),
+    }
 }
 
 pub(crate) fn send(command: Command) -> Result<ControlResponse, ClientError> {
@@ -248,10 +264,11 @@ pub(crate) fn print_status(snapshot: &StatusSnapshot) {
     );
     for peer in &snapshot.peers {
         println!(
-            "peer {}: {}{}",
+            "peer {}: {}{}（{}）",
             peer.peer,
             session_state_zh(peer.state),
-            peer_details(peer)
+            peer_details(peer),
+            origin_zh(peer)
         );
         println!(
             "  发送 {} 包/{} 字节，接收 {} 包/{} 字节",
@@ -299,6 +316,9 @@ mod tests {
                         effective_mtu: 1160,
                         ..LinkStats::default()
                     },
+                    origin: net_core::domain::PairingOrigin::Manual,
+                    introduced_by: None,
+                    control_available: false,
                 },
                 PeerStatus {
                     peer: vip("10.77.0.3"),
@@ -306,10 +326,14 @@ mod tests {
                     generation: None,
                     rtt_ms: None,
                     stats: LinkStats::default(),
+                    origin: net_core::domain::PairingOrigin::Manual,
+                    introduced_by: None,
+                    control_available: false,
                 },
             ],
             drop_unknown_destination: 7,
             drop_invalid: 9,
+            introduction: net_core::actor::IntroductionStatus::default(),
         }
     }
 
@@ -382,12 +406,25 @@ mod tests {
     }
 
     #[test]
+    fn introduced_peers_are_labelled_with_the_introducer() {
+        let mut snapshot = snapshot();
+        snapshot.peers[0].origin = net_core::domain::PairingOrigin::Introduced;
+        snapshot.peers[0].introduced_by = Some(vip("10.77.0.1"));
+
+        let report = peers_report(&snapshot);
+        assert!(report.contains("介绍人 10.77.0.1"), "{report}");
+        assert!(report.contains("信任介绍人"), "{report}");
+        assert!(report.contains("已连接"), "{report}");
+    }
+
+    #[test]
     fn empty_peer_list_is_reported_explicitly() {
         let report = peers_report(&StatusSnapshot {
             engine: EngineState::Running,
             peers: Vec::new(),
             drop_unknown_destination: 0,
             drop_invalid: 0,
+            introduction: net_core::actor::IntroductionStatus::default(),
         });
         assert!(report.contains("没有配置 peer"), "{report}");
     }

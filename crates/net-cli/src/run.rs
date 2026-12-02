@@ -242,6 +242,22 @@ fn print_event(event: &Event, redaction: &Redaction) {
             }
         }
         Event::Log(record) => println!("[{}] {}", record.level, record.message),
+        Event::IntroductionStarted { peer, introducer } => {
+            println!("peer {peer}: 开始介绍配对（介绍人 {introducer}，信任介绍人，自动确认）");
+        }
+        Event::IntroductionSucceeded { peer, introducer } => {
+            println!("peer {peer}: 介绍配对成功（介绍人 {introducer}，已自动确认）");
+        }
+        Event::IntroductionFailed {
+            peer,
+            introducer,
+            error,
+        } => {
+            eprintln!(
+                "peer {peer}: 介绍配对失败（介绍人 {introducer}）: {}",
+                redaction.text(&error.to_string())
+            );
+        }
         // Pairing text is printed exactly once by the `pair` client, and
         // periodic link statistics are surfaced by `status`.
         Event::LinkStats { .. } | Event::PairingPrompt(_) => {}
