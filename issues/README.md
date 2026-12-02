@@ -42,6 +42,10 @@
 | [027](027-invite-address-lifetime.md) | 地址：邀请失败不占用地址 |
 | [028](028-verify-local-no-release.md) | 本地验证（不发布） |
 | [029](029-release-rc5.md) | 发布 rc.5 |
+| [030](030-config-init-input-and-guidance.md) | UX：config init 接收短入网凭证 |
+| [031](031-manual-pairing-timeout-and-reply.md) | 配对：取消超时与 6 位码 |
+| [032](032-pairing-persistence-and-control-consistency.md) | 一致性：持久化与控制面 |
+| [033](033-address-reservation-ack-and-broadcast.md) | 地址：预留持久化、回执与广播 |
 
 ## SDK 基线
 
