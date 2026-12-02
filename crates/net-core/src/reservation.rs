@@ -108,6 +108,13 @@ pub struct Reservation {
     pub epoch: u64,
     /// Unix seconds of the last state change (audit only, never a deadline).
     pub updated_at: u64,
+    /// Whether this local entry was written without a broadcast (ticket 035).
+    ///
+    /// The offline config stage sets this to `true`; the engine clears it only
+    /// after a successful broadcast/snapshot. Files written before ticket 035
+    /// default to `false`, so they load unchanged.
+    #[serde(default)]
+    pub pending_broadcast: bool,
 }
 
 impl Reservation {
@@ -129,7 +136,14 @@ impl Reservation {
             owner,
             epoch,
             updated_at,
+            pending_broadcast: false,
         }
+    }
+
+    /// Mark whether this entry still needs to be broadcast (ticket 035).
+    pub fn with_pending_broadcast(mut self, pending: bool) -> Self {
+        self.pending_broadcast = pending;
+        self
     }
 
     /// Key used for deduplication and merging.
@@ -294,6 +308,66 @@ impl ReservationBook {
         addresses.sort();
         addresses.dedup();
         addresses
+    }
+
+    /// Local entries that were written offline and still need a broadcast.
+    ///
+    /// Includes `Released` tombstones: an explicit cancel also has to reach the
+    /// members before its marker can be cleared.
+    pub fn pending_broadcast_entries(&self) -> impl Iterator<Item = &Reservation> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.owner && entry.pending_broadcast)
+    }
+
+    /// Clear every pending-broadcast marker. Returns whether anything changed.
+    pub fn clear_pending_broadcast(&mut self) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.pending_broadcast {
+                entry.pending_broadcast = false;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Report a pending local entry that cannot be broadcast safely.
+    ///
+    /// Ticket 035 fails closed instead of silently pruning or overwriting a
+    /// reservation the operator has not explicitly cancelled. The returned text
+    /// names the conflicting addresses and requires `reserve cancel`.
+    pub fn pending_broadcast_conflict(
+        &self,
+        persisted: &HashSet<VirtualIp>,
+    ) -> Option<String> {
+        let mut addresses: Vec<VirtualIp> = Vec::new();
+        for entry in self.entries.iter().filter(|entry| {
+            entry.owner && entry.pending_broadcast && entry.is_active()
+        }) {
+            let conflict_with_peer = persisted.contains(&entry.assigned);
+            let conflict_with_reservation = self.entries.iter().any(|other| {
+                other.is_active()
+                    && other.assigned == entry.assigned
+                    && other.key() != entry.key()
+            });
+            if (conflict_with_peer || conflict_with_reservation)
+                && !addresses.contains(&entry.assigned)
+            {
+                addresses.push(entry.assigned);
+            }
+        }
+        if addresses.is_empty() {
+            return None;
+        }
+        let list = addresses
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "待广播的本地预留与已持久化 peer 或另一条预留冲突：{list}；已阻止新地址分配。请用 `reserve cancel <IP>` 显式取消冲突的本地预留（不得静默覆盖）"
+        ))
     }
 
     /// Find an entry by its full key.
@@ -476,10 +550,16 @@ impl ReservationBook {
     /// `Committed` is the roster/peer table, not a reservation state: once the
     /// address is persisted, keeping a pending reservation would only make
     /// `status` confusing and could block a new reservation of the same slot.
+    ///
+    /// A **pending-broadcast** entry is kept even when its address is already a
+    /// persisted peer: ticket 035 requires the engine to fail closed (and ask
+    /// for an explicit `reserve cancel`) rather than silently overwrite an
+    /// offline reservation. Non-pending entries keep ticket 033's pruning.
     pub fn retain_unpersisted(&mut self, persisted: &HashSet<VirtualIp>) -> bool {
         let before = self.entries.len();
-        self.entries
-            .retain(|entry| !persisted.contains(&entry.assigned));
+        self.entries.retain(|entry| {
+            !(persisted.contains(&entry.assigned) && !entry.pending_broadcast)
+        });
         self.entries.len() != before
     }
 }
@@ -1155,6 +1235,121 @@ updated_at = 1
             99,
         ));
         assert_eq!(book.next_epoch(ip("10.77.0.1")), 5);
+    }
+
+    #[test]
+    fn pending_broadcast_defaults_for_old_files_and_roundtrips() {
+        let dir = unique_dir("pending-broadcast");
+        let path = dir.join(RESERVATION_FILE_NAME);
+        // Ticket 035: files written before the pending marker existed must
+        // still load, with the marker defaulting to `false`.
+        std::fs::write(
+            &path,
+            r#"
+[[reservation]]
+inviter = "10.77.0.1"
+assigned = "10.77.0.2"
+nonce = "AAAAAAAAAAA"
+state = "offered"
+owner = true
+epoch = 1
+updated_at = 1
+"#,
+        )
+        .expect("seed old-format file");
+        let old = ReservationBook::load(&path).expect("old file loads");
+        assert!(
+            !old.entries()[0].pending_broadcast,
+            "an absent marker must default to false"
+        );
+
+        // The offline config stage marks the entry pending until the engine
+        // broadcasts it.
+        let mut book = ReservationBook::new();
+        book.merge(
+            entry(
+                "10.77.0.1",
+                "10.77.0.2",
+                7,
+                ReservationState::Offered,
+                true,
+                1,
+            )
+            .with_pending_broadcast(true),
+        );
+        book.save(&path, None).expect("save pending entry");
+        let reloaded = ReservationBook::load(&path).expect("reload");
+        assert!(reloaded.entries()[0].pending_broadcast);
+
+        // Only a successful broadcast clears the marker; clearing is itself
+        // persisted so a restart does not rebroadcast forever.
+        let mut cleared = reloaded.clone();
+        assert!(cleared.clear_pending_broadcast());
+        assert!(!cleared.entries()[0].pending_broadcast);
+        cleared.save(&path, None).expect("save cleared entry");
+        assert!(!ReservationBook::load(&path).expect("reload cleared").entries()[0]
+            .pending_broadcast);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_pending_local_entry_conflicting_with_a_persisted_peer_or_reservation_is_reported() {
+        let mut book = ReservationBook::new();
+        book.merge(
+            entry(
+                "10.77.0.1",
+                "10.77.0.2",
+                7,
+                ReservationState::Offered,
+                true,
+                1,
+            )
+            .with_pending_broadcast(true),
+        );
+        let mut persisted = HashSet::new();
+        persisted.insert(ip("10.77.0.2"));
+        let message = book
+            .pending_broadcast_conflict(&persisted)
+            .expect("pending address is already a persisted peer");
+        assert!(message.contains("10.77.0.2"), "{message}");
+        assert!(message.contains("reserve cancel"), "{message}");
+
+        // Another active reservation for the same address is a conflict too.
+        // Load it from disk: `merge` would deterministically release one of
+        // them, while an on-disk conflict is exactly what startup must detect.
+        let dir = unique_dir("pending-conflict");
+        let path = dir.join(RESERVATION_FILE_NAME);
+        std::fs::write(
+            &path,
+            r#"
+[[reservation]]
+inviter = "10.77.0.1"
+assigned = "10.77.0.3"
+nonce = "AAAAAAAAAAA"
+state = "offered"
+owner = true
+epoch = 1
+updated_at = 1
+pending_broadcast = true
+
+[[reservation]]
+inviter = "10.77.0.2"
+assigned = "10.77.0.3"
+nonce = "AQEBAQEBAQE"
+state = "offered"
+owner = false
+epoch = 1
+updated_at = 1
+"#,
+        )
+        .expect("seed conflicting file");
+        let book = ReservationBook::load(&path).expect("both entries load");
+        let message = book
+            .pending_broadcast_conflict(&HashSet::new())
+            .expect("another reservation claims the same address");
+        assert!(message.contains("10.77.0.3"), "{message}");
+        assert!(message.contains("reserve cancel"), "{message}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
