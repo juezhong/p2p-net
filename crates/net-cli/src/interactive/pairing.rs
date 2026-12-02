@@ -60,7 +60,10 @@ fn handle_response(response: &ControlResponse) -> Result<PairingTexts, String> {
 
 fn select_peer(config: &NetworkConfig) -> Result<VirtualIp, String> {
     match config.peers.as_slice() {
-        [] => Err("配置里没有 peer；请删除配置后重新运行 `p2p-net` 初始化".to_string()),
+        [] => Err(
+            "配置里没有 peer；请先用 `p2p-net config init` 生成配置，再用 `invite` 配对"
+                .to_string(),
+        ),
         [only] => Ok(only.virtual_ip),
         peers => {
             println!("有多个 peer，请选择：");
@@ -119,11 +122,18 @@ fn invite_peer(invite: &str) -> Result<VirtualIp, String> {
     Ok(envelope.ip)
 }
 
+/// Bare `invite`: allocate the next sequential address, then invite it (020).
 pub(super) fn pair_create(config: &NetworkConfig) -> Result<(), String> {
     let snapshot = fetch_snapshot()?;
     let runtime_peers: Vec<VirtualIp> = snapshot.peers.iter().map(|peer| peer.peer).collect();
     let peer = allocate_next_peer(config, &runtime_peers)?;
     println!("已分配地址: {peer}");
+    pair_create_for(peer)
+}
+
+/// `invite <IP>` and the allocated path: create an INVITE for `peer` without
+/// allocating a new address, then show the REPLY flow and comparison code.
+pub(super) fn pair_create_for(peer: VirtualIp) -> Result<(), String> {
     let response = send_command(CoreCommand::Pair {
         peer,
         action: PairAction::CreateInvite,
@@ -135,7 +145,7 @@ pub(super) fn pair_create(config: &NetworkConfig) -> Result<(), String> {
     println!("把上面的 INVITE 发给对方。");
     let reply = super::prompt("对方回复后粘贴 REPLY（直接回车跳过）: ")?;
     if reply.is_empty() {
-        println!("已生成 INVITE；稍后可再执行创建邀请。");
+        println!("已生成 INVITE；稍后可再执行 `invite` 继续。");
         return Ok(());
     }
     let response = send_command(CoreCommand::Pair {
@@ -167,8 +177,14 @@ pub(super) fn pair_join(invite: &str) -> Result<(), String> {
     confirm_pairing(remote_ip)
 }
 
+/// Bare `disconnect`: ask which configured peer to close, then close it.
 pub(super) fn disconnect(config: &NetworkConfig) -> Result<(), String> {
     let peer = select_peer(config)?;
+    disconnect_peer(peer)
+}
+
+/// `disconnect <IP>`: close exactly one peer session.
+pub(super) fn disconnect_peer(peer: VirtualIp) -> Result<(), String> {
     let response = send_command(CoreCommand::Disconnect { peer })?;
     handle_response(&response)?;
     println!("peer {peer} 已断开。");
