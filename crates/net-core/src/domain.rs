@@ -82,6 +82,13 @@ pub enum Command {
         /// Pairing step.
         action: PairAction,
     },
+    /// Bare `invite`: the actor allocates the next temporary address and
+    /// generates the INVITE (ticket 027).
+    ///
+    /// Allocation is serialized in the actor, so two concurrent bare invites
+    /// see each other's reservations and receive distinct addresses even
+    /// before either pairing is confirmed.
+    CreateNewInvite,
     /// Cancel an in-flight pairing for one peer.
     CancelPairing {
         /// Peer whose pairing is cancelled.

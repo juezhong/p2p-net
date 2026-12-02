@@ -119,17 +119,31 @@ fn snapshot_or_error(response: &ControlResponse) -> Result<&StatusSnapshot, Exit
 
 /// Format `peers` output. Only `Connected` is a live session; every other
 /// state is explicitly rendered as “未连接/未信任” so the listing never implies
-/// that a configured or idle peer is trusted (SPEC §9.2).
+/// that a configured or idle peer is trusted (SPEC §9.2). Temporary invitation
+/// addresses are listed separately and marked as not persisted (ticket 027).
 pub(crate) fn peers_report(snapshot: &StatusSnapshot) -> String {
     let mut output = format!("引擎: {}\n", engine_state_zh(snapshot.engine));
     if snapshot.peers.is_empty() {
-        output.push_str("没有配置 peer\n");
-        return output;
+        output.push_str("没有已持久化 peer\n");
+    } else {
+        output.push_str(&format!("已持久化 peer: {}\n", snapshot.peers.len()));
+        for peer in &snapshot.peers {
+            output.push_str(&peer_line(peer));
+            output.push('\n');
+        }
     }
-    output.push_str(&format!("已配置 peer: {}\n", snapshot.peers.len()));
-    for peer in &snapshot.peers {
-        output.push_str(&peer_line(peer));
-        output.push('\n');
+    if !snapshot.reservations.is_empty() {
+        output.push_str(&format!(
+            "待确认邀请占用地址: {}\n",
+            snapshot.reservations.len()
+        ));
+        for reservation in &snapshot.reservations {
+            output.push_str(&format!(
+                "地址 {}: {}（未持久化）\n",
+                reservation.peer,
+                session_state_zh(reservation.state)
+            ));
+        }
     }
     output
 }
@@ -285,6 +299,16 @@ pub(crate) fn print_status(snapshot: &StatusSnapshot) {
             peer.stats.drop_reconnecting
         );
     }
+    if !snapshot.reservations.is_empty() {
+        println!("待确认邀请占用地址: {}", snapshot.reservations.len());
+        for reservation in &snapshot.reservations {
+            println!(
+                "地址 {}: {}（未持久化）",
+                reservation.peer,
+                session_state_zh(reservation.state)
+            );
+        }
+    }
 }
 
 fn exit_code(error: &NetError) -> ExitCode {
@@ -331,6 +355,7 @@ mod tests {
                     control_available: false,
                 },
             ],
+            reservations: Vec::new(),
             drop_unknown_destination: 7,
             drop_invalid: 9,
             introduction: net_core::actor::IntroductionStatus::default(),
@@ -462,10 +487,33 @@ mod tests {
         let report = peers_report(&StatusSnapshot {
             engine: EngineState::Running,
             peers: Vec::new(),
+            reservations: Vec::new(),
             drop_unknown_destination: 0,
             drop_invalid: 0,
             introduction: net_core::actor::IntroductionStatus::default(),
         });
-        assert!(report.contains("没有配置 peer"), "{report}");
+        assert!(report.contains("没有已持久化 peer"), "{report}");
+    }
+
+    #[test]
+    fn pending_invite_reservations_are_not_reported_as_peers() {
+        let report = peers_report(&StatusSnapshot {
+            engine: EngineState::Running,
+            peers: Vec::new(),
+            reservations: vec![net_core::actor::ReservationStatus {
+                peer: vip("10.77.0.2"),
+                state: SessionState::Pairing,
+            }],
+            drop_unknown_destination: 0,
+            drop_invalid: 0,
+            introduction: net_core::actor::IntroductionStatus::default(),
+        });
+        assert!(report.contains("没有已持久化 peer"), "{report}");
+        assert!(report.contains("待确认邀请占用地址: 1"), "{report}");
+        assert!(
+            report.contains("地址 10.77.0.2: 配对中（未持久化）"),
+            "{report}"
+        );
+        assert!(!report.contains("peer 10.77.0.2"), "{report}");
     }
 }
