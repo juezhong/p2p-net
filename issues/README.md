@@ -42,6 +42,14 @@
 | [027](027-invite-address-lifetime.md) | 地址：邀请失败不占用地址 |
 | [028](028-verify-local-no-release.md) | 本地验证（不发布） |
 | [029](029-release-rc5.md) | 发布 rc.5 |
+| [030](030-config-init-input-and-guidance.md) | UX：config init 接收短入网凭证 |
+| [031](031-manual-pairing-timeout-and-reply.md) | 配对：取消超时与 6 位码 |
+| [032](032-pairing-persistence-and-control-consistency.md) | 一致性：持久化与控制面 |
+| [033](033-address-reservation-ack-and-broadcast.md) | 地址：预留持久化、回执与广播 |
+| [034](034-invite-reuses-reservation-address.md) | 地址：连接阶段不再分配/推荐地址 |
+| [035](035-config-mode-reserve.md) | UX：config 模式凭证与离线冲突防护 |
+| [036](036-reserve-cli-syntax-and-help.md) | UX：reserve 语法、帮助与严格分阶段文案 |
+| [037](037-simplify-pairing-flow.md) | UX：简化配对流程（严格分阶段） |
 
 ## SDK 基线
 

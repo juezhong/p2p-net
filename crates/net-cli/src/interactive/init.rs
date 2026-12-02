@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use net_core::config::{load_config, NetworkConfig};
-use net_core::config_store::{write_config_atomic, Owner};
+use net_core::config_store::{write_config_atomic_new, Owner};
 
 /// Load and validate a configuration, rendering the error in Chinese.
 pub(crate) fn load_valid_config(path: &Path) -> Result<NetworkConfig, String> {
@@ -19,14 +19,16 @@ pub(crate) fn load_valid_config(path: &Path) -> Result<NetworkConfig, String> {
     Ok(config)
 }
 
-/// Render, write and re-validate a generated config through the shared atomic
-/// writer (same-directory temporary file + rename, mode 0600, optional owner).
+/// Render and create a generated config through the shared atomic writer
+/// (same-directory temporary file, validated before an atomic no-replace
+/// link, mode 0600, optional owner). A config created concurrently by another
+/// `config init` or an engine write-back is never overwritten.
 pub(crate) fn persist_config(
     path: &Path,
     config: &NetworkConfig,
     owner: Option<Owner>,
 ) -> Result<(), String> {
-    write_config_atomic(path, config, owner)
+    write_config_atomic_new(path, config, owner)
         .map_err(|error| format!("写入配置 {} 失败: {error}", path.display()))
 }
 

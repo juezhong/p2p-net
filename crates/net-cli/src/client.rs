@@ -4,18 +4,30 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
-use net_core::actor::{PeerStatus, StatusSnapshot};
+use net_core::actor::{PeerStatus, ReservationStatus, StatusSnapshot};
 use net_core::config::VirtualIp;
 use net_core::control::{
     default_socket_path, ControlRequest, ControlResponse, MAX_CONTROL_LINE_BYTES,
 };
 use net_core::domain::{Command, Event, PairAction, PairingPrompt, SessionState};
 use net_core::error::NetError;
+use net_core::reservation::{ReservationState, ReserveMode};
 
-use crate::labels::{engine_state_zh, session_state_zh};
+use crate::labels::{engine_state_zh, reservation_line_zh, reservation_state_zh, session_state_zh};
 
 /// Message used whenever the control socket cannot be reached (SPEC §11).
 const RUN_FIRST: &str = "先运行 p2p-net run";
+
+/// Connection-stage instruction printed right after an INVITE is generated.
+///
+/// Ticket 036/037: connection-stage output must not mention config-stage
+/// material (short credential, `config init`, `reserve`).
+pub(crate) const INVITE_NEXT_STEP: &str =
+    "把上面的 INVITE 发给对方，让对方启动引擎后运行 `join` 粘贴。";
+
+/// Header that clearly separates the connection-stage INVITE from the
+/// config-stage acknowledgement in `reserve ack` (ticket 037).
+pub(crate) const RESERVE_ACK_CONNECTION_HEADER: &str = "连接阶段（与上面的配置阶段分开）：";
 
 /// Client-side control-socket failure, shared with `doctor`.
 pub(crate) enum ClientError {
@@ -105,7 +117,262 @@ pub fn disconnect(peer: Option<VirtualIp>, all: bool) -> ExitCode {
     }
 }
 
-/// Extract a status snapshot or print the daemon's error.
+/// `reserve` / `reserve new`: allocate an address, print only the short
+/// credential and the joiner's `config init` steps (tickets 033/036). This is
+/// the config stage, not the connection-stage SDK `invite`.
+///
+/// The bare-`reserve` guard lives in `net-core` (`ReserveMode::Bare`): the
+/// engine or offline config stage returns the authoritative refusal, and this
+/// client only renders it (ticket 036/035).
+pub fn reserve(mode: ReserveMode) -> ExitCode {
+    let command = match mode {
+        ReserveMode::Bare => Command::Reserve,
+        ReserveMode::New => Command::ReserveNew,
+    };
+    match send(command) {
+        Ok(response) => {
+            if let Some(error) = &response.error {
+                eprintln!("{}: {error}", error.category());
+                return exit_code(error);
+            }
+            for event in &response.events {
+                if let Event::JoinCredential { credential, .. } = event {
+                    print_join_credential(credential);
+                } else {
+                    print_reservation_event(event);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => report_client_error(error),
+    }
+}
+
+/// `reserve list`: list the engine's active reservations.
+pub fn reserve_list() -> ExitCode {
+    match send(Command::QueryStatus) {
+        Ok(response) => match snapshot_or_error(&response) {
+            Ok(snapshot) => {
+                print!("{}", reservations_report(snapshot));
+                ExitCode::SUCCESS
+            }
+            Err(code) => code,
+        },
+        Err(error) => report_client_error(error),
+    }
+}
+
+/// Render active reservations for `reserve list` and the bare-`reserve` guard.
+///
+/// Uses the shared line renderer so the engine list and the offline
+/// `reservations.toml` list use the same vocabulary, and it includes the
+/// pending-broadcast marker (ticket 035).
+pub(crate) fn reservations_report(snapshot: &StatusSnapshot) -> String {
+    let mut output = String::from("地址预留（活跃）:\n");
+    if let Some(error) = &snapshot.reservation_error {
+        output.push_str(&format!("预留文件错误（已阻止新地址分配）: {error}\n"));
+    }
+    if snapshot.reservations.is_empty() {
+        output.push_str("没有活跃预留\n");
+        return output;
+    }
+    for entry in &snapshot.reservations {
+        output.push_str(&reservation_line_zh(
+            entry.peer,
+            entry.state,
+            entry.inviter,
+            entry.owner,
+            entry.persisted,
+            entry.pending_broadcast,
+        ));
+        output.push('\n');
+    }
+    output
+}
+
+/// Print the short credential and the joiner's `config init` steps exactly
+/// once. The credential is never written to logs or files.
+///
+/// Ticket 036: this is config-stage output only. It must not mention the
+/// connection-stage `invite`/`join`/INVITE.
+pub(crate) fn join_credential_text(credential: &str) -> String {
+    let mut text = String::new();
+    text.push_str("入网凭证（配置阶段使用；请发给加入方，只需这一个短文本）:\n");
+    text.push_str(credential);
+    text.push_str("\n\n");
+    text.push_str(
+        "说明：这是配置阶段的短凭证，请只通过可信渠道发给加入方，并按下面的配置阶段步骤完成。\n",
+    );
+    text.push_str("加入方步骤（无需 root）:\n");
+    text.push_str("  1) 运行 `p2p-net config init`\n");
+    text.push_str("  2) 选择 2（加入方）\n");
+    text.push_str("  3) 粘贴上面的入网凭证\n");
+    text.push_str(
+        "加入方会生成一个 `p2pack1:` 回执；请把回执发回，然后执行 `p2p-net reserve ack <回执>`。\n",
+    );
+    text
+}
+
+pub(crate) fn print_join_credential(credential: &str) {
+    print!("{}", join_credential_text(credential));
+}
+
+/// `reserve ack`: paste the joiner's short receipt. A successful engine-mode
+/// acknowledgement also returns the connection-stage INVITE for that same
+/// address (ticket 037).
+pub fn reserve_ack(receipt: String) -> ExitCode {
+    match send(Command::ReserveAck { receipt }) {
+        Ok(response) => {
+            // Print events first: when INVITE generation failed the
+            // acknowledgement already succeeded and must still be reported.
+            print_reserve_ack_events(&response.events);
+            if let Some(error) = &response.error {
+                eprintln!("{}: {error}", error.category());
+                return exit_code(error);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => report_client_error(error),
+    }
+}
+
+/// `reserve cancel <IP>`: owner explicit release, persisted then broadcast.
+pub fn reserve_cancel(peer: VirtualIp) -> ExitCode {
+    match send(Command::ReserveCancel { peer }) {
+        Ok(response) => report_reservation_response(&response),
+        Err(error) => report_client_error(error),
+    }
+}
+
+/// `reserve forget <INVITER> <IP>`: local removal of an orphan remote entry.
+///
+/// `--yes` skips the prompt for scripts; otherwise the operator must confirm
+/// because the joiner may still use the address.
+pub fn reserve_forget(inviter: VirtualIp, peer: VirtualIp, yes: bool) -> ExitCode {
+    if !yes {
+        eprint!(
+            "确认让本机忘记 {inviter} 对地址 {peer} 的远程预留？加入方可能仍在使用该地址 [y/N]: "
+        );
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err() {
+            eprintln!("reserve forget: 无法读取确认输入");
+            return ExitCode::from(2);
+        }
+        if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "是") {
+            println!("已取消，未删除任何预留。");
+            return ExitCode::SUCCESS;
+        }
+    }
+    match send(Command::ReserveForget { inviter, peer }) {
+        Ok(response) => report_reservation_response(&response),
+        Err(error) => report_client_error(error),
+    }
+}
+
+fn report_reservation_response(response: &ControlResponse) -> ExitCode {
+    if let Some(error) = &response.error {
+        eprintln!("{}: {error}", error.category());
+        return exit_code(error);
+    }
+    for event in &response.events {
+        print_reservation_event(event);
+    }
+    ExitCode::SUCCESS
+}
+
+/// One reservation event rendered as a line, if it has a human-facing form.
+pub(crate) fn reservation_event_text(event: &Event) -> Option<String> {
+    match event {
+        Event::ReservationState {
+            inviter,
+            assigned,
+            state,
+            owner,
+            persisted,
+        } => {
+            let scope = if *owner { "本机" } else { "远程" };
+            let persistence = if *persisted {
+                "已持久化"
+            } else {
+                "未持久化（写盘失败，仍在内存中占用）"
+            };
+            Some(format!(
+                "地址 {assigned}: {}（{scope}，邀请方 {inviter}，{persistence}）",
+                reservation_state_zh(*state)
+            ))
+        }
+        Event::ReservationConflict {
+            assigned,
+            inviter,
+            winner,
+            local_lost,
+        } => {
+            if *local_lost {
+                Some(format!(
+                    "地址 {assigned} 冲突：本机（{inviter}）的预留已释放，胜方为 {winner}；请让加入方重新配置。"
+                ))
+            } else {
+                Some(format!(
+                    "地址 {assigned} 冲突：{inviter} 的预留已释放，胜方为 {winner}。"
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Print one reservation-related event shared by subcommands and the menu.
+pub(crate) fn print_reservation_event(event: &Event) {
+    let Some(text) = reservation_event_text(event) else {
+        return;
+    };
+    // Conflicts are warnings; state changes are normal output.
+    if matches!(event, Event::ReservationConflict { .. }) {
+        eprintln!("{text}");
+    } else {
+        println!("{text}");
+    }
+}
+
+/// Render a `reserve ack` outcome: the config-stage acknowledgement first,
+/// then a clearly separated connection-stage section with the copy/paste
+/// INVITE and one `join` instruction (ticket 037).
+///
+/// The connection section never mentions config-stage material (short
+/// credential, `config init`, `reserve`); without a generated INVITE the output
+/// stays config-only.
+pub(crate) fn reserve_ack_events_text(events: &[Event]) -> String {
+    let mut text = String::new();
+    for event in events {
+        match event {
+            Event::PairingPrompt(PairingPrompt::Invite { text: invite, .. }) => {
+                text.push('\n');
+                text.push_str(RESERVE_ACK_CONNECTION_HEADER);
+                text.push('\n');
+                // Ticket 034: make explicit that the connection stage reuses
+                // the already-confirmed address and never reallocates.
+                text.push_str("该 INVITE 复用已确认预留的同一地址，不重新分配新地址。\n");
+                text.push_str(&format!("邀请码 (INVITE):\n{invite}\n\n"));
+                text.push_str(INVITE_NEXT_STEP);
+                text.push('\n');
+            }
+            // The comparison code is never shown for human comparison.
+            Event::PairingPrompt(PairingPrompt::ComparisonCode { .. }) => {}
+            other => {
+                if let Some(line) = reservation_event_text(other) {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+            }
+        }
+    }
+    text
+}
+
+pub(crate) fn print_reserve_ack_events(events: &[Event]) {
+    print!("{}", reserve_ack_events_text(events));
+}
+
 fn snapshot_or_error(response: &ControlResponse) -> Result<&StatusSnapshot, ExitCode> {
     if let Some(error) = &response.error {
         eprintln!("{}: {error}", error.category());
@@ -132,20 +399,66 @@ pub(crate) fn peers_report(snapshot: &StatusSnapshot) -> String {
             output.push('\n');
         }
     }
-    if !snapshot.reservations.is_empty() {
+    if !snapshot.unpersisted_peers.is_empty() {
         output.push_str(&format!(
-            "待确认邀请占用地址: {}\n",
-            snapshot.reservations.len()
+            "已连接但未持久化: {}\n",
+            snapshot.unpersisted_peers.len()
         ));
-        for reservation in &snapshot.reservations {
+        for peer in &snapshot.unpersisted_peers {
             output.push_str(&format!(
-                "地址 {}: {}（未持久化）\n",
-                reservation.peer,
-                session_state_zh(reservation.state)
+                "peer {peer}: 已连接（地址簿未保存，后续成功写盘后会持久化）\n"
             ));
         }
     }
+    for line in reservation_report_lines(snapshot) {
+        output.push_str(&line);
+        output.push('\n');
+    }
     output
+}
+
+/// Partition reservations from committed peers (ticket 033):
+/// local Offered / local Acknowledged / remote Offered / remote
+/// Acknowledged, each marked not-online and not-persisted where applicable.
+fn reservation_report_lines(snapshot: &StatusSnapshot) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(error) = &snapshot.reservation_error {
+        lines.push(format!("预留文件错误（已阻止新地址分配）: {error}"));
+    }
+    for (owner, scope) in [(true, "本机"), (false, "远程")] {
+        for state in [ReservationState::Offered, ReservationState::Acknowledged] {
+            let entries: Vec<&ReservationStatus> = snapshot
+                .reservations
+                .iter()
+                .filter(|entry| entry.owner == owner && entry.state == state)
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            lines.push(format!(
+                "{scope}{}（未上线）: {}",
+                reservation_state_zh(state),
+                entries.len()
+            ));
+            for entry in entries {
+                let session = if entry.session == SessionState::Idle {
+                    String::new()
+                } else {
+                    format!("，{}", session_state_zh(entry.session))
+                };
+                let persistence = if entry.persisted {
+                    "已持久化"
+                } else {
+                    "未持久化"
+                };
+                lines.push(format!(
+                    "  地址 {}: 邀请方 {}，未上线{session}，{persistence}",
+                    entry.peer, entry.inviter
+                ));
+            }
+        }
+    }
+    lines
 }
 
 /// Shared ` generation=… rtt=… mtu=…` suffix for peer lines.
@@ -262,11 +575,20 @@ fn report_pair(response: &ControlResponse) -> ExitCode {
 }
 
 /// Print each pairing prompt exactly once (SPEC §9.1, §11).
+///
+/// Manual pairing auto-confirms the locally computed comparison code, so it is
+/// never shown as a user step. It is logged at DEBUG level for diagnostics.
 fn print_prompt(prompt: &PairingPrompt) {
     match prompt {
         PairingPrompt::Invite { text, .. } => println!("邀请码 (INVITE):\n{text}"),
         PairingPrompt::Reply { text, .. } => println!("回复码 (REPLY):\n{text}"),
-        PairingPrompt::ComparisonCode { code, .. } => println!("比较码: {code}"),
+        PairingPrompt::ComparisonCode { peer, code } => tracing::debug!(
+            peer = %peer,
+            comparison_code = %code,
+            event = "pairing_comparison_code",
+            category = "pairing",
+            "comparison code is internal; the CLI auto-confirms it"
+        ),
     }
 }
 
@@ -299,15 +621,14 @@ pub(crate) fn print_status(snapshot: &StatusSnapshot) {
             peer.stats.drop_reconnecting
         );
     }
-    if !snapshot.reservations.is_empty() {
-        println!("待确认邀请占用地址: {}", snapshot.reservations.len());
-        for reservation in &snapshot.reservations {
-            println!(
-                "地址 {}: {}（未持久化）",
-                reservation.peer,
-                session_state_zh(reservation.state)
-            );
+    if !snapshot.unpersisted_peers.is_empty() {
+        println!("已连接但未持久化: {}", snapshot.unpersisted_peers.len());
+        for peer in &snapshot.unpersisted_peers {
+            println!("peer {peer}: 已连接（地址簿未保存，后续成功写盘后会持久化）");
         }
+    }
+    for line in reservation_report_lines(snapshot) {
+        println!("{line}");
     }
 }
 
@@ -355,7 +676,10 @@ mod tests {
                     control_available: false,
                 },
             ],
+            unpersisted_peers: Vec::new(),
+            config_path: None,
             reservations: Vec::new(),
+            reservation_error: None,
             drop_unknown_destination: 7,
             drop_invalid: 9,
             introduction: net_core::actor::IntroductionStatus::default(),
@@ -414,6 +738,122 @@ mod tests {
                 "drop_invalid": 9
             })
         );
+    }
+
+    #[test]
+    fn reserve_credential_text_stays_in_the_config_stage() {
+        let text = join_credential_text("TESTCREDENTIAL");
+        assert!(text.contains("TESTCREDENTIAL"), "{text}");
+        assert!(text.contains("config init"), "{text}");
+        assert!(text.contains("reserve ack <回执>"), "{text}");
+        for forbidden in ["INVITE", "invite", "`join`", "连接阶段"] {
+            assert!(
+                !text.contains(forbidden),
+                "config-stage reserve output must not contain {forbidden:?}:\n{text}"
+            );
+        }
+    }
+
+    /// Ticket 037: one `reserve ack` outcome carries the config-stage
+    /// acknowledgement and the generated connection-stage INVITE. The renderer
+    /// must keep the two stages strictly separated.
+    #[test]
+    fn reserve_ack_text_keeps_the_connection_invite_in_its_own_section() {
+        let events = vec![
+            Event::ReservationState {
+                inviter: vip("10.77.0.1"),
+                assigned: vip("10.77.0.2"),
+                state: ReservationState::Acknowledged,
+                owner: true,
+                persisted: true,
+            },
+            Event::PairingPrompt(PairingPrompt::Invite {
+                peer: vip("10.77.0.2"),
+                text: "p2pnet1:INVITEBODY".to_string(),
+            }),
+        ];
+        let text = reserve_ack_events_text(&events);
+        let (config, connection) = text
+            .split_once(RESERVE_ACK_CONNECTION_HEADER)
+            .expect("the connection stage is explicitly separated");
+        assert!(config.contains("半确认"), "{text}");
+        for forbidden in ["INVITE", "invite", "`join`", "连接"] {
+            assert!(
+                !config.contains(forbidden),
+                "config-stage acknowledgement must not contain {forbidden:?}:\n{text}"
+            );
+        }
+        assert!(connection.contains("INVITEBODY"), "{text}");
+        assert!(connection.contains("启动引擎"), "{text}");
+        assert!(connection.contains("`join`"), "{text}");
+        // Ticket 034: the connection stage reuses the same address.
+        assert!(connection.contains("复用"), "{text}");
+        assert!(connection.contains("不重新分配"), "{text}");
+        for forbidden in ["p2pjoin1", "config init", "reserve"] {
+            assert!(
+                !connection.contains(forbidden),
+                "connection-stage section must not contain {forbidden:?}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn reserve_ack_text_without_an_invite_stays_config_only() {
+        let events = vec![Event::ReservationState {
+            inviter: vip("10.77.0.1"),
+            assigned: vip("10.77.0.2"),
+            state: ReservationState::Acknowledged,
+            owner: true,
+            persisted: true,
+        }];
+        let text = reserve_ack_events_text(&events);
+        assert!(text.contains("半确认"), "{text}");
+        for forbidden in ["INVITE", "invite", "`join`", "连接阶段"] {
+            assert!(
+                !text.contains(forbidden),
+                "without a generated INVITE the output is config-only:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn reservations_report_lists_active_local_and_remote_entries() {
+        let mut snapshot = snapshot();
+        snapshot.reservations = vec![
+            net_core::actor::ReservationStatus {
+                peer: vip("10.77.0.2"),
+                inviter: vip("10.77.0.1"),
+                state: ReservationState::Offered,
+                session: SessionState::Idle,
+                owner: true,
+                persisted: true,
+                pending_broadcast: true,
+            },
+            net_core::actor::ReservationStatus {
+                peer: vip("10.77.0.4"),
+                inviter: vip("10.77.0.3"),
+                state: ReservationState::Acknowledged,
+                session: SessionState::Idle,
+                owner: false,
+                persisted: false,
+                pending_broadcast: false,
+            },
+        ];
+        let report = reservations_report(&snapshot);
+        assert!(report.contains("地址 10.77.0.2: 半预留（本机"), "{report}");
+        assert!(report.contains("地址 10.77.0.4: 半确认（远程"), "{report}");
+        assert!(report.contains("未持久化"), "{report}");
+        assert!(
+            report.contains("待广播"),
+            "the engine list must expose pending_broadcast:\n{report}"
+        );
+    }
+
+    #[test]
+    fn reservations_report_is_explicit_when_empty() {
+        let mut snapshot = snapshot();
+        snapshot.reservations.clear();
+        assert!(reservations_report(&snapshot).contains("没有活跃预留"));
     }
 
     #[test]
@@ -483,11 +923,28 @@ mod tests {
     }
 
     #[test]
+    fn peers_report_lists_a_connected_but_unpersisted_peer() {
+        let mut snapshot = snapshot();
+        snapshot.unpersisted_peers = vec![vip("10.77.0.4")];
+
+        let report = peers_report(&snapshot);
+
+        assert!(report.contains("已连接但未持久化: 1"), "{report}");
+        assert!(
+            report.contains("peer 10.77.0.4: 已连接（地址簿未保存"),
+            "{report}"
+        );
+    }
+
+    #[test]
     fn empty_peer_list_is_reported_explicitly() {
         let report = peers_report(&StatusSnapshot {
             engine: EngineState::Running,
             peers: Vec::new(),
+            unpersisted_peers: Vec::new(),
+            config_path: None,
             reservations: Vec::new(),
+            reservation_error: None,
             drop_unknown_destination: 0,
             drop_invalid: 0,
             introduction: net_core::actor::IntroductionStatus::default(),
@@ -500,20 +957,67 @@ mod tests {
         let report = peers_report(&StatusSnapshot {
             engine: EngineState::Running,
             peers: Vec::new(),
+            unpersisted_peers: Vec::new(),
+            config_path: None,
             reservations: vec![net_core::actor::ReservationStatus {
                 peer: vip("10.77.0.2"),
-                state: SessionState::Pairing,
+                inviter: vip("10.77.0.1"),
+                state: ReservationState::Offered,
+                session: SessionState::Pairing,
+                owner: true,
+                persisted: true,
+                pending_broadcast: false,
             }],
+            reservation_error: None,
             drop_unknown_destination: 0,
             drop_invalid: 0,
             introduction: net_core::actor::IntroductionStatus::default(),
         });
         assert!(report.contains("没有已持久化 peer"), "{report}");
-        assert!(report.contains("待确认邀请占用地址: 1"), "{report}");
+        assert!(report.contains("本机半预留（未上线）: 1"), "{report}");
         assert!(
-            report.contains("地址 10.77.0.2: 配对中（未持久化）"),
+            report.contains("地址 10.77.0.2: 邀请方 10.77.0.1，未上线，配对中，已持久化"),
             "{report}"
         );
         assert!(!report.contains("peer 10.77.0.2"), "{report}");
+    }
+
+    #[test]
+    fn reservations_are_partitioned_by_owner_and_state() {
+        let mut snapshot = snapshot();
+        snapshot.reservations = vec![
+            net_core::actor::ReservationStatus {
+                peer: vip("10.77.0.2"),
+                inviter: vip("10.77.0.1"),
+                state: ReservationState::Offered,
+                session: SessionState::Idle,
+                owner: true,
+                persisted: false,
+                pending_broadcast: false,
+            },
+            net_core::actor::ReservationStatus {
+                peer: vip("10.77.0.3"),
+                inviter: vip("10.77.0.2"),
+                state: ReservationState::Acknowledged,
+                session: SessionState::Idle,
+                owner: false,
+                persisted: true,
+                pending_broadcast: false,
+            },
+        ];
+        let report = peers_report(&snapshot);
+        assert!(report.contains("本机半预留（未上线）: 1"), "{report}");
+        assert!(report.contains("远程半确认（未上线）: 1"), "{report}");
+        assert!(report.contains("未持久化"), "{report}");
+        assert!(report.contains("邀请方 10.77.0.2"), "{report}");
+    }
+
+    #[test]
+    fn a_reservation_store_error_is_reported_and_blocks_allocation() {
+        let mut snapshot = snapshot();
+        snapshot.reservation_error = Some("parse reservations.toml: boom".to_string());
+        let report = peers_report(&snapshot);
+        assert!(report.contains("预留文件错误"), "{report}");
+        assert!(report.contains("阻止新地址分配"), "{report}");
     }
 }

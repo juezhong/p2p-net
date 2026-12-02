@@ -56,6 +56,52 @@ pub enum ConfigError {
     /// A configuration file path was unsafe (for example a symlink).
     #[error("unsafe configuration path: {0}")]
     UnsafePath(String),
+    /// The address book could not be persisted after the peer connected.
+    #[error("{0}")]
+    Persist(String),
+    /// The persistent reservation file could not be read, parsed or written.
+    ///
+    /// Allocation is blocked until the operator repairs or explicitly removes
+    /// the file; it is never treated as "no reservations" (ticket 033).
+    #[error("reservation store unavailable: {0}")]
+    ReservationStore(String),
+    /// An explicit reservation command referenced a missing or inconsistent
+    /// reservation.
+    #[error("reservation error: {0}")]
+    Reservation(String),
+    /// Text that should have been an IPv4 address was not one.
+    ///
+    /// Deliberately carries no copy of the input: the user may have pasted a
+    /// full credential or pairing text by mistake.
+    #[error("invalid IPv4 address")]
+    InvalidAddress,
+}
+
+/// Errors from the config-stage join credential/receipt (ticket 030).
+///
+/// No variant stores the credential or receipt text: errors are shown on the
+/// terminal and may be logged, while the texts must stay out of both.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialError {
+    /// Missing prefix, bad base64url, or a payload of the wrong length.
+    #[error("malformed credential text")]
+    Malformed,
+    /// The payload version is not [`crate::credential::CREDENTIAL_VERSION`].
+    #[error("unsupported credential version {0}")]
+    UnsupportedVersion(u8),
+    /// The payload names a network other than the fixed v0.1 network.
+    #[error("unsupported credential network {0}")]
+    UnsupportedNet(u8),
+    /// An address was outside `10.77.0.0/24`, a network/broadcast address, or
+    /// an assigned address outside `.2`–`.254`.
+    #[error("invalid address in credential")]
+    InvalidAddress,
+    /// The roster was empty, too large, duplicated, or missing a required IP.
+    #[error("invalid roster: {0}")]
+    InvalidRoster(&'static str),
+    /// Reading OS randomness failed.
+    #[error("cannot read random bytes: {0}")]
+    Random(String),
 }
 
 impl ConfigError {
@@ -99,10 +145,14 @@ pub enum RouteError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PairingError {
-    /// The remote side rejected pairing.
-    #[error("pairing rejected by peer")]
+    /// The remote side rejected pairing, or the operator rejected the local
+    /// confirmation.
+    #[error("配对已被拒绝；请确认双方使用同一对 INVITE/REPLY 后重试")]
     Rejected,
     /// Pairing timed out.
+    ///
+    /// Retained for wire compatibility; manual pairing no longer has an
+    /// application-level timeout, so this variant is not produced.
     #[error("pairing timed out")]
     Timeout,
     /// The comparison codes did not match.
@@ -122,6 +172,27 @@ pub enum PairingError {
         /// Virtual IP found in the pairing envelope.
         actual: VirtualIp,
     },
+    /// There is no live pairing session for this peer.
+    #[error("配对会话已取消或不存在；请重新执行 invite（邀请方）或 join（加入方）")]
+    NoActiveSession,
+    /// The session exists but the requested step is not ready yet.
+    #[error("配对尚未就绪：{0}")]
+    NotReady(String),
+    /// The peer already has an active (or connecting) session.
+    #[error("peer 已有活动会话；请先执行 disconnect，再重新配对")]
+    AlreadyConnected,
+    /// The peer has no session that could be disconnected.
+    #[error("peer 未连接；无需 disconnect。如需重新配对，请执行 invite")]
+    NotConnected,
+    /// The SDK rejected a REPLY and consumed the one-time creator state.
+    ///
+    /// Envelope-level errors are retryable, but the SDK's `PendingCreator` is
+    /// consumed by `receive_reply_now` even on failure. The inviter must
+    /// generate a fresh INVITE; the same INVITE cannot be retried.
+    #[error(
+        "SDK 已拒绝该 REPLY，本次 INVITE 的一次性状态已消耗；请重新执行 invite 生成新的 INVITE，并让加入方重新 join"
+    )]
+    FreshInviteRequired,
 }
 
 /// Transport/link errors.
@@ -242,6 +313,14 @@ mod tests {
             (NetError::Pairing(PairingError::Timeout), 5),
             (NetError::Pairing(PairingError::CodeMismatch), 5),
             (NetError::Pairing(PairingError::Rejected), 5),
+            (NetError::Pairing(PairingError::NoActiveSession), 5),
+            (
+                NetError::Pairing(PairingError::NotReady("not ready".into())),
+                5,
+            ),
+            (NetError::Pairing(PairingError::AlreadyConnected), 5),
+            (NetError::Pairing(PairingError::NotConnected), 5),
+            (NetError::Pairing(PairingError::FreshInviteRequired), 5),
             (NetError::Transport(TransportError::LinkClosed), 6),
             (NetError::Transport(TransportError::DatagramUnsupported), 6),
             (NetError::Transport(TransportError::MtuTooSmall), 6),
@@ -284,5 +363,35 @@ mod tests {
         assert_eq!(error.exit_code(), 7);
         assert!(!NetError::Internal("ordinary command failure".into()).is_fatal_panic());
         assert!(!NetError::Tun(TunError::Io("closed".into())).is_fatal_panic());
+    }
+
+    #[test]
+    fn user_correctable_pairing_errors_are_actionable_chinese() {
+        let cases = [
+            (
+                NetError::Pairing(PairingError::NoActiveSession),
+                "重新执行 invite",
+            ),
+            (
+                NetError::Pairing(PairingError::AlreadyConnected),
+                "先执行 disconnect",
+            ),
+            (NetError::Pairing(PairingError::NotConnected), "peer 未连接"),
+            (
+                NetError::Pairing(PairingError::FreshInviteRequired),
+                "新的 INVITE",
+            ),
+            (
+                NetError::Pairing(PairingError::NotReady("地址簿尚未合并".into())),
+                "地址簿尚未合并",
+            ),
+        ];
+        for (error, needle) in cases {
+            assert_eq!(error.exit_code(), 5, "{error:?}");
+            assert!(
+                error.to_string().contains(needle),
+                "{error:?} must mention {needle}"
+            );
+        }
     }
 }

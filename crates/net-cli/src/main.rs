@@ -16,6 +16,7 @@ use std::process::ExitCode;
 use clap::{ArgGroup, Parser, Subcommand};
 use net_core::config::VirtualIp;
 use net_core::domain::PairAction;
+use net_core::reservation::ReserveMode;
 
 #[derive(Debug, Parser)]
 #[command(name = "p2p-net", version, about = "安全的三层 P2P 虚拟网络")]
@@ -80,12 +81,22 @@ enum Commands {
             allow_hyphen_values = true
         )]
         reply: Option<String>,
-        /// 接受显示的比较码并连接。
+        /// 自动确认本端比较码并连接（脚本/兼容用途；交互配对已自动确认）。
         #[arg(long, group = "pair_action")]
         confirm: bool,
-        /// 拒绝显示的比较码。
+        /// 中止本次配对（不连接）。
         #[arg(long, group = "pair_action")]
         reject: bool,
+    },
+    /// 配置阶段地址预留（不是连接阶段的 SDK `invite`）。
+    ///
+    /// 裸 `reserve` 在已有活跃本地预留时不会重复分配；`reserve new` 显式
+    /// 为另一个加入方新建；`reserve ack [RECEIPT]` 粘贴或内联回执；
+    /// `reserve list` 列出活跃预留；`reserve cancel` 显式释放；
+    /// `reserve forget` 在本机删除一条孤儿远程预留。
+    Reserve {
+        #[command(subcommand)]
+        action: Option<ReserveCommands>,
     },
     /// 列出已配置的 peer 及其实时会话状态。
     ///
@@ -111,6 +122,37 @@ enum Commands {
     },
     /// 诊断 TUN、能力、配置、控制 socket 与 DATAGRAM。
     Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+enum ReserveCommands {
+    /// 显式新建：即使本机已有活跃本地预留，也为另一个加入方分配地址。
+    New,
+    /// 列出本机/远程活跃预留及状态。
+    List,
+    /// 粘贴加入方回传的 `p2pack1:` 回执，推进到半确认并广播。
+    ///
+    /// 省略 `RECEIPT` 时从 stdin 读取一行；内联回执保留原始大小写。
+    Ack {
+        /// 回执文本（省略时从 stdin 读取一行；`-` 表示读取全部 stdin）。
+        #[arg(value_name = "RECEIPT", allow_hyphen_values = true)]
+        receipt: Option<String>,
+    },
+    /// 邀请方显式释放某地址的本地预留（写 Released 后广播）。
+    Cancel {
+        /// 要释放的地址。
+        peer: VirtualIp,
+    },
+    /// 成员在本机删除一条孤儿远程预留（不广播）。
+    Forget {
+        /// 原邀请方地址。
+        inviter: VirtualIp,
+        /// 要忘记的分配地址。
+        peer: VirtualIp,
+        /// 跳过交互确认（脚本使用）。
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -181,6 +223,22 @@ fn main() -> ExitCode {
         },
         Some(Commands::Peers) => client::peers(),
         Some(Commands::Status { json }) => client::status(json),
+        Some(Commands::Reserve { action }) => match action {
+            None => client::reserve(ReserveMode::Bare),
+            Some(ReserveCommands::New) => client::reserve(ReserveMode::New),
+            Some(ReserveCommands::List) => client::reserve_list(),
+            Some(ReserveCommands::Ack { receipt }) => match read_receipt(receipt) {
+                Ok(receipt) => client::reserve_ack(receipt),
+                Err(message) => {
+                    eprintln!("reserve ack: {message}");
+                    ExitCode::from(2)
+                }
+            },
+            Some(ReserveCommands::Cancel { peer }) => client::reserve_cancel(peer),
+            Some(ReserveCommands::Forget { inviter, peer, yes }) => {
+                client::reserve_forget(inviter, peer, yes)
+            }
+        },
         Some(Commands::Disconnect { peer, all }) => client::disconnect(peer, all),
         Some(Commands::Doctor) => doctor::run(config.as_deref()),
     }
@@ -225,6 +283,24 @@ fn read_text(value: String) -> Result<String, String> {
     Ok(text.trim().to_string())
 }
 
+/// `reserve ack` accepts an inline receipt or reads one line from stdin.
+fn read_receipt(receipt: Option<String>) -> Result<String, String> {
+    match receipt {
+        Some(receipt) => read_text(receipt),
+        None => {
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|err| format!("无法从 stdin 读取回执: {err}"))?;
+            let receipt = line.trim().to_string();
+            if receipt.is_empty() {
+                return Err("未提供回执".to_string());
+            }
+            Ok(receipt)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,7 +333,11 @@ mod tests {
             .render_help()
             .to_string();
         assert!(pair_help.contains("配对"), "{pair_help}");
-        assert!(pair_help.contains("比较码"), "{pair_help}");
+        assert!(pair_help.contains("自动确认"), "{pair_help}");
+        assert!(
+            !pair_help.contains("显示的比较码"),
+            "manual pairing must not ask the user to compare codes: {pair_help}"
+        );
     }
 
     #[test]
@@ -481,6 +561,90 @@ mod tests {
         let cli = parse(&["p2p-net", "--config", "/data/p2p/config.toml"]).unwrap();
         assert!(cli.command.is_none());
         assert_eq!(cli.config, Some(PathBuf::from("/data/p2p/config.toml")));
+    }
+
+    #[test]
+    fn reserve_subcommands_parse() {
+        assert!(matches!(
+            parse(&["p2p-net", "reserve"]).unwrap().command,
+            Some(Commands::Reserve { action: None })
+        ));
+        assert!(matches!(
+            parse(&["p2p-net", "reserve", "new"]).unwrap().command,
+            Some(Commands::Reserve {
+                action: Some(ReserveCommands::New)
+            })
+        ));
+        assert!(matches!(
+            parse(&["p2p-net", "reserve", "list"]).unwrap().command,
+            Some(Commands::Reserve {
+                action: Some(ReserveCommands::List)
+            })
+        ));
+        match parse(&["p2p-net", "reserve", "ack", "p2pack1:AbCdEf"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Reserve {
+                action: Some(ReserveCommands::Ack { receipt }),
+            }) => assert_eq!(
+                receipt.as_deref(),
+                Some("p2pack1:AbCdEf"),
+                "inline receipts keep their original case"
+            ),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(matches!(
+            parse(&["p2p-net", "reserve", "ack"]).unwrap().command,
+            Some(Commands::Reserve {
+                action: Some(ReserveCommands::Ack { receipt: None })
+            })
+        ));
+        match parse(&["p2p-net", "reserve", "cancel", "10.77.0.3"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Reserve {
+                action: Some(ReserveCommands::Cancel { peer }),
+            }) => assert_eq!(peer.to_string(), "10.77.0.3"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&[
+            "p2p-net",
+            "reserve",
+            "forget",
+            "10.77.0.1",
+            "10.77.0.3",
+            "--yes",
+        ])
+        .unwrap()
+        .command
+        {
+            Some(Commands::Reserve {
+                action: Some(ReserveCommands::Forget { inviter, peer, yes }),
+            }) => {
+                assert_eq!(inviter.to_string(), "10.77.0.1");
+                assert_eq!(peer.to_string(), "10.77.0.3");
+                assert!(yes);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reserve_help_lists_every_form() {
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("reserve")
+            .expect("reserve subcommand")
+            .render_help()
+            .to_string();
+        for needle in ["new", "list", "ack", "cancel", "forget"] {
+            assert!(
+                help.contains(needle),
+                "reserve help missing {needle:?}: {help}"
+            );
+        }
     }
 
     #[test]

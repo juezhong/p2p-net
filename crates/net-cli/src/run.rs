@@ -281,6 +281,14 @@ fn print_event(event: &Event, redaction: &Redaction) {
         // Pairing text is printed exactly once by the `pair` client, and
         // periodic link statistics are surfaced by `status`.
         Event::LinkStats { .. } | Event::PairingPrompt(_) => {}
+        // The short credential is printed once by `reserve`; it is never
+        // logged by the foreground engine.
+        Event::JoinCredential { .. } => {}
+        // Reservation events share one renderer with the `reserve` subcommands
+        // so their wording and persistence markers cannot drift.
+        Event::ReservationState { .. } | Event::ReservationConflict { .. } => {
+            crate::client::print_reservation_event(event);
+        }
     }
 }
 

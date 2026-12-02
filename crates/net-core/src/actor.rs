@@ -6,48 +6,62 @@
 //! creation run in child tasks and report back through an internal channel.
 //!
 //! The actor enforces the v0.1 pairing rules: one pairing per peer at a time
-//! (a new request supersedes the previous one), a 120 s step timeout and a
-//! `Connected` session only after the link reports a usable DATAGRAM size.
+//! (a new request supersedes the previous one), no application-level pairing
+//! or connection timeout, and a `Connected` session only after the link
+//! reports a usable DATAGRAM size.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::{sleep_until, Instant};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::config::{NetworkConfig, VirtualIp, MAX_PEERS};
+#[cfg(test)]
+use crate::config::MAX_PEERS;
+use crate::config::{load_config, NetworkConfig, PeerConfig, VirtualIp};
 use crate::config_init::derive_self_ip;
 use crate::config_store::{write_peers_atomic, Owner};
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
+use crate::credential::{JoinNonce, JoinReceipt};
 use crate::domain::{
     Command, EngineState, Event, PairAction, PairingOrigin, PairingPrompt, SessionState,
 };
 use crate::engine::DataPlaneHandle;
 use crate::error::{ConfigError, NetError, PairingError};
 use crate::introduction::{
-    is_deterministic_creator, select_introducer, validate_pair_offer, ControlBody, ControlDedup,
-    ControlMessage, ControlTransport,
+    is_deterministic_creator, select_introducer, validate_address_reservation, validate_pair_offer,
+    ControlBody, ControlDedup, ControlMessage, ControlTransport,
 };
 use crate::link::{LinkStats, PacketLink};
 use crate::pairing::{address_mismatch_message, decode_envelope, Pairing};
+use crate::reservation::{
+    allocate_offered, bare_reserve_refusal, reservation_path_for, reservation_write_hint,
+    Reservation, ReservationBook, ReservationKey, ReservationState, ReserveMode, DEFAULT_TTL,
+};
 use crate::roster;
 use crate::sdk_link::transport_tuning;
 use crate::util::catch_panic;
 
-/// Default pairing step timeout (SPEC §9.1).
-pub const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 /// Capacity of the actor command channel.
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
 /// Maximum automatic introduction attempts per target between success/failure.
 const MAX_INTRODUCTIONS: u32 = 3;
 /// Base retry delay after a failed introduction (grows linearly, capped).
 const INTRODUCTION_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Current Unix time in seconds, used only for the reservation audit field.
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
 
 /// One in-flight pairing session, abstracted so tests can replace the SDK.
 ///
@@ -71,12 +85,13 @@ pub(crate) trait PairingFlow: Send + Sync {
 /// Creates pairing flows and their out-of-band text.
 #[async_trait]
 pub(crate) trait PairingBackend: Send + Sync {
-    /// Creator side. `assignment` carries the v2 assigned address and roster.
+    /// Creator side. `roster` is the connection-stage address book (ticket
+    /// 034); it never carries a recommended configuration address.
     async fn create(
         &self,
         peer: VirtualIp,
         self_ip: VirtualIp,
-        assignment: Option<(VirtualIp, Vec<VirtualIp>)>,
+        roster: Vec<VirtualIp>,
     ) -> Result<(Box<dyn PairingFlow>, String), NetError>;
 
     /// Joiner side.
@@ -97,14 +112,9 @@ impl PairingBackend for SdkPairingBackend {
         &self,
         peer: VirtualIp,
         self_ip: VirtualIp,
-        assignment: Option<(VirtualIp, Vec<VirtualIp>)>,
+        roster: Vec<VirtualIp>,
     ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
-        let (pairing, text) = match assignment {
-            Some((assigned, book)) => {
-                Pairing::create_assigning(peer, self_ip, assigned, book).await?
-            }
-            None => Pairing::create(peer, self_ip).await?,
-        };
+        let (pairing, text) = Pairing::create_with_roster(peer, self_ip, roster).await?;
         Ok((Box::new(pairing), text))
     }
 
@@ -174,17 +184,31 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// One temporary address reserved by an in-flight invitation (ticket 027).
+/// One config-stage address reservation shown by `status`/`peers`
+/// (ticket 033).
 ///
-/// A reservation exists only in the running actor. It is not a configured
-/// peer: `status`/`peers` list it separately so an address that has merely
-/// been handed out in an INVITE is never mistaken for a persisted member.
+/// A reservation exists before the joiner connects. It is not a configured
+/// peer: `status`/`peers` list it separately so an address that has merely been
+/// handed out in a credential is never mistaken for a persisted member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReservationStatus {
-    /// Temporarily reserved virtual IP.
+    /// Assigned virtual IP (kept first for display compatibility).
     pub peer: VirtualIp,
-    /// Session state that currently owns the reservation.
-    pub state: SessionState,
+    /// Owner/inviter that generated the reservation.
+    pub inviter: VirtualIp,
+    /// Persistent reservation state (`offered`/`acknowledged`).
+    pub state: ReservationState,
+    /// Session state, if a connection-stage invite is also live.
+    pub session: SessionState,
+    /// Whether this node created the reservation.
+    pub owner: bool,
+    /// Whether the state was written to `reservations.toml`.
+    pub persisted: bool,
+    /// Whether an offline write is still waiting for the engine's first
+    /// broadcast (ticket 035). Omitted from JSON while false so old snapshots
+    /// stay byte-for-byte stable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending_broadcast: bool,
 }
 
 /// Aggregate introduction activity for `status`/`doctor` (ticket 021).
@@ -226,11 +250,33 @@ pub struct StatusSnapshot {
     pub engine: EngineState,
     /// One entry per configured peer, in configuration order.
     pub peers: Vec<PeerStatus>,
-    /// Temporary addresses reserved by in-flight invitations, sorted by
-    /// address (ticket 027). Never persisted and released on cancel, reject,
-    /// timeout, connection failure or process exit.
+    /// Peers that connected successfully but whose address-book write failed.
+    ///
+    /// They are still connected, so `status`/`peers` must not hide them; a
+    /// later successful merge persists them. Omitted while empty so existing
+    /// snapshots stay byte-for-byte stable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpersisted_peers: Vec<VirtualIp>,
+    /// Absolute path of the configuration file the engine loaded, if any.
+    ///
+    /// Attaching clients compare this with their requested path so two
+    /// different configurations are never silently mixed. Omitted when the
+    /// engine has no writable configuration path (old-output compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<PathBuf>,
+    /// Temporary addresses reserved by invitations, sorted by address
+    /// (ticket 027/033). Never confused with persisted peers. Pairing cancel,
+    /// rejection, connection failure or engine exit does not release them;
+    /// only an explicit reservation cancel/delete or deleting the
+    /// reservation/config file does (ticket 031/033).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reservations: Vec<ReservationStatus>,
+    /// Reservation store fault that currently blocks new allocation.
+    ///
+    /// A corrupt/unreadable `reservations.toml` is never treated as "no
+    /// reservations" (ticket 033).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_error: Option<String>,
     /// Data-plane-wide count of packets with no known destination.
     pub drop_unknown_destination: u64,
     /// Data-plane-wide count of malformed packets (SPEC §5.3).
@@ -279,27 +325,16 @@ pub struct ActorHandle {
 }
 
 impl ActorHandle {
-    /// Spawn the actor with the production pairing timeout.
+    /// Spawn the actor. Manual pairing has no application-level timeout.
     pub fn spawn(
         config: NetworkConfig,
         data_plane: DataPlaneHandle,
         events: broadcast::Sender<Event>,
     ) -> Self {
-        Self::spawn_with_timeout(config, data_plane, events, PAIRING_TIMEOUT)
-    }
-
-    /// Spawn the actor with an explicit pairing timeout (tests use this).
-    pub fn spawn_with_timeout(
-        config: NetworkConfig,
-        data_plane: DataPlaneHandle,
-        events: broadcast::Sender<Event>,
-        pairing_timeout: Duration,
-    ) -> Self {
         Self::spawn_inner(
             config,
             data_plane,
             events,
-            pairing_timeout,
             None,
             None,
             Arc::new(SdkPairingBackend),
@@ -314,15 +349,7 @@ impl ActorHandle {
         events: broadcast::Sender<Event>,
         backend: Arc<dyn PairingBackend>,
     ) -> Self {
-        Self::spawn_inner(
-            config,
-            data_plane,
-            events,
-            PAIRING_TIMEOUT,
-            None,
-            None,
-            backend,
-        )
+        Self::spawn_inner(config, data_plane, events, None, None, backend)
     }
 
     /// Spawn the actor with a writable configuration path (ticket 020).
@@ -342,7 +369,6 @@ impl ActorHandle {
             config,
             data_plane,
             events,
-            PAIRING_TIMEOUT,
             Some(config_path),
             owner,
             Arc::new(SdkPairingBackend),
@@ -353,7 +379,6 @@ impl ActorHandle {
         config: NetworkConfig,
         data_plane: DataPlaneHandle,
         events: broadcast::Sender<Event>,
-        pairing_timeout: Duration,
         config_path: Option<PathBuf>,
         owner: Option<Owner>,
         backend: Arc<dyn PairingBackend>,
@@ -363,6 +388,24 @@ impl ActorHandle {
         let engine_events = events.subscribe();
         let stop = data_plane.stop_sender();
         let task_events = events.clone();
+        let reservation_path = config_path.as_deref().map(reservation_path_for);
+        let (reservations, reservation_error) = match &reservation_path {
+            Some(path) => match ReservationBook::load(path) {
+                Ok(book) => (book, None),
+                Err(error) => {
+                    warn!(
+                        event = "reservation_store_unavailable",
+                        category = "config",
+                        path = %path.display(),
+                        error = %error,
+                        "reservation file is unreadable; new address allocation is blocked"
+                    );
+                    (ReservationBook::new(), Some(error.to_string()))
+                }
+            },
+            None => (ReservationBook::new(), None),
+        };
+        let reservations_synced = reservation_path.is_none();
         let actor = Actor {
             config,
             config_path,
@@ -375,11 +418,15 @@ impl ActorHandle {
             engine_events,
             engine: EngineState::Starting,
             sessions: SessionTable::new(),
-            pairing_timeout,
             backend,
             controls: HashMap::new(),
             rosters: HashMap::new(),
-            reservations: HashSet::new(),
+            reservations,
+            reservation_path,
+            reservation_error,
+            unpersisted_reservations: BTreeSet::new(),
+            reservations_synced,
+            unpersisted: BTreeSet::new(),
             introduced_by: HashMap::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
@@ -476,7 +523,8 @@ struct PairingStart {
     peer: VirtualIp,
     kind: PromptKind,
     invite: Option<String>,
-    assignment: Option<(VirtualIp, Vec<VirtualIp>)>,
+    /// Connection-stage address book carried by a creator INVITE (ticket 034).
+    roster: Vec<VirtualIp>,
     /// Peers to merge into the local address book and persist only after the
     /// authenticated connection succeeds (ticket 026). Cancellation, failure
     /// and timeout leave the configuration untouched.
@@ -484,6 +532,12 @@ struct PairingStart {
     origin: PairingOrigin,
     introduced_by: Option<VirtualIp>,
     reply: Option<oneshot::Sender<CommandOutcome>>,
+    /// Events produced earlier in the same command that must travel with the
+    /// pairing outcome. Ticket 037 uses this so one `reserve ack` command
+    /// reports the config-stage acknowledgement **and** the generated
+    /// connection-stage INVITE (or the acknowledgement plus an actionable
+    /// error when INVITE generation fails).
+    success_prefix: Vec<Event>,
 }
 
 enum Feedback {
@@ -511,7 +565,6 @@ struct PeerRecord {
     pairing_id: u64,
     pairing: Option<Box<dyn PairingFlow>>,
     job: Option<JoinHandle<()>>,
-    deadline: Option<Instant>,
     /// When this peer's pairing flow started, for `duration_ms` audit logs.
     started_at: Option<Instant>,
     pending: Option<oneshot::Sender<CommandOutcome>>,
@@ -521,6 +574,9 @@ struct PeerRecord {
     origin: PairingOrigin,
     /// Introducer for an introduced session.
     introduced_by: Option<VirtualIp>,
+    /// Earlier-stage events returned together with the generated text (ticket
+    /// 037).
+    success_prefix: Vec<Event>,
 }
 
 impl PeerRecord {
@@ -530,12 +586,12 @@ impl PeerRecord {
             pairing_id: 0,
             pairing: None,
             job: None,
-            deadline: None,
             started_at: None,
             pending: None,
             commit: None,
             origin: PairingOrigin::Manual,
             introduced_by: None,
+            success_prefix: Vec::new(),
         }
     }
 
@@ -584,19 +640,11 @@ impl SessionTable {
         self.records.get_mut(&peer)
     }
 
-    fn earliest_deadline(&self) -> Option<Instant> {
-        self.records
-            .values()
-            .filter_map(|record| record.deadline)
-            .min()
-    }
-
     /// Start a pairing session, replacing any previous one for `peer`.
-    fn start_pairing(
-        &mut self,
-        peer: VirtualIp,
-        deadline: Instant,
-    ) -> Result<(u64, Option<PeerRecord>), NetError> {
+    ///
+    /// The session has no deadline: it ends only on an explicit cancel, an
+    /// engine stop, process exit, a successful commit or a connection failure.
+    fn start_pairing(&mut self, peer: VirtualIp) -> Result<(u64, Option<PeerRecord>), NetError> {
         ensure_pairing_allowed(self.state(peer))?;
         let pairing_id = self.next_pairing_id;
         self.next_pairing_id += 1;
@@ -607,12 +655,12 @@ impl SessionTable {
                 pairing_id,
                 pairing: None,
                 job: None,
-                deadline: Some(deadline),
                 started_at: Some(Instant::now()),
                 pending: None,
                 commit: None,
                 origin: PairingOrigin::Manual,
                 introduced_by: None,
+                success_prefix: Vec::new(),
             },
         );
         Ok((pairing_id, previous))
@@ -627,9 +675,9 @@ fn ensure_pairing_allowed(state: SessionState) -> Result<(), NetError> {
         | SessionState::Pairing
         | SessionState::Failed
         | SessionState::Closed => Ok(()),
-        SessionState::Connecting | SessionState::Connected | SessionState::Reconnecting => Err(
-            NetError::Internal("peer already has an active session; disconnect first".to_string()),
-        ),
+        SessionState::Connecting | SessionState::Connected | SessionState::Reconnecting => {
+            Err(PairingError::AlreadyConnected.into())
+        }
     }
 }
 
@@ -642,18 +690,7 @@ fn ensure_disconnectable(state: SessionState) -> Result<(), NetError> {
         | SessionState::Connected
         | SessionState::Reconnecting
         | SessionState::Failed => Ok(()),
-        _ => Err(NetError::Internal("peer is not connected".to_string())),
-    }
-}
-
-/// Outcome of a deadline that expired while in `state`.
-///
-/// Pairing steps return to `Idle` (SPEC §9.1); only the connect phase is a
-/// terminal failure (SPEC §6.4).
-fn timed_out_state(state: SessionState) -> SessionState {
-    match state {
-        SessionState::Pairing => SessionState::Idle,
-        _ => SessionState::Failed,
+        _ => Err(PairingError::NotConnected.into()),
     }
 }
 
@@ -716,15 +753,40 @@ struct Actor {
     engine_events: broadcast::Receiver<Event>,
     engine: EngineState,
     sessions: SessionTable,
-    pairing_timeout: Duration,
     backend: Arc<dyn PairingBackend>,
     /// Authenticated control stream per connected peer.
     controls: HashMap<VirtualIp, Arc<dyn ControlTransport>>,
     /// Latest address book received from each peer.
     rosters: HashMap<VirtualIp, Vec<VirtualIp>>,
-    /// In-memory temporary addresses reserved by in-flight invitations
-    /// (ticket 027). Dropped with the actor; never written to disk.
-    reservations: HashSet<VirtualIp>,
+    /// Persistent reservation book: local owner entries plus remote entries
+    /// (ticket 033). Loaded from `reservations.toml` at startup and written
+    /// before a state change is broadcast or used by the allocator.
+    reservations: ReservationBook,
+    /// Reservation file path (next to `config.toml`); `None` keeps the book in
+    /// memory only (tests / no writable configuration path).
+    reservation_path: Option<PathBuf>,
+    /// Unreadable/unwritable reservation store. While set, every new address
+    /// allocation is blocked instead of silently starting from an empty book.
+    reservation_error: Option<String>,
+    /// Entries kept in memory after a failed write; they still make the
+    /// allocator skip the address but `status` marks them "not persisted".
+    ///
+    /// Naming note: this is the reservation-file counterpart of
+    /// [`Self::unpersisted`] (connected peers). A key here has no durable
+    /// `reservations.toml` entry; a read-back failure after a successful rename
+    /// reconciles memory from disk and removes the marker instead.
+    unpersisted_reservations: BTreeSet<ReservationKey>,
+    /// Whether a reservation snapshot was exchanged after the roster sync.
+    /// New allocation is refused until this is true for a node with peers.
+    reservations_synced: bool,
+    /// Connected peers whose address-book write failed. Kept in memory so
+    /// `status` cannot hide them and a later merge cannot drop them.
+    ///
+    /// Naming note: this set feeds [`StatusSnapshot::unpersisted_peers`]; it is
+    /// distinct from [`Self::unpersisted_reservations`], which tracks
+    /// config-stage reservation entries kept only in memory. `peers` means
+    /// committed members, `reservations` means address half-states.
+    unpersisted: BTreeSet<VirtualIp>,
     /// Peers successfully introduced by an authenticated introducer.
     introduced_by: HashMap<VirtualIp, VirtualIp>,
     /// In-flight introduced pairing per peer (creator or target side).
@@ -742,6 +804,14 @@ struct Actor {
 
 impl Actor {
     async fn run(mut self) {
+        // A reservation whose address is already a persisted peer is stale
+        // (the peer table is the committed state); drop it before serving.
+        self.prune_persisted();
+        // Ticket 035: an offline reservation that conflicts with a persisted
+        // peer or another reservation blocks allocation instead of being
+        // silently overwritten. Only an explicit `reserve cancel` clears it.
+        self.detect_pending_broadcast_conflicts();
+        self.rebroadcast_pending_reservations().await;
         self.engine = EngineState::Running;
         info!(
             event = "engine_started",
@@ -751,17 +821,8 @@ impl Actor {
         let _ = self.events.send(Event::EngineState(EngineState::Running));
 
         loop {
-            let deadline = self.sessions.earliest_deadline();
-            let timer = async {
-                match deadline {
-                    Some(deadline) => sleep_until(deadline).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-
             tokio::select! {
                 biased;
-                _ = timer => self.expire_deadlines(),
                 message = self.commands.recv() => match message {
                     Some(ActorMessage::Execute { command, reply }) => {
                         self.handle_command(command, reply).await;
@@ -803,11 +864,18 @@ impl Actor {
                 self.shutdown_engine().await;
                 let _ = reply.send(CommandOutcome::default());
             }
-            Command::Pair { peer, action } => self.handle_pair(peer, action, reply),
-            Command::CreateNewInvite => self.create_invite(None, reply),
+            Command::Pair { peer, action } => self.handle_pair(peer, action, reply).await,
+            Command::CreateNewInvite => self.create_invite(None, reply).await,
             Command::CancelPairing { peer } => self.handle_cancel_pairing(peer, reply),
             Command::Disconnect { peer } => self.handle_disconnect(peer, reply),
             Command::DisconnectAll => self.handle_disconnect_all(reply),
+            Command::Reserve => self.handle_reserve(ReserveMode::Bare, reply).await,
+            Command::ReserveNew => self.handle_reserve(ReserveMode::New, reply).await,
+            Command::ReserveAck { receipt } => self.handle_reserve_ack(&receipt, reply).await,
+            Command::ReserveCancel { peer } => self.handle_reserve_cancel(peer, reply).await,
+            Command::ReserveForget { inviter, peer } => {
+                self.handle_reserve_forget(inviter, peer, reply)
+            }
             Command::QueryStatus => {
                 let status = self.status();
                 let _ = reply.send(CommandOutcome {
@@ -818,7 +886,7 @@ impl Actor {
         }
     }
 
-    fn handle_pair(
+    async fn handle_pair(
         &mut self,
         peer: VirtualIp,
         action: PairAction,
@@ -829,7 +897,7 @@ impl Actor {
         // merge on success; cancellation, rejection, timeout and process exit
         // simply drop it (the address stays available for a later invite).
         match action {
-            PairAction::CreateInvite => self.create_invite(Some(peer), reply),
+            PairAction::CreateInvite => self.create_invite(Some(peer), reply).await,
             PairAction::JoinInvite { invite } => {
                 let candidates = match self.merge_invite_roster(&invite, peer) {
                     Ok(candidates) => candidates,
@@ -846,12 +914,13 @@ impl Actor {
                     peer,
                     kind: PromptKind::Reply,
                     invite: Some(invite),
-                    assignment: None,
+                    roster: Vec::new(),
                     // Import the INVITE address book only after connecting.
                     commit: Some(candidates),
                     origin: PairingOrigin::Manual,
                     introduced_by: None,
                     reply: Some(reply),
+                    success_prefix: Vec::new(),
                 });
             }
             PairAction::SubmitReply { reply: text } => self.submit_reply(peer, text, reply),
@@ -859,68 +928,671 @@ impl Actor {
         }
     }
 
-    /// Drop a temporary address reservation so a later invite may reuse it
-    /// (ticket 027). Process exit drops the whole table automatically.
-    fn release_reservation(&mut self, peer: VirtualIp) {
-        if self.reservations.remove(&peer) {
-            debug!(
-                peer = %peer,
-                event = "invite_reservation_released",
-                category = "pairing",
-                "temporary invite address returned to the available pool"
-            );
-        }
-    }
-
-    /// Start an invitation, allocating a temporary address when `requested`
-    /// is `None` (bare `invite`) and reserving a lease for a peer that is not
-    /// yet persisted (ticket 027).
+    /// Start a connection-stage invitation that **reuses** an existing address
+    /// (ticket 034). It never allocates or recommends a new configuration
+    /// address: allocation belongs to the config-stage `reserve` path only.
     ///
-    /// This runs inside the actor's serial command loop, so a second bare
-    /// invite sees the first reservation and receives a distinct address even
-    /// before either pairing is confirmed. The reservation is in-memory only
-    /// and is removed when the session ends without a successful commit.
-    fn create_invite(
+    /// `requested` is `Some(peer)` for `invite <IP>` (a configured peer or an
+    /// active local reservation) and `None` for bare `invite` (the sole active
+    /// `Acknowledged` reservation). Ambiguous or missing reservations fail with
+    /// an actionable config-category error.
+    async fn create_invite(
         &mut self,
         requested: Option<VirtualIp>,
         reply: oneshot::Sender<CommandOutcome>,
     ) {
-        let (assigned, needs_commit) = match self.resolve_invite_address(requested) {
-            Ok(resolved) => resolved,
+        let assigned = match self.reuse_invite_address(requested) {
+            Ok(assigned) => assigned,
             Err(error) => return fail_command(&self.events, error, reply),
         };
-        // The INVITE roster must name the inviter, every known member and the
-        // freshly assigned temporary address (ticket 026 §3, ticket 027).
+        self.start_connection_invite(assigned, Vec::new(), reply);
+    }
+
+    /// Start the connection-stage INVITE for an address that is already
+    /// configured or reserved (ticket 034/037). It never allocates.
+    ///
+    /// `success_prefix` carries earlier-stage events from the same command
+    /// (the `reserve ack` acknowledgement) so they are returned together with
+    /// the INVITE, or with an actionable error if generation fails.
+    fn start_connection_invite(
+        &mut self,
+        assigned: VirtualIp,
+        success_prefix: Vec<Event>,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
+        // The INVITE roster names the inviter, every known member and the
+        // reused reservation address (ticket 034). It never carries the
+        // address as a recommendation on the wire.
         let mut book = roster::address_book(&self.config);
         if !book.contains(&assigned) {
             book.push(assigned);
         }
-        let started = self.start_pairing(PairingStart {
+        // A configured peer is already a member; a reserved address must be
+        // committed only after the authenticated connection succeeds.
+        let needs_commit = !self
+            .config
+            .peers
+            .iter()
+            .any(|entry| entry.virtual_ip == assigned);
+        let _ = self.start_pairing(PairingStart {
             peer: assigned,
             kind: PromptKind::Invite,
             invite: None,
-            assignment: Some((assigned, book)),
+            roster: book,
             commit: needs_commit.then(|| vec![assigned]),
             origin: PairingOrigin::Manual,
             introduced_by: None,
             reply: Some(reply),
+            success_prefix,
         });
-        if started && needs_commit {
-            self.reservations.insert(assigned);
+    }
+
+    /// Build a fresh local owner entry (`Offered`/`Acknowledged`/`Released`).
+    ///
+    /// The entry is marked `pending_broadcast` before the write so a crash
+    /// between the atomic write and the broadcast is recoverable: the engine
+    /// rebroadcasts pending local entries on startup and clears the marker only
+    /// after a successful send (ticket 035).
+    fn next_owner_entry(
+        &self,
+        assigned: VirtualIp,
+        nonce: JoinNonce,
+        state: ReservationState,
+    ) -> Reservation {
+        Reservation::new(
+            self.config.virtual_ip,
+            assigned,
+            nonce,
+            state,
+            true,
+            self.reservations.next_epoch(self.config.virtual_ip),
+            now_secs(),
+        )
+        .with_pending_broadcast(true)
+    }
+
+    /// Write one owner change to disk **before** exposing it to the actor or
+    /// broadcasting it. A failure leaves the in-memory book untouched, unless
+    /// the write already renamed a new file into place (for example a
+    /// post-rename read-back failure); in that case memory is reconciled from
+    /// disk so the allocator cannot hand the same address out twice.
+    fn commit_owner_entry(&mut self, entry: Reservation) -> Result<Reservation, NetError> {
+        let key = entry.key();
+        let mut next = self.reservations.clone();
+        next.merge(entry.clone());
+        let reservation_path = self.reservation_path.clone();
+        if let Some(path) = &reservation_path {
+            if let Err(error) = next.save(path, self.owner) {
+                self.reconcile_reservations_from_disk(path, &entry);
+                return Err(
+                    ConfigError::ReservationStore(reservation_write_hint(path, &error)).into(),
+                );
+            }
+        }
+        let stored = next.find(&key).cloned().unwrap_or_else(|| entry.clone());
+        if stored.state != entry.state || stored.epoch < entry.epoch {
+            // The tombstone or a stale entry swallowed the change; never
+            // report success for a state that was not actually written.
+            return Err(ConfigError::Reservation(format!(
+                "地址 {} 的预留状态未能推进到 {}",
+                entry.assigned,
+                entry.state.as_str()
+            ))
+            .into());
+        }
+        self.reservations = next;
+        self.unpersisted_reservations.remove(&key);
+        self.reservation_error = None;
+        Ok(stored)
+    }
+
+    /// Re-read the reservation file after a failed save.
+    ///
+    /// The rename may already have replaced the file even when the writer
+    /// reported an error (post-rename read-back failure). Adopting the on-disk
+    /// book keeps the allocator consistent with what is durable; a read failure
+    /// is logged and memory is left unchanged.
+    fn reconcile_reservations_from_disk(&mut self, path: &std::path::Path, intended: &Reservation) {
+        match ReservationBook::load(path) {
+            Ok(on_disk) => {
+                let landed = on_disk.find(&intended.key()).is_some_and(|stored| {
+                    stored.state == intended.state && stored.epoch >= intended.epoch
+                });
+                if landed {
+                    self.unpersisted_reservations.remove(&intended.key());
+                }
+                self.reservations = on_disk;
+                self.reservation_error = None;
+            }
+            Err(error) => warn!(
+                event = "reservation_reconcile_failed",
+                category = "config",
+                path = %path.display(),
+                error = %error,
+                "could not re-read the reservation file after a failed write"
+            ),
         }
     }
 
-    /// Resolve the address an INVITE should assign.
+    /// Persist the current book (used after merging a remote entry).
+    fn persist_current_book(&mut self) -> Result<(), NetError> {
+        let Some(path) = &self.reservation_path else {
+            return Ok(());
+        };
+        self.reservations.save(path, self.owner).map_err(|error| {
+            ConfigError::ReservationStore(reservation_write_hint(path, &error)).into()
+        })
+    }
+
+    /// `reserve`: allocate the next address, generate the short credential,
+    /// persist `Offered`, then broadcast. Nothing usable is printed before the
+    /// write succeeds.
     ///
-    /// `None` allocates the next address from configured peers plus live
-    /// reservations. An explicit address (ticket 026 `invite <IP>`) is only
-    /// for an already configured peer or an existing reservation; a brand-new
-    /// member must use bare `invite`, otherwise any same-subnet address could
-    /// be "reserved" and silently skip the address book.
-    fn resolve_invite_address(
-        &self,
-        requested: Option<VirtualIp>,
-    ) -> Result<(VirtualIp, bool), NetError> {
+    /// Bare `reserve` refuses while this node owns an active local reservation
+    /// so a repeated command does not silently create orphan addresses;
+    /// `reserve new` is the explicit opt-in (ticket 036).
+    async fn handle_reserve(&mut self, mode: ReserveMode, reply: oneshot::Sender<CommandOutcome>) {
+        if !mode.allows_existing() {
+            if let Some(message) = bare_reserve_refusal(&self.reservations.active_owner_addresses())
+            {
+                return fail_command(
+                    &self.events,
+                    ConfigError::Reservation(message).into(),
+                    reply,
+                );
+            }
+        }
+        match self.reserve_inner().await {
+            Ok((entry, credential)) => {
+                // Only the short credential and the joiner steps are printed;
+                // the assigned IP is embedded in the credential and must not
+                // be shown as something the user has to copy.
+                let events = vec![Event::JoinCredential {
+                    inviter: entry.inviter,
+                    assigned: entry.assigned,
+                    credential,
+                }];
+                let _ = reply.send(CommandOutcome::success(events));
+            }
+            Err(error) => fail_command(&self.events, error, reply),
+        }
+    }
+
+    async fn reserve_inner(&mut self) -> Result<(Reservation, String), NetError> {
+        self.ensure_may_allocate_new_address()?;
+        // Allocation, nonce, credential and `Offered` construction are shared
+        // with the offline config stage so the two paths cannot drift (ticket
+        // 035).
+        let draft = allocate_offered(&self.config, &self.reservations, true)?;
+        // `commit_owner_entry` writes before the book or network sees it.
+        let stored = self.commit_owner_entry(draft.reservation)?;
+        self.broadcast_reservation(&stored).await;
+        Ok((stored, draft.credential))
+    }
+
+    /// `reserve ack`: validate the returned short receipt and advance the
+    /// owner reservation from `Offered` to `Acknowledged`.
+    async fn handle_reserve_ack(&mut self, text: &str, reply: oneshot::Sender<CommandOutcome>) {
+        let receipt = match JoinReceipt::decode(text) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                return fail_command(
+                    &self.events,
+                    ConfigError::Reservation(format!("回执无效：{error}")).into(),
+                    reply,
+                )
+            }
+        };
+        if receipt.inviter() != self.config.virtual_ip {
+            return fail_command(
+                &self.events,
+                ConfigError::Reservation(format!(
+                    "回执的邀请方 {} 不是本机 {}",
+                    receipt.inviter(),
+                    self.config.virtual_ip
+                ))
+                .into(),
+                reply,
+            );
+        }
+        let Some(entry) = self.reservations.find_local(receipt.assigned()).cloned() else {
+            return fail_command(
+                &self.events,
+                ConfigError::Reservation(format!(
+                    "没有找到地址 {} 的未取消预留；请先执行 reserve",
+                    receipt.assigned()
+                ))
+                .into(),
+                reply,
+            );
+        };
+        if entry.nonce != receipt.nonce() {
+            return fail_command(
+                &self.events,
+                ConfigError::Reservation(format!(
+                    "回执 nonce 与地址 {} 的预留不匹配；请确认回执属于本次 reserve",
+                    entry.assigned
+                ))
+                .into(),
+                reply,
+            );
+        }
+        if entry.state == ReservationState::Acknowledged {
+            let event = self.reservation_event(&entry, self.reservation_persisted(&entry));
+            // Ticket 037: a repeated acknowledgement still returns the
+            // connection-stage INVITE for the same address (it never
+            // allocates or rolls the reservation back).
+            self.start_connection_invite(entry.assigned, vec![event], reply);
+            return;
+        }
+        let updated =
+            self.next_owner_entry(entry.assigned, entry.nonce, ReservationState::Acknowledged);
+        match self.commit_owner_entry(updated) {
+            Ok(stored) => {
+                self.broadcast_reservation(&stored).await;
+                // Ticket 037: after the acknowledgement is durably written and
+                // broadcast, generate the connection-stage INVITE for that
+                // same address. Never allocate a new one.
+                let event = self.reservation_event(&stored, true);
+                self.start_connection_invite(stored.assigned, vec![event], reply);
+            }
+            Err(error) => fail_command(&self.events, error, reply),
+        }
+    }
+
+    /// `reserve cancel <IP>`: explicit owner release. Writes `Released` before
+    /// broadcasting; no expiry and no automatic release exists.
+    async fn handle_reserve_cancel(
+        &mut self,
+        peer: VirtualIp,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
+        // Prefer an active reservation: after an earlier cancel, a `Released`
+        // tombstone for the same address may still exist. Falling back to it
+        // keeps a repeated cancel idempotent.
+        let entry = self
+            .reservations
+            .find_local(peer)
+            .or_else(|| self.reservations.find_local_any(peer))
+            .cloned();
+        let Some(entry) = entry else {
+            return fail_command(
+                &self.events,
+                ConfigError::Reservation(format!("本机没有地址 {peer} 的预留")).into(),
+                reply,
+            );
+        };
+        if entry.state == ReservationState::Released {
+            let event = self.reservation_event(&entry, self.reservation_persisted(&entry));
+            let _ = reply.send(CommandOutcome::success(vec![event]));
+            return;
+        }
+        let updated = self.next_owner_entry(peer, entry.nonce, ReservationState::Released);
+        match self.commit_owner_entry(updated) {
+            Ok(stored) => {
+                // A live connection-stage invite for this address must not
+                // later commit the released slot.
+                self.cancel_pairing_silently(peer);
+                self.broadcast_reservation(&stored).await;
+                let event = self.reservation_event(&stored, true);
+                let _ = reply.send(CommandOutcome::success(vec![event]));
+            }
+            Err(error) => fail_command(&self.events, error, reply),
+        }
+    }
+
+    /// `reserve forget <INVITER> <IP>`: member removes one orphan remote entry.
+    /// Local-only: never broadcast, never touches the owner's file.
+    fn handle_reserve_forget(
+        &mut self,
+        inviter: VirtualIp,
+        peer: VirtualIp,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
+        let Some(entry) = self.reservations.find_active_remote(inviter, peer).cloned() else {
+            let tombstone =
+                self.reservations.entries().iter().any(|entry| {
+                    !entry.owner && entry.inviter == inviter && entry.assigned == peer
+                });
+            let message = if tombstone {
+                format!("{inviter} 对地址 {peer} 的预留已经释放，无需 forget")
+            } else {
+                format!("没有找到 {inviter} 对地址 {peer} 的远程预留")
+            };
+            return fail_command(
+                &self.events,
+                ConfigError::Reservation(message).into(),
+                reply,
+            );
+        };
+        let mut next = self.reservations.clone();
+        next.forget_remote(inviter, peer);
+        let reservation_path = self.reservation_path.clone();
+        if let Some(path) = &reservation_path {
+            if let Err(error) = next.save(path, self.owner) {
+                // The rename may already have removed the entry; adopt disk so
+                // memory and the file do not diverge.
+                self.reconcile_reservations_from_disk(path, &entry);
+                return fail_command(
+                    &self.events,
+                    ConfigError::ReservationStore(reservation_write_hint(path, &error)).into(),
+                    reply,
+                );
+            }
+        }
+        self.reservations = next;
+        let known: HashSet<ReservationKey> = self
+            .reservations
+            .entries()
+            .iter()
+            .map(Reservation::key)
+            .collect();
+        self.unpersisted_reservations
+            .retain(|key| known.contains(key));
+        let event = Event::ReservationState {
+            inviter,
+            assigned: peer,
+            state: ReservationState::Released,
+            owner: false,
+            persisted: true,
+        };
+        let _ = reply.send(CommandOutcome::success(vec![event]));
+    }
+
+    fn reservation_event(&self, entry: &Reservation, persisted: bool) -> Event {
+        Event::ReservationState {
+            inviter: entry.inviter,
+            assigned: entry.assigned,
+            state: entry.state,
+            owner: entry.owner,
+            persisted,
+        }
+    }
+
+    fn reservation_persisted(&self, entry: &Reservation) -> bool {
+        self.reservation_path.is_none() || !self.unpersisted_reservations.contains(&entry.key())
+    }
+
+    /// Stop an in-flight pairing session without touching reservations.
+    fn cancel_pairing_silently(&mut self, peer: VirtualIp) {
+        let Some(record) = self.sessions.get_mut(peer) else {
+            return;
+        };
+        if !matches!(
+            record.state,
+            SessionState::Pairing | SessionState::Connecting
+        ) {
+            return;
+        }
+        record.abort_job();
+        record.resolve(CommandOutcome::failure(
+            PairingError::NoActiveSession.into(),
+        ));
+        record.pairing = None;
+        record.commit = None;
+        record.state = SessionState::Idle;
+        let _ = self.events.send(Event::PeerState {
+            peer,
+            state: SessionState::Idle,
+        });
+    }
+
+    /// Broadcast one reservation to every currently connected control peer.
+    ///
+    /// Returns whether at least one peer received it with no send error. A
+    /// pending local entry is cleared (and the file rewritten) only then; with
+    /// no connected control peer nothing was broadcast, so the marker stays for
+    /// the next connection's snapshot (ticket 035).
+    async fn broadcast_reservation(&mut self, entry: &Reservation) -> bool {
+        let peers: Vec<VirtualIp> = self.controls.keys().copied().collect();
+        if peers.is_empty() {
+            return false;
+        }
+        let mut all_sent = true;
+        for peer in peers {
+            let message = self.reservation_message(entry, peer, DEFAULT_TTL);
+            if self.send_control(peer, &message).await.is_err() {
+                all_sent = false;
+            }
+        }
+        if all_sent && entry.pending_broadcast {
+            self.mark_pending_broadcast_sent(&entry.key());
+        }
+        all_sent
+    }
+
+    /// Clear one entry's pending marker and persist the book.
+    ///
+    /// On a save failure memory keeps the marker so the entry can be retried
+    /// (the file may still say pending); the broadcast itself succeeded.
+    fn mark_pending_broadcast_sent(&mut self, key: &ReservationKey) {
+        let mut next = self.reservations.clone();
+        if !next.mark_broadcast(key) {
+            return;
+        }
+        if let Some(path) = &self.reservation_path {
+            if let Err(error) = next.save(path, self.owner) {
+                warn!(
+                    event = "reservation_broadcast_marker_persist_failed",
+                    category = "config",
+                    path = %path.display(),
+                    error = %error,
+                    "could not persist the cleared pending-broadcast marker"
+                );
+                return;
+            }
+        }
+        self.reservations = next;
+    }
+
+    /// Clear every pending marker after a full snapshot was delivered.
+    fn clear_pending_broadcast_after_snapshot(&mut self) {
+        let mut next = self.reservations.clone();
+        if !next.clear_pending_broadcast() {
+            return;
+        }
+        if let Some(path) = &self.reservation_path {
+            if let Err(error) = next.save(path, self.owner) {
+                warn!(
+                    event = "reservation_broadcast_marker_persist_failed",
+                    category = "config",
+                    path = %path.display(),
+                    error = %error,
+                    "could not persist cleared pending-broadcast markers"
+                );
+                return;
+            }
+        }
+        self.reservations = next;
+    }
+
+    /// Addresses this node treats as committed: the persisted peer table plus
+    /// every member named by a synced roster (ticket 035).
+    ///
+    /// The local peer table is authoritative for `prune_persisted`, but a
+    /// roster that names an address the local table has not persisted yet is
+    /// still a committed member for conflict purposes. At startup both are
+    /// empty, so this cannot change the normal path.
+    fn committed_addresses(&self) -> HashSet<VirtualIp> {
+        let mut addresses: HashSet<VirtualIp> = self
+            .config
+            .peers
+            .iter()
+            .map(|peer| peer.virtual_ip)
+            .collect();
+        for roster in self.rosters.values() {
+            addresses.extend(roster.iter().copied());
+        }
+        addresses
+    }
+
+    /// Detect a pending offline reservation that cannot be broadcast safely.
+    ///
+    /// Ticket 035: a conflict with a synced roster or another reservation
+    /// fails closed; the entry is kept (never silently pruned) and allocation
+    /// stays blocked until an explicit `reserve cancel`. A pending entry whose
+    /// address is already in the local peer table was committed and is pruned
+    /// by [`Self::prune_persisted`] before this runs.
+    fn detect_pending_broadcast_conflicts(&mut self) {
+        if self.reservation_error.is_some() {
+            return;
+        }
+        let persisted = self.committed_addresses();
+        let Some(message) = self.reservations.pending_broadcast_conflict(&persisted) else {
+            return;
+        };
+        warn!(
+            event = "reservation_pending_conflict",
+            category = "config",
+            error = %message,
+            "a pending offline reservation conflicts with committed state"
+        );
+        self.reservation_error = Some(message.clone());
+        let _ = self
+            .events
+            .send(Event::Error(ConfigError::ReservationStore(message).into()));
+    }
+
+    /// Rebroadcast every pending local reservation (ticket 035 startup path).
+    ///
+    /// With no connected peer this is a no-op that keeps the markers; the next
+    /// authenticated control connection sends a full snapshot and clears them.
+    async fn rebroadcast_pending_reservations(&mut self) {
+        if self.reservation_error.is_some() {
+            return;
+        }
+        let entries: Vec<Reservation> = self
+            .reservations
+            .pending_broadcast_entries()
+            .cloned()
+            .collect();
+        for entry in entries {
+            self.broadcast_reservation(&entry).await;
+        }
+    }
+
+    /// Send this node's full reservation book (including tombstones) to `peer`.
+    ///
+    /// Receiving a snapshot merges idempotently; absence from a snapshot never
+    /// deletes an entry. A successful send marks the reservation-sync gate and
+    /// clears pending-broadcast markers: the snapshot delivered them to the
+    /// connected mesh, and later peers receive the same snapshot on connect.
+    /// While a pending conflict is unresolved, conflicting local entries are
+    /// withheld rather than published (ticket 035 fails closed).
+    async fn send_reservation_snapshot(&mut self, peer: VirtualIp) {
+        let suppress_pending = self.reservation_error.is_some();
+        let entries: Vec<Reservation> = self
+            .reservations
+            .entries()
+            .iter()
+            .filter(|entry| !(suppress_pending && entry.owner && entry.pending_broadcast))
+            .cloned()
+            .collect();
+        let mut sent = true;
+        for entry in entries {
+            let message = self.reservation_message(&entry, peer, DEFAULT_TTL);
+            if self.send_control(peer, &message).await.is_err() {
+                sent = false;
+                break;
+            }
+        }
+        if sent && self.controls.contains_key(&peer) {
+            self.reservations_synced = true;
+            if !suppress_pending {
+                self.clear_pending_broadcast_after_snapshot();
+            }
+        }
+    }
+
+    /// Forward a reservation one hop (used by the receive path).
+    async fn forward_reservation(
+        &mut self,
+        entry: &Reservation,
+        except: VirtualIp,
+        origin: VirtualIp,
+        ttl: u8,
+    ) {
+        if ttl == 0 {
+            return;
+        }
+        let peers: Vec<VirtualIp> = self
+            .controls
+            .keys()
+            .copied()
+            .filter(|peer| *peer != except)
+            .collect();
+        for peer in peers {
+            let message = self.reservation_message_with_origin(entry, peer, origin, ttl - 1);
+            let _ = self.send_control(peer, &message).await;
+        }
+    }
+
+    fn reservation_message(
+        &mut self,
+        entry: &Reservation,
+        to: VirtualIp,
+        ttl: u8,
+    ) -> ControlMessage {
+        let origin = self.config.virtual_ip;
+        self.reservation_message_with_origin(entry, to, origin, ttl)
+    }
+
+    fn reservation_message_with_origin(
+        &mut self,
+        entry: &Reservation,
+        to: VirtualIp,
+        origin: VirtualIp,
+        ttl: u8,
+    ) -> ControlMessage {
+        let roster = if entry.owner {
+            let mut book = roster::address_book(&self.config);
+            if !book.contains(&entry.assigned) {
+                book.push(entry.assigned);
+            }
+            book
+        } else {
+            Vec::new()
+        };
+        self.next_message(
+            to,
+            ControlBody::AddressReservation {
+                state: entry.state,
+                inviter: entry.inviter,
+                assigned: entry.assigned,
+                nonce: entry.nonce,
+                roster,
+                epoch: entry.epoch,
+                origin,
+                ttl,
+            },
+        )
+    }
+
+    /// Resolve the address a **config-stage** `reserve` should allocate.
+    ///
+    /// This is the only path allowed to hand out a new address: it walks the
+    /// persisted peers plus every active reservation (local and remote). The
+    /// connection stage never calls it (ticket 034).
+    ///
+    /// Test-only helper: production allocation now goes through the shared
+    /// [`allocate_offered`] core.
+    #[cfg(test)]
+    fn allocate_reservation_address(&self) -> Result<VirtualIp, NetError> {
+        self.ensure_may_allocate_new_address()?;
+        self.ensure_invite_capacity()?;
+        let reserved = self.reservations.active_assigned();
+        Ok(roster::next_address_with_reserved(&self.config, &reserved)?)
+    }
+
+    /// Resolve the address a **connection-stage** INVITE should reuse.
+    ///
+    /// `Some(peer)` (`invite <IP>`) accepts an already configured peer or an
+    /// active local reservation (`Offered`/`Acknowledged`). Bare `invite`
+    /// accepts the sole active local `Acknowledged` reservation. Nothing here
+    /// allocates: multiple active reservations require an explicit choice and
+    /// no reservation at all points the user back to the config-stage
+    /// `reserve`/`reserve ack` flow.
+    fn reuse_invite_address(&self, requested: Option<VirtualIp>) -> Result<VirtualIp, NetError> {
         match requested {
             Some(peer) => {
                 if self
@@ -929,7 +1601,7 @@ impl Actor {
                     .iter()
                     .any(|entry| entry.virtual_ip == peer)
                 {
-                    return Ok((peer, false));
+                    return Ok(peer);
                 }
                 if peer == self.config.virtual_ip {
                     return Err(ConfigError::PeerIsSelf(peer.get()).into());
@@ -937,31 +1609,65 @@ impl Actor {
                 if !self.config.virtual_ip.is_same_subnet(peer) {
                     return Err(ConfigError::PeerNotInSubnet(peer.get()).into());
                 }
-                if self.reservations.contains(&peer) {
-                    return Ok((peer, true));
+                if self.reservations.find_local(peer).is_some() {
+                    return Ok(peer);
                 }
                 Err(ConfigError::PeerNotConfigured(peer.get()).into())
             }
             None => {
-                self.ensure_may_allocate_new_address()?;
-                self.ensure_invite_capacity()?;
-                let mut reserved: Vec<VirtualIp> = self.reservations.iter().copied().collect();
-                reserved.sort();
-                let assigned = roster::next_address_with_reserved(&self.config, &reserved)?;
-                Ok((assigned, true))
+                // A corrupt reservation store must fail closed even though the
+                // connection stage allocates nothing: treating it as "no
+                // reservations" could reuse the wrong address.
+                if let Some(error) = &self.reservation_error {
+                    return Err(ConfigError::ReservationStore(error.clone()).into());
+                }
+                let mut active: Vec<&Reservation> = self
+                    .reservations
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.owner && entry.is_active())
+                    .collect();
+                active.sort_by_key(|entry| entry.assigned);
+                match active.as_slice() {
+                    [] => Err(ConfigError::Reservation(
+                        "本机没有可复用的地址预留；连接阶段不分配地址。请先在 config 阶段执行 reserve 生成短入网凭证并 reserve ack 确认，再用 invite <IP> 复用该地址；对已配置 peer 可直接 invite <IP>"
+                            .to_string(),
+                    )
+                    .into()),
+                    [only] if only.state == ReservationState::Acknowledged => Ok(only.assigned),
+                    [only] => Err(ConfigError::Reservation(format!(
+                        "本机预留 {} 尚未确认（{}）；请先在 config 阶段执行 reserve ack 确认，或用 invite {} 显式复用该地址",
+                        only.assigned,
+                        only.state.as_str(),
+                        only.assigned
+                    ))
+                    .into()),
+                    many => {
+                        let list = many
+                            .iter()
+                            .map(|entry| format!("{} ({})", entry.assigned, entry.state.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        Err(ConfigError::Reservation(format!(
+                            "本机有多个活跃预留：{list}；请用 invite <IP> 显式选择要复用的地址（reserve list / status 查看），连接阶段不会自动分配或选择"
+                        ))
+                        .into())
+                    }
+                }
             }
         }
     }
 
-    /// Reject a new invitation when the persisted peers plus live reservations
-    /// already fill the hard peer limit. This is a configuration-category
-    /// error (exit 2), not an internal failure.
+    /// Reject a new invitation when the persisted peers plus active
+    /// reservations already fill the hard peer limit. This is a
+    /// configuration-category error (exit 2), not an internal failure.
+    #[cfg(test)]
     fn ensure_invite_capacity(&self) -> Result<(), NetError> {
         let occupied = self
             .config
             .peers
             .len()
-            .saturating_add(self.reservations.len());
+            .saturating_add(self.reservations.active_assigned().len());
         if occupied >= MAX_PEERS {
             return Err(ConfigError::TooManyPeers(occupied).into());
         }
@@ -969,21 +1675,37 @@ impl Actor {
     }
 
     /// A node may hand out a brand-new address only with a merged address
-    /// book: either it is the initial `.1` creator with no peers, or it has a
-    /// connected control stream **and** has received at least one roster from
-    /// that peer. A control stream alone is not enough—it may still carry a
-    /// stale book.
+    /// book and a synced reservation snapshot: either it is the initial `.1`
+    /// creator with no peers, or it has a connected control stream, at least
+    /// one roster from that peer, and has exchanged reservation snapshots. A
+    /// control stream alone is not enough—it may still carry a stale book.
+    ///
+    /// A corrupt reservation store always blocks allocation, even for the
+    /// initial creator: treating it as "no reservations" could hand out an
+    /// address twice (ticket 033).
     fn ensure_may_allocate_new_address(&self) -> Result<(), NetError> {
-        if !self.controls.is_empty() && !self.rosters.is_empty() {
+        if let Some(error) = &self.reservation_error {
+            return Err(ConfigError::ReservationStore(error.clone()).into());
+        }
+        // Recompute pending conflicts on every allocation so a later command
+        // cannot accidentally clear the fail-closed state while a conflicting
+        // offline reservation is still unresolved (ticket 035). Rosters count
+        // as committed members in addition to the local peer table.
+        let persisted = self.committed_addresses();
+        if let Some(message) = self.reservations.pending_broadcast_conflict(&persisted) {
+            return Err(ConfigError::ReservationStore(message).into());
+        }
+        if !self.controls.is_empty() && !self.rosters.is_empty() && self.reservations_synced {
             return Ok(());
         }
         if self.config.peers.is_empty() && self.config.virtual_ip.to_string() == "10.77.0.1" {
             return Ok(());
         }
-        Err(NetError::Internal(
-            "本机已有 peer（或不是初始 .1），但地址簿尚未合并（还没有收到已连接 peer 的 roster）；请先连接并完成地址簿同步后再分配新地址"
+        Err(PairingError::NotReady(
+            "本机已有 peer（或不是初始 .1），但地址簿尚未合并（还没有完成已连接 peer 的 roster 与预留快照同步）；请先连接并完成同步后再分配新地址"
                 .to_string(),
-        ))
+        )
+        .into())
     }
 
     /// Decode and validate a joining INVITE, returning the peers to register
@@ -1002,6 +1724,11 @@ impl Actor {
             }
             .into());
         }
+        // Ticket 034: the joiner keeps the address already written by
+        // `config init`. A roster-bearing INVITE must name this node; a legacy
+        // v2 envelope must assign exactly this address. Neither case ever
+        // tells the joiner to change its own address. Check the legacy value
+        // first so a stale `assigned_ip` gets the more specific message.
         if let Some(assigned) = envelope.assigned_ip {
             if assigned != self.config.virtual_ip {
                 return Err(PairingError::InvalidText(address_mismatch_message(
@@ -1010,48 +1737,154 @@ impl Actor {
                 ))
                 .into());
             }
-        } else {
-            // SPEC §9.1: legacy INVITEs are decode-only. The old rule derived
-            // the joiner address from the creator's address; this node does
-            // not change its address here, it requires the configuration made
-            // by `config init` to already match that rule.
+        }
+        let roster = match envelope.roster {
+            Some(roster) => {
+                if !roster.contains(&self.config.virtual_ip) {
+                    return Err(PairingError::InvalidText(format!(
+                        "INVITE 的地址簿不包含本机配置地址 {}；连接阶段不分配地址，请让邀请方使用同一预留地址重新 invite",
+                        self.config.virtual_ip
+                    ))
+                    .into());
+                }
+                if !roster.contains(&envelope.ip) {
+                    return Err(PairingError::InvalidText(
+                        "INVITE 的地址簿不包含邀请方地址".to_string(),
+                    )
+                    .into());
+                }
+                roster
+            }
+            None => {
+                // SPEC §9.1: fully legacy INVITEs are decode-only. The old
+                // rule derived the joiner address from the creator's address;
+                // this node does not change its address here, it requires the
+                // configuration made by `config init` to already match.
+                let expected = derive_self_ip(envelope.ip);
+                if expected != self.config.virtual_ip {
+                    return Err(PairingError::InvalidText(format!(
+                        "旧版 INVITE 未携带 roster；按 legacy 规则本机地址应为 {expected}，但当前配置为 {}。连接阶段不分配地址，请让邀请方使用同一预留地址重新 invite（不要修改本机地址）",
+                        self.config.virtual_ip
+                    ))
+                    .into());
+                }
+                vec![envelope.ip]
+            }
+        };
+        // The inviter must be bound to something already trusted locally.
+        // With a non-empty address book it has to be one of the known peers.
+        // With an empty book there is no trusted inviter; only the legacy
+        // creator±1 rule provides a binding, so a roster-bearing INVITE from an
+        // arbitrary inviter is refused with a pointer to the config stage
+        // (ticket 035/036). This preserves the legitimate first join, whose
+        // `config init` credential already wrote the inviter into the peer
+        // table, and fully legacy INVITEs for the derived address.
+        if self.config.peers.is_empty() {
             let expected = derive_self_ip(envelope.ip);
             if expected != self.config.virtual_ip {
                 return Err(PairingError::InvalidText(format!(
-                    "旧版 INVITE 未携带 assigned_ip/roster；按 legacy 规则本机地址应为 {expected}，但当前配置为 {}。请退出正在运行的引擎，运行 config set-address {expected} 后重新启动，或让邀请方生成新版 INVITE",
-                    self.config.virtual_ip
+                    "本机地址簿为空，无法确认邀请方 {} 与本机地址 {} 的绑定。\
+                     请先用 `p2p-net config init` 粘贴邀请方的 p2pjoin1: 短入网凭证（会写入邀请方地址），\
+                     再在连接阶段粘贴 INVITE；不要仅用 --address 登记地址后直接 join",
+                    envelope.ip, self.config.virtual_ip
                 ))
                 .into());
             }
+        } else if !self
+            .config
+            .peers
+            .iter()
+            .any(|entry| entry.virtual_ip == envelope.ip)
+        {
+            return Err(PairingError::InvalidText(format!(
+                "INVITE 的邀请方 {} 不在本机地址簿；请确认粘贴的是同一网络、同一预留地址生成的 INVITE",
+                envelope.ip
+            ))
+            .into());
         }
-        Ok(envelope.roster.unwrap_or_else(|| vec![envelope.ip]))
+        Ok(roster)
     }
 
     /// Merge peers into the address book, then persist the new book.
     ///
     /// The merge happens on a clone, so a validation or write failure leaves
-    /// the in-memory address book untouched (rollback).
+    /// the in-memory address book untouched *unless* the write failed after
+    /// the rename. In that case the file may already hold the new table, so
+    /// memory is reconciled from disk instead of keeping the old config (a
+    /// later write must never resurrect the old peer table).
+    ///
+    /// Peers that are connected but whose earlier write failed are always
+    /// included, so a merge built from a stale `self.config` cannot drop them.
     fn merge_peers_and_persist(&mut self, peers: &[VirtualIp]) -> Result<(), NetError> {
         let mut next = self.config.clone();
         roster::merge_peers(&mut next, peers)?;
+        for peer in &self.unpersisted {
+            if *peer != next.virtual_ip && !next.peers.iter().any(|known| known.virtual_ip == *peer)
+            {
+                next.peers.push(PeerConfig {
+                    virtual_ip: *peer,
+                    label: None,
+                });
+            }
+        }
+        next.validate()?;
         if next != self.config {
-            if let Some(path) = self.config_path.as_deref() {
+            if let Some(path) = self.config_path.clone() {
                 // Only the peer table changes; handwritten `[log]` and runtime
                 // `--virtual-ip/--tun-name/--mtu` overrides are preserved.
-                write_peers_atomic(path, &next.peers, self.owner)?;
+                if let Err(error) = write_peers_atomic(&path, &next.peers, self.owner) {
+                    // The rename may already have replaced the file: re-read
+                    // it and make memory match disk before reporting failure.
+                    self.reconcile_from_disk(&path);
+                    self.prune_persisted();
+                    return Err(error.into());
+                }
             }
             self.config = next;
         }
-        // A roster merge may make a temporarily reserved address a persisted
-        // peer; it must not also remain listed as a pending reservation.
+        self.prune_persisted();
+        Ok(())
+    }
+
+    /// Re-read the configuration file after a failed write so memory and disk
+    /// cannot diverge. A read failure is logged; memory is left unchanged.
+    fn reconcile_from_disk(&mut self, path: &std::path::Path) {
+        match load_config(path) {
+            Ok(config) => self.config = config,
+            Err(error) => warn!(
+                event = "config_reconcile_failed",
+                category = "config",
+                path = %path.display(),
+                error = %error,
+                "could not re-read the configuration after a failed write"
+            ),
+        }
+    }
+
+    /// Drop reservations and unpersisted markers for peers now in the config.
+    fn prune_persisted(&mut self) {
         let persisted: HashSet<VirtualIp> = self
             .config
             .peers
             .iter()
             .map(|peer| peer.virtual_ip)
             .collect();
-        self.reservations.retain(|peer| !persisted.contains(peer));
-        Ok(())
+        // A roster merge or a successful connection commits the address into
+        // the peer table; it must not also remain a pending reservation.
+        if self.reservations.retain_unpersisted(&persisted) {
+            if let Err(error) = self.persist_current_book() {
+                warn!(
+                    event = "reservation_prune_persist_failed",
+                    category = "config",
+                    error = %error,
+                    "could not persist the reservation book after committing addresses"
+                );
+                self.reservation_error = Some(error.to_string());
+            }
+        }
+        self.unpersisted_reservations
+            .retain(|(_, assigned, _)| !persisted.contains(assigned));
+        self.unpersisted.retain(|peer| !persisted.contains(peer));
     }
 
     fn start_pairing(&mut self, start: PairingStart) -> bool {
@@ -1059,18 +1892,26 @@ impl Actor {
             peer,
             kind,
             invite,
-            assignment,
+            roster,
             commit,
             origin,
             introduced_by,
             reply,
+            success_prefix,
         } = start;
-        let deadline = Instant::now() + self.pairing_timeout;
-        let (pairing_id, previous) = match self.sessions.start_pairing(peer, deadline) {
+        let (pairing_id, previous) = match self.sessions.start_pairing(peer) {
             Ok(started) => started,
             Err(error) => {
+                // Ticket 037: a command that already reported a config-stage
+                // success (e.g. `reserve ack`) still reports that success and
+                // fails closed with the pairing error.
                 if let Some(reply) = reply {
-                    fail_command(&self.events, error, reply);
+                    let _ = self.events.send(Event::Error(error.clone()));
+                    let _ = reply.send(CommandOutcome {
+                        events: success_prefix,
+                        error: Some(error),
+                        status: None,
+                    });
                 } else {
                     let _ = self.events.send(Event::Error(error));
                 }
@@ -1082,12 +1923,13 @@ impl Actor {
             record.commit = commit;
             record.origin = origin;
             record.introduced_by = introduced_by;
+            record.success_prefix = success_prefix;
         }
         if let Some(mut previous) = previous {
             previous.abort_job();
-            previous.resolve(CommandOutcome::failure(NetError::Internal(
-                "pairing superseded by a new request".to_string(),
-            )));
+            previous.resolve(CommandOutcome::failure(
+                PairingError::NoActiveSession.into(),
+            ));
         }
         info!(
             peer = %peer,
@@ -1105,12 +1947,10 @@ impl Actor {
         let self_ip = self.config.virtual_ip;
         let backend = Arc::clone(&self.backend);
         let job = tokio::spawn(async move {
-            let result = match (kind, invite, assignment) {
-                // Ticket 020: the creator's INVITE carries the address
-                // assigned to this peer plus the full address book.
-                (PromptKind::Invite, _, assignment) => {
-                    backend.create(peer, self_ip, assignment).await
-                }
+            let result = match (kind, invite, roster) {
+                // Ticket 034: the creator's INVITE carries the address book
+                // only; it never recommends a configuration address.
+                (PromptKind::Invite, _, roster) => backend.create(peer, self_ip, roster).await,
                 (PromptKind::Reply, Some(invite), _) => backend.join(&invite, peer, self_ip).await,
                 (PromptKind::Reply, None, _) => {
                     Err(NetError::Internal("missing invite text".to_string()))
@@ -1156,18 +1996,15 @@ impl Actor {
         text: &str,
     ) -> Result<Option<String>, NetError> {
         let Some(record) = self.sessions.get_mut(peer) else {
-            return Err(NetError::Internal("no pairing in progress".to_string()));
+            return Err(PairingError::NoActiveSession.into());
         };
         if record.state != SessionState::Pairing {
-            return Err(NetError::Internal("no pairing in progress".to_string()));
+            return Err(PairingError::NoActiveSession.into());
         }
         let Some(pairing) = record.pairing.as_mut() else {
-            return Err(NetError::Internal(
-                "pairing text is not ready yet".to_string(),
-            ));
+            return Err(PairingError::NotReady("配对文本尚未生成".to_string()).into());
         };
         let code = pairing.submit_reply(text)?;
-        record.deadline = Some(Instant::now() + self.pairing_timeout);
         Ok(code)
     }
 
@@ -1201,10 +2038,10 @@ impl Actor {
             state: SessionState::Idle,
         };
         let Some(record) = self.sessions.get_mut(peer) else {
-            return Err(NetError::Internal("no pairing in progress".to_string()));
+            return Err(PairingError::NoActiveSession.into());
         };
         if record.state != SessionState::Pairing {
-            return Err(NetError::Internal("no pairing in progress".to_string()));
+            return Err(PairingError::NoActiveSession.into());
         }
         if !accept {
             info!(
@@ -1214,36 +2051,26 @@ impl Actor {
                 "operator rejected the comparison code"
             );
             record.abort_job();
-            record.resolve(CommandOutcome::failure(NetError::Internal(
-                "pairing rejected".to_string(),
-            )));
+            record.resolve(CommandOutcome::failure(PairingError::Rejected.into()));
             record.pairing = None;
-            record.deadline = None;
             record.commit = None;
             record.state = SessionState::Idle;
-            self.release_reservation(peer);
             let _ = self.events.send(idle_event.clone());
             if let Some(reply) = reply.take() {
-                let _ = reply.send(CommandOutcome::success(vec![idle_event]));
+                let _ = reply.send(CommandOutcome::failure(PairingError::Rejected.into()));
             }
             return Ok(());
         }
         let Some(mut pairing) = record.pairing.take() else {
-            return Err(NetError::Internal(
-                "pairing text is not ready yet".to_string(),
-            ));
+            return Err(PairingError::NotReady("配对文本尚未生成".to_string()).into());
         };
         if pairing.comparison_code().is_none() {
             record.pairing = Some(pairing);
-            return Err(NetError::Internal(
-                "comparison code is not ready yet".to_string(),
-            ));
+            return Err(PairingError::NotReady("比较码尚未就绪".to_string()).into());
         }
         if let Err(error) = pairing.confirm() {
             record.state = SessionState::Failed;
-            record.deadline = None;
             record.commit = None;
-            self.release_reservation(peer);
             let _ = self.events.send(Event::PeerState {
                 peer,
                 state: SessionState::Failed,
@@ -1259,7 +2086,6 @@ impl Actor {
         );
         record.abort_job();
         record.state = SessionState::Connecting;
-        record.deadline = Some(Instant::now() + self.pairing_timeout);
         if let Some(reply) = reply.take() {
             record.pending = Some(reply);
         }
@@ -1296,18 +2122,15 @@ impl Actor {
             return;
         };
         if record.state != SessionState::Pairing {
-            let error = NetError::Internal("no pairing in progress".to_string());
-            return fail_command(&self.events, error, reply);
+            return fail_command(&self.events, PairingError::NoActiveSession.into(), reply);
         }
         record.abort_job();
-        record.resolve(CommandOutcome::failure(NetError::Internal(
-            "pairing cancelled".to_string(),
-        )));
+        record.resolve(CommandOutcome::failure(
+            PairingError::NoActiveSession.into(),
+        ));
         record.pairing = None;
-        record.deadline = None;
         record.commit = None;
         record.state = SessionState::Idle;
-        self.release_reservation(peer);
         let _ = self.events.send(idle_event.clone());
         let _ = reply.send(CommandOutcome::success(vec![idle_event]));
     }
@@ -1389,7 +2212,6 @@ impl Actor {
         }
         self.controls.remove(&peer);
         self.introductions.remove(&peer);
-        self.release_reservation(peer);
         if let Some(plane) = self.data_plane.as_ref() {
             plane.remove_peer(peer);
         }
@@ -1447,14 +2269,17 @@ impl Actor {
                             if let Some(record) = self.sessions.get_mut(peer) {
                                 record.pairing = Some(pairing);
                                 record.job = None;
-                                record.deadline = Some(Instant::now() + self.pairing_timeout);
-                                record.resolve(CommandOutcome::success(events));
+                                // Ticket 037: prefix with earlier-stage events
+                                // from the same command (e.g. the `reserve
+                                // ack` acknowledgement).
+                                let mut all = std::mem::take(&mut record.success_prefix);
+                                all.extend(events);
+                                record.resolve(CommandOutcome::success(all));
                             }
                         } else {
                             if let Some(record) = self.sessions.get_mut(peer) {
                                 record.pairing = Some(pairing);
                                 record.job = None;
-                                record.deadline = Some(Instant::now() + self.pairing_timeout);
                             }
                             self.dispatch_introduced_text(peer, kind, text).await;
                         }
@@ -1473,12 +2298,28 @@ impl Actor {
                             record.abort_job();
                             record.pairing = None;
                             record.job = None;
-                            record.deadline = None;
                             record.commit = None;
                             record.state = SessionState::Failed;
-                            record.resolve(CommandOutcome::failure(error.clone()));
+                            // Ticket 037: when the failed pairing belonged to
+                            // a command that already persisted a config-stage
+                            // success (`reserve ack`), keep that success in the
+                            // outcome and make the error actionable.
+                            let prefix = std::mem::take(&mut record.success_prefix);
+                            if prefix.is_empty() {
+                                record.resolve(CommandOutcome::failure(error.clone()));
+                            } else {
+                                let actionable = ConfigError::Reservation(format!(
+                                    "预留已确认并写入文件，但连接 INVITE 生成失败：{error}；\
+                                     请确认引擎已启动并完成 roster/预留快照同步，再执行 invite {} 生成连接 INVITE。",
+                                    peer
+                                ));
+                                record.resolve(CommandOutcome {
+                                    events: prefix,
+                                    error: Some(actionable.into()),
+                                    status: None,
+                                });
+                            }
                         }
-                        self.release_reservation(peer);
                         if origin == PairingOrigin::Introduced {
                             let introducer = self.control_introducer(peer);
                             self.fail_introduction(peer, introducer, error);
@@ -1521,6 +2362,10 @@ impl Actor {
                         }
                         if let Some(control) = control {
                             self.attach_control(peer, control);
+                            // Exchange reservation snapshots immediately after
+                            // the authenticated control channel is up; new
+                            // allocation waits for this sync (ticket 033).
+                            self.send_reservation_snapshot(peer).await;
                         }
                         let generation = self
                             .data_plane
@@ -1541,39 +2386,69 @@ impl Actor {
                         let commit = if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Connected;
                             record.job = None;
-                            record.deadline = None;
-                            // The engine independently broadcasts `Connected`;
-                            // include it here so the requesting CLI can report
-                            // the completed transition.
-                            record.resolve(CommandOutcome::success(vec![Event::PeerState {
-                                peer,
-                                state: SessionState::Connected,
-                            }]));
                             record.commit.take()
                         } else {
                             None
                         };
-                        // Ticket 026/027: only a successful pairing commits the
-                        // new peer / imported roster to disk and frees the
-                        // temporary reservation. A write failure is surfaced
-                        // but keeps the reservation so the still-connected
-                        // address cannot be handed out again.
-                        match commit {
-                            Some(peers) => match self.merge_peers_and_persist(&peers) {
-                                Ok(()) => self.release_reservation(peer),
-                                Err(error) => {
-                                    warn!(
-                                        peer = %peer,
-                                        event = "roster_commit_failed",
-                                        category = "pairing",
-                                        error = %error,
-                                        "connected but could not persist the address book"
-                                    );
-                                    let _ = self.events.send(Event::Error(error));
+                        // Ticket 026/027/032: persist BEFORE reporting
+                        // success. Only a successful write may resolve the
+                        // command as success or broadcast the roster.
+                        let persist_result = match commit {
+                            Some(peers) => self.merge_peers_and_persist(&peers),
+                            None => Ok(()),
+                        };
+                        let persisted = persist_result.is_ok();
+                        match persist_result {
+                            Ok(()) => {
+                                self.unpersisted.remove(&peer);
+                                // The successful merge promoted the reserved
+                                // address to a persisted peer and already
+                                // removed it from the reservation table.
+                                if let Some(record) = self.sessions.get_mut(peer) {
+                                    record.resolve(CommandOutcome::success(vec![
+                                        Event::PeerState {
+                                            peer,
+                                            state: SessionState::Connected,
+                                        },
+                                    ]));
                                 }
-                            },
-                            None => self.release_reservation(peer),
+                            }
+                            Err(error) => {
+                                // The transport is up even though the book was
+                                // not written. Never let `status` hide it, and
+                                // keep it protected from stale merges (the
+                                // reservation is also kept, matching the
+                                // existing failed-write policy).
+                                if !self
+                                    .config
+                                    .peers
+                                    .iter()
+                                    .any(|known| known.virtual_ip == peer)
+                                {
+                                    self.unpersisted.insert(peer);
+                                }
+                                let error = NetError::Config(ConfigError::Persist(format!(
+                                    "peer {peer} 已连接，但地址簿未保存：{error}；请修复配置权限后重试，或断开该 peer"
+                                )));
+                                warn!(
+                                    peer = %peer,
+                                    event = "roster_commit_failed",
+                                    category = "pairing",
+                                    error = %error,
+                                    "connected but could not persist the address book"
+                                );
+                                if let Some(record) = self.sessions.get_mut(peer) {
+                                    record.resolve(CommandOutcome::failure(error.clone()));
+                                }
+                                let _ = self.events.send(Event::Error(error));
+                            }
                         }
+                        // The engine independently broadcasts `Connected`.
+                        // Announce it in both outcomes: the link is usable.
+                        let _ = self.events.send(Event::PeerState {
+                            peer,
+                            state: SessionState::Connected,
+                        });
                         let session_id = self
                             .introductions
                             .remove(&peer)
@@ -1584,8 +2459,8 @@ impl Actor {
                         if origin == PairingOrigin::Introduced {
                             let introducer =
                                 introduced_by.unwrap_or_else(|| self.control_introducer(peer));
-                            {
-                                self.introduced_by.insert(peer, introducer);
+                            self.introduced_by.insert(peer, introducer);
+                            if persisted {
                                 self.intro_stats.succeeded =
                                     self.intro_stats.succeeded.saturating_add(1);
                                 info!(
@@ -1603,8 +2478,10 @@ impl Actor {
                                 });
                             }
                         }
-                        self.broadcast_roster().await;
-                        self.evaluate_introductions().await;
+                        if persisted {
+                            self.broadcast_roster().await;
+                            self.evaluate_introductions().await;
+                        }
                     }
                     Err(error) => {
                         let duration_ms = self.sessions.elapsed_ms(peer).unwrap_or(0);
@@ -1619,11 +2496,9 @@ impl Actor {
                         if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Failed;
                             record.job = None;
-                            record.deadline = None;
                             record.commit = None;
                             record.resolve(CommandOutcome::failure(error.clone()));
                         }
-                        self.release_reservation(peer);
                         if origin == PairingOrigin::Introduced {
                             let introducer =
                                 introduced_by.unwrap_or_else(|| self.control_introducer(peer));
@@ -1743,9 +2618,12 @@ impl Actor {
 
         // A PairOffer addressed to this node may name a creator that is not in
         // the local address book yet; `handle_pair_offer` validates it and
-        // merges the offered roster. Every other addressed message must come
-        // from a peer we already know.
+        // merges the offered roster. An AddressReservation may have been
+        // forwarded by a connected peer and names its own inviter, so the
+        // envelope author need not be a configured peer; the channel is
+        // authenticated and the body is validated below.
         let is_offer = matches!(&message.body, ControlBody::PairOffer { .. });
+        let is_reservation = matches!(&message.body, ControlBody::AddressReservation { .. });
         let known = self
             .config
             .peers
@@ -1754,7 +2632,7 @@ impl Actor {
             // An introduced target has not persisted the creator yet; the
             // in-flight introduction is the authority until it succeeds.
             || self.introductions.contains_key(&message.from);
-        if !is_offer && !known {
+        if !is_offer && !is_reservation && !known {
             self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
             return;
         }
@@ -1766,6 +2644,9 @@ impl Actor {
                     return;
                 }
                 self.handle_roster(message.from, members).await;
+            }
+            ControlBody::AddressReservation { .. } => {
+                self.handle_address_reservation(channel_from, message).await;
             }
             ControlBody::PairOffer { .. } => {
                 self.handle_pair_offer(channel_from, message).await;
@@ -1786,6 +2667,16 @@ impl Actor {
         if !message.is_forwardable() {
             self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
             return;
+        }
+        // Reservations carry a hop count, not a deadline: decrement it on the
+        // single-hop forwarding path so a message cannot loop.
+        let mut message = message;
+        if let ControlBody::AddressReservation { ttl, .. } = &mut message.body {
+            if *ttl == 0 {
+                self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+                return;
+            }
+            *ttl -= 1;
         }
         if self.controls.contains_key(&message.to) {
             match self.send_control(message.to, &message).await {
@@ -1825,7 +2716,133 @@ impl Actor {
             return;
         }
         self.rosters.insert(from, members);
+        // Exchange reservation snapshots alongside the roster sync; absence
+        // from the snapshot never deletes existing entries (ticket 033).
+        self.send_reservation_snapshot(from).await;
         self.evaluate_introductions().await;
+    }
+
+    /// Receive, validate, persist and merge one remote reservation.
+    ///
+    /// A reservation never creates a member or changes the roster: it only
+    /// makes the allocator skip the address. Memory is updated before the file
+    /// so a write failure still prevents an immediate collision, but the entry
+    /// is marked "not persisted" and surfaced as an error.
+    async fn handle_address_reservation(
+        &mut self,
+        channel_from: VirtualIp,
+        message: ControlMessage,
+    ) {
+        let (ttl, origin) = match &message.body {
+            ControlBody::AddressReservation { ttl, origin, .. } => (*ttl, *origin),
+            _ => return,
+        };
+        let validated = match validate_address_reservation(&message, self.config.virtual_ip) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+                warn!(
+                    peer = %message.from,
+                    channel_from = %channel_from,
+                    event = "reservation_rejected",
+                    category = "config",
+                    error = %error,
+                    "rejected an address reservation"
+                );
+                return;
+            }
+        };
+        // An address already committed to the peer table needs no reservation;
+        // an old broadcast must not appear as a pending entry.
+        if self
+            .config
+            .peers
+            .iter()
+            .any(|peer| peer.virtual_ip == validated.assigned)
+        {
+            return;
+        }
+        let mut entry = validated;
+        entry.updated_at = now_secs();
+        let key = entry.key();
+        let mut next = self.reservations.clone();
+        let outcome = next.merge(entry.clone());
+        if !outcome.changed {
+            return;
+        }
+        // Expose to memory first so the allocator skips the address even when
+        // the file write fails; then persist before any forwarding.
+        self.reservations = next;
+        let persisted = match self.persist_current_book() {
+            Ok(()) => {
+                self.unpersisted_reservations.remove(&key);
+                self.reservation_error = None;
+                true
+            }
+            Err(error) => {
+                self.unpersisted_reservations.insert(key);
+                warn!(
+                    peer = %message.from,
+                    event = "reservation_persist_failed",
+                    category = "config",
+                    assigned = %entry.assigned,
+                    error = %error,
+                    "remote reservation kept in memory but not persisted"
+                );
+                let _ = self.events.send(Event::Error(error));
+                false
+            }
+        };
+
+        let mut forward_entry = entry.clone();
+        if let Some(conflict) = outcome.conflict {
+            let local_loser = conflict.losers.iter().find(|loser| loser.owner).cloned();
+            let _ = self.events.send(Event::ReservationConflict {
+                assigned: conflict.assigned,
+                inviter: local_loser
+                    .as_ref()
+                    .map(|loser| loser.inviter)
+                    .unwrap_or(self.config.virtual_ip),
+                winner: conflict.winner.inviter,
+                local_lost: local_loser.is_some(),
+            });
+            if let Some(local_loser) = local_loser {
+                // Re-read the tombstone the book just wrote so the broadcast
+                // carries `Released`, not the losing active state.
+                let released = self
+                    .reservations
+                    .find(&local_loser.key())
+                    .cloned()
+                    .unwrap_or(local_loser);
+                self.unpersisted_reservations.insert(released.key());
+                if persisted {
+                    self.unpersisted_reservations.remove(&released.key());
+                    self.broadcast_reservation(&released).await;
+                }
+                let error = ConfigError::Reservation(format!(
+                    "检测到地址 {} 冲突：本机预留已释放，胜方为 {}；请让加入方重新配置",
+                    conflict.assigned, conflict.winner.inviter
+                ));
+                warn!(
+                    assigned = %conflict.assigned,
+                    winner = %conflict.winner.inviter,
+                    event = "reservation_conflict",
+                    category = "config",
+                    error = %error,
+                    "local reservation lost the deterministic conflict tie-break"
+                );
+                let _ = self.events.send(Event::Error(error.into()));
+            }
+            forward_entry = conflict.winner;
+        }
+
+        // Full-mesh owner broadcasts already reach every direct peer; a
+        // received reservation is forwarded one more hop when `ttl` allows it,
+        // so partially connected meshes converge. `origin` is preserved.
+        if persisted && ttl > 0 {
+            self.forward_reservation(&forward_entry, channel_from, origin, ttl)
+                .await;
+        }
     }
 
     async fn handle_pair_offer(&mut self, introducer: VirtualIp, message: ControlMessage) {
@@ -1916,13 +2933,14 @@ impl Actor {
             peer: validated.creator,
             kind: PromptKind::Reply,
             invite: Some(validated.invite),
-            assignment: None,
+            roster: Vec::new(),
             // Merge and persist the offered roster only after the introduced
             // pairing succeeds (ticket 027); a failure leaves no orphan peer.
             commit: Some(validated.roster),
             origin: PairingOrigin::Introduced,
             introduced_by: Some(introducer),
             reply: None,
+            success_prefix: Vec::new(),
         });
         if !started {
             self.introductions.remove(&validated.creator);
@@ -2049,19 +3067,22 @@ impl Actor {
             .remove(&peer)
             .map(|session| session.session_id().to_string())
             .unwrap_or_default();
-        self.release_reservation(peer);
+        let mut failed_state = None;
         if let Some(record) = self.sessions.get_mut(peer) {
             if record.origin == PairingOrigin::Introduced {
                 record.abort_job();
                 record.pairing = None;
                 record.job = None;
-                record.deadline = None;
                 record.commit = None;
                 if record.state == SessionState::Pairing {
                     record.state = SessionState::Failed;
+                    failed_state = Some(SessionState::Failed);
                 }
                 record.resolve(CommandOutcome::failure(error.clone()));
             }
+        }
+        if let Some(state) = failed_state {
+            let _ = self.events.send(Event::PeerState { peer, state });
         }
         self.intro_stats.failed = self.intro_stats.failed.saturating_add(1);
         // `start_introduction` is the only place attempts are counted. Reading
@@ -2197,12 +3218,13 @@ impl Actor {
             peer: target,
             kind: PromptKind::Invite,
             invite: None,
-            // The target keeps its already assigned address.
-            assignment: Some((target, book)),
+            // The target keeps its already configured address.
+            roster: book,
             commit: None,
             origin: PairingOrigin::Introduced,
             introduced_by: Some(introducer),
             reply: None,
+            success_prefix: Vec::new(),
         });
         if !started {
             self.introductions.remove(&target);
@@ -2305,108 +3327,11 @@ impl Actor {
             _ => {}
         }
         record.state = state;
-        if matches!(state, SessionState::Closed | SessionState::Failed) {
-            record.deadline = None;
-        }
         if state == SessionState::Closed {
             self.controls.remove(&peer);
             if let Some(plane) = self.data_plane.as_ref() {
                 plane.remove_peer(peer);
             }
-        }
-        if matches!(state, SessionState::Closed | SessionState::Failed) {
-            self.release_reservation(peer);
-        }
-    }
-
-    fn expire_deadlines(&mut self) {
-        let now = Instant::now();
-        let expired: Vec<VirtualIp> = self
-            .sessions
-            .records
-            .iter()
-            .filter(|(_, record)| record.deadline.is_some_and(|deadline| deadline <= now))
-            .map(|(peer, _)| *peer)
-            .collect();
-
-        for peer in expired {
-            let Some((previous_state, origin, duration_ms)) =
-                self.sessions.records.get(&peer).map(|record| {
-                    (
-                        record.state,
-                        record.origin,
-                        record
-                            .started_at
-                            .map(|started| started.elapsed().as_millis() as u64)
-                            .unwrap_or(0),
-                    )
-                })
-            else {
-                continue;
-            };
-            // An introduced pairing step must fail the introduction cleanly:
-            // clear the session, emit IntroductionFailed, schedule backoff and
-            // stay retryable on the next roster/connection event (SPEC §9.6.3).
-            if previous_state == SessionState::Pairing && origin == PairingOrigin::Introduced {
-                let error = NetError::Pairing(PairingError::Timeout);
-                let introducer = self.control_introducer(peer);
-                warn!(
-                    peer = %peer,
-                    introducer = %introducer,
-                    event = "pairing_timeout",
-                    category = "pairing",
-                    duration_ms,
-                    error = %error,
-                    "introduced pairing step timed out"
-                );
-                self.fail_introduction(peer, introducer, error);
-                let state = self.sessions.state(peer);
-                let _ = self.events.send(Event::PeerState { peer, state });
-                continue;
-            }
-
-            let Some(record) = self.sessions.records.get_mut(&peer) else {
-                continue;
-            };
-            record.abort_job();
-            record.pairing = None;
-            record.deadline = None;
-            // A timed-out invitation never commits an address (ticket 026).
-            record.commit = None;
-            // A pairing step (INVITE/REPLY/confirm wait) returns to `Idle`
-            // (SPEC §9.1); a hung connect phase is a terminal failure (§6.4).
-            record.state = timed_out_state(previous_state);
-            let error = NetError::Pairing(PairingError::Timeout);
-            record.resolve(CommandOutcome::failure(error.clone()));
-            let state = record.state;
-            if state == SessionState::Idle {
-                if let Some(plane) = self.data_plane.as_ref() {
-                    plane.remove_peer(peer);
-                }
-            }
-            // A timeout never commits the temporary address (ticket 027).
-            self.release_reservation(peer);
-            if previous_state == SessionState::Pairing {
-                warn!(
-                    peer = %peer,
-                    event = "pairing_timeout",
-                    category = "pairing",
-                    duration_ms,
-                    error = %error,
-                    "pairing step timed out"
-                );
-            } else {
-                warn!(
-                    peer = %peer,
-                    event = "connection_timeout",
-                    category = "session",
-                    duration_ms,
-                    error = %error,
-                    "transport establishment timed out"
-                );
-            }
-            let _ = self.events.send(Event::Error(error));
-            let _ = self.events.send(Event::PeerState { peer, state });
         }
     }
 
@@ -2441,15 +3366,22 @@ impl Actor {
                 }
             })
             .collect();
-        let mut reserved: Vec<VirtualIp> = self.reservations.iter().copied().collect();
-        reserved.sort();
-        let reservations = reserved
-            .into_iter()
-            .map(|peer| ReservationStatus {
-                peer,
-                state: self.sessions.state(peer),
+        let mut reservations: Vec<ReservationStatus> = self
+            .reservations
+            .active()
+            .map(|entry| ReservationStatus {
+                peer: entry.assigned,
+                inviter: entry.inviter,
+                state: entry.state,
+                session: self.sessions.state(entry.assigned),
+                owner: entry.owner,
+                persisted: self.reservation_persisted(entry),
+                pending_broadcast: entry.pending_broadcast,
             })
             .collect();
+        reservations.sort_by(|left, right| {
+            (left.peer, left.inviter, left.owner).cmp(&(right.peer, right.inviter, right.owner))
+        });
         let mut introduction = self.intro_stats;
         let malformed = self
             .controls
@@ -2460,7 +3392,10 @@ impl Actor {
         StatusSnapshot {
             engine: self.engine,
             peers,
+            unpersisted_peers: self.unpersisted.iter().copied().collect(),
+            config_path: self.config_path.clone(),
             reservations,
+            reservation_error: self.reservation_error.clone(),
             drop_unknown_destination: self
                 .data_plane
                 .as_ref()
@@ -2512,6 +3447,7 @@ impl Actor {
 mod tests {
     use super::*;
     use crate::config::PeerConfig;
+    use crate::credential::JoinCredential;
     use crate::engine::spawn_data_plane;
     use crate::io_mock::MockIo;
     use std::sync::Arc;
@@ -2618,6 +3554,24 @@ mod tests {
             .expect("an INVITE prompt")
     }
 
+    /// Config-stage `reserve` + `reserve ack`: the acknowledged address the
+    /// connection stage must reuse (ticket 034).
+    async fn reserve_and_acknowledge(node: &TestNode) -> VirtualIp {
+        let reserved = node.handle.execute(Command::Reserve).await;
+        assert!(reserved.error.is_none(), "{:?}", reserved.error);
+        let (assigned, text) = credential_event(&reserved);
+        let credential = JoinCredential::decode(&text).expect("short credential decodes");
+        let receipt = credential.receipt(JoinNonce::from_bytes([9; 8]));
+        let acked = node
+            .handle
+            .execute(Command::ReserveAck {
+                receipt: receipt.encode(),
+            })
+            .await;
+        assert!(acked.error.is_none(), "{:?}", acked.error);
+        assigned
+    }
+
     #[tokio::test]
     async fn create_invite_defers_persistence_until_the_connection_succeeds() {
         let net = Arc::new(MockNet::default());
@@ -2625,12 +3579,14 @@ mod tests {
         let path = dir.join("config.toml");
         seed_config_file(&path, &creator_config());
         let node = spawn_node_persistent(&net, creator_config(), &path);
+        let assigned = reserve_and_acknowledge(&node).await;
+        assert_eq!(assigned, ip("10.77.0.2"));
 
         let invite = node.handle.execute(Command::CreateNewInvite).await;
-        assert!(invite.error.is_none());
+        assert!(invite.error.is_none(), "{:?}", invite.error);
         let _invite_text = invite_text(&invite);
         let peer = invite_peer(&invite);
-        assert_eq!(peer, ip("10.77.0.2"));
+        assert_eq!(peer, assigned, "the invite reuses the reservation address");
         assert!(
             crate::config::load_config(&path)
                 .expect("load after invite")
@@ -2697,11 +3653,12 @@ level = "debug"
         };
         let net = Arc::new(MockNet::default());
         let node = spawn_node_persistent(&net, runtime, &path);
+        let peer = reserve_and_acknowledge(&node).await;
+        assert_eq!(peer, ip("10.77.0.2"));
 
         let invite = node.handle.execute(Command::CreateNewInvite).await;
-        assert!(invite.error.is_none());
-        let peer = invite_peer(&invite);
-        assert_eq!(peer, ip("10.77.0.2"));
+        assert!(invite.error.is_none(), "{:?}", invite.error);
+        assert_eq!(invite_peer(&invite), peer);
         let reply = encode_pairing_text("reply", peer);
         node.handle
             .execute(Command::Pair {
@@ -2733,21 +3690,22 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn commit_write_failure_surfaces_without_keeping_the_peer() {
+    async fn commit_write_failure_fails_the_command_but_keeps_the_connected_peer_visible() {
         let dir = unique_dir("create-fail");
-        // A regular file where the config directory should be makes the
-        // atomic write fail without touching any other node's data.
-        let blocker = dir.join("blocked");
-        std::fs::write(&blocker, b"not a directory").expect("blocker file");
-        let path = blocker.join("config.toml");
+        // A directory where the config file should be makes the atomic write
+        // fail without touching any other node's data. The reservation file
+        // lives beside it in the same (writable) directory.
+        let path = dir.join("config.toml");
+        std::fs::create_dir(&path).expect("blocker directory");
         let net = Arc::new(MockNet::default());
         let node = spawn_node_persistent(&net, creator_config(), &path);
         let mut events = node.handle.subscribe();
+        let peer = reserve_and_acknowledge(&node).await;
+        assert_eq!(peer, ip("10.77.0.2"));
 
         let invite = node.handle.execute(Command::CreateNewInvite).await;
-        assert!(invite.error.is_none());
-        let peer = invite_peer(&invite);
-        assert_eq!(peer, ip("10.77.0.2"));
+        assert!(invite.error.is_none(), "{:?}", invite.error);
+        assert_eq!(invite_peer(&invite), peer);
         let reply = encode_pairing_text("reply", peer);
         node.handle
             .execute(Command::Pair {
@@ -2755,7 +3713,8 @@ level = "debug"
                 action: PairAction::SubmitReply { reply },
             })
             .await;
-        // The connection succeeds; only the deferred write fails.
+        // The connection succeeds; only the deferred write fails. Success must
+        // not be reported before the write completes.
         let confirmed = node
             .handle
             .execute(Command::Pair {
@@ -2763,24 +3722,146 @@ level = "debug"
                 action: PairAction::Confirm { accept: true },
             })
             .await;
-        assert!(confirmed.error.is_none(), "{:?}", confirmed.error);
+        let error = confirmed
+            .error
+            .expect("a failed write must fail the command");
+        assert!(
+            matches!(error, NetError::Config(ConfigError::Persist(_))),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("已连接"), "{error}");
+        assert!(error.to_string().contains("地址簿未保存"), "{error}");
+        assert_eq!(error.exit_code(), 2);
 
         let mut saw_write_error = false;
         while let Ok(event) = events.try_recv() {
-            if matches!(event, Event::Error(NetError::Config(_))) {
+            if matches!(
+                event,
+                Event::Error(NetError::Config(ConfigError::Persist(_)))
+            ) {
                 saw_write_error = true;
             }
         }
         assert!(saw_write_error, "the failed write must surface as an error");
         let status = node.handle.execute(Command::QueryStatus).await;
+        let status = status.status.expect("status");
         assert!(
-            status.status.expect("status").peers.is_empty(),
-            "a failed commit must not enter the in-memory address book"
+            status.peers.is_empty(),
+            "a failed commit must not become a persisted peer"
         );
-        assert!(!path.exists());
+        assert_eq!(
+            status.unpersisted_peers,
+            vec![peer],
+            "a connected peer whose write failed must still be listed, not hidden"
+        );
+        assert!(
+            path.is_dir(),
+            "the invalid config target must not have been replaced"
+        );
 
         node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_later_merge_persists_a_connected_but_unpersisted_peer() {
+        let dir = unique_dir("unpersisted-merge");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let (mut actor, _events) = bare_actor_with_path(creator_config(), &path);
+        actor.unpersisted.insert(ip("10.77.0.2"));
+
+        // A roster merge built from the old config (which lacks .2) must not
+        // drop the connected peer; the union is written instead.
+        actor
+            .merge_peers_and_persist(&[ip("10.77.0.3")])
+            .expect("merge");
+
+        let saved = crate::config::load_config(&path).expect("disk config");
+        let mut saved_peers: Vec<String> = saved
+            .peers
+            .iter()
+            .map(|peer| peer.virtual_ip.to_string())
+            .collect();
+        saved_peers.sort();
+        assert_eq!(saved_peers, vec!["10.77.0.2", "10.77.0.3"]);
+        assert!(
+            actor.unpersisted.is_empty(),
+            "the merge persisted the peer, so it is no longer unpersisted"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn readback_failure_reconciles_memory_from_disk_instead_of_diverging() {
+        let dir = unique_dir("readback-reconcile");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let (mut actor, _events) = bare_actor_with_path(creator_config(), &path);
+
+        crate::config_store::inject_readback_failure();
+        let error = actor
+            .merge_peers_and_persist(&[ip("10.77.0.2")])
+            .expect_err("injected read-back failure");
+        assert!(
+            matches!(error, NetError::Config(ConfigError::Io(_))),
+            "{error:?}"
+        );
+
+        // The rename already replaced the file, so memory must match disk.
+        let on_disk = crate::config::load_config(&path).expect("disk config");
+        assert_eq!(on_disk.peers.len(), 1);
+        assert_eq!(actor.config, on_disk, "memory must be reconciled from disk");
+
+        // A later successful merge must build on the disk state, not the stale
+        // empty peer table.
+        actor
+            .merge_peers_and_persist(&[ip("10.77.0.3")])
+            .expect("later merge");
+        let saved = crate::config::load_config(&path).expect("disk config");
+        assert_eq!(saved.peers.len(), 2, "{saved:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn status_reports_the_engine_config_path_and_unpersisted_peers() {
+        let dir = unique_dir("status-fields");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let (mut actor, _events) = bare_actor_with_path(creator_config(), &path);
+        actor.unpersisted.insert(ip("10.77.0.2"));
+
+        let status = actor.status();
+
+        assert_eq!(status.config_path.as_deref(), Some(path.as_path()));
+        assert_eq!(status.unpersisted_peers, vec![ip("10.77.0.2")]);
+        assert!(status.peers.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn manual_rejection_is_a_pairing_error_with_exit_code_five() {
+        let peer = ip("10.77.0.2");
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &[]));
+        {
+            let record = actor
+                .sessions
+                .records
+                .entry(peer)
+                .or_insert_with(PeerRecord::idle);
+            record.state = SessionState::Pairing;
+        }
+        let (reply, response) = oneshot::channel();
+
+        actor.confirm_pairing(peer, false, reply);
+
+        let outcome = response.blocking_recv().expect("confirm reply");
+        let error = outcome.error.expect("rejection must be a failure");
+        assert!(
+            matches!(error, NetError::Pairing(PairingError::Rejected)),
+            "{error:?}"
+        );
+        assert_eq!(error.exit_code(), 5);
     }
 
     #[tokio::test]
@@ -2792,7 +3873,12 @@ level = "debug"
         let path = dir.join("config.toml");
         let config = NetworkConfig {
             virtual_ip: ip("10.77.0.4"),
-            peers: Vec::new(),
+            // A credential-derived config already names the inviter, which
+            // binds the INVITE to it (ticket 035/036).
+            peers: vec![PeerConfig {
+                virtual_ip: ip("10.77.0.1"),
+                label: None,
+            }],
             ..creator_config()
         };
         seed_config_file(&path, &config);
@@ -2813,11 +3899,14 @@ level = "debug"
             })
             .await;
         assert!(joined.error.is_none());
-        assert!(
+        assert_eq!(
             crate::config::load_config(&path)
                 .expect("load after join")
                 .peers
-                .is_empty(),
+                .iter()
+                .map(|peer| peer.virtual_ip)
+                .collect::<Vec<_>>(),
+            vec![creator],
             "validating the INVITE must not write the roster yet"
         );
 
@@ -2843,17 +3932,18 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn cancelling_an_invite_does_not_write_and_the_peer_can_be_invited_again() {
+    async fn cancelling_an_invite_does_not_write_and_keeps_the_address_reserved() {
         let net = Arc::new(MockNet::default());
         let dir = unique_dir("cancel-invite");
         let path = dir.join("config.toml");
         seed_config_file(&path, &creator_config());
         let node = spawn_node_persistent(&net, creator_config(), &path);
+        let peer = reserve_and_acknowledge(&node).await;
+        assert_eq!(peer, ip("10.77.0.2"));
 
         let first = node.handle.execute(Command::CreateNewInvite).await;
-        assert!(first.error.is_none());
-        let peer = invite_peer(&first);
-        assert_eq!(peer, ip("10.77.0.2"));
+        assert!(first.error.is_none(), "{:?}", first.error);
+        assert_eq!(invite_peer(&first), peer);
         assert!(crate::config::load_config(&path)
             .expect("load after invite")
             .peers
@@ -2866,12 +3956,20 @@ level = "debug"
                 .expect("load after cancel")
                 .peers
                 .is_empty(),
-            "a cancelled invitation must not consume an address"
+            "a cancelled invitation must not persist a peer"
         );
+        let status = status_of(&node).await;
+        assert_eq!(
+            status.reservations.len(),
+            1,
+            "cancelling the pairing session must not release the reserved address (ticket 031/033)"
+        );
+        assert_eq!(status.reservations[0].peer, peer);
 
-        // The same address is allocated again after the cancellation.
+        // Ticket 034: the connection stage never allocates, so another bare
+        // invite reuses the same acknowledged address (never `.3`).
         let again = node.handle.execute(Command::CreateNewInvite).await;
-        assert!(again.error.is_none());
+        assert!(again.error.is_none(), "{:?}", again.error);
         assert_eq!(invite_peer(&again), peer);
 
         node.handle.shutdown().await;
@@ -2879,27 +3977,24 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn concurrent_bare_invites_reserve_distinct_addresses_before_confirmation() {
+    async fn bare_invites_reuse_the_acknowledged_address_without_allocating() {
         let net = Arc::new(MockNet::default());
-        let dir = unique_dir("concurrent-bare-invite");
+        let dir = unique_dir("reuse-bare-invite");
         let path = dir.join("config.toml");
         seed_config_file(&path, &creator_config());
         let node = spawn_node_persistent(&net, creator_config(), &path);
+        let assigned = reserve_and_acknowledge(&node).await;
+        assert_eq!(assigned, ip("10.77.0.2"));
 
-        let (first, second) = tokio::join!(
-            node.handle.execute(Command::CreateNewInvite),
-            node.handle.execute(Command::CreateNewInvite),
-        );
-        assert!(first.error.is_none(), "{:?}", first.error);
-        assert!(second.error.is_none(), "{:?}", second.error);
-
-        let mut assigned = vec![invite_peer(&first), invite_peer(&second)];
-        assigned.sort();
-        assert_eq!(
-            assigned,
-            vec![ip("10.77.0.2"), ip("10.77.0.3")],
-            "the actor must serialize allocation and reserve both addresses"
-        );
+        for _ in 0..2 {
+            let outcome = node.handle.execute(Command::CreateNewInvite).await;
+            assert!(outcome.error.is_none(), "{:?}", outcome.error);
+            assert_eq!(
+                invite_peer(&outcome),
+                assigned,
+                "the connection stage must never allocate `.3` or `.4`"
+            );
+        }
         assert!(
             crate::config::load_config(&path)
                 .expect("load after invites")
@@ -2910,18 +4005,15 @@ level = "debug"
 
         let status = status_of(&node).await;
         assert!(status.peers.is_empty(), "no peer is confirmed yet");
-        let reserved: Vec<(VirtualIp, SessionState)> = status
+        let reserved: Vec<(VirtualIp, ReservationState)> = status
             .reservations
             .iter()
             .map(|reservation| (reservation.peer, reservation.state))
             .collect();
         assert_eq!(
             reserved,
-            vec![
-                (ip("10.77.0.2"), SessionState::Pairing),
-                (ip("10.77.0.3"), SessionState::Pairing)
-            ],
-            "status must distinguish pending reservations from persisted peers"
+            vec![(assigned, ReservationState::Acknowledged)],
+            "reusing the reservation must not change its state"
         );
 
         node.handle.shutdown().await;
@@ -2929,43 +4021,49 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn cancelling_a_reserved_invite_returns_its_address_to_the_pool() {
+    async fn cancelling_a_reserved_invite_keeps_the_address_reserved() {
         let net = Arc::new(MockNet::default());
         let dir = unique_dir("cancel-reservation");
         let path = dir.join("config.toml");
         seed_config_file(&path, &creator_config());
         let node = spawn_node_persistent(&net, creator_config(), &path);
+        let peer = reserve_and_acknowledge(&node).await;
+        assert_eq!(peer, ip("10.77.0.2"));
 
         let first = node.handle.execute(Command::CreateNewInvite).await;
-        let peer = invite_peer(&first);
-        assert_eq!(peer, ip("10.77.0.2"));
+        assert!(first.error.is_none(), "{:?}", first.error);
+        assert_eq!(invite_peer(&first), peer);
         assert_eq!(status_of(&node).await.reservations.len(), 1);
 
         let cancel = node.handle.execute(Command::CancelPairing { peer }).await;
         assert!(cancel.error.is_none());
-        assert!(
-            status_of(&node).await.reservations.is_empty(),
-            "cancelling must release the temporary address"
+        assert_eq!(
+            status_of(&node).await.reservations.len(),
+            1,
+            "only an explicit reservation cancel/delete releases the address, not ending the pairing session"
         );
 
         let again = node.handle.execute(Command::CreateNewInvite).await;
-        assert_eq!(invite_peer(&again), ip("10.77.0.2"));
+        assert!(again.error.is_none(), "{:?}", again.error);
+        assert_eq!(invite_peer(&again), peer);
 
         node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
-    async fn confirming_persists_the_address_and_the_next_invite_skips_it() {
+    async fn confirming_persists_the_address_and_the_next_reserve_skips_it() {
         let net = Arc::new(MockNet::default());
         let dir = unique_dir("confirm-reservation");
         let path = dir.join("config.toml");
         seed_config_file(&path, &creator_config());
         let node = spawn_node_persistent(&net, creator_config(), &path);
+        let peer = reserve_and_acknowledge(&node).await;
+        assert_eq!(peer, ip("10.77.0.2"));
 
         let first = node.handle.execute(Command::CreateNewInvite).await;
-        let peer = invite_peer(&first);
-        assert_eq!(peer, ip("10.77.0.2"));
+        assert!(first.error.is_none(), "{:?}", first.error);
+        assert_eq!(invite_peer(&first), peer);
         let reply = encode_pairing_text("reply", peer);
         let submitted = node
             .handle
@@ -3014,7 +4112,7 @@ level = "debug"
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let second = loop {
-            let outcome = node.handle.execute(Command::CreateNewInvite).await;
+            let outcome = node.handle.execute(Command::Reserve).await;
             if outcome.error.is_none() {
                 break outcome;
             }
@@ -3026,9 +4124,9 @@ level = "debug"
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!(
-            invite_peer(&second),
+            credential_event(&second).0,
             ip("10.77.0.3"),
-            "the committed address must remain allocated"
+            "the committed address must remain allocated (config-stage reserve)"
         );
 
         node.handle.shutdown().await;
@@ -3042,10 +4140,7 @@ level = "debug"
         let path = dir.join("config.toml");
         seed_config_file(&path, &creator_config());
         let node = spawn_node_persistent(&net, creator_config(), &path);
-
-        let first = node.handle.execute(Command::CreateNewInvite).await;
-        assert!(first.error.is_none(), "{:?}", first.error);
-        let peer = invite_peer(&first);
+        let peer = reserve_and_acknowledge(&node).await;
         assert_eq!(peer, ip("10.77.0.2"));
 
         for _ in 0..2 {
@@ -3068,61 +4163,44 @@ level = "debug"
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[tokio::test]
-    async fn timed_out_invites_are_not_persisted_and_can_be_reused() {
+    /// Ticket 031: manual pairing has no application-level timeout. A REPLY
+    /// arriving ten "minutes" later must still complete the same session, and
+    /// the reserved address must not be released in the meantime.
+    #[tokio::test(start_paused = true)]
+    async fn manual_pairing_has_no_application_timeout() {
         let net = Arc::new(MockNet::default());
-        let dir = unique_dir("timeout-reservation");
-        let path = dir.join("config.toml");
-        seed_config_file(&path, &creator_config());
-        let node =
-            spawn_node_persistent_timeout(&net, creator_config(), &path, Duration::from_millis(50));
+        let node = spawn_node(&net, creator_config());
+        let peer = reserve_and_acknowledge(&node).await;
+        assert_eq!(peer, ip("10.77.0.2"));
 
         let first = node.handle.execute(Command::CreateNewInvite).await;
-        assert_eq!(invite_peer(&first), ip("10.77.0.2"));
-        let handle = node.handle.clone();
-        wait_until("the invitation reservation to expire", move || {
-            let handle = handle.clone();
-            Box::pin(async move { status_of_handle(&handle).await.reservations.is_empty() })
-        })
-        .await;
-        assert!(
-            crate::config::load_config(&path)
-                .expect("load after timeout")
-                .peers
-                .is_empty(),
-            "a timed-out invitation must not persist a peer"
-        );
+        assert!(first.error.is_none(), "{:?}", first.error);
+        assert_eq!(invite_peer(&first), peer);
 
-        let again = node.handle.execute(Command::CreateNewInvite).await;
-        assert_eq!(invite_peer(&again), ip("10.77.0.2"));
+        // Advancing well past the old 120 s step limit must not expire the
+        // session or return the address to the pool.
+        tokio::time::advance(Duration::from_secs(600)).await;
+        tokio::task::yield_now().await;
+        let status = status_of(&node).await;
+        assert_eq!(
+            status.reservations.len(),
+            1,
+            "no timeout may release the invitation reservation"
+        );
+        assert_eq!(status.reservations[0].peer, peer);
+
+        // The late REPLY is accepted by the same pairing session.
+        let reply = encode_pairing_text("reply", peer);
+        let submitted = node
+            .handle
+            .execute(Command::Pair {
+                peer,
+                action: PairAction::SubmitReply { reply },
+            })
+            .await;
+        assert!(submitted.error.is_none(), "{:?}", submitted.error);
 
         node.handle.shutdown().await;
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn process_restart_discards_temporary_reservations() {
-        let net = Arc::new(MockNet::default());
-        let dir = unique_dir("restart-reservation");
-        let path = dir.join("config.toml");
-        seed_config_file(&path, &creator_config());
-
-        let first_node = spawn_node_persistent(&net, creator_config(), &path);
-        let first = first_node.handle.execute(Command::CreateNewInvite).await;
-        assert_eq!(invite_peer(&first), ip("10.77.0.2"));
-        first_node.handle.shutdown().await;
-        assert!(crate::config::load_config(&path)
-            .expect("load after shutdown")
-            .peers
-            .is_empty());
-
-        // A new actor only knows the persisted configuration, so `.2` is free.
-        let second_node = spawn_node_persistent(&net, creator_config(), &path);
-        let again = second_node.handle.execute(Command::CreateNewInvite).await;
-        assert_eq!(invite_peer(&again), ip("10.77.0.2"));
-
-        second_node.handle.shutdown().await;
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
@@ -3149,7 +4227,14 @@ level = "debug"
             .await;
         assert!(outcome.error.is_none(), "{:?}", outcome.error);
         let envelope = decode_envelope(&invite_text(&outcome)).expect("valid invite");
-        assert_eq!(envelope.assigned_ip, Some(ip("10.77.0.2")));
+        assert_eq!(
+            envelope.assigned_ip, None,
+            "the connection stage must not carry a configuration address"
+        );
+        assert_eq!(
+            envelope.roster,
+            Some(vec![ip("10.77.0.1"), ip("10.77.0.2")])
+        );
         assert_eq!(
             crate::config::load_config(&path)
                 .expect("load after re-invite")
@@ -3167,10 +4252,194 @@ level = "debug"
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[tokio::test]
+    async fn bare_invite_without_a_reservation_never_allocates() {
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node(&net, creator_config());
+
+        let outcome = node.handle.execute(Command::CreateNewInvite).await;
+        let Some(NetError::Config(ConfigError::Reservation(ref message))) = outcome.error else {
+            panic!("bare invite must fail with an actionable reservation error");
+        };
+        assert!(message.contains("reserve"), "{message}");
+        assert!(message.contains("连接阶段不分配地址"), "{message}");
+        assert!(invite_text_or_none(&outcome).is_none(), "{message}");
+        assert!(
+            status_of(&node).await.reservations.is_empty(),
+            "nothing may be reserved by the connection stage"
+        );
+
+        node.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn multiple_acknowledged_reservations_require_an_explicit_invite() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("multi-ack-invite");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        let first = reserve_and_acknowledge(&node).await;
+        assert_eq!(first, ip("10.77.0.2"));
+        // Ticket 036: a second joiner requires the explicit `reserve new`.
+        let reserved = node.handle.execute(Command::ReserveNew).await;
+        let (second, text) = credential_event(&reserved);
+        assert_eq!(second, ip("10.77.0.3"));
+        let credential = JoinCredential::decode(&text).expect("credential");
+        let acked = node
+            .handle
+            .execute(Command::ReserveAck {
+                receipt: credential.receipt(JoinNonce::from_bytes([3; 8])).encode(),
+            })
+            .await;
+        assert!(acked.error.is_none(), "{:?}", acked.error);
+
+        let ambiguous = node.handle.execute(Command::CreateNewInvite).await;
+        let Some(NetError::Config(ConfigError::Reservation(ref message))) = ambiguous.error else {
+            panic!("multiple reservations must refuse to choose silently");
+        };
+        assert!(message.contains("10.77.0.2"), "{message}");
+        assert!(message.contains("10.77.0.3"), "{message}");
+        assert!(message.contains("invite <IP>"), "{message}");
+        assert!(invite_text_or_none(&ambiguous).is_none(), "{message}");
+
+        // An explicit choice reuses exactly that reservation.
+        let chosen = node
+            .handle
+            .execute(Command::Pair {
+                peer: second,
+                action: PairAction::CreateInvite,
+            })
+            .await;
+        assert!(chosen.error.is_none(), "{:?}", chosen.error);
+        assert_eq!(invite_peer(&chosen), second);
+        let envelope = decode_envelope(&invite_text(&chosen)).expect("valid invite");
+        assert_eq!(envelope.assigned_ip, None);
+        assert!(envelope
+            .roster
+            .as_ref()
+            .is_some_and(|roster| roster.contains(&second)));
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn acknowledged_reservation_joins_with_the_locally_configured_address() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("ack-join-local");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let creator = spawn_node_persistent(&net, creator_config(), &path);
+
+        // A reserves .2, C configures .2 from the credential, A acknowledges.
+        let assigned = reserve_and_acknowledge(&creator).await;
+        assert_eq!(assigned, ip("10.77.0.2"));
+        let invite = creator.handle.execute(Command::CreateNewInvite).await;
+        assert!(invite.error.is_none(), "{:?}", invite.error);
+        assert_eq!(invite_peer(&invite), assigned);
+        let invite_text = invite_text(&invite);
+        let envelope = decode_envelope(&invite_text).expect("valid invite");
+        assert_eq!(envelope.assigned_ip, None);
+        assert_eq!(
+            envelope.roster,
+            Some(vec![ip("10.77.0.1"), ip("10.77.0.2")])
+        );
+        assert!(
+            !crate::config::load_config(&path)
+                .expect("load after invite")
+                .peers
+                .iter()
+                .any(|peer| peer.virtual_ip == ip("10.77.0.4")),
+            "the connection stage must never reallocate `.4`"
+        );
+
+        let joiner_config = NetworkConfig {
+            virtual_ip: assigned,
+            peers: vec![crate::config::PeerConfig {
+                virtual_ip: ip("10.77.0.1"),
+                label: None,
+            }],
+            ..creator_config()
+        };
+        let joiner = spawn_node(&net, joiner_config);
+        let joined = joiner
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite {
+                    invite: invite_text,
+                },
+            })
+            .await;
+        assert!(joined.error.is_none(), "{:?}", joined.error);
+        let confirmed = joiner
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::Confirm { accept: true },
+            })
+            .await;
+        assert!(confirmed.error.is_none(), "{:?}", confirmed.error);
+
+        creator.handle.shutdown().await;
+        joiner.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn explicit_invite_reuses_an_offered_reservation() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("offered-invite");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        let reserved = node.handle.execute(Command::Reserve).await;
+        let (assigned, _) = credential_event(&reserved);
+        assert_eq!(assigned, ip("10.77.0.2"));
+
+        let outcome = node
+            .handle
+            .execute(Command::Pair {
+                peer: assigned,
+                action: PairAction::CreateInvite,
+            })
+            .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(invite_peer(&outcome), assigned);
+        let envelope = decode_envelope(&invite_text(&outcome)).expect("valid invite");
+        assert_eq!(envelope.assigned_ip, None);
+        assert_eq!(
+            status_of(&node).await.reservations[0].state,
+            ReservationState::Offered,
+            "the connection stage must not promote the reservation"
+        );
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn invite_text_or_none(outcome: &CommandOutcome) -> Option<String> {
+        outcome.events.iter().find_map(|event| match event {
+            Event::PairingPrompt(PairingPrompt::Invite { text, .. }) => Some(text.clone()),
+            _ => None,
+        })
+    }
+
     #[test]
     fn merging_a_roster_clears_reservations_for_persisted_peers() {
         let (mut actor, _events) = bare_actor(creator_config());
-        actor.reservations.insert(ip("10.77.0.2"));
+        actor.reservations.merge(Reservation::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            [1; crate::reservation::NONCE_LEN].into(),
+            ReservationState::Offered,
+            true,
+            1,
+            0,
+        ));
 
         actor
             .merge_peers_and_persist(&[ip("10.77.0.2")])
@@ -3202,7 +4471,7 @@ level = "debug"
             .insert(ip("10.77.0.9"), vec![ip("10.77.0.1"), ip("10.77.0.254")]);
 
         let error = actor
-            .resolve_invite_address(None)
+            .allocate_reservation_address()
             .expect_err("the address book is full");
         assert!(
             matches!(error, NetError::Config(ConfigError::AddressExhausted)),
@@ -3234,7 +4503,7 @@ level = "debug"
         actor.rosters.insert(ip("10.77.0.9"), roster);
 
         let error = actor
-            .resolve_invite_address(None)
+            .allocate_reservation_address()
             .expect_err("the peer limit is reached");
         assert!(
             matches!(error, NetError::Config(ConfigError::TooManyPeers(8))),
@@ -3254,13 +4523,13 @@ level = "debug"
 
         // `invite .2` re-pairs an existing configured peer without allocating.
         assert_eq!(
-            actor.resolve_invite_address(Some(ip("10.77.0.2"))).unwrap(),
-            (ip("10.77.0.2"), false)
+            actor.reuse_invite_address(Some(ip("10.77.0.2"))).unwrap(),
+            ip("10.77.0.2")
         );
 
         // An arbitrary same-subnet address is not a new-member invitation.
         let error = actor
-            .resolve_invite_address(Some(ip("10.77.0.9")))
+            .reuse_invite_address(Some(ip("10.77.0.9")))
             .expect_err("unconfigured addresses must be rejected");
         assert!(
             matches!(
@@ -3286,21 +4555,29 @@ level = "debug"
         );
 
         let error = actor
-            .resolve_invite_address(None)
+            .allocate_reservation_address()
             .expect_err("a control stream without a roster is not a fresh book");
         assert!(
-            matches!(&error, NetError::Internal(message) if message.contains("地址簿尚未合并")),
+            matches!(
+                &error,
+                NetError::Pairing(PairingError::NotReady(message))
+                    if message.contains("地址簿尚未合并")
+            ),
             "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            error.exit_code(),
+            5,
+            "an unmerged roster is a user-correctable pairing condition"
         );
 
         actor
             .handle_roster(ip("10.77.0.2"), vec![ip("10.77.0.1"), ip("10.77.0.2")])
             .await;
-        let (assigned, needs_commit) = actor
-            .resolve_invite_address(None)
+        let assigned = actor
+            .allocate_reservation_address()
             .expect("after a roster merge, allocation is allowed");
         assert_eq!(assigned, ip("10.77.0.3"));
-        assert!(needs_commit);
     }
 
     #[tokio::test]
@@ -3326,10 +4603,8 @@ level = "debug"
                 assert!(message.contains("旧版 INVITE"), "{message}");
                 assert!(message.contains("本机地址应为 10.77.0.2"), "{message}");
                 assert!(message.contains("当前配置为 10.77.0.5"), "{message}");
-                assert!(
-                    message.contains("config set-address 10.77.0.2"),
-                    "{message}"
-                );
+                assert!(message.contains("重新 invite"), "{message}");
+                assert!(!message.contains("config set-address"), "{message}");
             }
             other => panic!("expected a legacy mismatch rejection, got {other:?}"),
         }
@@ -3360,6 +4635,112 @@ level = "debug"
     }
 
     #[tokio::test]
+    async fn join_with_empty_peers_rejects_an_unbound_roster_invite() {
+        use crate::pairing::encode_invite_v2;
+
+        let net = Arc::new(MockNet::default());
+        let config = NetworkConfig {
+            virtual_ip: ip("10.77.0.4"),
+            peers: Vec::new(),
+            ..creator_config()
+        };
+        let node = spawn_node(&net, config);
+        // The envelope's roster mirrors the node, but an empty address book
+        // has no trusted inviter; only the legacy derivation binds it.
+        let invite = encode_invite_v2(
+            "sdk-invite",
+            ip("10.77.0.1"),
+            ip("10.77.0.4"),
+            &[ip("10.77.0.1"), ip("10.77.0.4")],
+        );
+
+        let outcome = node
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite { invite },
+            })
+            .await;
+        match outcome.error {
+            Some(NetError::Pairing(PairingError::InvalidText(message))) => {
+                assert!(message.contains("config init"), "{message}");
+                assert!(message.contains("p2pjoin1"), "{message}");
+                assert!(!message.contains("config set-address"), "{message}");
+            }
+            other => panic!("expected an unbound inviter rejection, got {other:?}"),
+        }
+        node.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn join_with_empty_peers_accepts_a_roster_invite_for_the_legacy_derived_address() {
+        use crate::pairing::encode_invite_v2;
+
+        let net = Arc::new(MockNet::default());
+        let config = NetworkConfig {
+            virtual_ip: ip("10.77.0.2"),
+            peers: Vec::new(),
+            ..creator_config()
+        };
+        let node = spawn_node(&net, config);
+        // derive_self_ip(10.77.0.1) = 10.77.0.2, so the empty book still binds
+        // this inviter and the legitimate first join continues to work.
+        let invite = encode_invite_v2(
+            "sdk-invite",
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            &[ip("10.77.0.1"), ip("10.77.0.2")],
+        );
+
+        let outcome = node
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite { invite },
+            })
+            .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        node.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn join_with_a_peer_table_rejects_an_inviter_outside_it() {
+        use crate::pairing::encode_invite_v2;
+
+        let net = Arc::new(MockNet::default());
+        let config = NetworkConfig {
+            virtual_ip: ip("10.77.0.4"),
+            peers: vec![PeerConfig {
+                virtual_ip: ip("10.77.0.3"),
+                label: None,
+            }],
+            ..creator_config()
+        };
+        let node = spawn_node(&net, config);
+        let invite = encode_invite_v2(
+            "sdk-invite",
+            ip("10.77.0.1"),
+            ip("10.77.0.4"),
+            &[ip("10.77.0.1"), ip("10.77.0.4")],
+        );
+
+        let outcome = node
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite { invite },
+            })
+            .await;
+        match outcome.error {
+            Some(NetError::Pairing(PairingError::InvalidText(message))) => {
+                assert!(message.contains("不在本机地址簿"), "{message}");
+            }
+            other => panic!("expected an unknown-inviter rejection, got {other:?}"),
+        }
+        node.handle.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn join_invite_over_the_peer_limit_is_rejected() {
         use crate::pairing::encode_invite_v2;
 
@@ -3367,7 +4748,12 @@ level = "debug"
         let path = dir.join("config.toml");
         let config = NetworkConfig {
             virtual_ip: ip("10.77.0.20"),
-            peers: Vec::new(),
+            // Bind the inviter so the peer-limit check is what rejects this
+            // INVITE (ticket 035/036).
+            peers: vec![PeerConfig {
+                virtual_ip: ip("10.77.0.1"),
+                label: None,
+            }],
             ..creator_config()
         };
         seed_config_file(&path, &config);
@@ -3403,7 +4789,9 @@ level = "debug"
             "a rejected merge must not write"
         );
         let status = handle.execute(Command::QueryStatus).await;
-        assert!(status.status.expect("status").peers.is_empty());
+        let peers = status.status.expect("status").peers;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].peer, ip("10.77.0.1"));
 
         handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
@@ -3445,11 +4833,13 @@ level = "debug"
             })
             .await;
         match outcome.error {
-            Some(NetError::Internal(message)) => {
-                assert!(
-                    message.contains("no pairing in progress"),
-                    "unexpected message: {message}"
+            Some(error @ NetError::Pairing(PairingError::NoActiveSession)) => {
+                assert_eq!(
+                    error.exit_code(),
+                    5,
+                    "no session must not be internal (exit 7)"
                 );
+                assert!(error.to_string().contains("重新执行 invite"), "{error}");
             }
             other => panic!("expected a no-session rejection, got {other:?}"),
         }
@@ -3464,11 +4854,13 @@ level = "debug"
         let (handle, peer) = fixture();
         let outcome = handle.execute(Command::Disconnect { peer }).await;
         match outcome.error {
-            Some(NetError::Internal(message)) => {
-                assert!(
-                    message.contains("not connected"),
-                    "unexpected message: {message}"
+            Some(error @ NetError::Pairing(PairingError::NotConnected)) => {
+                assert_eq!(
+                    error.exit_code(),
+                    5,
+                    "an idle peer must not be reported as an internal error"
                 );
+                assert!(error.to_string().contains("peer 未连接"), "{error}");
             }
             other => panic!("expected a not-connected rejection, got {other:?}"),
         }
@@ -3502,10 +4894,9 @@ level = "debug"
     fn duplicate_pairing_replaces_the_previous_session() {
         let mut table = SessionTable::new();
         let peer = ip("10.77.0.2");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let (first, previous) = table.start_pairing(peer, deadline).unwrap();
+        let (first, previous) = table.start_pairing(peer).unwrap();
         assert!(previous.is_none());
-        let (second, previous) = table.start_pairing(peer, deadline).unwrap();
+        let (second, previous) = table.start_pairing(peer).unwrap();
         assert!(previous.is_some());
         assert_ne!(first, second);
         assert_eq!(table.records.len(), 1);
@@ -3550,15 +4941,6 @@ level = "debug"
         }
     }
 
-    #[test]
-    fn pairing_steps_time_out_to_idle_and_connect_to_failed() {
-        assert_eq!(timed_out_state(SessionState::Pairing), SessionState::Idle);
-        assert_eq!(
-            timed_out_state(SessionState::Connecting),
-            SessionState::Failed
-        );
-    }
-
     #[tokio::test]
     async fn status_reports_rtt_from_the_data_plane() {
         use crate::mock_link::{MockLink, MOCK_RTT_MS};
@@ -3588,7 +4970,9 @@ level = "debug"
 
     use crate::introduction::{ControlSendError, ControlStats};
     use crate::mock_link::MockLink;
-    use crate::pairing::{decode_envelope, encode_invite_v2, encode_pairing_text};
+    use crate::pairing::{
+        decode_envelope, encode_invite_roster, encode_invite_v2, encode_pairing_text,
+    };
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[derive(Default)]
@@ -3781,11 +5165,10 @@ level = "debug"
             &self,
             peer: VirtualIp,
             self_ip: VirtualIp,
-            assignment: Option<(VirtualIp, Vec<VirtualIp>)>,
+            roster: Vec<VirtualIp>,
         ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
-            let (assigned, roster) = assignment.unwrap_or((peer, vec![self_ip, peer]));
             let token = format!("mock-invite:{self_ip}:{peer}");
-            let text = encode_invite_v2(&token, self_ip, assigned, &roster);
+            let text = encode_invite_roster(&token, self_ip, &roster);
             Ok((
                 Box::new(MockPairingFlow {
                     net: Arc::clone(&self.net),
@@ -3884,17 +5267,6 @@ level = "debug"
         config: NetworkConfig,
         path: &std::path::Path,
     ) -> TestNode {
-        spawn_node_persistent_timeout(net, config, path, PAIRING_TIMEOUT)
-    }
-
-    /// Like [`spawn_node_persistent`] with an explicit pairing step timeout, so
-    /// tests can exercise reservation expiry without waiting 120 seconds.
-    fn spawn_node_persistent_timeout(
-        net: &Arc<MockNet>,
-        config: NetworkConfig,
-        path: &std::path::Path,
-        pairing_timeout: Duration,
-    ) -> TestNode {
         let self_ip = config.virtual_ip;
         let io = MockIo::new();
         let (events, _events_rx) = broadcast::channel(256);
@@ -3911,7 +5283,6 @@ level = "debug"
             config,
             plane,
             events,
-            pairing_timeout,
             Some(path.to_path_buf()),
             None,
             backend,
@@ -4246,13 +5617,17 @@ level = "debug"
             engine_events,
             engine: EngineState::Running,
             sessions: SessionTable::new(),
-            pairing_timeout: PAIRING_TIMEOUT,
             backend: Arc::new(MockPairingBackend {
                 net: Arc::new(MockNet::default()),
             }),
             controls: HashMap::new(),
             rosters: HashMap::new(),
-            reservations: HashSet::new(),
+            reservations: ReservationBook::new(),
+            reservation_path: None,
+            reservation_error: None,
+            unpersisted_reservations: BTreeSet::new(),
+            reservations_synced: true,
+            unpersisted: BTreeSet::new(),
             introduced_by: HashMap::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
@@ -4262,6 +5637,1392 @@ level = "debug"
             message_counter: 1,
         };
         (actor, events_rx)
+    }
+
+    /// A bare actor with a writable config path for persistence paths.
+    fn bare_actor_with_path(
+        config: NetworkConfig,
+        path: &std::path::Path,
+    ) -> (Actor, broadcast::Receiver<Event>) {
+        let (mut actor, events_rx) = bare_actor(config);
+        let reservation_path = reservation_path_for(path);
+        actor.reservations =
+            ReservationBook::load(&reservation_path).expect("load reservation book");
+        actor.config_path = Some(path.to_path_buf());
+        actor.reservation_path = Some(reservation_path);
+        actor.reservations_synced = false;
+        (actor, events_rx)
+    }
+
+    // ---- Persistent reservations (ticket 033) -----------------------------
+
+    fn load_book(path: &std::path::Path) -> ReservationBook {
+        ReservationBook::load(&reservation_path_for(path)).expect("load reservation book")
+    }
+
+    fn remote_reservation_message(
+        self_ip: VirtualIp,
+        inviter: VirtualIp,
+        assigned: VirtualIp,
+        nonce_byte: u8,
+        state: ReservationState,
+        epoch: u64,
+        ttl: u8,
+    ) -> ControlMessage {
+        ControlMessage::new(
+            format!(
+                "res-{inviter}-{assigned}-{nonce_byte}-{epoch}-{}",
+                state.as_str()
+            ),
+            inviter,
+            self_ip,
+            ControlBody::AddressReservation {
+                state,
+                inviter,
+                assigned,
+                nonce: [nonce_byte; crate::reservation::NONCE_LEN].into(),
+                roster: Vec::new(),
+                epoch,
+                origin: inviter,
+                ttl,
+            },
+        )
+    }
+
+    fn credential_event(outcome: &CommandOutcome) -> (VirtualIp, String) {
+        outcome
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::JoinCredential {
+                    assigned,
+                    credential,
+                    ..
+                } => Some((*assigned, credential.clone())),
+                _ => None,
+            })
+            .expect("a join credential event")
+    }
+
+    #[tokio::test]
+    async fn reserve_persists_offered_then_ack_persists_acknowledged() {
+        let dir = unique_dir("reserve-ack");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        let reserved = node.handle.execute(Command::Reserve).await;
+        assert!(reserved.error.is_none(), "{:?}", reserved.error);
+        let (assigned, text) = credential_event(&reserved);
+        assert_eq!(assigned, ip("10.77.0.2"));
+        assert!(text.starts_with("p2pjoin1:"), "{text}");
+        let credential = JoinCredential::decode(&text).expect("short credential decodes");
+        assert_eq!(credential.assigned(), assigned);
+        assert_eq!(credential.inviter(), ip("10.77.0.1"));
+
+        // The file exists before any receipt and contains `Offered`.
+        let book = load_book(&path);
+        let entry = book
+            .find_local(assigned)
+            .expect("owner reservation persisted");
+        assert_eq!(entry.state, ReservationState::Offered);
+        assert!(entry.owner);
+        assert_eq!(
+            crate::config::load_config(&path)
+                .expect("config still loads")
+                .peers
+                .len(),
+            0,
+            "a config-stage reservation must not touch the peer table"
+        );
+
+        let receipt = credential.receipt(JoinNonce::from_bytes([9; 8]));
+        let acked = node
+            .handle
+            .execute(Command::ReserveAck {
+                receipt: receipt.encode(),
+            })
+            .await;
+        assert!(acked.error.is_none(), "{:?}", acked.error);
+        let entry = load_book(&path)
+            .find_local(assigned)
+            .cloned()
+            .expect("acknowledged reservation");
+        assert_eq!(entry.state, ReservationState::Acknowledged);
+        assert!(
+            crate::config::load_config(&path)
+                .expect("config still loads")
+                .peers
+                .is_empty(),
+            "acknowledgement still does not create a member"
+        );
+        let status = status_of(&node).await;
+        assert_eq!(status.reservations.len(), 1);
+        assert_eq!(status.reservations[0].state, ReservationState::Acknowledged);
+        assert!(status.reservations[0].owner);
+        assert!(status.reservations[0].persisted);
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ticket 037: a successful engine-mode `reserve ack` also generates the
+    /// connection-stage INVITE for the same acknowledged address. It must not
+    /// allocate another address (the old flow handed out `.4` here).
+    #[tokio::test]
+    async fn reserve_ack_generates_the_connection_invite_without_reallocating() {
+        let dir = unique_dir("ack-invite");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let net = Arc::new(MockNet::default());
+        let creator = spawn_node_persistent(&net, creator_config(), &path);
+
+        // A reserve(.2) -> C config(.2) -> A reserve ack.
+        let reserved = creator.handle.execute(Command::Reserve).await;
+        assert!(reserved.error.is_none(), "{:?}", reserved.error);
+        let (assigned, text) = credential_event(&reserved);
+        assert_eq!(assigned, ip("10.77.0.2"));
+        let credential = JoinCredential::decode(&text).expect("short credential decodes");
+        let receipt = credential.receipt(JoinNonce::from_bytes([9; 8]));
+        let acked = creator
+            .handle
+            .execute(Command::ReserveAck {
+                receipt: receipt.encode(),
+            })
+            .await;
+        assert!(acked.error.is_none(), "{:?}", acked.error);
+
+        // The config-stage acknowledgement is still reported...
+        let acknowledged = acked.events.iter().find_map(|event| match event {
+            Event::ReservationState {
+                assigned,
+                state: ReservationState::Acknowledged,
+                owner: true,
+                ..
+            } => Some(*assigned),
+            _ => None,
+        });
+        assert_eq!(acknowledged, Some(assigned));
+
+        // ... and the same outcome carries the connection-stage INVITE.
+        assert_eq!(invite_peer(&acked), assigned);
+        let invite = invite_text(&acked);
+        let envelope = decode_envelope(&invite).expect("valid invite");
+        assert_eq!(envelope.assigned_ip, None);
+        assert_eq!(envelope.ip, ip("10.77.0.1"));
+        assert_eq!(
+            envelope.roster,
+            Some(vec![ip("10.77.0.1"), ip("10.77.0.2")])
+        );
+
+        // No new address: one acknowledgement, no persisted peer, no `.4`.
+        let status = status_of(&creator).await;
+        assert_eq!(status.reservations.len(), 1);
+        assert_eq!(status.reservations[0].state, ReservationState::Acknowledged);
+        assert!(status.reservations[0].owner);
+        assert!(crate::config::load_config(&path)
+            .expect("load after ack")
+            .peers
+            .is_empty());
+        let book = load_book(&path);
+        assert_eq!(book.entries().len(), 1);
+        assert!(book.find_local(ip("10.77.0.4")).is_none());
+
+        // C joins with the INVITE printed by `reserve ack`; no separate invite.
+        let joiner_config = NetworkConfig {
+            virtual_ip: assigned,
+            peers: vec![crate::config::PeerConfig {
+                virtual_ip: ip("10.77.0.1"),
+                label: None,
+            }],
+            ..creator_config()
+        };
+        let joiner = spawn_node(&net, joiner_config);
+        let joined = joiner
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite {
+                    invite: invite.clone(),
+                },
+            })
+            .await;
+        assert!(joined.error.is_none(), "{:?}", joined.error);
+        let reply = joined
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::PairingPrompt(PairingPrompt::Reply { text, .. }) => Some(text.clone()),
+                _ => None,
+            })
+            .expect("the joiner replies");
+        assert!(creator
+            .handle
+            .execute(Command::Pair {
+                peer: assigned,
+                action: PairAction::SubmitReply { reply },
+            })
+            .await
+            .error
+            .is_none());
+        assert!(creator
+            .handle
+            .execute(Command::Pair {
+                peer: assigned,
+                action: PairAction::Confirm { accept: true },
+            })
+            .await
+            .error
+            .is_none());
+        assert!(joiner
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::Confirm { accept: true },
+            })
+            .await
+            .error
+            .is_none());
+
+        creator.handle.shutdown().await;
+        joiner.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ticket 037: if INVITE generation fails after the acknowledgement was
+    /// persisted, report the acknowledgement plus an actionable error and do
+    /// not roll the reservation back.
+    #[tokio::test]
+    async fn reserve_ack_keeps_the_acknowledgement_when_invite_generation_fails() {
+        let dir = unique_dir("ack-invite-fail");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+
+        struct FailingCreateBackend;
+        #[async_trait]
+        impl PairingBackend for FailingCreateBackend {
+            async fn create(
+                &self,
+                _peer: VirtualIp,
+                _self_ip: VirtualIp,
+                _roster: Vec<VirtualIp>,
+            ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+                Err(NetError::Internal("sdk create failed".to_string()))
+            }
+            async fn join(
+                &self,
+                _invite: &str,
+                _peer: VirtualIp,
+                _self_ip: VirtualIp,
+            ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+                Err(NetError::Internal("unused".to_string()))
+            }
+        }
+
+        let config = creator_config();
+        let io = MockIo::new();
+        let (events, _events_rx) = broadcast::channel(64);
+        let plane = spawn_data_plane(&config, Box::new(io.clone()), Arc::new(io), events.clone());
+        let creator = ActorHandle::spawn_inner(
+            config,
+            plane,
+            events,
+            Some(path.clone()),
+            None,
+            Arc::new(FailingCreateBackend),
+        );
+
+        let reserved = creator.execute(Command::Reserve).await;
+        let (assigned, text) = credential_event(&reserved);
+        let credential = JoinCredential::decode(&text).expect("short credential decodes");
+        let receipt = credential.receipt(JoinNonce::from_bytes([9; 8]));
+        let acked = creator
+            .execute(Command::ReserveAck {
+                receipt: receipt.encode(),
+            })
+            .await;
+
+        // The acknowledgement is reported even though the INVITE failed.
+        let acknowledged = acked.events.iter().find_map(|event| match event {
+            Event::ReservationState {
+                assigned,
+                state: ReservationState::Acknowledged,
+                owner: true,
+                ..
+            } => Some(*assigned),
+            _ => None,
+        });
+        assert_eq!(acknowledged, Some(assigned));
+        let error = acked.error.expect("invite failure is reported");
+        let message = error.to_string();
+        assert!(message.contains("已确认"), "{message}");
+        assert!(message.contains("INVITE"), "{message}");
+        assert!(message.contains("invite"), "{message}");
+        assert!(
+            !message.contains("reserve ack"),
+            "the follow-up must be the connection-stage invite: {message}"
+        );
+
+        // Never rolled back and never reallocated.
+        let book = load_book(&path);
+        let entry = book.find_local(assigned).expect("ack stays persisted");
+        assert_eq!(entry.state, ReservationState::Acknowledged);
+        assert_eq!(book.entries().len(), 1);
+        assert!(crate::config::load_config(&path)
+            .expect("config loads")
+            .peers
+            .is_empty());
+
+        creator.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn bare_reserve_refuses_an_active_local_entry_but_reserve_new_allocates() {
+        let dir = unique_dir("reserve-bare-gate");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        let first = node.handle.execute(Command::Reserve).await;
+        assert!(first.error.is_none(), "{:?}", first.error);
+        assert_eq!(credential_event(&first).0, ip("10.77.0.2"));
+
+        let refused = node.handle.execute(Command::Reserve).await;
+        let error = refused
+            .error
+            .as_ref()
+            .expect("bare reserve refuses while a local reservation is active");
+        let message = error.to_string();
+        assert!(message.contains("10.77.0.2"), "{message}");
+        assert!(message.contains("reserve list"), "{message}");
+        assert!(message.contains("reserve ack"), "{message}");
+        assert!(message.contains("reserve cancel"), "{message}");
+        assert!(message.contains("reserve new"), "{message}");
+        let status = status_of(&node).await;
+        assert_eq!(
+            status.reservations.len(),
+            1,
+            "a refused bare reserve must not allocate another address"
+        );
+
+        let second = node.handle.execute(Command::ReserveNew).await;
+        assert!(second.error.is_none(), "{:?}", second.error);
+        assert_eq!(
+            credential_event(&second).0,
+            ip("10.77.0.3"),
+            "reserve new explicitly allocates another address"
+        );
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_receipt_with_the_wrong_nonce_is_rejected() {
+        let dir = unique_dir("reserve-ack-wrong");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        let reserved = node.handle.execute(Command::Reserve).await;
+        let (assigned, text) = credential_event(&reserved);
+        let _credential = JoinCredential::decode(&text).expect("credential");
+        let wrong = JoinReceipt::new(
+            ip("10.77.0.1"),
+            assigned,
+            JoinNonce::from_bytes([1; 8]),
+            JoinNonce::from_bytes([2; 8]),
+        )
+        .expect("well-formed receipt");
+
+        let acked = node
+            .handle
+            .execute(Command::ReserveAck {
+                receipt: wrong.encode(),
+            })
+            .await;
+        assert!(
+            matches!(
+                acked.error,
+                Some(NetError::Config(ConfigError::Reservation(_)))
+            ),
+            "{:?}",
+            acked.error
+        );
+        assert_eq!(
+            load_book(&path).find_local(assigned).expect("entry").state,
+            ReservationState::Offered,
+            "a bad receipt must not advance the reservation"
+        );
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_member_persists_a_remote_reservation_and_restart_still_skips_it() {
+        let dir = unique_dir("remote-restart");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.2", &["10.77.0.1"]);
+        let (mut actor, _events) = bare_actor_with_path(config.clone(), &path);
+        let message = remote_reservation_message(
+            ip("10.77.0.2"),
+            ip("10.77.0.1"),
+            ip("10.77.0.3"),
+            7,
+            ReservationState::Offered,
+            1,
+            0,
+        );
+        actor
+            .handle_address_reservation(ip("10.77.0.1"), message)
+            .await;
+        assert!(
+            actor
+                .reservations
+                .find_remote(
+                    ip("10.77.0.1"),
+                    ip("10.77.0.3"),
+                    [7; crate::reservation::NONCE_LEN].into(),
+                )
+                .is_some(),
+            "the remote reservation is in memory"
+        );
+        drop(actor);
+
+        // Restart: the file is the memory. A offline is irrelevant.
+        let (mut restarted, _events) = bare_actor_with_path(config, &path);
+        assert_eq!(
+            restarted
+                .reservations
+                .find_remote(
+                    ip("10.77.0.1"),
+                    ip("10.77.0.3"),
+                    [7; crate::reservation::NONCE_LEN].into(),
+                )
+                .expect("remote reservation reloaded")
+                .state,
+            ReservationState::Offered
+        );
+        // Saturate the roster-sync gate and allocate: `.3` is skipped.
+        restarted.controls.insert(
+            ip("10.77.0.1"),
+            MockControlTransport::new(
+                Arc::new(MockNet::default()),
+                ip("10.77.0.2"),
+                ip("10.77.0.1"),
+            ),
+        );
+        restarted
+            .rosters
+            .insert(ip("10.77.0.1"), vec![ip("10.77.0.1"), ip("10.77.0.2")]);
+        restarted.reservations_synced = true;
+        assert_eq!(
+            restarted.allocate_reservation_address().expect("allocate"),
+            ip("10.77.0.4"),
+            "the persisted remote `.3` must still be skipped"
+        );
+        restarted.reservations_synced = false;
+        assert!(
+            matches!(
+                restarted.allocate_reservation_address(),
+                Err(NetError::Pairing(PairingError::NotReady(message)))
+                    if message.contains("预留快照")
+            ),
+            "no new address may be allocated before the reservation snapshot syncs"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cancel_releases_the_owner_address_and_persists_a_tombstone() {
+        let dir = unique_dir("cancel-release");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        let first = node.handle.execute(Command::Reserve).await;
+        let (assigned, text) = credential_event(&first);
+        let first_nonce = JoinCredential::decode(&text).expect("credential").nonce();
+        assert_eq!(assigned, ip("10.77.0.2"));
+
+        let cancelled = node
+            .handle
+            .execute(Command::ReserveCancel { peer: assigned })
+            .await;
+        assert!(cancelled.error.is_none(), "{:?}", cancelled.error);
+        let book = load_book(&path);
+        assert!(
+            book.entries().iter().any(
+                |entry| entry.assigned == assigned && entry.state == ReservationState::Released
+            ),
+            "the tombstone must be persisted"
+        );
+
+        let again = node.handle.execute(Command::Reserve).await;
+        let (reassigned, text) = credential_event(&again);
+        assert_eq!(reassigned, assigned, "the released address is reusable");
+        let second_nonce = JoinCredential::decode(&text).expect("credential").nonce();
+        assert_ne!(
+            first_nonce, second_nonce,
+            "a new reservation must not reuse the released nonce"
+        );
+        assert!(
+            status_of(&node)
+                .await
+                .reservations
+                .iter()
+                .all(|entry| entry.state != ReservationState::Released),
+            "tombstones are not listed as live reservations"
+        );
+
+        // Cancelling the *new* reservation must not stop at the old tombstone.
+        let cancelled_again = node
+            .handle
+            .execute(Command::ReserveCancel { peer: assigned })
+            .await;
+        assert!(
+            cancelled_again.error.is_none(),
+            "{:?}",
+            cancelled_again.error
+        );
+        assert!(
+            load_book(&path)
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    entry.assigned == assigned && entry.state == ReservationState::Released
+                })
+                .count()
+                >= 2,
+            "both canceled reservations keep their own tombstones"
+        );
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_remote_released_broadcast_frees_the_address() {
+        let dir = unique_dir("remote-released");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.2", &["10.77.0.1"]);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        let offered = remote_reservation_message(
+            ip("10.77.0.2"),
+            ip("10.77.0.1"),
+            ip("10.77.0.3"),
+            7,
+            ReservationState::Offered,
+            1,
+            0,
+        );
+        actor
+            .handle_address_reservation(ip("10.77.0.1"), offered)
+            .await;
+        assert_eq!(actor.reservations.active_assigned(), vec![ip("10.77.0.3")]);
+
+        let released = remote_reservation_message(
+            ip("10.77.0.2"),
+            ip("10.77.0.1"),
+            ip("10.77.0.3"),
+            7,
+            ReservationState::Released,
+            2,
+            0,
+        );
+        actor
+            .handle_address_reservation(ip("10.77.0.1"), released)
+            .await;
+        assert!(actor.reservations.active_assigned().is_empty());
+        assert_eq!(
+            actor
+                .reservations
+                .find_remote(
+                    ip("10.77.0.1"),
+                    ip("10.77.0.3"),
+                    [7; crate::reservation::NONCE_LEN].into(),
+                )
+                .expect("tombstone")
+                .state,
+            ReservationState::Released
+        );
+        assert!(
+            load_book(&path)
+                .entries()
+                .iter()
+                .any(|entry| entry.state == ReservationState::Released),
+            "the released tombstone was written"
+        );
+
+        // Old Offered cannot resurrect the address.
+        let stale = remote_reservation_message(
+            ip("10.77.0.2"),
+            ip("10.77.0.1"),
+            ip("10.77.0.3"),
+            7,
+            ReservationState::Offered,
+            1,
+            0,
+        );
+        actor
+            .handle_address_reservation(ip("10.77.0.1"), stale)
+            .await;
+        assert!(actor.reservations.active_assigned().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_local_conflict_loser_is_released_and_reported() {
+        let dir = unique_dir("conflict-local-lost");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.2", &["10.77.0.1"]);
+        let (mut actor, mut events) = bare_actor_with_path(config, &path);
+        actor
+            .commit_owner_entry(Reservation::new(
+                ip("10.77.0.2"),
+                ip("10.77.0.3"),
+                [2; crate::reservation::NONCE_LEN].into(),
+                ReservationState::Offered,
+                true,
+                1,
+                0,
+            ))
+            .expect("local reservation");
+
+        let remote = remote_reservation_message(
+            ip("10.77.0.2"),
+            ip("10.77.0.1"),
+            ip("10.77.0.3"),
+            1,
+            ReservationState::Offered,
+            1,
+            0,
+        );
+        actor
+            .handle_address_reservation(ip("10.77.0.1"), remote)
+            .await;
+
+        let local = actor
+            .reservations
+            .find_local_any(ip("10.77.0.3"))
+            .expect("local entry");
+        assert_eq!(
+            local.state,
+            ReservationState::Released,
+            "the higher inviter address (`.2`) loses to `.1`"
+        );
+        assert!(
+            actor
+                .reservations
+                .find_remote(
+                    ip("10.77.0.1"),
+                    ip("10.77.0.3"),
+                    [1; crate::reservation::NONCE_LEN].into(),
+                )
+                .is_some(),
+            "the winner stays active"
+        );
+
+        let mut saw_conflict = false;
+        let mut saw_error = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                Event::ReservationConflict {
+                    assigned,
+                    local_lost,
+                    winner,
+                    ..
+                } => {
+                    saw_conflict = true;
+                    assert_eq!(assigned, ip("10.77.0.3"));
+                    assert!(local_lost);
+                    assert_eq!(winner, ip("10.77.0.1"));
+                }
+                Event::Error(NetError::Config(ConfigError::Reservation(_))) => saw_error = true,
+                _ => {}
+            }
+        }
+        assert!(saw_conflict, "a conflict event must be emitted");
+        assert!(saw_error, "the local joiner must be told to reconfigure");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_reservation_file_blocks_allocation() {
+        let dir = unique_dir("corrupt-store");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        std::fs::write(reservation_path_for(&path), b"not toml").expect("corrupt store");
+
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        for command in [Command::CreateNewInvite, Command::Reserve] {
+            let outcome = node.handle.execute(command).await;
+            assert!(
+                matches!(
+                    outcome.error,
+                    Some(NetError::Config(ConfigError::ReservationStore(_)))
+                ),
+                "allocation must fail closed: {:?}",
+                outcome.error
+            );
+        }
+        let status = status_of(&node).await;
+        assert!(status.reservation_error.is_some());
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn forget_removes_only_the_targeted_remote_reservation() {
+        let dir = unique_dir("forget");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.2", &["10.77.0.1"]);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        for (assigned, nonce_byte) in [("10.77.0.3", 1u8), ("10.77.0.4", 2)] {
+            let message = remote_reservation_message(
+                ip("10.77.0.2"),
+                ip("10.77.0.1"),
+                ip(assigned),
+                nonce_byte,
+                ReservationState::Offered,
+                1,
+                0,
+            );
+            actor
+                .handle_address_reservation(ip("10.77.0.1"), message)
+                .await;
+        }
+
+        let (reply, response) = oneshot::channel();
+        actor.handle_reserve_forget(ip("10.77.0.1"), ip("10.77.0.3"), reply);
+        let outcome = response.await.expect("forget reply");
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        assert!(actor
+            .reservations
+            .find_remote(
+                ip("10.77.0.1"),
+                ip("10.77.0.3"),
+                [1; crate::reservation::NONCE_LEN].into(),
+            )
+            .is_none());
+        assert!(actor
+            .reservations
+            .find_remote(
+                ip("10.77.0.1"),
+                ip("10.77.0.4"),
+                [2; crate::reservation::NONCE_LEN].into(),
+            )
+            .is_some());
+        let book = load_book(&path);
+        assert!(book
+            .find_remote(
+                ip("10.77.0.1"),
+                ip("10.77.0.3"),
+                [1; crate::reservation::NONCE_LEN].into(),
+            )
+            .is_none());
+        assert!(book
+            .find_remote(
+                ip("10.77.0.1"),
+                ip("10.77.0.4"),
+                [2; crate::reservation::NONCE_LEN].into(),
+            )
+            .is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn reserve_writes_the_offered_entry_before_broadcasting_it() {
+        let dir = unique_dir("write-before-broadcast");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        let net = Arc::new(MockNet::default());
+        let member = ip("10.77.0.2");
+        let member_side = MockControlTransport::new(Arc::clone(&net), member, ip("10.77.0.1"));
+        let mut member_incoming = member_side.take_incoming().expect("member receiver");
+        actor.controls.insert(
+            member,
+            MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), member),
+        );
+
+        let (entry, credential) = actor.reserve_inner().await.expect("reserve");
+        assert_eq!(entry.assigned, ip("10.77.0.2"));
+        assert!(credential.starts_with("p2pjoin1:"));
+
+        // The file already holds `Offered` when the broadcast is observable.
+        assert_eq!(
+            load_book(&path)
+                .find_local(entry.assigned)
+                .expect("persisted before broadcast")
+                .state,
+            ReservationState::Offered
+        );
+        let broadcast = member_incoming.try_recv().expect("broadcast");
+        assert!(matches!(
+            broadcast.body,
+            ControlBody::AddressReservation {
+                state: ReservationState::Offered,
+                assigned,
+                ..
+            } if assigned == entry.assigned
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn restart_resends_the_persisted_reservation_snapshot() {
+        let dir = unique_dir("snapshot-restart");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        let (mut actor, _events) = bare_actor_with_path(config.clone(), &path);
+        actor
+            .commit_owner_entry(Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.3"),
+                [5; crate::reservation::NONCE_LEN].into(),
+                ReservationState::Offered,
+                true,
+                1,
+                0,
+            ))
+            .expect("persist reservation");
+        drop(actor);
+
+        // Restart and attach a control channel: the snapshot is sent from the
+        // persisted file, so a crash between write and broadcast recovers.
+        let (mut restarted, _events) = bare_actor_with_path(config, &path);
+        let net = Arc::new(MockNet::default());
+        let peer = ip("10.77.0.2");
+        let peer_side = MockControlTransport::new(Arc::clone(&net), peer, ip("10.77.0.1"));
+        let mut peer_incoming = peer_side.take_incoming().expect("peer receiver");
+        restarted.controls.insert(
+            peer,
+            MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), peer),
+        );
+        restarted.send_reservation_snapshot(peer).await;
+
+        let mut seen = Vec::new();
+        while let Ok(message) = peer_incoming.try_recv() {
+            if let ControlBody::AddressReservation {
+                inviter,
+                assigned,
+                state,
+                ..
+            } = message.body
+            {
+                seen.push((inviter, assigned, state));
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![(ip("10.77.0.1"), ip("10.77.0.3"), ReservationState::Offered)]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn startup_rebroadcasts_a_pending_offline_reservation_and_clears_the_marker() {
+        let dir = unique_dir("pending-startup");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        seed_config_file(&path, &config);
+        // Written by the offline config stage (ticket 035): no engine has
+        // broadcast it yet.
+        let mut book = ReservationBook::new();
+        book.merge(
+            Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+                [5; crate::reservation::NONCE_LEN].into(),
+                ReservationState::Offered,
+                true,
+                1,
+                0,
+            )
+            .with_pending_broadcast(true),
+        );
+        book.save(&reservation_path_for(&path), None)
+            .expect("persist offline reservation");
+
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        let net = Arc::new(MockNet::default());
+        let peer = ip("10.77.0.2");
+        let peer_side = MockControlTransport::new(Arc::clone(&net), peer, ip("10.77.0.1"));
+        let mut peer_incoming = peer_side.take_incoming().expect("peer receiver");
+        actor.controls.insert(
+            peer,
+            MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), peer),
+        );
+
+        actor.rebroadcast_pending_reservations().await;
+
+        let message = peer_incoming.try_recv().expect("rebroadcast");
+        assert!(matches!(
+            message.body,
+            ControlBody::AddressReservation {
+                state: ReservationState::Offered,
+                assigned,
+                ..
+            } if assigned == ip("10.77.0.2")
+        ));
+        assert!(
+            !load_book(&path)
+                .find_local(ip("10.77.0.2"))
+                .expect("entry")
+                .pending_broadcast,
+            "the marker is cleared only after a successful broadcast"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ticket 035: a root engine must be able to read and broadcast a
+    /// reservation written by the (non-root) caller, restoring that caller's
+    /// ownership when it rewrites the file. Root-only because it chowns a
+    /// temporary file to a different uid; skipped (never faked) otherwise.
+    #[tokio::test]
+    async fn root_engine_reads_and_broadcasts_a_user_owned_offline_reservation() {
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!(
+                "SKIP root_engine_reads_and_broadcasts_a_user_owned_offline_reservation: requires root"
+            );
+            return;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_dir("root-owned-reservation");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        seed_config_file(&path, &config);
+        let book_path = reservation_path_for(&path);
+        let mut book = ReservationBook::new();
+        book.merge(
+            Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+                [5; crate::reservation::NONCE_LEN].into(),
+                ReservationState::Offered,
+                true,
+                1,
+                0,
+            )
+            .with_pending_broadcast(true),
+        );
+        book.save(&book_path, None).expect("save as root");
+        let user_owner = Owner {
+            uid: 65534,
+            gid: 65534,
+        };
+        std::fs::set_permissions(&book_path, std::fs::Permissions::from_mode(0o600))
+            .expect("set file mode");
+        let c_path =
+            std::ffi::CString::new(book_path.as_os_str().as_bytes()).expect("path has no NUL");
+        assert_eq!(
+            unsafe { libc::chown(c_path.as_ptr(), user_owner.uid, user_owner.gid) },
+            0,
+            "chown reservation file to the simulated caller"
+        );
+
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        actor.owner = Some(user_owner);
+        let net = Arc::new(MockNet::default());
+        let peer = ip("10.77.0.3");
+        let peer_side = MockControlTransport::new(Arc::clone(&net), peer, ip("10.77.0.1"));
+        let mut peer_incoming = peer_side.take_incoming().expect("peer receiver");
+        actor.controls.insert(
+            peer,
+            MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), peer),
+        );
+
+        actor.rebroadcast_pending_reservations().await;
+
+        let message = peer_incoming.try_recv().expect("broadcast");
+        assert!(matches!(
+            message.body,
+            ControlBody::AddressReservation {
+                assigned,
+                state: ReservationState::Offered,
+                ..
+            } if assigned == ip("10.77.0.2")
+        ));
+        let metadata = std::fs::metadata(&book_path).expect("metadata");
+        assert_eq!(
+            (metadata.uid(), metadata.gid()),
+            (user_owner.uid, user_owner.gid),
+            "the root engine must hand the file back to the caller"
+        );
+        assert!(
+            !load_book(&path)
+                .find_local(ip("10.77.0.2"))
+                .expect("entry")
+                .pending_broadcast
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ticket 035: when the engine cannot rewrite a reservation file it must
+    /// keep the pending marker (and re-read the file as still pending) instead
+    /// of falsely claiming the broadcast was persisted. Skipped as root, where
+    /// a read-only directory cannot block the write.
+    #[tokio::test]
+    async fn engine_keeps_the_pending_marker_when_the_reservation_file_is_not_writable() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!(
+                "SKIP engine_keeps_the_pending_marker_when_the_reservation_file_is_not_writable: running as root"
+            );
+            return;
+        }
+        let dir = unique_dir("unwritable-reservation");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        seed_config_file(&path, &config);
+        let book_path = reservation_path_for(&path);
+        let mut book = ReservationBook::new();
+        book.merge(
+            Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+                [5; crate::reservation::NONCE_LEN].into(),
+                ReservationState::Offered,
+                true,
+                1,
+                0,
+            )
+            .with_pending_broadcast(true),
+        );
+        book.save(&book_path, None).expect("seed reservation");
+
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        let net = Arc::new(MockNet::default());
+        let peer = ip("10.77.0.3");
+        let peer_side = MockControlTransport::new(Arc::clone(&net), peer, ip("10.77.0.1"));
+        let mut peer_incoming = peer_side.take_incoming().expect("peer receiver");
+        actor.controls.insert(
+            peer,
+            MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), peer),
+        );
+
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))
+            .expect("make directory read-only");
+        actor.rebroadcast_pending_reservations().await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore directory mode");
+
+        assert!(
+            peer_incoming.try_recv().is_ok(),
+            "the broadcast itself worked"
+        );
+        assert!(
+            actor
+                .reservations
+                .find_local(ip("10.77.0.2"))
+                .expect("entry")
+                .pending_broadcast,
+            "a failed marker write must keep the in-memory marker"
+        );
+        assert!(
+            load_book(&path)
+                .find_local(ip("10.77.0.2"))
+                .expect("entry")
+                .pending_broadcast,
+            "the on-disk file must still say pending"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_pending_offline_reservation_already_committed_as_a_peer_is_reconciled_on_startup() {
+        let dir = unique_dir("pending-peer-committed");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        seed_config_file(&path, &config);
+        // Crash window: the address was committed to the peer table but the
+        // pending marker was never cleared. On restart the committed peer must
+        // win; the stale reservation is removed instead of asking the operator
+        // to cancel a real member's address (SPEC §8.1, ticket 035).
+        let mut book = ReservationBook::new();
+        book.merge(
+            Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+                [5; crate::reservation::NONCE_LEN].into(),
+                ReservationState::Offered,
+                true,
+                1,
+                0,
+            )
+            .with_pending_broadcast(true),
+        );
+        book.save(&reservation_path_for(&path), None)
+            .expect("persist offline reservation");
+
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        actor.prune_persisted();
+        actor.detect_pending_broadcast_conflicts();
+
+        assert!(
+            actor.reservations.find_local(ip("10.77.0.2")).is_none(),
+            "the committed peer replaces the pending reservation"
+        );
+        assert!(
+            actor.reservation_error.is_none(),
+            "a committed member must not be reported as a conflict: {:?}",
+            actor.reservation_error
+        );
+        assert!(
+            load_book(&path).find_local(ip("10.77.0.2")).is_none(),
+            "the reconciled removal is persisted"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_pending_offline_reservation_conflicting_with_another_reservation_fails_closed() {
+        let dir = unique_dir("pending-reservation-conflict");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        seed_config_file(&path, &config);
+        std::fs::write(
+            reservation_path_for(&path),
+            r#"
+[[reservation]]
+inviter = "10.77.0.1"
+assigned = "10.77.0.3"
+nonce = "AAAAAAAAAAA"
+state = "offered"
+owner = true
+epoch = 1
+updated_at = 1
+pending_broadcast = true
+
+[[reservation]]
+inviter = "10.77.0.2"
+assigned = "10.77.0.3"
+nonce = "AQEBAQEBAQE"
+state = "offered"
+owner = false
+epoch = 1
+updated_at = 1
+"#,
+        )
+        .expect("seed conflicting reservations");
+
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        actor.detect_pending_broadcast_conflicts();
+
+        let message = actor.reservation_error.clone().expect("conflict error");
+        assert!(message.contains("10.77.0.3"), "{message}");
+        assert!(message.contains("reserve cancel"), "{message}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_pending_offline_reservation_conflicting_with_a_synced_roster_fails_closed() {
+        let dir = unique_dir("pending-roster-conflict");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        seed_config_file(&path, &config);
+        let mut book = ReservationBook::new();
+        book.merge(
+            Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+                [5; crate::reservation::NONCE_LEN].into(),
+                ReservationState::Offered,
+                true,
+                1,
+                0,
+            )
+            .with_pending_broadcast(true),
+        );
+        book.save(&reservation_path_for(&path), None)
+            .expect("persist offline reservation");
+
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        actor.prune_persisted();
+        // A synced roster names .2 as a member even though the local peer table
+        // has not persisted it yet; it still counts as committed (ticket 035).
+        actor.rosters.insert(
+            ip("10.77.0.3"),
+            vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.3")],
+        );
+        actor.detect_pending_broadcast_conflicts();
+
+        let message = actor.reservation_error.clone().expect("conflict error");
+        assert!(message.contains("10.77.0.2"), "{message}");
+        assert!(message.contains("reserve cancel"), "{message}");
+        assert!(
+            actor.reservations.find_local(ip("10.77.0.2")).is_some(),
+            "the roster conflict must not be silently pruned"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_creator_with_a_peer_reserves_online_after_the_sync_gate() {
+        let dir = unique_dir("creator-online");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        let net = Arc::new(MockNet::default());
+        let peer = ip("10.77.0.2");
+        actor.controls.insert(
+            peer,
+            MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), peer),
+        );
+        actor.rosters.insert(peer, vec![ip("10.77.0.1"), peer]);
+        actor.reservations_synced = true;
+
+        let (entry, _credential) = actor.reserve_inner().await.expect("online reserve");
+
+        assert_eq!(
+            entry.assigned,
+            ip("10.77.0.3"),
+            "the persisted peer keeps .2 occupied"
+        );
+        assert_eq!(
+            load_book(&path)
+                .find_local(ip("10.77.0.3"))
+                .expect("persisted")
+                .state,
+            ReservationState::Offered
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_reservation_readback_failure_reconciles_memory_from_disk() {
+        let dir = unique_dir("reservation-readback-reconcile");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let (mut actor, _events) = bare_actor_with_path(creator_config(), &path);
+
+        crate::config_store::inject_readback_failure();
+        let error = actor
+            .reserve_inner()
+            .await
+            .expect_err("injected read-back failure is reported");
+        assert!(
+            matches!(error, NetError::Config(ConfigError::ReservationStore(_))),
+            "{error:?}"
+        );
+
+        // The rename already happened: memory must match the file so the
+        // allocator cannot hand `.2` out a second time.
+        let on_disk = load_book(&path);
+        assert_eq!(actor.reservations, on_disk);
+        assert_eq!(
+            on_disk
+                .find_local(ip("10.77.0.2"))
+                .expect("offered entry landed on disk")
+                .state,
+            ReservationState::Offered
+        );
+        assert_eq!(
+            actor.allocate_reservation_address().expect("allocate"),
+            ip("10.77.0.3"),
+            "the reconciled `.2` must be skipped"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_failed_reservation_write_hands_out_nothing() {
+        let dir = unique_dir("reservation-write-fail");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let (mut actor, _events) = bare_actor_with_path(creator_config(), &path);
+
+        crate::reservation::inject_write_failure();
+        let error = actor
+            .reserve_inner()
+            .await
+            .expect_err("a failed write must fail closed");
+
+        assert!(
+            matches!(error, NetError::Config(ConfigError::ReservationStore(_))),
+            "{error:?}"
+        );
+        assert!(
+            !reservation_path_for(&path).exists(),
+            "the failed write must not create a file"
+        );
+        assert!(
+            actor.reservations.find_local(ip("10.77.0.2")).is_none(),
+            "nothing is handed out when the reservation cannot be persisted"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn forget_removes_the_active_remote_entry_not_an_old_tombstone() {
+        let dir = unique_dir("forget-new-nonce");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.2", &["10.77.0.1"]);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+
+        for (nonce_byte, state, epoch) in [
+            (1u8, ReservationState::Released, 1u64),
+            (2, ReservationState::Offered, 2),
+        ] {
+            let message = remote_reservation_message(
+                ip("10.77.0.2"),
+                ip("10.77.0.1"),
+                ip("10.77.0.3"),
+                nonce_byte,
+                state,
+                epoch,
+                0,
+            );
+            actor
+                .handle_address_reservation(ip("10.77.0.1"), message)
+                .await;
+        }
+        assert_eq!(
+            actor
+                .reservations
+                .find_active_remote(ip("10.77.0.1"), ip("10.77.0.3"))
+                .expect("active entry")
+                .nonce,
+            [2; crate::reservation::NONCE_LEN].into()
+        );
+
+        let (reply, response) = oneshot::channel();
+        actor.handle_reserve_forget(ip("10.77.0.1"), ip("10.77.0.3"), reply);
+        let outcome = response.await.expect("forget reply");
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        assert!(actor
+            .reservations
+            .find_active_remote(ip("10.77.0.1"), ip("10.77.0.3"))
+            .is_none());
+        assert_eq!(
+            actor
+                .reservations
+                .find_remote(
+                    ip("10.77.0.1"),
+                    ip("10.77.0.3"),
+                    [1; crate::reservation::NONCE_LEN].into(),
+                )
+                .expect("the old tombstone survives")
+                .state,
+            ReservationState::Released
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -4338,7 +7099,6 @@ level = "debug"
             record.state = SessionState::Pairing;
             record.origin = PairingOrigin::Introduced;
             record.introduced_by = Some(introducer);
-            record.deadline = Some(Instant::now() + Duration::from_secs(60));
         }
 
         // `forward_control` has no path to the target, so the reject's author
@@ -4388,7 +7148,7 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn introduced_pairing_timeout_fails_the_introduction_and_allows_retry() {
+    async fn introduced_pairing_failure_fails_the_introduction_and_allows_retry() {
         let target = ip("10.77.0.2");
         let introducer = ip("10.77.0.3");
         let (mut actor, mut events) =
@@ -4398,7 +7158,7 @@ level = "debug"
             IntroSession::Creator {
                 target,
                 introducer,
-                session_id: "session-timeout".to_string(),
+                session_id: "session-failure".to_string(),
             },
         );
         actor.introduced_by.insert(target, introducer);
@@ -4413,10 +7173,20 @@ level = "debug"
             record.origin = PairingOrigin::Introduced;
             record.introduced_by = Some(introducer);
             record.pairing_id = 1;
-            record.deadline = Some(Instant::now() - Duration::from_millis(1));
         }
 
-        actor.expire_deadlines();
+        // Failure is driven by a control message, not by an application-level
+        // 120 s pairing step timeout.
+        let reject = ControlMessage::new(
+            "reject-failure",
+            introducer,
+            target,
+            ControlBody::PairReject {
+                session_id: "session-failure".to_string(),
+                reason: "test rejection".to_string(),
+            },
+        );
+        actor.handle_pair_reject(introducer, reject, "test rejection".to_string());
 
         let mut failed = None;
         let mut peer_state = None;
@@ -4434,8 +7204,8 @@ level = "debug"
         }
         assert_eq!(
             failed,
-            Some((target, introducer, "session-timeout".to_string())),
-            "the timeout must surface an IntroductionFailed with its session id"
+            Some((target, introducer, "session-failure".to_string())),
+            "the failure must surface an IntroductionFailed with its session id"
         );
         assert_eq!(
             peer_state,
@@ -4447,7 +7217,6 @@ level = "debug"
         assert_eq!(record.state, SessionState::Failed);
         assert_eq!(record.origin, PairingOrigin::Introduced);
         assert_eq!(record.introduced_by, Some(introducer));
-        assert!(record.deadline.is_none());
         assert!(!actor.introductions.contains_key(&target));
         assert_eq!(
             actor.intro_attempts.get(&target),
@@ -4475,8 +7244,7 @@ level = "debug"
         let path = dir.join("config.toml");
         let b_config = test_config("10.77.0.5", &["10.77.0.1"]);
         seed_config_file(&path, &b_config);
-        // A short timeout proves the failure path without waiting 120 s.
-        let b = spawn_node_persistent_timeout(&net, b_config, &path, Duration::from_millis(500));
+        let b = spawn_node_persistent(&net, b_config, &path);
         manual_pair(&a, &b).await;
 
         let creator = ip("10.77.0.3");
@@ -4501,6 +7269,27 @@ level = "debug"
             .cloned()
             .expect("B has a control mailbox for A");
         sender.send(message).await.expect("inject offer");
+        wait_until("the introduced offer to start", {
+            let handle = b.handle.clone();
+            move || {
+                let handle = handle.clone();
+                Box::pin(async move { status_of_handle(&handle).await.introduction.started >= 1 })
+            }
+        })
+        .await;
+
+        // Explicitly fail the introduced session with a control rejection;
+        // ticket 031 has no application-level pairing timeout to rely on.
+        let reject = ControlMessage::new(
+            "reject-no-orphan-1",
+            a.ip,
+            b.ip,
+            ControlBody::PairReject {
+                session_id: "s-no-orphan".to_string(),
+                reason: "test rejection".to_string(),
+            },
+        );
+        sender.send(reject).await.expect("inject reject");
 
         wait_until("the introduced offer to fail", {
             let handle = b.handle.clone();

@@ -1,15 +1,17 @@
 //! First-run configuration generation for the interactive CLI (ticket 013).
 //!
-//! The interactive frontend only asks for a role and, for a joiner, an INVITE.
-//! The policy that turns those answers into a validated [`NetworkConfig`] lives
-//! here so future frontends share it instead of re-implementing the defaults,
-//! the `/24` address derivation or the INVITE decoding rules.
+//! The interactive frontend asks for a role and, for a joiner, the short
+//! config-stage join credential (ticket 030). The policy that turns those
+//! answers into a validated [`NetworkConfig`] lives here so future frontends
+//! share it instead of re-implementing the defaults, the `/24` address
+//! derivation or the roster import rules.
 
 use std::net::Ipv4Addr;
 
 use tracing::warn;
 
 use crate::config::{NetworkConfig, PeerConfig, VirtualIp};
+use crate::credential::JoinCredential;
 use crate::error::{ConfigError, PairingError};
 use crate::pairing::decode_envelope;
 
@@ -82,6 +84,28 @@ pub fn config_for_joiner_address(address: VirtualIp) -> Result<NetworkConfig, Co
     Ok(config)
 }
 
+/// Build the joining side's validated config from a short join credential.
+///
+/// The credential already passed [`JoinCredential::validate`], so this only
+/// maps its last octets onto full virtual IPs: `assigned` becomes this
+/// node's address and the roster, minus this node, becomes the peer table.
+/// The credential text itself is never stored (SPEC §9.7).
+pub fn config_for_credential(
+    credential: &JoinCredential,
+) -> Result<NetworkConfig, ConfigInitError> {
+    let self_ip = credential.assigned();
+    let mut peers: Vec<VirtualIp> = Vec::with_capacity(credential.roster().len());
+    for peer in credential.roster() {
+        if *peer == self_ip || peers.contains(peer) {
+            continue;
+        }
+        peers.push(*peer);
+    }
+    let config = config_with_peers(self_ip, peers);
+    config.validate()?;
+    Ok(config)
+}
+
 /// Initial config for the INVITE creator: `.1` with no peers yet.
 ///
 /// Ticket 020 removes the pre-filled `.2`: the first invite allocates the
@@ -104,13 +128,28 @@ pub fn config_for_invite(invite: &str) -> Result<NetworkConfig, ConfigInitError>
     envelope.validate()?;
     let (self_ip, roster) = match (envelope.assigned_ip, envelope.roster) {
         (Some(assigned), Some(roster)) => (assigned, roster),
-        _ => {
+        (None, None) => {
             warn!(
                 event = "legacy_invite",
                 category = "pairing",
                 "legacy INVITE without assigned_ip/roster; deriving the joiner address"
             );
             (derive_self_ip(envelope.ip), vec![envelope.ip])
+        }
+        (None, Some(_)) => {
+            // Ticket 034: the connection-stage INVITE no longer names a
+            // configuration address, so it cannot bootstrap a config. The
+            // config stage uses the short `p2pjoin1:` credential instead.
+            return Err(ConfigInitError::InvalidInvite(PairingError::InvalidText(
+                "连接阶段 INVITE 不含本机配置地址；请在 config init 粘贴 p2pjoin1: 短入网凭证"
+                    .to_string(),
+            )));
+        }
+        (Some(_), None) => {
+            // `envelope.validate()` already rejected this shape.
+            return Err(ConfigInitError::InvalidInvite(PairingError::InvalidText(
+                "INVITE 的 assigned_ip 缺少 roster".to_string(),
+            )));
         }
     };
     let mut peers: Vec<VirtualIp> = Vec::with_capacity(roster.len());
@@ -213,6 +252,30 @@ mod tests {
     }
 
     #[test]
+    fn credential_config_writes_the_assigned_address_and_deduplicated_roster() {
+        use crate::credential::{JoinCredential, JoinNonce};
+
+        let credential = JoinCredential::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.3"),
+            vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.3")],
+            JoinNonce::from_bytes([5; 8]),
+        )
+        .expect("valid credential");
+
+        let config = config_for_credential(&credential).expect("credential config");
+
+        assert_eq!(config.virtual_ip, ip("10.77.0.3"));
+        let peers: Vec<VirtualIp> = config.peers.iter().map(|peer| peer.virtual_ip).collect();
+        assert_eq!(peers, vec![ip("10.77.0.1"), ip("10.77.0.2")]);
+        assert!(
+            !peers.contains(&config.virtual_ip),
+            "a node must never list itself as a peer"
+        );
+        config.validate().expect("credential config validates");
+    }
+
+    #[test]
     fn a_synced_non_creator_can_invite_the_next_member() {
         // A (.1) invited B (.2); B imported A's roster and is now `.2`.
         let b = config_with_peers(ip("10.77.0.2"), vec![ip("10.77.0.1")]);
@@ -235,10 +298,7 @@ mod tests {
         let peers: Vec<VirtualIp> = c.peers.iter().map(|peer| peer.virtual_ip).collect();
         assert_eq!(peers, vec![ip("10.77.0.2"), ip("10.77.0.1")]);
         c.validate().expect("C config validates");
-        assert_eq!(
-            envelope.address_summary().as_deref(),
-            Some("本机: .2\n已用: .2, .1, .3\n给你的地址: .3")
-        );
+        assert_eq!(envelope.assigned_ip, Some(assigned));
     }
 
     #[test]
