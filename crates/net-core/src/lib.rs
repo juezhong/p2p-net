@@ -6,6 +6,7 @@ pub mod address;
 pub mod config;
 pub mod config_init;
 pub mod config_path;
+pub mod config_stage;
 pub mod config_store;
 pub mod control;
 pub mod credential;

@@ -235,8 +235,10 @@ fn config_mode(resolved: &ResolvedConfigPath, explicit: Option<&Path>) -> Result
     );
     println!("已进入配置管理模式（无需 root）。");
     println!(
-        "可用命令：config path | config show | config init | config set-address <ADDR> | doctor | help | quit；\
-        status/peers/invite/join/reserve/disconnect 需要引擎。"
+        "可用命令：config path | config show | config init | config set-address <ADDR> | \
+         reserve | reserve ack | doctor | help | quit；\
+         status/peers/invite/join/disconnect 需要引擎。\
+         离线 reserve 仅限初始 10.77.0.1 且尚无 peer。"
     );
     loop {
         let input = prompt("p2p-net> ")?;
@@ -255,6 +257,21 @@ fn config_mode(resolved: &ResolvedConfigPath, explicit: Option<&Path>) -> Result
             }
             ConfigModeCommand::ConfigSetAddressInvalid => {
                 println!("地址无效：请提供 10.77.0.0/24 子网内的主机地址（.2–.254）。");
+            }
+            ConfigModeCommand::ReserveCreate => {
+                let _ = config_cmd::reserve_offline(resolved);
+            }
+            ConfigModeCommand::ReserveAck => {
+                let receipt = prompt("粘贴加入方回传的 p2pack1: 回执（直接回车取消）: ")?;
+                // Empty line, EOF (`prompt` returns `q`) and an explicit `q`
+                // all cancel without writing.
+                if receipt.is_empty()
+                    || matches!(receipt.to_lowercase().as_str(), "q" | "quit" | "exit")
+                {
+                    println!("已取消，未确认任何回执。");
+                } else {
+                    let _ = config_cmd::reserve_ack_offline(resolved, &receipt);
+                }
             }
             ConfigModeCommand::Doctor => {
                 let _ = doctor::run(explicit);
@@ -283,6 +300,11 @@ enum ConfigModeCommand {
     ConfigSetAddress(VirtualIp),
     /// `config set-address` with a missing or unparsable address.
     ConfigSetAddressInvalid,
+    /// `reserve`: offline `Offered` credential generation for the initial
+    /// `.1` bootstrap (ticket 035).
+    ReserveCreate,
+    /// `reserve ack`: offline receipt validation, still initial `.1` only.
+    ReserveAck,
     Doctor,
     Help,
     Quit,
@@ -325,7 +347,13 @@ fn parse_config_mode(input: &str) -> ConfigModeCommand {
         "join" | "j" | "加入" | "加入邀请" if rest.is_empty() => {
             ConfigModeCommand::NeedsEngine("join")
         }
-        "reserve" => ConfigModeCommand::NeedsEngine("reserve"),
+        "reserve" => match rest.as_slice() {
+            // Ticket 035: the initial .1 bootstrap can generate the first
+            // credential offline; ticket 036 owns the full reserve syntax.
+            [] => ConfigModeCommand::ReserveCreate,
+            ["ack"] => ConfigModeCommand::ReserveAck,
+            _ => ConfigModeCommand::NeedsEngine("reserve"),
+        },
         "disconnect" | "d" | "disconnect-all" | "disconnect_all" | "all" | "a" | "断开"
         | "断开peer" | "全部断开" => ConfigModeCommand::NeedsEngine("disconnect"),
         "run" if rest.is_empty() => ConfigModeCommand::NeedsEngine("run"),
@@ -339,7 +367,9 @@ fn print_config_mode_help(resolved: &ResolvedConfigPath) {
     println!("  config show                  显示配置内容（不含 INVITE/REPLY）");
     println!("  config init                  选择邀请方/加入方并生成本机配置");
     println!("  config set-address <ADDR>    尚未加入时纠正本机地址");
-    println!("  reserve ...                  配置阶段地址预留（需要引擎）");
+    println!("  reserve                      初始 .1 且无 peer 时离线生成短入网凭证（无需 root）");
+    println!("  reserve ack                  粘贴回执，离线推进到半确认（同样仅初始 .1）");
+    println!("  其余 reserve cancel/forget   需要引擎");
     println!("  doctor                       诊断 TUN、权限、配置与控制 socket");
     println!("  help          显示本帮助");
     println!("  quit          退出");
@@ -690,10 +720,16 @@ mod tests {
         );
         assert_eq!(
             parse_config_mode("reserve"),
-            ConfigModeCommand::NeedsEngine("reserve")
+            ConfigModeCommand::ReserveCreate
         );
         assert_eq!(
             parse_config_mode("reserve ack"),
+            ConfigModeCommand::ReserveAck
+        );
+        // cancel/forget/inline receipts still need the engine in this ticket;
+        // ticket 036 owns the full reserve syntax consolidation.
+        assert_eq!(
+            parse_config_mode("reserve cancel 10.77.0.3"),
             ConfigModeCommand::NeedsEngine("reserve")
         );
         assert_eq!(

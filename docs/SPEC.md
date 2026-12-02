@@ -415,6 +415,9 @@ ip route add 10.77.0.0/24 dev p2pnet0
 - 地址分配**单调递增且永不复用离线地址**：某地址离线或缺席仍保留，后续新节点取当前最大末位 `+1`；重启/重入必须沿用自己配置中的地址，不重新分配。
 - **地址预留与连接分离**：临时地址只由 config 阶段 `reserve` 写入 `reservations.toml`，与配对会话分离。配对取消、拒绝、连接失败或引擎退出**不释放**预留；只有显式 `reserve cancel`/删除或删除配置/预留文件才释放（票 030/033）。连接阶段 `invite` 只复用已有预留或已配置 peer 地址，不新建预留、不改预留状态；只有配对确认并建立认证连接后才写入本地配置并广播。配对失败可重试，占用不变。
 - **预留持久化（票 033）**：配置阶段 `reserve` 从“持久 peer + 本地预留 + 远程预留”中取下一个空闲地址，生成 `p2pjoin1:` 短凭证，**先原子写入 `reservations.toml`（`Offered`），写盘成功后才广播并打印可用凭证**；写盘失败时不广播、不返回可用凭证。收到广播的成员先校验/落盘，再让分配器跳过该地址；成员写盘失败时内存仍跳过，但 `status` 标注“未持久化”并报错，不能假装已落盘。连接阶段的 `invite` 只读取该预留文件，不再新增或推进预留；连接成功提交为 peer 后删除对应预留。
+- **离线 config 模式（票 035）**：无引擎的配置管理模式中，`reserve`/`reserve ack` **仅**在本机为初始 `.1` 且 `peers` 为空时可用。该路径加载 `config.toml` 与同目录 `reservations.toml`，从持久 peer + 本地/远程预留分配、生成短凭证、原子写入 `Offered`/`Acknowledged`，并标记 `pending_broadcast`；**不广播**，生成凭证与写盘不需要 root。其余节点或已有 peer 的场景必须启动引擎，完成“已连接控制流 + roster + 预留快照”同步后在线分配；否则返回可操作错误，提示先启动引擎并完成同步。
+- **启动重播与冲突失败关闭**：引擎启动时加载预留文件并重播 `pending_broadcast` 的本地预留，只有成功广播/发送快照后才清除标记。若待广播地址与已持久化 peer/roster 或另一条活跃预留冲突，**失败关闭**：阻止新地址分配并要求显式 `reserve cancel <IP>`，不得静默覆盖或删除该预留。冲突期间快照不发布冲突条目；显式取消后（`Released` 墓碑）分配才恢复。
+- **分区边界**：离线分配只服务于天然单节点的初始 `.1` 引导，不提供分布式唯一性保证；已有成员的网络增员必须在线串行完成。广播/持久化不是共识，分区期间仍可能冲突；程序在启动/分配前检测并失败关闭，但已交给加入方的凭证可能仍需人工重新配置。方案 C（任意节点离线生成 + 事后裁决）不采用。
 - **三态与无自动过期**：`Offered`（半预留）< `Acknowledged`（半确认，收到 `p2pack1:` 回执）< `Released`（终态墓碑）。状态只前进：更高状态必须来自不更旧的 epoch，同状态只在 epoch 更新时刷新；更高 epoch **不得**把 `Acknowledged` 退回 `Offered`，旧 epoch/旧状态被忽略；`Released` 不能被旧广播复活。**没有 `expires_at`、租约或超时**：只有 owner 的 `reserve cancel`、删除配置/预留文件，或成员的显式 `reserve forget` 才结束预留。owner 的完整快照只合并已有状态，快照缺失某条远程预留不会静默删除它。
 - **远程预留与同步门槛**：远程 `Offered`/`Acknowledged` 参与地址分配，但只在“已连接控制流 + 至少一次 roster + 预留快照已交换”之后；未完成同步前拒绝分配新地址。`status`/`peers` 分区显示已持久化成员 / 本机半预留 / 本机半确认 / 远程半预留/半确认，并标注未上线/未持久化。
 - **预留文件损坏**：`reservations.toml` 读取、解析或校验失败时**失败关闭**：报错并阻止新地址分配，直到修复或显式删除；不得按空预留继续分配。
@@ -509,6 +512,7 @@ level = "info"        # error|warn|info|debug
   - `reserve ack <p2pack1:>`：校验 inviter/assigned/nonce，写 `Acknowledged` 后广播；不修改 roster/peer。
   - `reserve cancel <IP>`：owner 显式释放；先写 `Released` 再广播；无自动过期；旧 nonce/epoch 不再复用，新预留使用新 nonce/epoch。
   - `reserve forget <INVITER> <IP>`：成员显式删除一条孤儿远程预留，需确认，**只改本机文件、不广播**；提示加入方可能仍在使用该地址。
+  - **离线配置模式（票 035）**：无引擎时，初始 `.1` 且 `peers` 为空可直接 `reserve`/`reserve ack`，落盘 `Offered`/`Acknowledged` 并标记待广播，不需要 root；引擎启动后补播。其他节点/场景必须先启动引擎并完成 roster 与预留快照同步。
   - 控制消息 `AddressReservation{state, inviter, assigned, nonce, roster, epoch, origin, ttl}` 只在已认证控制流上接受；按 `(inviter, assigned, nonce)` 去重、忽略旧 epoch，`Released` 为墓碑。成员不改 peer/roster、不广播 roster。`ttl` 是跳数（默认 1），不是时间；必要时按 `origin/ttl` 单跳/多跳转发。roster 同步时交换预留快照并幂等合并。
 - 配置阶段的凭证/回执解析失败时必须重新提示而不是退出；空行/EOF/`q` 取消且不写任何文件；错误与终端/日志不得回显完整凭证、回执或 INVITE。
 - p2p-net 在 SDK 文本外再包一层 `p2pnet1:<base64(JSON)>` 信封（**v2**）。v0.1 固定 `10.77.0.0/24`，地址段只携带**最后一段**（JSON 数字，如 `1`/`2`/`4`）；解码时补回 `10.77.0` 前缀。旧版完整 IP 字符串（`"10.77.0.1"`）与点分末段（`".1"`）仍可解码。**新编码的连接阶段 INVITE 不再携带 `assigned_ip`**；JSON 字段：
@@ -684,7 +688,7 @@ p2p-net doctor [--config PATH]
 ```
 
 - 脚本 `pair <PEER_IP> --create` 只用于已有配置 peer 的重新配对；为新成员分配地址请使用 config 阶段 `reserve`，连接阶段 `invite`/`invite <IP>` 只复用配置地址或活跃预留。未配置/未预留的显式地址返回配置类错误（退出码 2）。
-- `reserve` 系列是**配置阶段地址预留**，不是连接阶段的 SDK `invite`：裸 `reserve` 分配地址、生成短 `p2pjoin1:` 凭证、写盘并广播，只打印凭证与加入方步骤；`reserve ack` 粘贴 `p2pack1:` 回执；`reserve cancel` 显式释放；`reserve forget` 在本机删除孤儿远程预留（需确认，不广播）。这些命令都需要运行中的引擎。
+- `reserve` 系列是**配置阶段地址预留**，不是连接阶段的 SDK `invite`：裸 `reserve` 分配地址、生成短 `p2pjoin1:` 凭证、写盘并广播，只打印凭证与加入方步骤；`reserve ack` 粘贴 `p2pack1:` 回执；`reserve cancel` 显式释放；`reserve forget` 在本机删除孤儿远程预留（需确认，不广播）。无引擎的配置管理模式中，**初始 `.1` 且 peer 表为空**可直接离线执行 `reserve`/`reserve ack`（写入并标记 `pending_broadcast`，不需要 root；启动引擎后补播）；`reserve cancel`/`forget` 以及已有 peer 后的 `reserve`/`reserve ack` 需要运行中的引擎并完成 roster 与预留快照同步。
 
 #### 11.1 首次使用顺序
 
@@ -696,7 +700,7 @@ p2p-net doctor [--config PATH]
    - 邀请方：只写本机 `10.77.0.1` 与空 peer 表。
    - 加入方：粘贴以 `p2pjoin1:` 开头的短入网凭证；校验后把分配地址写为本机地址、roster 去自身写为 peer 表，并打印 `p2pack1:` 回执。**不需要输入或记忆 IP**。`--address ADDR` 可跳过交互直接登记加入方地址（空 peer 表，脚本兼容）。
 2. 运行 `sudo p2p-net [--config PATH]` 启动引擎并**直接进入命令菜单**。启动不分配地址、不打印 INVITE，也不再询问角色。
-3. 配置阶段：邀请方在菜单或脚本执行 `reserve`，生成短入网凭证并广播 `Offered`；加入方 `config init` 选 2 粘贴凭证，把回执发回；邀请方 `reserve ack` 粘贴回执。连接阶段邀请方在菜单用 `invite <预留地址>`（或裸 `invite` 复用唯一已确认预留）生成 INVITE，**不重新分配地址**；加入方用 `join` 粘贴一次 INVITE，始终使用本机已配置地址。首次手工配对无需比较码：拿到 REPLY 后自动确认并连接；等待没有超时，可随时回车取消。
+3. 配置阶段：邀请方在菜单或脚本执行 `reserve`，生成短入网凭证并广播 `Offered`；加入方 `config init` 选 2 粘贴凭证，把回执发回；邀请方 `reserve ack` 粘贴回执。**初始 `.1` 且尚无 peer 时**，也可在普通用户的配置管理模式（无引擎、无 root）直接执行 `reserve`/`reserve ack`：写入 `reservations.toml` 并标记待广播，不广播；随后启动引擎时补播。已有 peer 的节点必须先启动引擎并完成 roster 与预留快照同步，再在引擎内分配。连接阶段邀请方在菜单用 `invite <预留地址>`（或裸 `invite` 复用唯一已确认预留）生成 INVITE，**不重新分配地址**；加入方用 `join` 粘贴一次 INVITE，始终使用本机已配置地址。首次手工配对无需比较码：拿到 REPLY 后自动确认并连接；等待没有超时，可随时回车取消。
 4. 已有配置：直接进入命令菜单。
 5. `sudo p2p-net` 发现没有**调用者**配置时，只打印“先用普通用户运行 `p2p-net config init`，再运行 `sudo p2p-net`”并退出；**绝不**生成 root 配置或 `/etc` 配置，也不进入角色选择。
 
@@ -859,6 +863,7 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
 | 临时预留地址的生命周期 | 【已验证】actor 单写路径分配；rc.6 起预留持久化到 `reservations.toml`（`Offered`/`Acknowledged`/`Released`）；配对取消/失败/连接失败/引擎退出不释放，只有显式 `reserve cancel`/删除或删除配置/预留文件才释放 | 创建→取消配对后地址仍被跳过；显式释放后才可再次分配；重启后仍跳过；`status` 分离预留与已持久化 peer；SPEC §8.1/§9.7；§12.1 单元测试 |
 | 预留广播与网络分区 | 设计约束 | owner 先写盘再广播；成员先落盘再使用；roster 同步时交换快照；`Released` 墓碑；确定性 `(inviter_ip, nonce, epoch)` 冲突裁决。**不声称分区强一致**：分区期间新建的预留，其他节点收到广播前仍可能不知道 | 写盘后崩溃/重启重新广播；A 下线 B 在线/重启仍跳过；旧 Offered 不覆盖 Acknowledged；Released 不被旧广播复活；并发同址冲突双方明确报错并释放败方；§12.1 单元测试 |
 | 预留文件损坏/写盘失败 | 失败关闭 | 损坏/不可读时阻止新地址分配直到修复或删除；owner 写盘失败不广播/不打印可用凭证；成员写盘失败仍内存跳过但报错并标“未持久化” | 损坏文件启动后 `reserve`/`invite` 返回配置错误；写盘失败注入测试；§8.1/§11.4 |
+| 初始 `.1` 离线生成凭证（config 模式） | 【已验证】单元测试（票 035） | 仅初始 `.1` 且 peer 表为空可离线 `reserve`/`reserve ack`；写入 `Offered`/`Acknowledged` 并标记 `pending_broadcast`，不广播、无需 root；引擎启动或控制流连接后补播并清标记；其他节点/已有 peer 拒绝；待广播冲突失败关闭并要求显式 `reserve cancel` | §12.1 单元测试；真实双机验收归票 015 |
 | 手工配对/连接无应用层超时 | 【已验证】actor 无 pairing deadline；SDK 内部超时保留 | 等待数分钟后 REPLY 仍被同一会话接受；无 `no pairing in progress`；§12.1 可控时间测试 |
 | 任意节点邀请使用过期地址簿 | 设计约束 | 已有 peer 的节点必须完成一次连接与 roster 同步才能分配新地址；§12.1 单元测试 |
 | 配置与连接混淆 | 设计约束 | `config init` 用短入网凭证登记本机地址与已知 roster，不连接、不信任；连接成功后才提交成员关系；§9.7、§12.2 |

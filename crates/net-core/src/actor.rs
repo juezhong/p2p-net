@@ -39,8 +39,8 @@ use crate::introduction::{
 use crate::link::{LinkStats, PacketLink};
 use crate::pairing::{address_mismatch_message, decode_envelope, Pairing};
 use crate::reservation::{
-    reservation_path_for, Reservation, ReservationBook, ReservationKey, ReservationState,
-    DEFAULT_TTL,
+    reservation_path_for, reservation_write_hint, Reservation, ReservationBook, ReservationKey,
+    ReservationState, DEFAULT_TTL,
 };
 use crate::roster;
 use crate::sdk_link::transport_tuning;
@@ -789,6 +789,11 @@ impl Actor {
         // A reservation whose address is already a persisted peer is stale
         // (the peer table is the committed state); drop it before serving.
         self.prune_persisted();
+        // Ticket 035: an offline reservation that conflicts with a persisted
+        // peer or another reservation blocks allocation instead of being
+        // silently overwritten. Only an explicit `reserve cancel` clears it.
+        self.detect_pending_broadcast_conflicts();
+        self.rebroadcast_pending_reservations().await;
         self.engine = EngineState::Running;
         info!(
             event = "engine_started",
@@ -947,6 +952,11 @@ impl Actor {
     }
 
     /// Build a fresh local owner entry (`Offered`/`Acknowledged`/`Released`).
+    ///
+    /// The entry is marked `pending_broadcast` before the write so a crash
+    /// between the atomic write and the broadcast is recoverable: the engine
+    /// rebroadcasts pending local entries on startup and clears the marker only
+    /// after a successful send (ticket 035).
     fn next_owner_entry(
         &self,
         assigned: VirtualIp,
@@ -962,6 +972,7 @@ impl Actor {
             self.reservations.next_epoch(self.config.virtual_ip),
             now_secs(),
         )
+        .with_pending_broadcast(true)
     }
 
     /// Write one owner change to disk **before** exposing it to the actor or
@@ -978,7 +989,7 @@ impl Actor {
             if let Err(error) = next.save(path, self.owner) {
                 self.reconcile_reservations_from_disk(path, &entry);
                 return Err(
-                    ConfigError::ReservationStore(format!("{}: {error}", path.display())).into(),
+                    ConfigError::ReservationStore(reservation_write_hint(path, &error)).into(),
                 );
             }
         }
@@ -1033,7 +1044,7 @@ impl Actor {
             return Ok(());
         };
         self.reservations.save(path, self.owner).map_err(|error| {
-            ConfigError::ReservationStore(format!("{}: {error}", path.display())).into()
+            ConfigError::ReservationStore(reservation_write_hint(path, &error)).into()
         })
     }
 
@@ -1213,7 +1224,7 @@ impl Actor {
                 self.reconcile_reservations_from_disk(path, &entry);
                 return fail_command(
                     &self.events,
-                    ConfigError::ReservationStore(format!("{}: {error}", path.display())).into(),
+                    ConfigError::ReservationStore(reservation_write_hint(path, &error)).into(),
                     reply,
                 );
             }
@@ -1276,20 +1287,139 @@ impl Actor {
     }
 
     /// Broadcast one reservation to every currently connected control peer.
-    async fn broadcast_reservation(&mut self, entry: &Reservation) {
+    ///
+    /// Returns whether at least one peer received it with no send error. A
+    /// pending local entry is cleared (and the file rewritten) only then; with
+    /// no connected control peer nothing was broadcast, so the marker stays for
+    /// the next connection's snapshot (ticket 035).
+    async fn broadcast_reservation(&mut self, entry: &Reservation) -> bool {
         let peers: Vec<VirtualIp> = self.controls.keys().copied().collect();
+        if peers.is_empty() {
+            return false;
+        }
+        let mut all_sent = true;
         for peer in peers {
             let message = self.reservation_message(entry, peer, DEFAULT_TTL);
-            let _ = self.send_control(peer, &message).await;
+            if self.send_control(peer, &message).await.is_err() {
+                all_sent = false;
+            }
+        }
+        if all_sent && entry.pending_broadcast {
+            self.mark_pending_broadcast_sent(&entry.key());
+        }
+        all_sent
+    }
+
+    /// Clear one entry's pending marker and persist the book.
+    ///
+    /// On a save failure memory keeps the marker so the entry can be retried
+    /// (the file may still say pending); the broadcast itself succeeded.
+    fn mark_pending_broadcast_sent(&mut self, key: &ReservationKey) {
+        let mut next = self.reservations.clone();
+        if !next.mark_broadcast(key) {
+            return;
+        }
+        if let Some(path) = &self.reservation_path {
+            if let Err(error) = next.save(path, self.owner) {
+                warn!(
+                    event = "reservation_broadcast_marker_persist_failed",
+                    category = "config",
+                    path = %path.display(),
+                    error = %error,
+                    "could not persist the cleared pending-broadcast marker"
+                );
+                return;
+            }
+        }
+        self.reservations = next;
+    }
+
+    /// Clear every pending marker after a full snapshot was delivered.
+    fn clear_pending_broadcast_after_snapshot(&mut self) {
+        let mut next = self.reservations.clone();
+        if !next.clear_pending_broadcast() {
+            return;
+        }
+        if let Some(path) = &self.reservation_path {
+            if let Err(error) = next.save(path, self.owner) {
+                warn!(
+                    event = "reservation_broadcast_marker_persist_failed",
+                    category = "config",
+                    path = %path.display(),
+                    error = %error,
+                    "could not persist cleared pending-broadcast markers"
+                );
+                return;
+            }
+        }
+        self.reservations = next;
+    }
+
+    /// Detect a pending offline reservation that cannot be broadcast safely.
+    ///
+    /// Ticket 035: a conflict with a persisted peer or another reservation
+    /// fails closed; the entry is kept (never silently pruned) and allocation
+    /// stays blocked until an explicit `reserve cancel`.
+    fn detect_pending_broadcast_conflicts(&mut self) {
+        if self.reservation_error.is_some() {
+            return;
+        }
+        let persisted: HashSet<VirtualIp> = self
+            .config
+            .peers
+            .iter()
+            .map(|peer| peer.virtual_ip)
+            .collect();
+        let Some(message) = self.reservations.pending_broadcast_conflict(&persisted) else {
+            return;
+        };
+        warn!(
+            event = "reservation_pending_conflict",
+            category = "config",
+            error = %message,
+            "a pending offline reservation conflicts with committed state"
+        );
+        self.reservation_error = Some(message.clone());
+        let _ = self
+            .events
+            .send(Event::Error(ConfigError::ReservationStore(message).into()));
+    }
+
+    /// Rebroadcast every pending local reservation (ticket 035 startup path).
+    ///
+    /// With no connected peer this is a no-op that keeps the markers; the next
+    /// authenticated control connection sends a full snapshot and clears them.
+    async fn rebroadcast_pending_reservations(&mut self) {
+        if self.reservation_error.is_some() {
+            return;
+        }
+        let entries: Vec<Reservation> = self
+            .reservations
+            .pending_broadcast_entries()
+            .cloned()
+            .collect();
+        for entry in entries {
+            self.broadcast_reservation(&entry).await;
         }
     }
 
     /// Send this node's full reservation book (including tombstones) to `peer`.
     ///
     /// Receiving a snapshot merges idempotently; absence from a snapshot never
-    /// deletes an entry. A successful send marks the reservation-sync gate.
+    /// deletes an entry. A successful send marks the reservation-sync gate and
+    /// clears pending-broadcast markers: the snapshot delivered them to the
+    /// connected mesh, and later peers receive the same snapshot on connect.
+    /// While a pending conflict is unresolved, conflicting local entries are
+    /// withheld rather than published (ticket 035 fails closed).
     async fn send_reservation_snapshot(&mut self, peer: VirtualIp) {
-        let entries: Vec<Reservation> = self.reservations.entries().to_vec();
+        let suppress_pending = self.reservation_error.is_some();
+        let entries: Vec<Reservation> = self
+            .reservations
+            .entries()
+            .iter()
+            .filter(|entry| !(suppress_pending && entry.owner && entry.pending_broadcast))
+            .cloned()
+            .collect();
         let mut sent = true;
         for entry in entries {
             let message = self.reservation_message(&entry, peer, DEFAULT_TTL);
@@ -1300,6 +1430,9 @@ impl Actor {
         }
         if sent && self.controls.contains_key(&peer) {
             self.reservations_synced = true;
+            if !suppress_pending {
+                self.clear_pending_broadcast_after_snapshot();
+            }
         }
     }
 
@@ -1480,6 +1613,18 @@ impl Actor {
     fn ensure_may_allocate_new_address(&self) -> Result<(), NetError> {
         if let Some(error) = &self.reservation_error {
             return Err(ConfigError::ReservationStore(error.clone()).into());
+        }
+        // Recompute pending conflicts on every allocation so a later command
+        // cannot accidentally clear the fail-closed state while a conflicting
+        // offline reservation is still unresolved (ticket 035).
+        let persisted: HashSet<VirtualIp> = self
+            .config
+            .peers
+            .iter()
+            .map(|peer| peer.virtual_ip)
+            .collect();
+        if let Some(message) = self.reservations.pending_broadcast_conflict(&persisted) {
+            return Err(ConfigError::ReservationStore(message).into());
         }
         if !self.controls.is_empty() && !self.rosters.is_empty() && self.reservations_synced {
             return Ok(());
@@ -5886,6 +6031,177 @@ level = "debug"
         assert_eq!(
             seen,
             vec![(ip("10.77.0.1"), ip("10.77.0.3"), ReservationState::Offered)]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn startup_rebroadcasts_a_pending_offline_reservation_and_clears_the_marker() {
+        let dir = unique_dir("pending-startup");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        seed_config_file(&path, &config);
+        // Written by the offline config stage (ticket 035): no engine has
+        // broadcast it yet.
+        let mut book = ReservationBook::new();
+        book.merge(
+            Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+                [5; crate::reservation::NONCE_LEN].into(),
+                ReservationState::Offered,
+                true,
+                1,
+                0,
+            )
+            .with_pending_broadcast(true),
+        );
+        book.save(&reservation_path_for(&path), None)
+            .expect("persist offline reservation");
+
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        let net = Arc::new(MockNet::default());
+        let peer = ip("10.77.0.2");
+        let peer_side = MockControlTransport::new(Arc::clone(&net), peer, ip("10.77.0.1"));
+        let mut peer_incoming = peer_side.take_incoming().expect("peer receiver");
+        actor.controls.insert(
+            peer,
+            MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), peer),
+        );
+
+        actor.rebroadcast_pending_reservations().await;
+
+        let message = peer_incoming.try_recv().expect("rebroadcast");
+        assert!(matches!(
+            message.body,
+            ControlBody::AddressReservation {
+                state: ReservationState::Offered,
+                assigned,
+                ..
+            } if assigned == ip("10.77.0.2")
+        ));
+        assert!(
+            !load_book(&path)
+                .find_local(ip("10.77.0.2"))
+                .expect("entry")
+                .pending_broadcast,
+            "the marker is cleared only after a successful broadcast"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_pending_offline_reservation_conflicting_with_a_persisted_peer_fails_closed() {
+        let dir = unique_dir("pending-peer-conflict");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        seed_config_file(&path, &config);
+        let mut book = ReservationBook::new();
+        book.merge(
+            Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+                [5; crate::reservation::NONCE_LEN].into(),
+                ReservationState::Offered,
+                true,
+                1,
+                0,
+            )
+            .with_pending_broadcast(true),
+        );
+        book.save(&reservation_path_for(&path), None)
+            .expect("persist offline reservation");
+
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        actor.prune_persisted();
+        actor.detect_pending_broadcast_conflicts();
+
+        let message = actor.reservation_error.clone().expect("conflict error");
+        assert!(message.contains("10.77.0.2"), "{message}");
+        assert!(message.contains("reserve cancel"), "{message}");
+        assert!(
+            actor.reservations.find_local(ip("10.77.0.2")).is_some(),
+            "the conflicting pending entry must not be silently removed"
+        );
+        assert!(
+            matches!(
+                actor.reuse_invite_address(None),
+                Err(NetError::Config(ConfigError::ReservationStore(_)))
+            ),
+            "allocation must stay blocked until an explicit cancel"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_pending_offline_reservation_conflicting_with_another_reservation_fails_closed() {
+        let dir = unique_dir("pending-reservation-conflict");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        seed_config_file(&path, &config);
+        std::fs::write(
+            reservation_path_for(&path),
+            r#"
+[[reservation]]
+inviter = "10.77.0.1"
+assigned = "10.77.0.3"
+nonce = "AAAAAAAAAAA"
+state = "offered"
+owner = true
+epoch = 1
+updated_at = 1
+pending_broadcast = true
+
+[[reservation]]
+inviter = "10.77.0.2"
+assigned = "10.77.0.3"
+nonce = "AQEBAQEBAQE"
+state = "offered"
+owner = false
+epoch = 1
+updated_at = 1
+"#,
+        )
+        .expect("seed conflicting reservations");
+
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        actor.detect_pending_broadcast_conflicts();
+
+        let message = actor.reservation_error.clone().expect("conflict error");
+        assert!(message.contains("10.77.0.3"), "{message}");
+        assert!(message.contains("reserve cancel"), "{message}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_creator_with_a_peer_reserves_online_after_the_sync_gate() {
+        let dir = unique_dir("creator-online");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        let net = Arc::new(MockNet::default());
+        let peer = ip("10.77.0.2");
+        actor.controls.insert(
+            peer,
+            MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), peer),
+        );
+        actor.rosters.insert(peer, vec![ip("10.77.0.1"), peer]);
+        actor.reservations_synced = true;
+
+        let (entry, _credential) = actor.reserve_inner().await.expect("online reserve");
+
+        assert_eq!(
+            entry.assigned,
+            ip("10.77.0.3"),
+            "the persisted peer keeps .2 occupied"
+        );
+        assert_eq!(
+            load_book(&path)
+                .find_local(ip("10.77.0.3"))
+                .expect("persisted")
+                .state,
+            ReservationState::Offered
         );
         std::fs::remove_dir_all(&dir).ok();
     }
