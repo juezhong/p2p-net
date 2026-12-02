@@ -8,10 +8,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use net_core::config::VirtualIp;
+use net_core::introduction::{ControlBody, ControlMessage, ControlTransport};
 use net_core::link::PacketLink;
 use net_core::pairing::Pairing;
 use net_core::sdk_link::{transport_tuning, QuicDatagramLink};
+use p2p_sdk::transport_session::ConnectedTransportPeer;
 
 fn ip(addr: &str) -> VirtualIp {
     addr.parse().expect("valid test virtual IP")
@@ -106,6 +109,144 @@ async fn loopback_pairing_establishes_bidirectional_datagrams() {
     })
     .await
     .expect("loopback pairing must finish within 60 s");
+}
+
+/// Establish a manual loopback pairing and wrap both sides as managed links.
+async fn pair_loopback(
+    creator_ip: VirtualIp,
+    joiner_ip: VirtualIp,
+) -> (
+    Arc<ConnectedTransportPeer>,
+    Arc<ConnectedTransportPeer>,
+    QuicDatagramLink,
+    QuicDatagramLink,
+) {
+    let bind: SocketAddr = "127.0.0.1:0".parse().expect("loopback bind");
+    let (mut creator, invite) = Pairing::create_with(joiner_ip, creator_ip, &[bind], &[])
+        .await
+        .expect("creator generates INVITE");
+    let (mut joiner, reply) = Pairing::join_with(&invite, creator_ip, joiner_ip, &[bind], &[])
+        .await
+        .expect("joiner accepts INVITE and generates REPLY");
+    creator.submit_reply(&reply).expect("creator accepts REPLY");
+    assert_eq!(creator.comparison_code(), joiner.comparison_code());
+    creator.confirm().expect("creator confirms");
+    joiner.confirm().expect("joiner confirms");
+
+    let tuning = transport_tuning();
+    let (creator_peer, joiner_peer) = tokio::join!(
+        creator.connect(tuning.clone()),
+        joiner.connect(tuning.clone())
+    );
+    let creator_peer = creator_peer.expect("creator authenticated transport");
+    let joiner_peer = joiner_peer.expect("joiner authenticated transport");
+    let (creator_link, joiner_link) = tokio::join!(
+        QuicDatagramLink::new(&creator_peer, &tuning),
+        QuicDatagramLink::new(&joiner_peer, &tuning),
+    );
+    (
+        creator_peer,
+        joiner_peer,
+        creator_link.expect("creator link"),
+        joiner_link.expect("joiner link"),
+    )
+}
+
+/// Three loopback nodes exercise the real QUIC control streams: A-B and A-C
+/// carry control frames, the DATAGRAM data plane is unaffected, and B-C can
+/// then use its own direct DATAGRAM link. Automatic introduction itself is
+/// covered by the actor-level simulation in `net-core`.
+#[tokio::test]
+async fn three_node_control_streams_coexist_with_datagrams() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let a_ip = ip("10.77.0.1");
+        let b_ip = ip("10.77.0.2");
+        let c_ip = ip("10.77.0.3");
+
+        let (a_peer_b, b_peer_a, a_to_b, mut b_to_a) = pair_loopback(a_ip, b_ip).await;
+        let (a_peer_c, c_peer_a, a_to_c, c_to_a) = pair_loopback(a_ip, c_ip).await;
+
+        let a_control_b = a_to_b.control();
+        let a_control_c = a_to_c.control();
+        let b_control_a = b_to_a.control();
+        let c_control_a = c_to_a.control();
+        let mut b_incoming = b_control_a.take_incoming().expect("B control inbox");
+        let mut c_incoming = c_control_a.take_incoming().expect("C control inbox");
+
+        // A -> B and A -> C control frames over the authenticated links.
+        let roster_b = ControlMessage::new(
+            "roster-b",
+            a_ip,
+            b_ip,
+            ControlBody::Roster {
+                members: vec![a_ip, b_ip, c_ip],
+                epoch: 1,
+            },
+        );
+        a_control_b
+            .send_control(&roster_b)
+            .await
+            .expect("A -> B control send");
+        let received = tokio::time::timeout(Duration::from_secs(10), b_incoming.recv())
+            .await
+            .expect("B control recv timeout")
+            .expect("B control channel open");
+        assert_eq!(received, roster_b);
+
+        let roster_c = ControlMessage::new(
+            "roster-c",
+            a_ip,
+            c_ip,
+            ControlBody::Roster {
+                members: vec![a_ip, b_ip, c_ip],
+                epoch: 1,
+            },
+        );
+        a_control_c
+            .send_control(&roster_c)
+            .await
+            .expect("A -> C control send");
+        let received = tokio::time::timeout(Duration::from_secs(10), c_incoming.recv())
+            .await
+            .expect("C control recv timeout")
+            .expect("C control channel open");
+        assert_eq!(received, roster_c);
+
+        // The DATAGRAM data plane still works after control traffic.
+        let payload = Bytes::from(vec![0x45_u8; 32]);
+        a_to_b.try_send(payload.clone()).expect("A -> B DATAGRAM");
+        assert_eq!(b_to_a.recv().await.expect("B DATAGRAM recv"), payload);
+        assert_eq!(
+            a_to_b.stats().sent_packets,
+            1,
+            "control frames must not count as data packets"
+        );
+        assert_eq!(a_to_b.stats().received_packets, 0);
+        assert_eq!(a_to_c.stats().sent_packets, 0);
+        assert_eq!(a_to_c.stats().received_packets, 0);
+
+        // B-C establishes its own direct link; no data passes through A.
+        let (_b_peer_c, _c_peer_b, b_to_c, mut c_to_b) = pair_loopback(b_ip, c_ip).await;
+        let direct = Bytes::from(vec![0x60_u8; 24]);
+        b_to_c.try_send(direct.clone()).expect("B -> C DATAGRAM");
+        assert_eq!(c_to_b.recv().await.expect("C DATAGRAM recv"), direct);
+        assert_eq!(a_to_b.stats().sent_packets, 1);
+        assert_eq!(a_to_c.stats().sent_packets, 0);
+
+        a_to_b.shutdown().await;
+        b_to_a.shutdown().await;
+        a_to_c.shutdown().await;
+        c_to_a.shutdown().await;
+        b_to_c.shutdown().await;
+        c_to_b.shutdown().await;
+
+        let _ = Arc::into_inner(a_peer_b);
+        let _ = Arc::into_inner(b_peer_a);
+        let _ = Arc::into_inner(a_peer_c);
+        let _ = Arc::into_inner(c_peer_a);
+    })
+    .await
+    .expect("three-node control loopback must finish within 90 s");
 }
 
 #[tokio::test]
