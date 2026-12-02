@@ -2,6 +2,16 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：v0.1.0-rc.2 发布准备
+
+- 交互式 UX（票 010–013）：无子命令 `p2p-net` 进入中文交互菜单；已可达引擎则附着，否则在 root 下启动 `p2p-net run --config` 子进程；菜单动作失败打印 `错误: …` 并继续，不再因一次无效 INVITE/REPLY 退出会话或停止引擎；`q`/SIGINT/SIGTERM 只对本次拉起的引擎发送 SIGTERM 并走清理路径。
+- 零手写配置（票 013）：`net-core::config_init` 提供 `InitRole`、创建方默认配置与从 INVITE 推导加入方地址；`net-cli` 只负责映射输入与落盘（文件 0600、新建目录 0700、保存后重新校验）。加入方 INVITE 只在本次运行内存中保留，不落盘（SPEC §9.1）。
+- 运行时目录回退（票 010/012）：非空 `$XDG_RUNTIME_DIR` → root 的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（或 `/tmp`）下的 `p2p-net-<uid>`；已存在目录须属于当前 euid；socket 0600、目录 0700；`run`/`pair`/`status`/`disconnect`/`doctor` 共用。
+- 中文人类输出（票 011）：状态中文名集中在 `net-cli/src/labels.rs`，`net-core` 只保留 `as_str()` 与稳定的 serde 字段。
+- 服务管理器 unit 已由票 016 完全移除，v0.1 默认按需运行；README/docs/crates 中不再保留相关文档或打包内容。
+- 预期发布 tag：`v0.1.0-rc.2`（prerelease）。**本记录只说明发布准备，尚未验证 rc.2 的 GitHub Release 或任何发布资产。**
+- 仍未验证：真实两台 Linux 的 v0.1 Gate（SPEC §12.2）未执行；交互式两机创建/加入端到端流程归票 015，仍为未验证项。
+
 ## 2026-12-02：v0.1.0-rc.1 发布准备（SDK 已发布，CI/Release 接入）
 
 - `p2p-sdk` 依赖从本地 `file://` URL 切换为 `https://github.com/juezhong/p2p-sdk` + `rev = e2f5cfb…`，`Cargo.lock` 已同步；干净 checkout 不再需要本地 SDK 检出。SDK 的 ADR-0004 已合入其 `main`，GitHub CI 全绿。
@@ -15,9 +25,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 分支 | `main`（`feat/v0.1-implementation` 已合并；发布 tag `v0.1.0-rc.1`） |
-| 验收基线 tip | tag `v0.1.0-rc.1`（发布提交的 `main` HEAD） |
-| 阶段 | **v0.1 代码完成，自动化测试通过，预编译产物已发布；真实双机手工 Gate 未执行。** |
+| 分支 | `feat/v0.1-ux-interactive` @ `7c5d676`（rc.2 准备；尚未合入 `main`） |
+| 验收基线 tip | `feat/v0.1-ux-interactive` @ `7c5d676`；最近已发布版本仍为 tag `v0.1.0-rc.1` |
+| 阶段 | **v0.1 代码完成，自动化测试通过；rc.2 发布准备中；真实双机手工 Gate 未执行。** |
 | 验证环境 | Linux 5.4.0-150-generic x86_64；rustc 1.100.0；cargo 1.100.0；GitHub Actions `ubuntu-latest`（CI/Release） |
 | SDK | `p2p-sdk` **0.2.0** @ `e2f5cfb`，GitHub（`https://github.com/juezhong/p2p-sdk`） |
 
@@ -32,8 +42,13 @@
 - **手工配对**（`crates/net-core/src/pairing.rs`）：INVITE/REPLY 信封编解码、比较码、虚拟 IP 与 peer 匹配校验、稳定错误分类；v0.1 不持久化身份/信任。
 - **数据面**（`crates/net-core/src/engine.rs`、`packet.rs`）：每 peer 任务、IPv4 解析与目的路由、每 peer 256 包队列（第 257 包丢最旧）、链式 MTU = min(配置 MTU, DATAGRAM 上限) 且不低于 576、DF 包超 MTU 时回送 ICMPv4 frag-needed、未知目的/坏包/超限统计。
 - **失败语义与重连缓冲**：50 ms 重连窗口、截止后丢弃并计入 `drop_reconnecting`、generation 变化重置统计；`MtuTooSmall`/`DatagramUnsupported` 将 peer 置 `Failed`；TUN 读写致命错误退出 `run`。
-- **CLI 与控制 socket**（`crates/net-cli/src/`、`crates/net-core/src/control.rs`）：`run/pair/peers/status/disconnect/doctor/config`；前台 `run` 提供 `$XDG_RUNTIME_DIR/p2p-net/control.sock`（0600），JSON Lines 协议、64 KiB 上限、坏 JSON 不致命、陈旧 socket 替换。
-- **doctor 与日志**：`doctor` 检查 TUN、`CapEff`、同名接口、配置、控制 socket 与 DATAGRAM；tracing 结构化日志默认脱敏 IPv4/端口/配对文本。默认按需运行，TUN/路由/控制 socket 只在进程运行期间存在。
+- **CLI 与控制 socket**（`crates/net-cli/src/`、`crates/net-core/src/control.rs`）：子命令 `run/pair/peers/status/disconnect/doctor/config`；无子命令时进入交互模式。前台 `run` 提供本地控制 socket（0600），JSON Lines 协议、64 KiB 上限、坏 JSON 不致命、陈旧 socket 替换。
+- **交互模式（票 012）**：中文菜单驱动同一 `run` + 控制 socket 流程；引擎可达则附着，否则在 root 下启动 `p2p-net run --config` 子进程，并把其 stdout/stderr 追加到 `<runtime>/p2p-net/interactive.log`（0600）；菜单动作失败打印 `错误: …` 后继续，只有启动失败或 stdin 失败才退出；`q`/SIGINT/SIGTERM 只停止本次拉起的引擎。
+- **零手写配置（票 013）**：`net-core::config_init` 提供 `InitRole`、创建方默认配置、从 INVITE 推导加入方地址与创建方/加入方配置生成；`net-cli` 只负责角色映射与落盘。生成文件 0600、新建目录 0700，保存后重新校验；加入方 INVITE 仅驻留内存，不落盘（SPEC §9.1）。
+- **运行时目录回退（票 010/012）**：非空 `$XDG_RUNTIME_DIR` → root 的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（或 `/tmp`）下的 `p2p-net-<uid>`；已存在候选目录须属于当前 euid；socket 0600、目录 0700；`run`/`pair`/`status`/`disconnect`/`doctor` 共用。
+- **中文人类输出（票 011）**：状态中文名集中在 `net-cli/src/labels.rs`；`net-core` 只暴露 `as_str()` 与稳定 serde 字段，JSON 输出未改变。
+- **按需生命周期（票 016）**：服务管理器 unit 已完全移除；TUN、路由与控制 socket 只在进程运行期间存在，退出时走同一清理路径。
+- **doctor 与日志**：`doctor` 检查 TUN、`CapEff`、同名接口、配置、控制 socket 与 DATAGRAM；tracing 结构化日志默认脱敏 IPv4/端口/配对文本。
 
 ## 3. 自动化证据（本次真实执行）
 
@@ -44,24 +59,24 @@
 | 命令 | 退出码 | 输出要点 |
 | --- | --- | --- |
 | `cargo fmt --all -- --check` | 0 | 无输出 |
-| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | `Finished dev profile ... in 20.41s`；无 rustc/clippy 警告。仅有 `p2p-sdk` 清单的 cargo lint `missing [lints] to inherit [workspace.lints]`（依赖包 manifest 警告，非本 workspace 代码警告） |
-| `cargo test --workspace` | 0 | 共 **150 passed / 0 failed / 0 ignored**（逐二进制见下表） |
-| `cargo build --release` | 0 | `Finished release profile [optimized] ... in 41.60s`；产物 `target/release/p2p-net`（14 MB） |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | `Finished dev profile ... in 0.11s`（缓存命中）；无 rustc/clippy 警告。仅有 `p2p-sdk` 清单的 cargo lint `missing [lints] to inherit [workspace.lints]`（依赖包 manifest 警告，非本 workspace 代码警告） |
+| `cargo test --workspace` | 0 | 共 **187 passed / 0 failed / 0 ignored**（按唯一用例计，逐二进制见下表） |
+| `cargo build --locked --release --workspace` | 0 | `Finished release profile [optimized] ... in 49.90s`；产物 `target/release/p2p-net` |
 
 ### 3.2 测试逐二进制计数
 
 | 测试二进制 | passed | 说明 |
 | --- | --- | --- |
-| `net-cli` 单元（`src/main.rs`） | 25 | CLI 解析、doctor、脱敏、状态 JSON 稳定性 |
+| `net-cli` 单元（`src/main.rs`） | 41 | CLI 解析、交互菜单/配置路径与权限、错误继续、doctor、脱敏、状态 JSON 稳定性 |
 | `tests/cleanup.rs` | 1 | userns 内启动真实二进制；SIGINT 与 SIGKILL 清理 |
 | `tests/config_check.rs` | 4 | 缺文件/坏配置/合法配置/XDG 默认路径 |
 | `tests/run_dry_run.rs` | 1 | userns 内 `run --dry-run` |
-| `net-core` 单元（`src/lib.rs`） | 116 | 配置、状态机、队列、MTU/ICMP、重连、控制 socket、配对、脱敏 |
+| `net-core` 单元（`src/lib.rs`） | 137 | 配置与首次运行生成、状态机、队列、MTU/ICMP、重连、控制 socket、配对、脱敏 |
 | `tests/netns_e2e.rs` | 1 | 双 netns + veth + 双 TUN + 真实 SDK |
 | `tests/quic_loopback.rs` | 1 | 真实 SDK loopback 配对 + 双向 DATAGRAM |
 | `tests/tun_kernel.rs` | 1 | userns 内真实 TUN 生命周期 |
 | doc-tests `net-core` | 0 | 无文档测试 |
-| **合计** | **150** | **0 failed / 0 ignored** |
+| **合计** | **187** | **0 failed / 0 ignored** |
 
 说明：`cleanup`、`run_dry_run`、`netns_e2e`、`tun_kernel` 会通过 `unshare -Urn --map-root-user` 重入自身，因此日志中同一用例的 `test result` 行会出现“外层 + 内层”两次；这是同一测试的重入，不是额外测试，上表按唯一用例计数。
 
@@ -97,6 +112,7 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 - 路径 MTU 与 `max_datagram_size()` 的真实分布（MTU 1160 对 DATAGRAM 上限余量很小）。
 - SDK `UdpOwner` 单收包循环的吞吐/CPU/pps；大流量 TCP 表现。
 - 3–8 节点 full mesh 的配对成本、并发稳定性与体验。
+- 交互式两机首次配置、自动 `JoinInvite` 与比较码确认的端到端流程（票 015）。
 - Android/macOS/Windows 平台；真实宿主 `rp_filter`、默认路由/DNS 不受影响的行为。
 - 真实双机拔网/切网后的重连与失败分类（单机状态机与缓冲有测试，真实网络未实测）。
 
@@ -135,7 +151,7 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [008](../issues/008-cli-complete-packaging.md) | M4 | CLI 补全、doctor/日志脱敏 | closed |
 | [009](../issues/009-acceptance-status.md) | Gate | 验收、状态与交接 | closed |
 
-> 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 移除，v0.1 默认按需运行。
+> 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 
 提交 SHA 见各票的 `## Resolution` 与 wayfinder tracker；本文件不编造 PR 链接。
 

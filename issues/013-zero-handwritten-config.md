@@ -65,3 +65,9 @@ assignee: Claude Code
   - root 默认路径 `/etc/p2p-net/config.toml` 仅单测覆盖；手工冒烟刻意使用 `P2P_NET_CONFIG`，未触碰系统目录。
   - 已存在的父目录不会被 chmod（避免把 `/tmp` 等共享目录改成 0700）；只有本次新建的父目录保证 0700。
   - `derive_self_ip` 只按末位 ±1 推导，不探测真实冲突；v0.1 的冲突检测仍在配对阶段（`PairingError::Conflict`）。
+
+## 评审补充（2026-12-02，不重开此票）
+
+- 角色到配置的策略已移入 `net-core::config_init`（`InitRole`、`config_for_creator`、`config_for_invite`、`derive_self_ip`），`net-cli` 只负责把用户输入映射为 `InitRole` 并写文件。
+- 加入方的 INVITE 只在本次交互运行的内存中保留，**不写入磁盘**（SPEC §9.1 禁止配对文本落盘）。若引擎启动后自动 `JoinInvite` 失败，会话继续运行，用户可通过「加入邀请」重新粘贴 INVITE；无需修改已生成的配置文件。
+

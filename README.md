@@ -21,7 +21,7 @@ v0.1 的无子命令入口是交互模式：首次运行时程序按默认值生
 两台全新机器各自执行 `sudo p2p-net`，按提示选择角色：
 
 - **创建方**：自动写入 `virtual_ip = 10.77.0.1`、peer `10.77.0.2`。
-- **加入方**：粘贴对方 INVITE，程序从邀请中读取对方虚拟 IP，在同一 `/24` 内自动选择本机地址（创建方为 `.1` 时即 `.2`），保存 INVITE，并在引擎启动后自动加入。
+- **加入方**：粘贴对方 INVITE，程序从邀请中读取对方虚拟 IP，在同一 `/24` 内自动选择本机地址（创建方为 `.1` 时即 `.2`），在本次运行的内存中保留 INVITE（不落盘），并在引擎启动后自动加入。若自动加入失败，交互会话继续运行，可再用「加入邀请」重新粘贴。
 
 随后：
 
@@ -64,9 +64,9 @@ sudo install -m 0755 "p2p-net-${VERSION}-linux-x86_64-musl" /usr/local/bin/p2p-n
 ```bash
 cargo build --release
 sudo install -Dm0755 target/release/p2p-net /usr/bin/p2p-net
-sudo install -d -m 0755 /etc/p2p-net
+sudo install -d -m 0700 /etc/p2p-net
 sudo install -Dm0644 README.md /usr/share/doc/p2p-net/README.md
-sudo install -m 0644 config.toml /etc/p2p-net/config.toml
+sudo install -m 0600 config.toml /etc/p2p-net/config.toml
 ```
 
 `config.toml` 至少包含本节点的 `[network]`（`name`、`virtual_ip`、`prefix_len = 24`、`mtu`）、`[tun] name`，以及每个对端的 `[[peers]] ip`；各节点配置互为对端的虚拟 IP。完整字段见 [docs/SPEC.md](docs/SPEC.md) §8.2。
@@ -110,7 +110,7 @@ p2p-net disconnect 10.77.0.2   # 只断开该 peer
 p2p-net disconnect --all       # 断开全部会话，TUN 与 run 保持运行
 ```
 
-控制 socket 位于 `$XDG_RUNTIME_DIR/p2p-net/control.sock`（权限 0600）；以 root 运行且未设置 `XDG_RUNTIME_DIR` 时回退到 `/run/p2p-net/control.sock`。管理命令需与引擎使用同一 `XDG_RUNTIME_DIR`；经 `sudo` 启动引擎时，管理命令也通过 `sudo` 执行。
+控制 socket 的目录按顺序解析：非空 `$XDG_RUNTIME_DIR` → root 的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（未设置时为 `/tmp`）下的 `p2p-net-<uid>`；已存在的候选目录必须属于当前用户。socket 权限 0600、目录 0700，`run`/`pair`/`status`/`disconnect`/`doctor` 共用同一解析。管理命令需与引擎使用同一运行时目录；经 `sudo` 启动引擎时，管理命令也通过 `sudo` 执行。
 
 手工配对（两台机器反向执行；配对文本只通过用户选择的带外渠道交换）：
 
