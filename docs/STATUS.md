@@ -2,6 +2,16 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：v0.1.0-rc.3 开发中（票 017–022）
+
+- 用户已完成 rc.2 双机实测：可创建、可加入、可 `ping`；本记录不把它扩写为完整 Gate，NAT/`NoDirectPath`/重连/清理仍按票 015 执行。
+- 待实现：
+  - 单层交互：首次选择创建/加入后直接生成 INVITE/REPLY，不再二次选择；命令式菜单启动时打印一次。
+  - 配置免 root：`config init/path/show` 写 `$XDG_CONFIG_HOME/p2p-net/`（默认 `~/.config/p2p-net/`）；`sudo` 时读取调用者配置；删除 `/etc` 默认；root 只用于启动引擎/创建 TUN。
+  - 顺序地址：邀请方从持久地址簿分配 `.2/.3/.4…`，离线保留、永不复用，INVITE 携带 `assigned_ip` 与 `roster`。
+  - peer 介绍：A-B、A-C 直连后，A 通过已认证 QUIC 控制流把 C 介绍给 B，B-C 自动直连；A 只转发配对信令，不转发数据。介绍配对**自动确认，信任介绍人**；首次手工配对仍人工核对比较码。该信任边界是已知安全风险。
+- 任务图见票 017–022；真实三机验收归票 015（blocked_by 022）。
+
 ## 2026-12-02：v0.1.0-rc.2 发布准备
 
 - 交互式 UX（票 010–013）：无子命令 `p2p-net` 进入中文交互菜单；已可达引擎则附着，否则在 root 下启动 `p2p-net run --config` 子进程；菜单动作失败打印 `错误: …` 并继续，不再因一次无效 INVITE/REPLY 退出会话或停止引擎；`q`/SIGINT/SIGTERM 只对本次拉起的引擎发送 SIGTERM 并走清理路径。
@@ -157,8 +167,14 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [012](../issues/012-interactive-cli.md) | UX | 无子命令交互式 CLI | closed |
 | [013](../issues/013-zero-handwritten-config.md) | UX | 零手写配置与自动虚拟 IP | closed |
 | [014](../issues/014-release-rc2.md) | 发布 | rc.2 构建与发布 | closed |
-| [015](../issues/015-real-two-machine-acceptance.md) | Gate | 真实双机手工验收 | open（用户执行） |
+| [015](../issues/015-real-two-machine-acceptance.md) | Gate | 真实多机手工验收（rc.3） | open（用户执行） |
 | 016 | UX | 完全移除服务管理器交付 | closed |
+| [017](../issues/017-spec-v01-introduction.md) | 规格 | 单层交互、XDG、顺序地址、介绍 | open |
+| [018](../issues/018-config-path-privilege.md) | UX | 配置路径与免 root | open |
+| [019](../issues/019-interactive-single-layer.md) | UX | 单层交互与命令菜单 | open |
+| [020](../issues/020-sequential-address-roster.md) | 多节点 | 顺序地址与地址簿 | open |
+| [021](../issues/021-peer-introduction.md) | 多节点 | 介绍与自动建链 | open |
+| [022](../issues/022-release-rc3.md) | 发布 | rc.3 构建与发布 | open |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 

@@ -27,8 +27,14 @@
 | [012](012-interactive-cli.md) | UX：交互式 CLI |
 | [013](013-zero-handwritten-config.md) | UX：零手写配置 |
 | [014](014-release-rc2.md) | 发布 rc.2 |
-| [015](015-real-two-machine-acceptance.md) | 手工 Gate |
+| [015](015-real-two-machine-acceptance.md) | 手工 Gate（rc.3） |
 | [016](016-no-systemd.md) | UX：完全移除 systemd |
+| [017](017-spec-v01-introduction.md) | 规格：单层交互/XDG/顺序地址/介绍 |
+| [018](018-config-path-privilege.md) | UX：配置路径与免 root |
+| [019](019-interactive-single-layer.md) | UX：单层交互与命令菜单 |
+| [020](020-sequential-address-roster.md) | 多节点：顺序地址与地址簿 |
+| [021](021-peer-introduction.md) | 多节点：介绍与自动建链 |
+| [022](022-release-rc3.md) | 发布 rc.3 |
 
 ## SDK 基线
 

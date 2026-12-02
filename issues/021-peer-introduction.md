@@ -1,0 +1,56 @@
+---
+id: 021
+title: peer 介绍控制通道与自动建链
+status: open
+blocked_by: [017, 020]
+blocks: [022]
+assignee: Claude Code
+---
+
+# peer 介绍控制通道与自动建链
+
+目标：A-B、A-C 已直连后，A 通过已认证链路把 C 介绍给 B，B 与 C 自动建立**直连**；A 只转发配对信令，不转发任何数据。
+
+## 交付
+
+1. **控制通道**
+   - 复用每条 peer 的已认证 managed QUIC 连接上的双向流；不新增数据通道，不使用 UDP 控制包。
+   - 每条消息一帧：长度前缀 + JSON；单帧上限 64 KiB；消息含 `version`、`msg_id`、`from`、`to`、`kind`。
+   - 接收任务随连接 generation 重建；连接重连后重新接受流；发送失败返回可重试错误。
+   - 不破坏 DATAGRAM 数据面；控制流与数据报互不影响。
+2. **消息类型**
+   - `Roster {members: [VirtualIp], epoch}`：发送方地址簿；接收方合并（020）并可继续介绍。
+   - `PairOffer {from, to, session_id, invite, roster}`：创建方向目标发起，经介绍人转发。
+   - `PairAnswer {from, to, session_id, reply}`：加入方回复，经介绍人转发。
+   - 可选 `PairReject {reason}`；所有消息按 `(from, msg_id)` 去重，按 `session_id` 关联。
+3. **自动建链流程**
+   - 直连配对确认后：向所有已连接 peer 发送 `Roster`；对地址簿中尚未连接的 peer，按确定性规则发起配对（虚拟 IP 较小的一方为创建方，较大的一方等待）。
+   - 发起方生成针对目标 IP 的 INVITE，`PairOffer` 发给能到达目标的已连接 peer（介绍人）；介绍人收到 `to != self` 的消息只做单跳转发，不再向外扩散。
+   - 目标收到发给自己的 `PairOffer` 后自动 `JoinInvite`，生成 `PairAnswer` 沿介绍人回传；发起方 `SubmitReply`。
+   - **自动确认**：介绍配对不要求人工比较码，直接 `Confirm { accept: true }`；在日志/事件中记录 `introducer`、`session_id`，并明确这是“信任介绍人”策略。
+   - 首次手工配对的 INVITE/REPLY 仍由人核对 6 位比较码，不自动确认。
+   - 已连接、正在配对、已在地址簿中且状态满足的 peer 跳过；失败可重试，但必须有上限/退避，避免风暴。
+   - 介绍人离线/目标不可达：记录事件并等待下一次 roster/连接事件；不允许数据中继，NoDirectPath 仍失败。
+4. **事件与状态**
+   - 新增事件：`IntroductionStarted/IntroductionSucceeded/IntroductionFailed {peer, introducer, reason}`（或等价日志字段）。
+   - `status` 能看出 peer 是手工配对还是介绍建立；`doctor` 可显示控制通道可用性。
+5. **安全与文档**
+   - 明确信任边界：介绍人可以冒充/替换成员；只应在自己控制的介绍人网络中使用。
+   - 目标校验 `PairOffer` 的 `from`/`to`/`assigned` 字段与地址簿一致；不符则拒绝并记录。
+   - 控制消息不持久化 INVITE/REPLY；进程重启后按配置地址重新介绍/配对。
+6. **测试**
+   - 帧编解码、大小上限、坏帧不影响数据面。
+   - 去重、确定性发起方规则、单跳转发（不二次扩散）、目标校验。
+   - 地址簿合并后自动注册 peer；介绍成功后 `add_peer` 不重复。
+   - 3 节点模拟或 QUIC loopback：A-B、A-C 直连后 B-C 自动建链；A 不转发数据（数据面计数为 0 或不可达测试）。
+
+## 验收
+
+- 三节点场景：B、C 分别与 A 手工配对后，无需人工再交换 B/C 的 INVITE/REPLY，B-C 自动进入 `Connected` 并可直接 `ping`。
+- 断开 A 后 B-C 数据仍直连可用。
+- 直接手工配对仍显示并确认比较码；介绍配对日志明确标注信任介绍人。
+- 2 节点场景行为不回归。
+
+## Resolution
+
+（实现后填写：分支、提交 SHA、3 节点测试/模拟证据。）
