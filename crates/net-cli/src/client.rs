@@ -418,6 +418,46 @@ mod tests {
     }
 
     #[test]
+    fn old_status_json_without_introduction_fields_still_deserializes() {
+        let value = json!({
+            "engine": "running",
+            "peers": [{
+                "peer": "10.77.0.2",
+                "state": "connected",
+                "generation": null,
+                "rtt_ms": null,
+                "stats": {
+                    "generation": 0,
+                    "sent_packets": 0,
+                    "sent_bytes": 0,
+                    "received_packets": 0,
+                    "received_bytes": 0,
+                    "drop_queue_full": 0,
+                    "drop_too_large": 0,
+                    "drop_unknown_destination": 0,
+                    "drop_invalid": 0,
+                    "drop_reconnecting": 0,
+                    "effective_mtu": 0,
+                    "rtt_ms": null
+                }
+            }],
+            "drop_unknown_destination": 0,
+            "drop_invalid": 0
+        });
+        let snapshot: StatusSnapshot = serde_json::from_value(value).expect("old JSON decodes");
+        assert_eq!(
+            snapshot.peers[0].origin,
+            net_core::domain::PairingOrigin::Manual
+        );
+        assert_eq!(snapshot.peers[0].introduced_by, None);
+        assert!(!snapshot.peers[0].control_available);
+        assert_eq!(
+            snapshot.introduction,
+            net_core::actor::IntroductionStatus::default()
+        );
+    }
+
+    #[test]
     fn empty_peer_list_is_reported_explicitly() {
         let report = peers_report(&StatusSnapshot {
             engine: EngineState::Running,
