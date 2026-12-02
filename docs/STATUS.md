@@ -2,6 +2,35 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：票 033 地址预留回执、持久化与广播（`ticket/033-reservation-persistence`，不发布）
+
+- 基线：`feat/v0.1-rc6` @ `0b27a82`（票 032 已合入）；实现分支 `ticket/033-reservation-persistence`。未推送、未创建 tag、未发布 Release、未关闭票 033；真实多机/三机验收仍归票 015。
+- 新模块 `net-core::reservation`：
+  - `ReservationState` = `Offered`/`Acknowledged`/`Released`（`Offered < Acknowledged < Released`，`Committed` 由持久化 peer/roster 表示）。
+  - `Reservation{inviter, assigned, nonce, state, owner, epoch, updated_at}`；**无过期时间、无租约**。同一 `(inviter, assigned, nonce)` 按 epoch/状态单调合并；`Released` 为墓碑，旧广播不能复活；owner 权威；全量快照只合并、不因缺失静默删除远程预留；同址不同 key 按 `(inviter_ip, nonce, epoch)` 确定性裁决。
+  - `reservations.toml` 位于 `config.toml` 同目录，0600、父目录 0700、复用原子写与回读校验；读取/解析/校验失败返回错误，调用方失败关闭。
+- actor/allocator：
+  - 启动加载预留文件；分配输入 = 持久 peer + 本地预留 + 远程预留；`.254` 后仍报 `AddressExhausted`。
+  - 已有 peer 的节点只有“已连接控制流 + 至少一次 roster + 预留快照已交换”后才允许新分配；未同步拒绝。预留文件损坏时 `reserve`/`invite` 均返回 `ConfigError::ReservationStore`。
+  - `reserve`（及裸 `invite` 的新临时预留）先原子写盘，再提交内存/广播；owner 写失败不广播、不打印可用凭证；成员写失败仍在内存跳过、报错并在状态标“未持久化”。
+  - 连接成功仍按票 032 先持久化 peer/roster 再报成功；随后删除该地址的本地/远程预留并落盘。成员收到包含该地址的 roster 时删除远程预留。配对取消/拒绝/连接失败/引擎退出/进程退出均不释放预留；只有显式 cancel/forget、删除配置/预留文件才释放。
+- 控制面：
+  - 新增 `AddressReservation{state, inviter, assigned, nonce, roster, epoch, origin, ttl}`，仅接受已认证控制流；校验地址/roster/ttl，按 key 去重、忽略旧 epoch；不写 peer/roster、不广播 roster。
+  - owner 先落盘后向所有已连接成员 full-mesh 广播；接收方落盘后按 `origin/ttl` 单跳/多跳转发；控制流/roster 同步时交换全量预留快照并幂等合并。
+  - 同址冲突按确定性规则释放败方；本地败方写 `Released` 并广播，同时发出冲突事件/错误提示加入方重新配置。明确不声称分区强一致。
+- CLI/文档：
+  - 新增 `reserve`、`reserve ack <RECEIPT>`、`reserve cancel <IP>`、`reserve forget <INVITER> <IP> [--yes]` 子命令与菜单形式；`reserve` 只打印短 `p2pjoin1:` 凭证和加入方 `config init` 步骤，不打印 IP；`reserve forget` 需确认且只改本机。
+  - `status`/`peers` 分区显示已持久化成员 / 本机半预留 / 本机半确认 / 远程半预留/半确认，标注未上线/未持久化，并显示预留文件错误。
+  - SPEC 术语、§8.1、§9.1、§9.6.2、§9.7、§11、§16 与 README 更新，明确 `reserve` 是配置阶段地址预留，连接阶段仍用 SDK `invite`/`join`。
+- 自动化（Linux x86_64，先 `source env.sh`）：
+  - `cargo fmt --all -- --check` → 退出码 0。
+  - `cargo clippy --workspace --all-targets -- -D warnings` → 退出码 0。
+  - `cargo test --workspace` → 退出码 0；唯一用例 **404**（net-core 单元 290、net-cli 单元 86、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 4），0 failed / 0 ignored。新增覆盖：写盘后重启重新广播快照；成员落盘并重启仍跳过；取消后地址可复用且旧 nonce/epoch 不复用；远程 `Released` 释放地址且旧 `Offered` 不复活；本地冲突败方释放并报事件；损坏文件阻止分配；未完成预留快照同步前不分配；`reserve`/`reserve ack` 凭证回执往返；`reserve forget` 只删目标远程项；广播可观察时文件已含 `Offered`。
+- 已知限制（本轮不伪造验证）：
+  - 真实双机/三机、LAN/NAT、分区、拔网/切网仍未验证，归票 015。
+  - 预留广播不是分布式共识：分区期间新建预留的其他节点在收到广播/快照前仍可能不知道；成员可能在收到败方广播前短暂保留败方预留（地址仍被跳过，不重复分配）。
+  - 冲突的本地败方通过引擎事件/日志提示；附着的交互 CLI 不订阅引擎事件流，需通过 `status`/`reserve cancel` 或引擎日志确认。
+
 ## 2026-12-02：v0.1.0-rc.5 发布
 
 - `main` @ `5d2756f`；tag `v0.1.0-rc.5`；Release run `46836404850` 成功（gnu/musl build + publish）。

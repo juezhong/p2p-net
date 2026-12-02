@@ -59,6 +59,16 @@ pub enum ConfigError {
     /// The address book could not be persisted after the peer connected.
     #[error("{0}")]
     Persist(String),
+    /// The persistent reservation file could not be read, parsed or written.
+    ///
+    /// Allocation is blocked until the operator repairs or explicitly removes
+    /// the file; it is never treated as "no reservations" (ticket 033).
+    #[error("reservation store unavailable: {0}")]
+    ReservationStore(String),
+    /// An explicit reservation command referenced a missing or inconsistent
+    /// reservation.
+    #[error("reservation error: {0}")]
+    Reservation(String),
     /// Text that should have been an IPv4 address was not one.
     ///
     /// Deliberately carries no copy of the input: the user may have pasted a

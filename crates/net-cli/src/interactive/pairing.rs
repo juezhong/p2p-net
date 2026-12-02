@@ -82,6 +82,12 @@ fn handle_response(response: &ControlResponse) -> Result<PairingTexts, String> {
                 );
             }
             Event::Error(error) => eprintln!("错误: {error}"),
+            Event::JoinCredential { credential, .. } => {
+                client::print_join_credential(credential);
+            }
+            Event::ReservationState { .. } | Event::ReservationConflict { .. } => {
+                client::print_reservation_event(event);
+            }
             _ => {}
         }
     }
@@ -267,6 +273,68 @@ pub(super) fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), Stri
         return Err(error);
     }
     println!("地址簿已从 INVITE 导入。");
+    Ok(())
+}
+
+/// `reserve`: config-stage address reservation. The engine allocates, writes
+/// `Offered`, broadcasts to connected members, and returns only the short
+/// `p2pjoin1:` credential (ticket 033).
+pub(super) fn reserve_create() -> Result<(), String> {
+    let response = send_command(CoreCommand::Reserve)?;
+    handle_reservation_response(&response)
+}
+
+/// `reserve ack`: prompt for the joiner's `p2pack1:` receipt and advance the
+/// owner reservation to `Acknowledged`. Still no roster/peer change.
+pub(super) fn reserve_ack() -> Result<(), String> {
+    let receipt = super::prompt("粘贴加入方回传的 p2pack1: 回执（直接回车取消）: ")?;
+    if receipt.is_empty() {
+        println!("已取消，未确认任何回执。");
+        return Ok(());
+    }
+    let response = send_command(CoreCommand::ReserveAck { receipt })?;
+    handle_reservation_response(&response)
+}
+
+/// `reserve cancel <IP>`: explicit owner release; persisted then broadcast.
+pub(super) fn reserve_cancel(peer: VirtualIp) -> Result<(), String> {
+    let response = send_command(CoreCommand::ReserveCancel { peer })?;
+    handle_reservation_response(&response)
+}
+
+/// `reserve forget <INVITER> <IP>`: local-only removal of an orphan remote
+/// reservation. Requires explicit confirmation because the joiner may still
+/// be using the address.
+pub(super) fn reserve_forget(inviter: VirtualIp, peer: VirtualIp) -> Result<(), String> {
+    let confirmed = super::ask_yes_no(
+        &format!(
+            "确认让本机忘记 {inviter} 对地址 {peer} 的远程预留？加入方可能仍在使用该地址 [y/N]: "
+        ),
+        false,
+    )?;
+    if !confirmed {
+        println!("已取消，未删除任何预留。");
+        return Ok(());
+    }
+    let response = send_command(CoreCommand::ReserveForget { inviter, peer })?;
+    handle_reservation_response(&response)
+}
+
+fn handle_reservation_response(response: &ControlResponse) -> Result<(), String> {
+    if let Some(error) = &response.error {
+        return Err(format!("引擎返回错误：{error}"));
+    }
+    for event in &response.events {
+        match event {
+            Event::JoinCredential { credential, .. } => {
+                client::print_join_credential(credential);
+            }
+            Event::ReservationState { .. } | Event::ReservationConflict { .. } => {
+                client::print_reservation_event(event);
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 

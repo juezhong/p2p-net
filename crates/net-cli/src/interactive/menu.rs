@@ -14,11 +14,25 @@ pub(super) enum MenuAction {
     Peers,
     Invite { peer: Option<VirtualIp> },
     Join,
+    Reserve { action: ReserveAction },
     Disconnect { target: DisconnectTarget },
     Doctor,
     Config { action: ConfigAction },
     Help,
     Quit,
+}
+
+/// What `reserve` should do (ticket 033).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ReserveAction {
+    /// Allocate, persist `Offered`, broadcast and print the short credential.
+    Create,
+    /// Prompt for a `p2pack1:` receipt and advance to `Acknowledged`.
+    Ack,
+    /// Explicitly release a local reservation.
+    Cancel { peer: VirtualIp },
+    /// Locally forget an orphan remote reservation (after confirmation).
+    Forget { inviter: VirtualIp, peer: VirtualIp },
 }
 
 /// What `disconnect` should close.
@@ -67,6 +81,10 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         usage: "join",
         description: "加入网络（粘贴 INVITE）",
+    },
+    CommandEntry {
+        usage: "reserve [ack|cancel|forget]",
+        description: "配置阶段地址预留（不是连接阶段 invite）",
     },
     CommandEntry {
         usage: "disconnect <IP> | --all",
@@ -118,6 +136,7 @@ pub(super) fn parse_menu(input: &str) -> Option<MenuAction> {
         "join" | "j" | "4" | "加入" | "加入邀请" => {
             rest.is_empty().then_some(MenuAction::Join)
         }
+        "reserve" => parse_reserve(&rest),
         "disconnect" | "d" | "5" | "断开" | "断开peer" => parse_disconnect(&rest),
         "disconnect-all" | "disconnect_all" | "a" | "all" | "6" | "全部断开" => {
             rest.is_empty().then_some(MenuAction::Disconnect {
@@ -153,6 +172,26 @@ fn parse_disconnect(rest: &[&str]) -> Option<MenuAction> {
     Some(MenuAction::Disconnect { target })
 }
 
+/// Parse `reserve`, `reserve ack`, `reserve cancel <IP>` and
+/// `reserve forget <INVITER> <IP>`. The receipt is not accepted here because
+/// the parser lowercases input and base64url receipts are case-sensitive; the
+/// menu prompts for it after `reserve ack`.
+fn parse_reserve(rest: &[&str]) -> Option<MenuAction> {
+    let action = match rest {
+        [] => ReserveAction::Create,
+        ["ack"] => ReserveAction::Ack,
+        ["cancel", ip] => ReserveAction::Cancel {
+            peer: ip.parse().ok()?,
+        },
+        ["forget", inviter, ip] => ReserveAction::Forget {
+            inviter: inviter.parse().ok()?,
+            peer: ip.parse().ok()?,
+        },
+        _ => return None,
+    };
+    Some(MenuAction::Reserve { action })
+}
+
 /// The full startup menu, printed once before the prompt.
 pub(super) fn menu_text() -> String {
     let mut text = String::from("命令菜单（输入命令后回车；help 重新显示本菜单）：\n");
@@ -170,7 +209,10 @@ pub(super) fn help_text() -> String {
         text.push_str(&format!("  {:<32} {}\n", entry.usage, entry.description));
     }
     text.push_str(
-        "提示：`invite` 为新成员分配下一个地址；`invite <IP>` 复用原地址重新配对已有 peer；`join` 粘贴一次 INVITE。\n",
+        "提示：`invite` 为连接阶段为新成员分配地址；`invite <IP>` 复用原地址重新配对已有 peer；`join` 粘贴一次 INVITE。\n",
+    );
+    text.push_str(
+        "配置阶段地址预留：`reserve` 生成短入网凭证；`reserve ack` 粘贴回执；`reserve cancel <IP>` 显式释放；`reserve forget <邀请方> <IP>` 仅删除本机远程孤儿预留（需确认）。\n",
     );
     text
 }
@@ -213,6 +255,35 @@ mod tests {
             ("join", MenuAction::Join),
             ("j", MenuAction::Join),
             ("4", MenuAction::Join),
+            (
+                "reserve",
+                MenuAction::Reserve {
+                    action: ReserveAction::Create,
+                },
+            ),
+            (
+                "reserve ack",
+                MenuAction::Reserve {
+                    action: ReserveAction::Ack,
+                },
+            ),
+            (
+                "reserve cancel 10.77.0.5",
+                MenuAction::Reserve {
+                    action: ReserveAction::Cancel {
+                        peer: ip("10.77.0.5"),
+                    },
+                },
+            ),
+            (
+                "reserve forget 10.77.0.1 10.77.0.5",
+                MenuAction::Reserve {
+                    action: ReserveAction::Forget {
+                        inviter: ip("10.77.0.1"),
+                        peer: ip("10.77.0.5"),
+                    },
+                },
+            ),
             (
                 "disconnect",
                 MenuAction::Disconnect {
@@ -327,6 +398,11 @@ mod tests {
             "invite nope",
             "invite 10.77.0.5 extra",
             "join now",
+            "reserve now",
+            "reserve ack extra",
+            "reserve cancel",
+            "reserve cancel nope",
+            "reserve forget 10.77.0.1",
             "disconnect nope",
             "disconnect 10.77.0.5 extra",
             "config frob",
@@ -380,6 +456,7 @@ mod tests {
         }
         for needle in [
             "invite [IP]",
+            "reserve [ack|cancel|forget]",
             "disconnect <IP>",
             "--all",
             "config [path|show|init]",

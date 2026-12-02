@@ -17,6 +17,10 @@ use tokio::sync::mpsc;
 
 use crate::config::VirtualIp;
 use crate::pairing::{decode_envelope, PairingEnvelope};
+use crate::reservation::{
+    validate_addresses, validate_host_address, validate_roster, Reservation, ReservationState,
+    DEFAULT_TTL, MAX_TTL,
+};
 
 /// Current control protocol version.
 pub const CONTROL_VERSION: u8 = 1;
@@ -72,6 +76,34 @@ pub enum ControlBody {
         /// Redaction-safe rejection reason.
         reason: String,
     },
+    /// Config-stage address reservation broadcast (ticket 033).
+    ///
+    /// This does **not** create a member or modify the roster: it only tells
+    /// connected members to keep an address out of the allocation pool.
+    AddressReservation {
+        /// Monotonic reservation state.
+        state: ReservationState,
+        /// Owner/inviter that generated the reservation.
+        inviter: VirtualIp,
+        /// Address handed to the joiner.
+        assigned: VirtualIp,
+        /// Nonce shared with the short credential/receipt.
+        nonce: [u8; crate::reservation::NONCE_LEN],
+        /// Optional hint roster; never merged into the peer table.
+        #[serde(default)]
+        roster: Vec<VirtualIp>,
+        /// Owner-monotonic epoch; stale values are ignored.
+        epoch: u64,
+        /// Original broadcast source, for loop/duplicate detection.
+        origin: VirtualIp,
+        /// Hop limit; default 1. This is a count, never a time.
+        #[serde(default = "default_reservation_ttl")]
+        ttl: u8,
+    },
+}
+
+fn default_reservation_ttl() -> u8 {
+    DEFAULT_TTL
 }
 
 /// One control message with the envelope fields required by SPEC §9.6.1.
@@ -119,13 +151,19 @@ impl ControlMessage {
             | ControlBody::PairAnswer { session_id, .. }
             | ControlBody::PairCommit { session_id }
             | ControlBody::PairReject { session_id, .. } => Some(session_id),
-            ControlBody::Roster { .. } => None,
+            ControlBody::Roster { .. } | ControlBody::AddressReservation { .. } => None,
         }
     }
 
     /// Whether this body may be forwarded for a different final recipient.
     pub fn is_forwardable(&self) -> bool {
-        !matches!(self.body, ControlBody::Roster { .. })
+        match &self.body {
+            ControlBody::Roster { .. } => false,
+            // A reservation may travel one or more hops while `ttl` lasts;
+            // `ttl` is a hop count, not an expiry.
+            ControlBody::AddressReservation { ttl, .. } => *ttl > 0,
+            _ => true,
+        }
     }
 }
 
@@ -390,6 +428,64 @@ pub fn validate_pair_offer(
     })
 }
 
+/// Validate a received `AddressReservation` and turn it into a remote
+/// [`Reservation`] for the merge stage (ticket 033).
+///
+/// The message must be addressed to this node and arrive on an authenticated
+/// control stream (the caller passes the authenticated `channel_from`). A
+/// message that claims this node as its inviter is rejected: only the owner may
+/// advance its own reservation. The roster is a validation hint and is never
+/// merged into the peer table.
+pub fn validate_address_reservation(
+    message: &ControlMessage,
+    self_ip: VirtualIp,
+) -> Result<Reservation, ControlError> {
+    if message.to != self_ip {
+        return Err(ControlError::NotForUs);
+    }
+    let ControlBody::AddressReservation {
+        state,
+        inviter,
+        assigned,
+        nonce,
+        roster,
+        epoch,
+        origin,
+        ttl,
+    } = &message.body
+    else {
+        return Err(ControlError::InvalidMessage(
+            "expected an address reservation".to_string(),
+        ));
+    };
+    if *inviter == self_ip {
+        return Err(ControlError::InvalidMessage(
+            "reservation claims this node as its inviter".to_string(),
+        ));
+    }
+    if *assigned == self_ip {
+        return Err(ControlError::InvalidMessage(
+            "reservation assigns this node's own address".to_string(),
+        ));
+    }
+    if *ttl > MAX_TTL {
+        return Err(ControlError::InvalidMessage(format!(
+            "reservation ttl {ttl} exceeds {MAX_TTL}"
+        )));
+    }
+    validate_addresses(*inviter, *assigned)
+        .map_err(|error| ControlError::InvalidMessage(error.to_string()))?;
+    // `origin` is only a loop/duplicate hint but must still be a virtual host
+    // in the fixed network.
+    validate_host_address(*origin)
+        .map_err(|error| ControlError::InvalidMessage(error.to_string()))?;
+    validate_roster(roster, *inviter, *assigned)
+        .map_err(|error| ControlError::InvalidMessage(error.to_string()))?;
+    Ok(Reservation::new(
+        *inviter, *assigned, *nonce, *state, false, *epoch, 0,
+    ))
+}
+
 /// Transport-side control failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ControlSendError {
@@ -428,6 +524,7 @@ impl ControlBody {
             ControlBody::PairAnswer { .. } => "pair_answer",
             ControlBody::PairCommit { .. } => "pair_commit",
             ControlBody::PairReject { .. } => "pair_reject",
+            ControlBody::AddressReservation { .. } => "address_reservation",
         }
     }
 }
@@ -501,6 +598,24 @@ mod tests {
         )
     }
 
+    fn reservation_message() -> ControlMessage {
+        ControlMessage::new(
+            "m-reservation",
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            ControlBody::AddressReservation {
+                state: ReservationState::Offered,
+                inviter: ip("10.77.0.1"),
+                assigned: ip("10.77.0.3"),
+                nonce: [7; crate::reservation::NONCE_LEN],
+                roster: vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.3")],
+                epoch: 4,
+                origin: ip("10.77.0.1"),
+                ttl: 1,
+            },
+        )
+    }
+
     #[test]
     fn every_control_kind_roundtrips_through_a_frame() {
         let messages = vec![
@@ -532,6 +647,7 @@ mod tests {
                     reason: "roster mismatch".to_string(),
                 },
             ),
+            reservation_message(),
         ];
         for message in messages {
             assert_eq!(
@@ -784,6 +900,60 @@ mod tests {
     fn roster_is_not_forwardable() {
         assert!(!roster_message("10.77.0.1", "10.77.0.2", &["10.77.0.1"]).is_forwardable());
         assert!(offer().is_forwardable());
+    }
+
+    #[test]
+    fn address_reservation_validation_accepts_a_consistent_message() {
+        let message = reservation_message();
+        let validated =
+            validate_address_reservation(&message, ip("10.77.0.2")).expect("valid reservation");
+        assert_eq!(validated.inviter, ip("10.77.0.1"));
+        assert_eq!(validated.assigned, ip("10.77.0.3"));
+        assert_eq!(validated.state, ReservationState::Offered);
+        assert!(!validated.owner, "a received reservation is remote");
+        assert_eq!(message.kind(), "address_reservation");
+        assert!(message.session_id().is_none());
+        assert!(message.is_forwardable(), "ttl=1 permits one hop");
+    }
+
+    #[test]
+    fn address_reservation_validation_rejects_wrong_recipient_and_owner() {
+        assert_eq!(
+            validate_address_reservation(&reservation_message(), ip("10.77.0.9")),
+            Err(ControlError::NotForUs)
+        );
+
+        // A message that claims this node as inviter may not advance local
+        // state; only the owner does that.
+        let mut message = reservation_message();
+        if let ControlBody::AddressReservation { inviter, .. } = &mut message.body {
+            *inviter = ip("10.77.0.2");
+        }
+        assert!(matches!(
+            validate_address_reservation(&message, ip("10.77.0.2")),
+            Err(ControlError::InvalidMessage(_))
+        ));
+    }
+
+    #[test]
+    fn address_reservation_rejects_bad_addresses_roster_and_ttl() {
+        let mut out_of_subnet = reservation_message();
+        if let ControlBody::AddressReservation { assigned, .. } = &mut out_of_subnet.body {
+            *assigned = ip("10.88.0.3");
+        }
+        assert!(validate_address_reservation(&out_of_subnet, ip("10.77.0.2")).is_err());
+
+        let mut duplicate_roster = reservation_message();
+        if let ControlBody::AddressReservation { roster, .. } = &mut duplicate_roster.body {
+            *roster = vec![ip("10.77.0.1"), ip("10.77.0.1"), ip("10.77.0.3")];
+        }
+        assert!(validate_address_reservation(&duplicate_roster, ip("10.77.0.2")).is_err());
+
+        let mut too_many_hops = reservation_message();
+        if let ControlBody::AddressReservation { ttl, .. } = &mut too_many_hops.body {
+            *ttl = MAX_TTL + 1;
+        }
+        assert!(validate_address_reservation(&too_many_hops, ip("10.77.0.2")).is_err());
     }
 
     impl ControlMessage {

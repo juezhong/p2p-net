@@ -236,7 +236,7 @@ fn config_mode(resolved: &ResolvedConfigPath, explicit: Option<&Path>) -> Result
     println!("已进入配置管理模式（无需 root）。");
     println!(
         "可用命令：config path | config show | config init | config set-address <ADDR> | doctor | help | quit；\
-         status/peers/invite/join/disconnect 需要引擎。"
+        status/peers/invite/join/reserve/disconnect 需要引擎。"
     );
     loop {
         let input = prompt("p2p-net> ")?;
@@ -325,6 +325,7 @@ fn parse_config_mode(input: &str) -> ConfigModeCommand {
         "join" | "j" | "加入" | "加入邀请" if rest.is_empty() => {
             ConfigModeCommand::NeedsEngine("join")
         }
+        "reserve" => ConfigModeCommand::NeedsEngine("reserve"),
         "disconnect" | "d" | "disconnect-all" | "disconnect_all" | "all" | "a" | "断开"
         | "断开peer" | "全部断开" => ConfigModeCommand::NeedsEngine("disconnect"),
         "run" if rest.is_empty() => ConfigModeCommand::NeedsEngine("run"),
@@ -338,6 +339,7 @@ fn print_config_mode_help(resolved: &ResolvedConfigPath) {
     println!("  config show                  显示配置内容（不含 INVITE/REPLY）");
     println!("  config init                  选择邀请方/加入方并生成本机配置");
     println!("  config set-address <ADDR>    尚未加入时纠正本机地址");
+    println!("  reserve ...                  配置阶段地址预留（需要引擎）");
     println!("  doctor                       诊断 TUN、权限、配置与控制 socket");
     println!("  help          显示本帮助");
     println!("  quit          退出");
@@ -481,6 +483,19 @@ fn handle_menu_action(
             let config = require_config(config, resolved)?;
             let invite = prompt("粘贴对方的 INVITE: ")?;
             pairing::pair_join(config, &invite)?;
+        }
+        menu::MenuAction::Reserve { action } => {
+            if let Some(mismatch) = mismatch {
+                return Err(mismatch.refusal());
+            }
+            match action {
+                menu::ReserveAction::Create => pairing::reserve_create()?,
+                menu::ReserveAction::Ack => pairing::reserve_ack()?,
+                menu::ReserveAction::Cancel { peer } => pairing::reserve_cancel(peer)?,
+                menu::ReserveAction::Forget { inviter, peer } => {
+                    pairing::reserve_forget(inviter, peer)?
+                }
+            }
         }
         menu::MenuAction::Disconnect { target } => match target {
             menu::DisconnectTarget::All => pairing::disconnect_all()?,
@@ -674,6 +689,14 @@ mod tests {
             ConfigModeCommand::NeedsEngine("join")
         );
         assert_eq!(
+            parse_config_mode("reserve"),
+            ConfigModeCommand::NeedsEngine("reserve")
+        );
+        assert_eq!(
+            parse_config_mode("reserve ack"),
+            ConfigModeCommand::NeedsEngine("reserve")
+        );
+        assert_eq!(
             parse_config_mode("disconnect --all"),
             ConfigModeCommand::NeedsEngine("disconnect")
         );
@@ -745,6 +768,9 @@ mod tests {
         for action in [
             menu::MenuAction::Invite { peer: None },
             menu::MenuAction::Join,
+            menu::MenuAction::Reserve {
+                action: menu::ReserveAction::Create,
+            },
         ] {
             let error = handle_menu_action(
                 action.clone(),

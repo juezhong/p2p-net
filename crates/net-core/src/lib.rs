@@ -20,6 +20,7 @@ pub mod mock_link;
 pub mod packet;
 pub mod pairing;
 pub mod redact;
+pub mod reservation;
 pub mod roster;
 pub mod sdk_link;
 pub mod sys;

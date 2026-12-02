@@ -4,15 +4,16 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
-use net_core::actor::{PeerStatus, StatusSnapshot};
+use net_core::actor::{PeerStatus, ReservationStatus, StatusSnapshot};
 use net_core::config::VirtualIp;
 use net_core::control::{
     default_socket_path, ControlRequest, ControlResponse, MAX_CONTROL_LINE_BYTES,
 };
 use net_core::domain::{Command, Event, PairAction, PairingPrompt, SessionState};
 use net_core::error::NetError;
+use net_core::reservation::ReservationState;
 
-use crate::labels::{engine_state_zh, session_state_zh};
+use crate::labels::{engine_state_zh, reservation_state_zh, session_state_zh};
 
 /// Message used whenever the control socket cannot be reached (SPEC §11).
 const RUN_FIRST: &str = "先运行 p2p-net run";
@@ -105,7 +106,134 @@ pub fn disconnect(peer: Option<VirtualIp>, all: bool) -> ExitCode {
     }
 }
 
-/// Extract a status snapshot or print the daemon's error.
+/// `reserve`: allocate an address, print only the short credential and the
+/// joiner's `config init` steps (ticket 033). This is the config stage, not the
+/// connection-stage SDK `invite`.
+pub fn reserve() -> ExitCode {
+    match send(Command::Reserve) {
+        Ok(response) => {
+            if let Some(error) = &response.error {
+                eprintln!("{}: {error}", error.category());
+                return exit_code(error);
+            }
+            for event in &response.events {
+                if let Event::JoinCredential { credential, .. } = event {
+                    print_join_credential(credential);
+                } else {
+                    print_reservation_event(event);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => report_client_error(error),
+    }
+}
+
+/// Print the short credential and the joiner's `config init` steps exactly
+/// once. The credential is never written to logs or files.
+pub(crate) fn print_join_credential(credential: &str) {
+    println!("入网凭证（请发给加入方，只需这一个短文本）:");
+    println!("{credential}\n");
+    println!("加入方步骤（无需 root）:");
+    println!("  1) 运行 `p2p-net config init`");
+    println!("  2) 选择 2（加入方）");
+    println!("  3) 粘贴上面的入网凭证");
+    println!(
+        "加入方会生成一个 `p2pack1:` 回执；请把回执发回，然后执行 `p2p-net reserve ack <回执>`。"
+    );
+}
+
+/// `reserve ack`: paste the joiner's short receipt.
+pub fn reserve_ack(receipt: String) -> ExitCode {
+    match send(Command::ReserveAck { receipt }) {
+        Ok(response) => report_reservation_response(&response),
+        Err(error) => report_client_error(error),
+    }
+}
+
+/// `reserve cancel <IP>`: owner explicit release, persisted then broadcast.
+pub fn reserve_cancel(peer: VirtualIp) -> ExitCode {
+    match send(Command::ReserveCancel { peer }) {
+        Ok(response) => report_reservation_response(&response),
+        Err(error) => report_client_error(error),
+    }
+}
+
+/// `reserve forget <INVITER> <IP>`: local removal of an orphan remote entry.
+///
+/// `--yes` skips the prompt for scripts; otherwise the operator must confirm
+/// because the joiner may still use the address.
+pub fn reserve_forget(inviter: VirtualIp, peer: VirtualIp, yes: bool) -> ExitCode {
+    if !yes {
+        eprint!(
+            "确认让本机忘记 {inviter} 对地址 {peer} 的远程预留？加入方可能仍在使用该地址 [y/N]: "
+        );
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err() {
+            eprintln!("reserve forget: 无法读取确认输入");
+            return ExitCode::from(2);
+        }
+        if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "是") {
+            println!("已取消，未删除任何预留。");
+            return ExitCode::SUCCESS;
+        }
+    }
+    match send(Command::ReserveForget { inviter, peer }) {
+        Ok(response) => report_reservation_response(&response),
+        Err(error) => report_client_error(error),
+    }
+}
+
+fn report_reservation_response(response: &ControlResponse) -> ExitCode {
+    if let Some(error) = &response.error {
+        eprintln!("{}: {error}", error.category());
+        return exit_code(error);
+    }
+    for event in &response.events {
+        print_reservation_event(event);
+    }
+    ExitCode::SUCCESS
+}
+
+/// Print one reservation-related event shared by subcommands and the menu.
+pub(crate) fn print_reservation_event(event: &Event) {
+    match event {
+        Event::ReservationState {
+            inviter,
+            assigned,
+            state,
+            owner,
+            persisted,
+        } => {
+            let scope = if *owner { "本机" } else { "远程" };
+            let persistence = if *persisted {
+                "已持久化"
+            } else {
+                "未持久化（写盘失败，仍在内存中占用）"
+            };
+            println!(
+                "地址 {assigned}: {}（{scope}，邀请方 {inviter}，{persistence}）",
+                reservation_state_zh(*state)
+            );
+        }
+        Event::ReservationConflict {
+            assigned,
+            inviter,
+            winner,
+            local_lost,
+        } => {
+            if *local_lost {
+                eprintln!(
+                    "地址 {assigned} 冲突：本机（{inviter}）的预留已释放，胜方为 {winner}；请让加入方重新配置。"
+                );
+            } else {
+                eprintln!("地址 {assigned} 冲突：{inviter} 的预留已释放，胜方为 {winner}。");
+            }
+        }
+        _ => {}
+    }
+}
+
 fn snapshot_or_error(response: &ControlResponse) -> Result<&StatusSnapshot, ExitCode> {
     if let Some(error) = &response.error {
         eprintln!("{}: {error}", error.category());
@@ -143,20 +271,55 @@ pub(crate) fn peers_report(snapshot: &StatusSnapshot) -> String {
             ));
         }
     }
-    if !snapshot.reservations.is_empty() {
-        output.push_str(&format!(
-            "待确认邀请占用地址: {}\n",
-            snapshot.reservations.len()
-        ));
-        for reservation in &snapshot.reservations {
-            output.push_str(&format!(
-                "地址 {}: {}（未持久化）\n",
-                reservation.peer,
-                session_state_zh(reservation.state)
-            ));
-        }
+    for line in reservation_report_lines(snapshot) {
+        output.push_str(&line);
+        output.push('\n');
     }
     output
+}
+
+/// Partition reservations from committed peers (ticket 033):
+/// local Offered / local Acknowledged / remote Offered / remote
+/// Acknowledged, each marked not-online and not-persisted where applicable.
+fn reservation_report_lines(snapshot: &StatusSnapshot) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(error) = &snapshot.reservation_error {
+        lines.push(format!("预留文件错误（已阻止新地址分配）: {error}"));
+    }
+    for (owner, scope) in [(true, "本机"), (false, "远程")] {
+        for state in [ReservationState::Offered, ReservationState::Acknowledged] {
+            let entries: Vec<&ReservationStatus> = snapshot
+                .reservations
+                .iter()
+                .filter(|entry| entry.owner == owner && entry.state == state)
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            lines.push(format!(
+                "{scope}{}（未上线）: {}",
+                reservation_state_zh(state),
+                entries.len()
+            ));
+            for entry in entries {
+                let session = if entry.session == SessionState::Idle {
+                    String::new()
+                } else {
+                    format!("，{}", session_state_zh(entry.session))
+                };
+                let persistence = if entry.persisted {
+                    "已持久化"
+                } else {
+                    "未持久化"
+                };
+                lines.push(format!(
+                    "  地址 {}: 邀请方 {}，未上线{session}，{persistence}",
+                    entry.peer, entry.inviter
+                ));
+            }
+        }
+    }
+    lines
 }
 
 /// Shared ` generation=… rtt=… mtu=…` suffix for peer lines.
@@ -316,15 +479,8 @@ pub(crate) fn print_status(snapshot: &StatusSnapshot) {
             println!("peer {peer}: 已连接（地址簿未保存，后续成功写盘后会持久化）");
         }
     }
-    if !snapshot.reservations.is_empty() {
-        println!("待确认邀请占用地址: {}", snapshot.reservations.len());
-        for reservation in &snapshot.reservations {
-            println!(
-                "地址 {}: {}（未持久化）",
-                reservation.peer,
-                session_state_zh(reservation.state)
-            );
-        }
+    for line in reservation_report_lines(snapshot) {
+        println!("{line}");
     }
 }
 
@@ -375,6 +531,7 @@ mod tests {
             unpersisted_peers: Vec::new(),
             config_path: None,
             reservations: Vec::new(),
+            reservation_error: None,
             drop_unknown_destination: 7,
             drop_invalid: 9,
             introduction: net_core::actor::IntroductionStatus::default(),
@@ -523,6 +680,7 @@ mod tests {
             unpersisted_peers: Vec::new(),
             config_path: None,
             reservations: Vec::new(),
+            reservation_error: None,
             drop_unknown_destination: 0,
             drop_invalid: 0,
             introduction: net_core::actor::IntroductionStatus::default(),
@@ -539,18 +697,60 @@ mod tests {
             config_path: None,
             reservations: vec![net_core::actor::ReservationStatus {
                 peer: vip("10.77.0.2"),
-                state: SessionState::Pairing,
+                inviter: vip("10.77.0.1"),
+                state: ReservationState::Offered,
+                session: SessionState::Pairing,
+                owner: true,
+                persisted: true,
             }],
+            reservation_error: None,
             drop_unknown_destination: 0,
             drop_invalid: 0,
             introduction: net_core::actor::IntroductionStatus::default(),
         });
         assert!(report.contains("没有已持久化 peer"), "{report}");
-        assert!(report.contains("待确认邀请占用地址: 1"), "{report}");
+        assert!(report.contains("本机半预留（未上线）: 1"), "{report}");
         assert!(
-            report.contains("地址 10.77.0.2: 配对中（未持久化）"),
+            report.contains("地址 10.77.0.2: 邀请方 10.77.0.1，未上线，配对中，已持久化"),
             "{report}"
         );
         assert!(!report.contains("peer 10.77.0.2"), "{report}");
+    }
+
+    #[test]
+    fn reservations_are_partitioned_by_owner_and_state() {
+        let mut snapshot = snapshot();
+        snapshot.reservations = vec![
+            net_core::actor::ReservationStatus {
+                peer: vip("10.77.0.2"),
+                inviter: vip("10.77.0.1"),
+                state: ReservationState::Offered,
+                session: SessionState::Idle,
+                owner: true,
+                persisted: false,
+            },
+            net_core::actor::ReservationStatus {
+                peer: vip("10.77.0.3"),
+                inviter: vip("10.77.0.2"),
+                state: ReservationState::Acknowledged,
+                session: SessionState::Idle,
+                owner: false,
+                persisted: true,
+            },
+        ];
+        let report = peers_report(&snapshot);
+        assert!(report.contains("本机半预留（未上线）: 1"), "{report}");
+        assert!(report.contains("远程半确认（未上线）: 1"), "{report}");
+        assert!(report.contains("未持久化"), "{report}");
+        assert!(report.contains("邀请方 10.77.0.2"), "{report}");
+    }
+
+    #[test]
+    fn a_reservation_store_error_is_reported_and_blocks_allocation() {
+        let mut snapshot = snapshot();
+        snapshot.reservation_error = Some("parse reservations.toml: boom".to_string());
+        let report = peers_report(&snapshot);
+        assert!(report.contains("预留文件错误"), "{report}");
+        assert!(report.contains("阻止新地址分配"), "{report}");
     }
 }
