@@ -26,9 +26,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::address;
-use crate::config::VirtualIp;
+use crate::config::{NetworkConfig, VirtualIp, MAX_PEERS};
 use crate::config_store::{write_secret_file, Owner};
-use crate::credential::JoinNonce;
+use crate::credential::{JoinCredential, JoinNonce};
+use crate::error::ConfigError;
+use crate::roster;
 
 /// File name kept next to the configuration file.
 pub const RESERVATION_FILE_NAME: &str = "reservations.toml";
@@ -44,6 +46,34 @@ pub const MAX_TTL: u8 = 8;
 /// The epoch is deliberately not part of the key: a newer epoch updates the
 /// same reservation; it does not create a second one.
 pub type ReservationKey = (VirtualIp, VirtualIp, JoinNonce);
+
+/// How a config-stage `reserve` was invoked (ticket 036).
+///
+/// A bare `reserve` refuses to allocate while this node already owns an active
+/// local reservation; `reserve new` is the explicit opt-in for another joiner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveMode {
+    /// Bare `reserve`.
+    Bare,
+    /// Explicit `reserve new`.
+    New,
+}
+
+impl ReserveMode {
+    /// Whether allocation may proceed with an active local reservation.
+    pub fn allows_existing(self) -> bool {
+        matches!(self, ReserveMode::New)
+    }
+}
+
+/// An `Offered` owner reservation plus the short credential behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferedReservation {
+    /// The `Offered` entry to persist (still marked `pending_broadcast`).
+    pub reservation: Reservation,
+    /// Encoded `p2pjoin1:` credential; never written to disk.
+    pub credential: String,
+}
 
 /// Lifecycle of a reservation. The order is monotonic:
 /// `Offered < Acknowledged < Released`.
@@ -310,6 +340,22 @@ impl ReservationBook {
         addresses
     }
 
+    /// Addresses this node owns and still uses (`Offered`/`Acknowledged`).
+    ///
+    /// Bare `reserve` refuses to allocate while this is non-empty; `reserve
+    /// new` is the explicit opt-in (ticket 036).
+    pub fn active_owner_addresses(&self) -> Vec<VirtualIp> {
+        let mut addresses: Vec<VirtualIp> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.owner && entry.is_active())
+            .map(|entry| entry.assigned)
+            .collect();
+        addresses.sort();
+        addresses.dedup();
+        addresses
+    }
+
     /// Local entries that were written offline and still need a broadcast.
     ///
     /// Includes `Released` tombstones: an explicit cancel also has to reach the
@@ -560,17 +606,19 @@ impl ReservationBook {
     /// Drop entries whose address is now a persisted peer (committed).
     ///
     /// `Committed` is the roster/peer table, not a reservation state: once the
-    /// address is persisted, keeping a pending reservation would only make
-    /// `status` confusing and could block a new reservation of the same slot.
+    /// address is persisted, keeping a reservation would only make `status`
+    /// confusing and could block a new reservation of the same slot.
     ///
-    /// A **pending-broadcast** entry is kept even when its address is already a
-    /// persisted peer: ticket 035 requires the engine to fail closed (and ask
-    /// for an explicit `reserve cancel`) rather than silently overwrite an
-    /// offline reservation. Non-pending entries keep ticket 033's pruning.
+    /// This also removes a **pending-broadcast** entry whose address is already
+    /// a persisted peer: a crash between committing the peer and clearing the
+    /// marker must not turn a real member's address into a "conflict" that asks
+    /// for `reserve cancel` (SPEC §8.1, ticket 033/035). Conflicts that remain
+    /// are reservation-vs-reservation (or roster-only) conflicts and still fail
+    /// closed.
     pub fn retain_unpersisted(&mut self, persisted: &HashSet<VirtualIp>) -> bool {
         let before = self.entries.len();
         self.entries
-            .retain(|entry| !(persisted.contains(&entry.assigned) && !entry.pending_broadcast));
+            .retain(|entry| !persisted.contains(&entry.assigned));
         self.entries.len() != before
     }
 }
@@ -593,6 +641,76 @@ pub fn reservation_path_for(config_path: &Path) -> PathBuf {
         .parent()
         .map(|parent| parent.join(RESERVATION_FILE_NAME))
         .unwrap_or_else(|| PathBuf::from(RESERVATION_FILE_NAME))
+}
+
+/// Actionable refusal for a bare `reserve` while this node owns an active
+/// local reservation (ticket 036).
+///
+/// Shared by the engine actor, the offline config stage and the CLI so the
+/// policy and wording cannot drift. `active` holds the owned addresses.
+pub fn bare_reserve_refusal(active: &[VirtualIp]) -> Option<String> {
+    if active.is_empty() {
+        return None;
+    }
+    let list = active
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("、");
+    Some(format!(
+        "本机已有活跃本地预留：{list}；裸 `reserve` 不会重复分配。\
+         请用 `reserve list` 查看，`reserve ack <回执>` 确认，\
+         `reserve cancel <IP>` 释放，或显式 `reserve new` 为另一个加入方新建"
+    ))
+}
+
+/// Allocate the next `Offered` owner reservation and build its short
+/// credential from the persisted peers plus the current reservation book.
+///
+/// This is the single config-stage allocation path shared by the engine actor
+/// and the offline config stage, so address choice, nonce, credential and
+/// `Offered` construction cannot drift (tickets 033/035). The caller persists
+/// the entry before broadcasting or printing the credential.
+pub fn allocate_offered(
+    config: &NetworkConfig,
+    book: &ReservationBook,
+    pending_broadcast: bool,
+) -> Result<OfferedReservation, ConfigError> {
+    let reserved = book.active_assigned();
+    let occupied = config.peers.len().saturating_add(reserved.len());
+    if occupied >= MAX_PEERS {
+        return Err(ConfigError::TooManyPeers(occupied));
+    }
+    let assigned = roster::next_address_with_reserved(config, &reserved)?;
+    let nonce =
+        JoinNonce::generate().map_err(|error| ConfigError::Reservation(error.to_string()))?;
+    let mut credential_roster = roster::address_book(config);
+    if !credential_roster.contains(&assigned) {
+        credential_roster.push(assigned);
+    }
+    let credential = JoinCredential::new(config.virtual_ip, assigned, credential_roster, nonce)
+        .map_err(|error| ConfigError::Reservation(error.to_string()))?;
+    let reservation = Reservation::new(
+        config.virtual_ip,
+        assigned,
+        nonce,
+        ReservationState::Offered,
+        true,
+        book.next_epoch(config.virtual_ip),
+        now_secs(),
+    )
+    .with_pending_broadcast(pending_broadcast);
+    Ok(OfferedReservation {
+        reservation,
+        credential: credential.encode(),
+    })
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 /// Actionable message for a failed reservation-file write.
@@ -1239,6 +1357,30 @@ updated_at = 1
         assert!(book
             .find_remote(ip("10.77.0.2"), ip("10.77.0.4"), nonce(2))
             .is_some());
+    }
+
+    #[test]
+    fn a_pending_reservation_is_removed_when_its_address_is_a_committed_peer() {
+        let mut book = ReservationBook::new();
+        book.merge(
+            entry(
+                "10.77.0.1",
+                "10.77.0.2",
+                1,
+                ReservationState::Offered,
+                true,
+                1,
+            )
+            .with_pending_broadcast(true),
+        );
+
+        let mut persisted = HashSet::new();
+        persisted.insert(ip("10.77.0.2"));
+        assert!(book.retain_unpersisted(&persisted));
+        assert!(
+            book.find_local(ip("10.77.0.2")).is_none(),
+            "a committed peer replaces a pending reservation (SPEC §8.1)"
+        );
     }
 
     #[test]

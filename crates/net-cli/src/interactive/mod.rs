@@ -21,6 +21,7 @@ use std::process::{Child, ExitCode};
 
 use net_core::config::{NetworkConfig, VirtualIp};
 use net_core::config_path::{self, ResolvedConfigPath};
+use net_core::reservation::ReserveMode;
 use net_core::sys::effective_uid;
 
 use crate::config_cmd;
@@ -73,9 +74,13 @@ const RESERVE_USAGE: &str = "reserve | reserve new | reserve ack [<回执>] | re
 
 fn is_sensitive_input(input: &str) -> bool {
     let text = input.trim();
+    // Ticket 036: only a full credential/receipt/INVITE pasted as the whole
+    // command is masked here (the stage-specific checks above handle the two
+    // config prefixes). A long line is masked as before. A line that merely
+    // contains a prefix is not treated as a credential.
     ["p2pjoin1:", "p2pack1:", "p2pnet1:"]
         .iter()
-        .any(|prefix| text.contains(prefix))
+        .any(|prefix| text.starts_with(prefix))
         || text.chars().count() > MAX_ECHO_CHARS
 }
 
@@ -284,8 +289,8 @@ fn config_mode(resolved: &ResolvedConfigPath, explicit: Option<&Path>) -> Result
             ConfigModeCommand::ConfigSetAddressInvalid => {
                 println!("地址无效：请提供 10.77.0.0/24 子网内的主机地址（.2–.254）。");
             }
-            ConfigModeCommand::ReserveCreate { force_new } => {
-                let _ = config_cmd::reserve_offline(resolved, force_new);
+            ConfigModeCommand::ReserveCreate { mode } => {
+                let _ = config_cmd::reserve_offline(resolved, mode);
             }
             ConfigModeCommand::ReserveAck(receipt) => {
                 let receipt = match receipt {
@@ -336,7 +341,7 @@ enum ConfigModeCommand {
     /// `reserve` (bare) or `reserve new`: offline `Offered` credential
     /// generation for the initial `.1` bootstrap (tickets 035/036).
     ReserveCreate {
-        force_new: bool,
+        mode: ReserveMode,
     },
     /// `reserve ack [<RECEIPT>]`: offline receipt validation. `None` prompts.
     ReserveAck(Option<String>),
@@ -411,28 +416,32 @@ fn parse_config_mode(input: &str) -> ConfigModeCommand {
     }
 }
 
-fn config_keyword(token: &str, keyword: &str) -> bool {
-    token.eq_ignore_ascii_case(keyword)
-}
-
 /// Config-mode `reserve` forms. Cancel/forget still need the engine; the
 /// offline path covers create/new/ack/list only (ticket 035 scheme A).
+///
+/// The grammar itself is shared with the engine menu
+/// ([`menu::parse_reserve_args`]) so the two parsers cannot drift (ticket 036).
 fn parse_config_reserve(rest: &[&str]) -> ConfigModeCommand {
-    match rest {
-        [] => ConfigModeCommand::ReserveCreate { force_new: false },
-        [new] if config_keyword(new, "new") => ConfigModeCommand::ReserveCreate { force_new: true },
-        [list] if config_keyword(list, "list") => ConfigModeCommand::ReserveList,
-        [ack] if config_keyword(ack, "ack") => ConfigModeCommand::ReserveAck(None),
-        [ack, receipt] if config_keyword(ack, "ack") => {
-            ConfigModeCommand::ReserveAck(Some((*receipt).to_string()))
-        }
-        [cancel, ..] if config_keyword(cancel, "cancel") => {
-            ConfigModeCommand::NeedsEngine("reserve cancel")
-        }
-        [forget, ..] if config_keyword(forget, "forget") => {
+    match menu::parse_reserve_args(rest) {
+        Some(menu::ParsedReserve::Create) => ConfigModeCommand::ReserveCreate {
+            mode: ReserveMode::Bare,
+        },
+        Some(menu::ParsedReserve::New) => ConfigModeCommand::ReserveCreate {
+            mode: ReserveMode::New,
+        },
+        Some(menu::ParsedReserve::List) => ConfigModeCommand::ReserveList,
+        Some(menu::ParsedReserve::Ack(receipt)) => ConfigModeCommand::ReserveAck(receipt),
+        Some(menu::ParsedReserve::Cancel(_)) => ConfigModeCommand::NeedsEngine("reserve cancel"),
+        Some(menu::ParsedReserve::Forget { .. }) => {
             ConfigModeCommand::NeedsEngine("reserve forget")
         }
-        _ => ConfigModeCommand::Unknown,
+        // Keep pointing malformed cancel/forget forms at the engine, as the
+        // engine owns argument validation for them.
+        None => match rest.first().map(|token| token.to_ascii_lowercase()) {
+            Some(first) if first == "cancel" => ConfigModeCommand::NeedsEngine("reserve cancel"),
+            Some(first) if first == "forget" => ConfigModeCommand::NeedsEngine("reserve forget"),
+            _ => ConfigModeCommand::Unknown,
+        },
     }
 }
 
@@ -604,8 +613,8 @@ fn handle_menu_action(
                 return Err(mismatch.refusal());
             }
             match action {
-                menu::ReserveAction::Create => pairing::reserve_create(false)?,
-                menu::ReserveAction::New => pairing::reserve_create(true)?,
+                menu::ReserveAction::Create => pairing::reserve_create(ReserveMode::Bare)?,
+                menu::ReserveAction::New => pairing::reserve_create(ReserveMode::New)?,
                 menu::ReserveAction::Ack { receipt } => pairing::reserve_ack(receipt)?,
                 menu::ReserveAction::List => pairing::show_reservations()?,
                 menu::ReserveAction::Cancel { peer } => pairing::reserve_cancel(peer)?,
@@ -776,9 +785,12 @@ mod tests {
         let message = unknown_command_message("ack");
         assert!(message.contains("reserve ack"), "{message}");
 
-        let message = unknown_command_message("reserve ack p2pack1:AbC extra");
-        assert!(message.contains("已隐藏"), "{message}");
-        assert!(!message.contains("AbC"), "{message}");
+        // A malformed `reserve` form gets the usage (ticket 036). Only a full
+        // credential/receipt pasted as the command is treated as sensitive;
+        // merely embedding a prefix in a longer typo does not redact the line.
+        let usage = unknown_command_message("reserve ack p2pack1:AbC extra");
+        assert!(usage.contains("用法"), "{usage}");
+        assert!(usage.contains("reserve ack"), "{usage}");
 
         assert_eq!(
             unknown_command_message("frobnicate"),
@@ -845,11 +857,15 @@ mod tests {
         );
         assert_eq!(
             parse_config_mode("reserve"),
-            ConfigModeCommand::ReserveCreate { force_new: false }
+            ConfigModeCommand::ReserveCreate {
+                mode: ReserveMode::Bare
+            }
         );
         assert_eq!(
             parse_config_mode("RESERVE NEW"),
-            ConfigModeCommand::ReserveCreate { force_new: true }
+            ConfigModeCommand::ReserveCreate {
+                mode: ReserveMode::New
+            }
         );
         assert_eq!(
             parse_config_mode("reserve ack"),

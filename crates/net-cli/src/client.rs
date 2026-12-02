@@ -11,9 +11,9 @@ use net_core::control::{
 };
 use net_core::domain::{Command, Event, PairAction, PairingPrompt, SessionState};
 use net_core::error::NetError;
-use net_core::reservation::ReservationState;
+use net_core::reservation::{ReservationState, ReserveMode};
 
-use crate::labels::{engine_state_zh, reservation_state_zh, session_state_zh};
+use crate::labels::{engine_state_zh, reservation_line_zh, reservation_state_zh, session_state_zh};
 
 /// Message used whenever the control socket cannot be reached (SPEC §11).
 const RUN_FIRST: &str = "先运行 p2p-net run";
@@ -121,32 +121,13 @@ pub fn disconnect(peer: Option<VirtualIp>, all: bool) -> ExitCode {
 /// credential and the joiner's `config init` steps (tickets 033/036). This is
 /// the config stage, not the connection-stage SDK `invite`.
 ///
-/// Bare `reserve` first checks the live reservation table: when this node
-/// already has an active local reservation it lists it and refuses to allocate
-/// another one. `reserve new` is the explicit opt-in for a second joiner.
-pub fn reserve(force_new: bool) -> ExitCode {
-    if !force_new {
-        let response = match send(Command::QueryStatus) {
-            Ok(response) => response,
-            Err(error) => return report_client_error(error),
-        };
-        match snapshot_or_error(&response) {
-            Ok(snapshot) if has_active_local_reservation(snapshot) => {
-                print!("{}", reservations_report(snapshot));
-                println!(
-                    "本机已有活跃本地预留；裸 `reserve` 不会再次分配。请用 `reserve list` 查看，\
-                     `reserve ack` 确认回执，`reserve cancel <IP>` 释放，或显式 `reserve new` 为另一个加入方新建。"
-                );
-                return ExitCode::SUCCESS;
-            }
-            Ok(_) => {}
-            Err(code) => return code,
-        }
-    }
-    let command = if force_new {
-        Command::ReserveNew
-    } else {
-        Command::Reserve
+/// The bare-`reserve` guard lives in `net-core` (`ReserveMode::Bare`): the
+/// engine or offline config stage returns the authoritative refusal, and this
+/// client only renders it (ticket 036/035).
+pub fn reserve(mode: ReserveMode) -> ExitCode {
+    let command = match mode {
+        ReserveMode::Bare => Command::Reserve,
+        ReserveMode::New => Command::ReserveNew,
     };
     match send(command) {
         Ok(response) => {
@@ -181,15 +162,11 @@ pub fn reserve_list() -> ExitCode {
     }
 }
 
-/// Whether the snapshot has a reservation this node owns and still uses.
-pub(crate) fn has_active_local_reservation(snapshot: &StatusSnapshot) -> bool {
-    snapshot
-        .reservations
-        .iter()
-        .any(|entry| entry.owner && entry.state.is_active())
-}
-
 /// Render active reservations for `reserve list` and the bare-`reserve` guard.
+///
+/// Uses the shared line renderer so the engine list and the offline
+/// `reservations.toml` list use the same vocabulary, and it includes the
+/// pending-broadcast marker (ticket 035).
 pub(crate) fn reservations_report(snapshot: &StatusSnapshot) -> String {
     let mut output = String::from("地址预留（活跃）:\n");
     if let Some(error) = &snapshot.reservation_error {
@@ -200,18 +177,15 @@ pub(crate) fn reservations_report(snapshot: &StatusSnapshot) -> String {
         return output;
     }
     for entry in &snapshot.reservations {
-        let scope = if entry.owner { "本机" } else { "远程" };
-        let persistence = if entry.persisted {
-            "已持久化"
-        } else {
-            "未持久化"
-        };
-        output.push_str(&format!(
-            "  地址 {}: {}（{scope}，邀请方 {}，{persistence}）\n",
+        output.push_str(&reservation_line_zh(
             entry.peer,
-            reservation_state_zh(entry.state),
-            entry.inviter
+            entry.state,
+            entry.inviter,
+            entry.owner,
+            entry.persisted,
+            entry.pending_broadcast,
         ));
+        output.push('\n');
     }
     output
 }
@@ -375,6 +349,9 @@ pub(crate) fn reserve_ack_events_text(events: &[Event]) -> String {
                 text.push('\n');
                 text.push_str(RESERVE_ACK_CONNECTION_HEADER);
                 text.push('\n');
+                // Ticket 034: make explicit that the connection stage reuses
+                // the already-confirmed address and never reallocates.
+                text.push_str("该 INVITE 复用已确认预留的同一地址，不重新分配新地址。\n");
                 text.push_str(&format!("邀请码 (INVITE):\n{invite}\n\n"));
                 text.push_str(INVITE_NEXT_STEP);
                 text.push('\n');
@@ -809,6 +786,9 @@ mod tests {
         assert!(connection.contains("INVITEBODY"), "{text}");
         assert!(connection.contains("启动引擎"), "{text}");
         assert!(connection.contains("`join`"), "{text}");
+        // Ticket 034: the connection stage reuses the same address.
+        assert!(connection.contains("复用"), "{text}");
+        assert!(connection.contains("不重新分配"), "{text}");
         for forbidden in ["p2pjoin1", "config init", "reserve"] {
             assert!(
                 !connection.contains(forbidden),
@@ -847,6 +827,7 @@ mod tests {
                 session: SessionState::Idle,
                 owner: true,
                 persisted: true,
+                pending_broadcast: true,
             },
             net_core::actor::ReservationStatus {
                 peer: vip("10.77.0.4"),
@@ -855,21 +836,23 @@ mod tests {
                 session: SessionState::Idle,
                 owner: false,
                 persisted: false,
+                pending_broadcast: false,
             },
         ];
-        assert!(has_active_local_reservation(&snapshot));
-
         let report = reservations_report(&snapshot);
         assert!(report.contains("地址 10.77.0.2: 半预留（本机"), "{report}");
         assert!(report.contains("地址 10.77.0.4: 半确认（远程"), "{report}");
         assert!(report.contains("未持久化"), "{report}");
+        assert!(
+            report.contains("待广播"),
+            "the engine list must expose pending_broadcast:\n{report}"
+        );
     }
 
     #[test]
     fn reservations_report_is_explicit_when_empty() {
         let mut snapshot = snapshot();
         snapshot.reservations.clear();
-        assert!(!has_active_local_reservation(&snapshot));
         assert!(reservations_report(&snapshot).contains("没有活跃预留"));
     }
 
@@ -983,6 +966,7 @@ mod tests {
                 session: SessionState::Pairing,
                 owner: true,
                 persisted: true,
+                pending_broadcast: false,
             }],
             reservation_error: None,
             drop_unknown_destination: 0,
@@ -1009,6 +993,7 @@ mod tests {
                 session: SessionState::Idle,
                 owner: true,
                 persisted: false,
+                pending_broadcast: false,
             },
             net_core::actor::ReservationStatus {
                 peer: vip("10.77.0.3"),
@@ -1017,6 +1002,7 @@ mod tests {
                 session: SessionState::Idle,
                 owner: false,
                 persisted: true,
+                pending_broadcast: false,
             },
         ];
         let report = peers_report(&snapshot);

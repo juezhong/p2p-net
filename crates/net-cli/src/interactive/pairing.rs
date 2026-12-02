@@ -12,7 +12,7 @@ use net_core::credential::JoinReceipt;
 use net_core::domain::{Command as CoreCommand, Event, PairAction, PairingPrompt};
 use net_core::error::{NetError, PairingError};
 use net_core::pairing::{address_mismatch_message, decode_envelope};
-use net_core::reservation::ReservationState;
+use net_core::reservation::{ReservationState, ReserveMode};
 
 use crate::client::{self, ClientError, INVITE_NEXT_STEP};
 use crate::labels::{reservation_state_zh, session_state_zh};
@@ -291,24 +291,12 @@ pub(super) fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), Stri
 /// allocates, writes `Offered`, broadcasts to connected members, and returns
 /// only the short `p2pjoin1:` credential (tickets 033/036).
 ///
-/// Bare `reserve` refuses to allocate when an active local reservation already
-/// exists; `reserve new` is the explicit opt-in for another joiner.
-pub(super) fn reserve_create(force_new: bool) -> Result<(), String> {
-    if !force_new {
-        let snapshot = fetch_snapshot()?;
-        if client::has_active_local_reservation(&snapshot) {
-            print!("{}", client::reservations_report(&snapshot));
-            println!(
-                "本机已有活跃本地预留；裸 `reserve` 不会再次分配。请用 `reserve list` 查看，\
-                 `reserve ack` 确认回执，`reserve cancel <IP>` 释放，或显式 `reserve new` 为另一个加入方新建。"
-            );
-            return Ok(());
-        }
-    }
-    let command = if force_new {
-        CoreCommand::ReserveNew
-    } else {
-        CoreCommand::Reserve
+/// The bare-`reserve` guard is authoritative in `net-core`; this function just
+/// sends the mode and renders the outcome.
+pub(super) fn reserve_create(mode: ReserveMode) -> Result<(), String> {
+    let command = match mode {
+        ReserveMode::Bare => CoreCommand::Reserve,
+        ReserveMode::New => CoreCommand::ReserveNew,
     };
     let response = send_command(command)?;
     handle_reservation_response(&response)
@@ -465,7 +453,12 @@ pub(super) fn invite_wizard() -> Result<(), String> {
     if choice == WizardChoice::New {
         // `reserve new` is the explicit opt-in when a local reservation already
         // exists; bare `reserve` otherwise.
-        reserve_create(!active.is_empty())?;
+        let mode = if active.is_empty() {
+            ReserveMode::Bare
+        } else {
+            ReserveMode::New
+        };
+        reserve_create(mode)?;
     }
 
     let receipt = super::prompt(

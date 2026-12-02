@@ -22,11 +22,13 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::config::{load_config, NetworkConfig, PeerConfig, VirtualIp, MAX_PEERS};
+#[cfg(test)]
+use crate::config::MAX_PEERS;
+use crate::config::{load_config, NetworkConfig, PeerConfig, VirtualIp};
 use crate::config_init::derive_self_ip;
 use crate::config_store::{write_peers_atomic, Owner};
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
-use crate::credential::{JoinCredential, JoinNonce, JoinReceipt};
+use crate::credential::{JoinNonce, JoinReceipt};
 use crate::domain::{
     Command, EngineState, Event, PairAction, PairingOrigin, PairingPrompt, SessionState,
 };
@@ -39,8 +41,8 @@ use crate::introduction::{
 use crate::link::{LinkStats, PacketLink};
 use crate::pairing::{address_mismatch_message, decode_envelope, Pairing};
 use crate::reservation::{
-    reservation_path_for, reservation_write_hint, Reservation, ReservationBook, ReservationKey,
-    ReservationState, DEFAULT_TTL,
+    allocate_offered, bare_reserve_refusal, reservation_path_for, reservation_write_hint,
+    Reservation, ReservationBook, ReservationKey, ReservationState, ReserveMode, DEFAULT_TTL,
 };
 use crate::roster;
 use crate::sdk_link::transport_tuning;
@@ -202,6 +204,11 @@ pub struct ReservationStatus {
     pub owner: bool,
     /// Whether the state was written to `reservations.toml`.
     pub persisted: bool,
+    /// Whether an offline write is still waiting for the engine's first
+    /// broadcast (ticket 035). Omitted from JSON while false so old snapshots
+    /// stay byte-for-byte stable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending_broadcast: bool,
 }
 
 /// Aggregate introduction activity for `status`/`doctor` (ticket 021).
@@ -862,8 +869,8 @@ impl Actor {
             Command::CancelPairing { peer } => self.handle_cancel_pairing(peer, reply),
             Command::Disconnect { peer } => self.handle_disconnect(peer, reply),
             Command::DisconnectAll => self.handle_disconnect_all(reply),
-            Command::Reserve => self.handle_reserve(false, reply).await,
-            Command::ReserveNew => self.handle_reserve(true, reply).await,
+            Command::Reserve => self.handle_reserve(ReserveMode::Bare, reply).await,
+            Command::ReserveNew => self.handle_reserve(ReserveMode::New, reply).await,
             Command::ReserveAck { receipt } => self.handle_reserve_ack(&receipt, reply).await,
             Command::ReserveCancel { peer } => self.handle_reserve_cancel(peer, reply).await,
             Command::ReserveForget { inviter, peer } => {
@@ -1084,28 +1091,13 @@ impl Actor {
     /// Bare `reserve` refuses while this node owns an active local reservation
     /// so a repeated command does not silently create orphan addresses;
     /// `reserve new` is the explicit opt-in (ticket 036).
-    async fn handle_reserve(&mut self, force_new: bool, reply: oneshot::Sender<CommandOutcome>) {
-        if !force_new {
-            let active: Vec<VirtualIp> = self
-                .reservations
-                .active()
-                .filter(|entry| entry.owner)
-                .map(|entry| entry.assigned)
-                .collect();
-            if !active.is_empty() {
-                let list = active
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("、");
+    async fn handle_reserve(&mut self, mode: ReserveMode, reply: oneshot::Sender<CommandOutcome>) {
+        if !mode.allows_existing() {
+            if let Some(message) = bare_reserve_refusal(&self.reservations.active_owner_addresses())
+            {
                 return fail_command(
                     &self.events,
-                    ConfigError::Reservation(format!(
-                        "本机已有活跃本地预留：{list}；裸 `reserve` 不会重复分配。\
-                         请用 `reserve list` 查看，`reserve ack <回执>` 确认，\
-                         `reserve cancel <IP>` 释放，或显式 `reserve new` 为另一个加入方新建"
-                    ))
-                    .into(),
+                    ConfigError::Reservation(message).into(),
                     reply,
                 );
             }
@@ -1127,20 +1119,15 @@ impl Actor {
     }
 
     async fn reserve_inner(&mut self) -> Result<(Reservation, String), NetError> {
-        let assigned = self.allocate_reservation_address()?;
-        let nonce =
-            JoinNonce::generate().map_err(|error| ConfigError::Reservation(error.to_string()))?;
-        let mut roster = roster::address_book(&self.config);
-        if !roster.contains(&assigned) {
-            roster.push(assigned);
-        }
-        let credential = JoinCredential::new(self.config.virtual_ip, assigned, roster, nonce)
-            .map_err(|error| ConfigError::Reservation(error.to_string()))?;
-        let entry = self.next_owner_entry(assigned, nonce, ReservationState::Offered);
+        self.ensure_may_allocate_new_address()?;
+        // Allocation, nonce, credential and `Offered` construction are shared
+        // with the offline config stage so the two paths cannot drift (ticket
+        // 035).
+        let draft = allocate_offered(&self.config, &self.reservations, true)?;
         // `commit_owner_entry` writes before the book or network sees it.
-        let stored = self.commit_owner_entry(entry)?;
+        let stored = self.commit_owner_entry(draft.reservation)?;
         self.broadcast_reservation(&stored).await;
-        Ok((stored, credential.encode()))
+        Ok((stored, draft.credential))
     }
 
     /// `reserve ack`: validate the returned short receipt and advance the
@@ -1419,21 +1406,38 @@ impl Actor {
         self.reservations = next;
     }
 
-    /// Detect a pending offline reservation that cannot be broadcast safely.
+    /// Addresses this node treats as committed: the persisted peer table plus
+    /// every member named by a synced roster (ticket 035).
     ///
-    /// Ticket 035: a conflict with a persisted peer or another reservation
-    /// fails closed; the entry is kept (never silently pruned) and allocation
-    /// stays blocked until an explicit `reserve cancel`.
-    fn detect_pending_broadcast_conflicts(&mut self) {
-        if self.reservation_error.is_some() {
-            return;
-        }
-        let persisted: HashSet<VirtualIp> = self
+    /// The local peer table is authoritative for `prune_persisted`, but a
+    /// roster that names an address the local table has not persisted yet is
+    /// still a committed member for conflict purposes. At startup both are
+    /// empty, so this cannot change the normal path.
+    fn committed_addresses(&self) -> HashSet<VirtualIp> {
+        let mut addresses: HashSet<VirtualIp> = self
             .config
             .peers
             .iter()
             .map(|peer| peer.virtual_ip)
             .collect();
+        for roster in self.rosters.values() {
+            addresses.extend(roster.iter().copied());
+        }
+        addresses
+    }
+
+    /// Detect a pending offline reservation that cannot be broadcast safely.
+    ///
+    /// Ticket 035: a conflict with a synced roster or another reservation
+    /// fails closed; the entry is kept (never silently pruned) and allocation
+    /// stays blocked until an explicit `reserve cancel`. A pending entry whose
+    /// address is already in the local peer table was committed and is pruned
+    /// by [`Self::prune_persisted`] before this runs.
+    fn detect_pending_broadcast_conflicts(&mut self) {
+        if self.reservation_error.is_some() {
+            return;
+        }
+        let persisted = self.committed_addresses();
         let Some(message) = self.reservations.pending_broadcast_conflict(&persisted) else {
             return;
         };
@@ -1569,6 +1573,10 @@ impl Actor {
     /// This is the only path allowed to hand out a new address: it walks the
     /// persisted peers plus every active reservation (local and remote). The
     /// connection stage never calls it (ticket 034).
+    ///
+    /// Test-only helper: production allocation now goes through the shared
+    /// [`allocate_offered`] core.
+    #[cfg(test)]
     fn allocate_reservation_address(&self) -> Result<VirtualIp, NetError> {
         self.ensure_may_allocate_new_address()?;
         self.ensure_invite_capacity()?;
@@ -1653,6 +1661,7 @@ impl Actor {
     /// Reject a new invitation when the persisted peers plus active
     /// reservations already fill the hard peer limit. This is a
     /// configuration-category error (exit 2), not an internal failure.
+    #[cfg(test)]
     fn ensure_invite_capacity(&self) -> Result<(), NetError> {
         let occupied = self
             .config
@@ -1680,13 +1689,9 @@ impl Actor {
         }
         // Recompute pending conflicts on every allocation so a later command
         // cannot accidentally clear the fail-closed state while a conflicting
-        // offline reservation is still unresolved (ticket 035).
-        let persisted: HashSet<VirtualIp> = self
-            .config
-            .peers
-            .iter()
-            .map(|peer| peer.virtual_ip)
-            .collect();
+        // offline reservation is still unresolved (ticket 035). Rosters count
+        // as committed members in addition to the local peer table.
+        let persisted = self.committed_addresses();
         if let Some(message) = self.reservations.pending_broadcast_conflict(&persisted) {
             return Err(ConfigError::ReservationStore(message).into());
         }
@@ -1766,15 +1771,30 @@ impl Actor {
                 vec![envelope.ip]
             }
         };
-        // If the local address book already names peers, the inviter must be
-        // one of them. An empty book is the initial/script-compat case; the
-        // roster still had to name the inviter above.
-        if !self.config.peers.is_empty()
-            && !self
-                .config
-                .peers
-                .iter()
-                .any(|entry| entry.virtual_ip == envelope.ip)
+        // The inviter must be bound to something already trusted locally.
+        // With a non-empty address book it has to be one of the known peers.
+        // With an empty book there is no trusted inviter; only the legacy
+        // creator±1 rule provides a binding, so a roster-bearing INVITE from an
+        // arbitrary inviter is refused with a pointer to the config stage
+        // (ticket 035/036). This preserves the legitimate first join, whose
+        // `config init` credential already wrote the inviter into the peer
+        // table, and fully legacy INVITEs for the derived address.
+        if self.config.peers.is_empty() {
+            let expected = derive_self_ip(envelope.ip);
+            if expected != self.config.virtual_ip {
+                return Err(PairingError::InvalidText(format!(
+                    "本机地址簿为空，无法确认邀请方 {} 与本机地址 {} 的绑定。\
+                     请先用 `p2p-net config init` 粘贴邀请方的 p2pjoin1: 短入网凭证（会写入邀请方地址），\
+                     再在连接阶段粘贴 INVITE；不要仅用 --address 登记地址后直接 join",
+                    envelope.ip, self.config.virtual_ip
+                ))
+                .into());
+            }
+        } else if !self
+            .config
+            .peers
+            .iter()
+            .any(|entry| entry.virtual_ip == envelope.ip)
         {
             return Err(PairingError::InvalidText(format!(
                 "INVITE 的邀请方 {} 不在本机地址簿；请确认粘贴的是同一网络、同一预留地址生成的 INVITE",
@@ -3356,6 +3376,7 @@ impl Actor {
                 session: self.sessions.state(entry.assigned),
                 owner: entry.owner,
                 persisted: self.reservation_persisted(entry),
+                pending_broadcast: entry.pending_broadcast,
             })
             .collect();
         reservations.sort_by(|left, right| {
@@ -3426,6 +3447,7 @@ impl Actor {
 mod tests {
     use super::*;
     use crate::config::PeerConfig;
+    use crate::credential::JoinCredential;
     use crate::engine::spawn_data_plane;
     use crate::io_mock::MockIo;
     use std::sync::Arc;
@@ -3851,7 +3873,12 @@ level = "debug"
         let path = dir.join("config.toml");
         let config = NetworkConfig {
             virtual_ip: ip("10.77.0.4"),
-            peers: Vec::new(),
+            // A credential-derived config already names the inviter, which
+            // binds the INVITE to it (ticket 035/036).
+            peers: vec![PeerConfig {
+                virtual_ip: ip("10.77.0.1"),
+                label: None,
+            }],
             ..creator_config()
         };
         seed_config_file(&path, &config);
@@ -3872,11 +3899,14 @@ level = "debug"
             })
             .await;
         assert!(joined.error.is_none());
-        assert!(
+        assert_eq!(
             crate::config::load_config(&path)
                 .expect("load after join")
                 .peers
-                .is_empty(),
+                .iter()
+                .map(|peer| peer.virtual_ip)
+                .collect::<Vec<_>>(),
+            vec![creator],
             "validating the INVITE must not write the roster yet"
         );
 
@@ -4605,6 +4635,112 @@ level = "debug"
     }
 
     #[tokio::test]
+    async fn join_with_empty_peers_rejects_an_unbound_roster_invite() {
+        use crate::pairing::encode_invite_v2;
+
+        let net = Arc::new(MockNet::default());
+        let config = NetworkConfig {
+            virtual_ip: ip("10.77.0.4"),
+            peers: Vec::new(),
+            ..creator_config()
+        };
+        let node = spawn_node(&net, config);
+        // The envelope's roster mirrors the node, but an empty address book
+        // has no trusted inviter; only the legacy derivation binds it.
+        let invite = encode_invite_v2(
+            "sdk-invite",
+            ip("10.77.0.1"),
+            ip("10.77.0.4"),
+            &[ip("10.77.0.1"), ip("10.77.0.4")],
+        );
+
+        let outcome = node
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite { invite },
+            })
+            .await;
+        match outcome.error {
+            Some(NetError::Pairing(PairingError::InvalidText(message))) => {
+                assert!(message.contains("config init"), "{message}");
+                assert!(message.contains("p2pjoin1"), "{message}");
+                assert!(!message.contains("config set-address"), "{message}");
+            }
+            other => panic!("expected an unbound inviter rejection, got {other:?}"),
+        }
+        node.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn join_with_empty_peers_accepts_a_roster_invite_for_the_legacy_derived_address() {
+        use crate::pairing::encode_invite_v2;
+
+        let net = Arc::new(MockNet::default());
+        let config = NetworkConfig {
+            virtual_ip: ip("10.77.0.2"),
+            peers: Vec::new(),
+            ..creator_config()
+        };
+        let node = spawn_node(&net, config);
+        // derive_self_ip(10.77.0.1) = 10.77.0.2, so the empty book still binds
+        // this inviter and the legitimate first join continues to work.
+        let invite = encode_invite_v2(
+            "sdk-invite",
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            &[ip("10.77.0.1"), ip("10.77.0.2")],
+        );
+
+        let outcome = node
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite { invite },
+            })
+            .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        node.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn join_with_a_peer_table_rejects_an_inviter_outside_it() {
+        use crate::pairing::encode_invite_v2;
+
+        let net = Arc::new(MockNet::default());
+        let config = NetworkConfig {
+            virtual_ip: ip("10.77.0.4"),
+            peers: vec![PeerConfig {
+                virtual_ip: ip("10.77.0.3"),
+                label: None,
+            }],
+            ..creator_config()
+        };
+        let node = spawn_node(&net, config);
+        let invite = encode_invite_v2(
+            "sdk-invite",
+            ip("10.77.0.1"),
+            ip("10.77.0.4"),
+            &[ip("10.77.0.1"), ip("10.77.0.4")],
+        );
+
+        let outcome = node
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite { invite },
+            })
+            .await;
+        match outcome.error {
+            Some(NetError::Pairing(PairingError::InvalidText(message))) => {
+                assert!(message.contains("不在本机地址簿"), "{message}");
+            }
+            other => panic!("expected an unknown-inviter rejection, got {other:?}"),
+        }
+        node.handle.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn join_invite_over_the_peer_limit_is_rejected() {
         use crate::pairing::encode_invite_v2;
 
@@ -4612,7 +4748,12 @@ level = "debug"
         let path = dir.join("config.toml");
         let config = NetworkConfig {
             virtual_ip: ip("10.77.0.20"),
-            peers: Vec::new(),
+            // Bind the inviter so the peer-limit check is what rejects this
+            // INVITE (ticket 035/036).
+            peers: vec![PeerConfig {
+                virtual_ip: ip("10.77.0.1"),
+                label: None,
+            }],
             ..creator_config()
         };
         seed_config_file(&path, &config);
@@ -4648,7 +4789,9 @@ level = "debug"
             "a rejected merge must not write"
         );
         let status = handle.execute(Command::QueryStatus).await;
-        assert!(status.status.expect("status").peers.is_empty());
+        let peers = status.status.expect("status").peers;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].peer, ip("10.77.0.1"));
 
         handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
@@ -6443,12 +6586,173 @@ level = "debug"
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Ticket 035: a root engine must be able to read and broadcast a
+    /// reservation written by the (non-root) caller, restoring that caller's
+    /// ownership when it rewrites the file. Root-only because it chowns a
+    /// temporary file to a different uid; skipped (never faked) otherwise.
     #[tokio::test]
-    async fn a_pending_offline_reservation_conflicting_with_a_persisted_peer_fails_closed() {
-        let dir = unique_dir("pending-peer-conflict");
+    async fn root_engine_reads_and_broadcasts_a_user_owned_offline_reservation() {
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!(
+                "SKIP root_engine_reads_and_broadcasts_a_user_owned_offline_reservation: requires root"
+            );
+            return;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_dir("root-owned-reservation");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        seed_config_file(&path, &config);
+        let book_path = reservation_path_for(&path);
+        let mut book = ReservationBook::new();
+        book.merge(
+            Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+                [5; crate::reservation::NONCE_LEN].into(),
+                ReservationState::Offered,
+                true,
+                1,
+                0,
+            )
+            .with_pending_broadcast(true),
+        );
+        book.save(&book_path, None).expect("save as root");
+        let user_owner = Owner {
+            uid: 65534,
+            gid: 65534,
+        };
+        std::fs::set_permissions(&book_path, std::fs::Permissions::from_mode(0o600))
+            .expect("set file mode");
+        let c_path =
+            std::ffi::CString::new(book_path.as_os_str().as_bytes()).expect("path has no NUL");
+        assert_eq!(
+            unsafe { libc::chown(c_path.as_ptr(), user_owner.uid, user_owner.gid) },
+            0,
+            "chown reservation file to the simulated caller"
+        );
+
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        actor.owner = Some(user_owner);
+        let net = Arc::new(MockNet::default());
+        let peer = ip("10.77.0.3");
+        let peer_side = MockControlTransport::new(Arc::clone(&net), peer, ip("10.77.0.1"));
+        let mut peer_incoming = peer_side.take_incoming().expect("peer receiver");
+        actor.controls.insert(
+            peer,
+            MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), peer),
+        );
+
+        actor.rebroadcast_pending_reservations().await;
+
+        let message = peer_incoming.try_recv().expect("broadcast");
+        assert!(matches!(
+            message.body,
+            ControlBody::AddressReservation {
+                assigned,
+                state: ReservationState::Offered,
+                ..
+            } if assigned == ip("10.77.0.2")
+        ));
+        let metadata = std::fs::metadata(&book_path).expect("metadata");
+        assert_eq!(
+            (metadata.uid(), metadata.gid()),
+            (user_owner.uid, user_owner.gid),
+            "the root engine must hand the file back to the caller"
+        );
+        assert!(
+            !load_book(&path)
+                .find_local(ip("10.77.0.2"))
+                .expect("entry")
+                .pending_broadcast
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ticket 035: when the engine cannot rewrite a reservation file it must
+    /// keep the pending marker (and re-read the file as still pending) instead
+    /// of falsely claiming the broadcast was persisted. Skipped as root, where
+    /// a read-only directory cannot block the write.
+    #[tokio::test]
+    async fn engine_keeps_the_pending_marker_when_the_reservation_file_is_not_writable() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!(
+                "SKIP engine_keeps_the_pending_marker_when_the_reservation_file_is_not_writable: running as root"
+            );
+            return;
+        }
+        let dir = unique_dir("unwritable-reservation");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        seed_config_file(&path, &config);
+        let book_path = reservation_path_for(&path);
+        let mut book = ReservationBook::new();
+        book.merge(
+            Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+                [5; crate::reservation::NONCE_LEN].into(),
+                ReservationState::Offered,
+                true,
+                1,
+                0,
+            )
+            .with_pending_broadcast(true),
+        );
+        book.save(&book_path, None).expect("seed reservation");
+
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        let net = Arc::new(MockNet::default());
+        let peer = ip("10.77.0.3");
+        let peer_side = MockControlTransport::new(Arc::clone(&net), peer, ip("10.77.0.1"));
+        let mut peer_incoming = peer_side.take_incoming().expect("peer receiver");
+        actor.controls.insert(
+            peer,
+            MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), peer),
+        );
+
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))
+            .expect("make directory read-only");
+        actor.rebroadcast_pending_reservations().await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore directory mode");
+
+        assert!(
+            peer_incoming.try_recv().is_ok(),
+            "the broadcast itself worked"
+        );
+        assert!(
+            actor
+                .reservations
+                .find_local(ip("10.77.0.2"))
+                .expect("entry")
+                .pending_broadcast,
+            "a failed marker write must keep the in-memory marker"
+        );
+        assert!(
+            load_book(&path)
+                .find_local(ip("10.77.0.2"))
+                .expect("entry")
+                .pending_broadcast,
+            "the on-disk file must still say pending"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_pending_offline_reservation_already_committed_as_a_peer_is_reconciled_on_startup() {
+        let dir = unique_dir("pending-peer-committed");
         let path = dir.join("config.toml");
         let config = test_config("10.77.0.1", &["10.77.0.2"]);
         seed_config_file(&path, &config);
+        // Crash window: the address was committed to the peer table but the
+        // pending marker was never cleared. On restart the committed peer must
+        // win; the stale reservation is removed instead of asking the operator
+        // to cancel a real member's address (SPEC §8.1, ticket 035).
         let mut book = ReservationBook::new();
         book.merge(
             Reservation::new(
@@ -6469,19 +6773,18 @@ level = "debug"
         actor.prune_persisted();
         actor.detect_pending_broadcast_conflicts();
 
-        let message = actor.reservation_error.clone().expect("conflict error");
-        assert!(message.contains("10.77.0.2"), "{message}");
-        assert!(message.contains("reserve cancel"), "{message}");
         assert!(
-            actor.reservations.find_local(ip("10.77.0.2")).is_some(),
-            "the conflicting pending entry must not be silently removed"
+            actor.reservations.find_local(ip("10.77.0.2")).is_none(),
+            "the committed peer replaces the pending reservation"
         );
         assert!(
-            matches!(
-                actor.reuse_invite_address(None),
-                Err(NetError::Config(ConfigError::ReservationStore(_)))
-            ),
-            "allocation must stay blocked until an explicit cancel"
+            actor.reservation_error.is_none(),
+            "a committed member must not be reported as a conflict: {:?}",
+            actor.reservation_error
+        );
+        assert!(
+            load_book(&path).find_local(ip("10.77.0.2")).is_none(),
+            "the reconciled removal is persisted"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -6523,6 +6826,48 @@ updated_at = 1
         let message = actor.reservation_error.clone().expect("conflict error");
         assert!(message.contains("10.77.0.3"), "{message}");
         assert!(message.contains("reserve cancel"), "{message}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_pending_offline_reservation_conflicting_with_a_synced_roster_fails_closed() {
+        let dir = unique_dir("pending-roster-conflict");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        seed_config_file(&path, &config);
+        let mut book = ReservationBook::new();
+        book.merge(
+            Reservation::new(
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+                [5; crate::reservation::NONCE_LEN].into(),
+                ReservationState::Offered,
+                true,
+                1,
+                0,
+            )
+            .with_pending_broadcast(true),
+        );
+        book.save(&reservation_path_for(&path), None)
+            .expect("persist offline reservation");
+
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        actor.prune_persisted();
+        // A synced roster names .2 as a member even though the local peer table
+        // has not persisted it yet; it still counts as committed (ticket 035).
+        actor.rosters.insert(
+            ip("10.77.0.3"),
+            vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.3")],
+        );
+        actor.detect_pending_broadcast_conflicts();
+
+        let message = actor.reservation_error.clone().expect("conflict error");
+        assert!(message.contains("10.77.0.2"), "{message}");
+        assert!(message.contains("reserve cancel"), "{message}");
+        assert!(
+            actor.reservations.find_local(ip("10.77.0.2")).is_some(),
+            "the roster conflict must not be silently pruned"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

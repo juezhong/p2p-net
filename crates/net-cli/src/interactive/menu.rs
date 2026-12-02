@@ -233,33 +233,68 @@ fn parse_disconnect(rest: &[&str]) -> Option<MenuAction> {
     Some(MenuAction::Disconnect { target })
 }
 
+/// One parsed `reserve` form, shared by the engine menu and the root-less
+/// config-management parser so the grammar cannot drift (ticket 036).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ParsedReserve {
+    /// Bare `reserve`.
+    Create,
+    /// `reserve new`.
+    New,
+    /// `reserve list`.
+    List,
+    /// `reserve ack` (prompt) or `reserve ack <receipt>` (inline).
+    Ack(Option<String>),
+    /// `reserve cancel <IP>`.
+    Cancel(VirtualIp),
+    /// `reserve forget <inviter> <IP> [--yes]`.
+    Forget {
+        inviter: VirtualIp,
+        peer: VirtualIp,
+        yes: bool,
+    },
+}
+
 /// Parse every documented `reserve` form (ticket 036). Receipt text is passed
 /// through unchanged so mixed-case `p2pack1:` payloads survive.
-fn parse_reserve(rest: &[&str]) -> Option<MenuAction> {
-    let action = match rest {
-        [] => ReserveAction::Create,
-        [new] if is_keyword(new, "new") => ReserveAction::New,
-        [list] if is_keyword(list, "list") => ReserveAction::List,
-        [ack] if is_keyword(ack, "ack") => ReserveAction::Ack { receipt: None },
-        [ack, receipt] if is_keyword(ack, "ack") => ReserveAction::Ack {
-            receipt: Some((*receipt).to_string()),
-        },
-        [cancel, ip] if is_keyword(cancel, "cancel") => ReserveAction::Cancel {
-            peer: ip.parse().ok()?,
-        },
-        [forget, inviter, ip] if is_keyword(forget, "forget") => ReserveAction::Forget {
+pub(super) fn parse_reserve_args(rest: &[&str]) -> Option<ParsedReserve> {
+    let parsed = match rest {
+        [] => ParsedReserve::Create,
+        [new] if is_keyword(new, "new") => ParsedReserve::New,
+        [list] if is_keyword(list, "list") => ParsedReserve::List,
+        [ack] if is_keyword(ack, "ack") => ParsedReserve::Ack(None),
+        [ack, receipt] if is_keyword(ack, "ack") => {
+            ParsedReserve::Ack(Some((*receipt).to_string()))
+        }
+        [cancel, ip] if is_keyword(cancel, "cancel") => ParsedReserve::Cancel(ip.parse().ok()?),
+        [forget, inviter, ip] if is_keyword(forget, "forget") => ParsedReserve::Forget {
             inviter: inviter.parse().ok()?,
             peer: ip.parse().ok()?,
             yes: false,
         },
         [forget, inviter, ip, yes] if is_keyword(forget, "forget") && is_keyword(yes, "--yes") => {
-            ReserveAction::Forget {
+            ParsedReserve::Forget {
                 inviter: inviter.parse().ok()?,
                 peer: ip.parse().ok()?,
                 yes: true,
             }
         }
         _ => return None,
+    };
+    Some(parsed)
+}
+
+/// Parse every documented `reserve` form into a menu action.
+fn parse_reserve(rest: &[&str]) -> Option<MenuAction> {
+    let action = match parse_reserve_args(rest)? {
+        ParsedReserve::Create => ReserveAction::Create,
+        ParsedReserve::New => ReserveAction::New,
+        ParsedReserve::List => ReserveAction::List,
+        ParsedReserve::Ack(receipt) => ReserveAction::Ack { receipt },
+        ParsedReserve::Cancel(peer) => ReserveAction::Cancel { peer },
+        ParsedReserve::Forget { inviter, peer, yes } => {
+            ReserveAction::Forget { inviter, peer, yes }
+        }
     };
     Some(MenuAction::Reserve { action })
 }

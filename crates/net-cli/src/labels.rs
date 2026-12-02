@@ -3,6 +3,7 @@
 //! The domain enums stay presentation-free: `as_str()` and serde output are the
 //! stable machine interface, while the CLI owns the human strings here.
 
+use net_core::config::VirtualIp;
 use net_core::config_path::ConfigSource;
 use net_core::domain::{EngineState, SessionState};
 use net_core::reservation::ReservationState;
@@ -14,6 +15,36 @@ pub fn reservation_state_zh(state: ReservationState) -> &'static str {
         ReservationState::Acknowledged => "半确认",
         ReservationState::Released => "已释放",
     }
+}
+
+/// One persistence marker, shared by the engine snapshot and the offline
+/// reservation file so both listings use the same vocabulary (ticket 035).
+///
+/// `persisted` reports whether the entry is durable; `pending_broadcast` is the
+/// separate "written offline, not yet broadcast" state.
+pub fn reservation_persistence_zh(persisted: bool, pending_broadcast: bool) -> &'static str {
+    match (persisted, pending_broadcast) {
+        (false, _) => "未持久化（写盘失败，仍在内存中占用）",
+        (true, true) => "已落盘，待广播",
+        (true, false) => "已持久化",
+    }
+}
+
+/// Render one reservation line shared by `reserve list` (engine and offline).
+pub fn reservation_line_zh(
+    assigned: VirtualIp,
+    state: ReservationState,
+    inviter: VirtualIp,
+    owner: bool,
+    persisted: bool,
+    pending_broadcast: bool,
+) -> String {
+    let scope = if owner { "本机" } else { "远程" };
+    format!(
+        "  地址 {assigned}: {}（{scope}，邀请方 {inviter}，{}）",
+        reservation_state_zh(state),
+        reservation_persistence_zh(persisted, pending_broadcast)
+    )
 }
 
 /// Chinese label for a config path source (SPEC §8.2, §11.2).

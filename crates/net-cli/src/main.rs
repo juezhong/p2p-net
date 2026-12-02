@@ -16,6 +16,7 @@ use std::process::ExitCode;
 use clap::{ArgGroup, Parser, Subcommand};
 use net_core::config::VirtualIp;
 use net_core::domain::PairAction;
+use net_core::reservation::ReserveMode;
 
 #[derive(Debug, Parser)]
 #[command(name = "p2p-net", version, about = "安全的三层 P2P 虚拟网络")]
@@ -223,8 +224,8 @@ fn main() -> ExitCode {
         Some(Commands::Peers) => client::peers(),
         Some(Commands::Status { json }) => client::status(json),
         Some(Commands::Reserve { action }) => match action {
-            None => client::reserve(false),
-            Some(ReserveCommands::New) => client::reserve(true),
+            None => client::reserve(ReserveMode::Bare),
+            Some(ReserveCommands::New) => client::reserve(ReserveMode::New),
             Some(ReserveCommands::List) => client::reserve_list(),
             Some(ReserveCommands::Ack { receipt }) => match read_receipt(receipt) {
                 Ok(receipt) => client::reserve_ack(receipt),
