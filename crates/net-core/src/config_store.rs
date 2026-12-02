@@ -14,7 +14,10 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::config::{load_config, render_config, NetworkConfig};
+use crate::config::{
+    load_config, read_config_file, render_config, render_config_file, NetworkConfig, PeerConfig,
+    PeerSection,
+};
 use crate::error::ConfigError;
 
 /// File mode for configuration and pending files.
@@ -51,6 +54,42 @@ pub fn write_config_atomic(
     if reloaded != *config {
         return Err(ConfigError::Io(
             "generated config did not roundtrip through TOML".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Replace only `[[peers]]` in an existing configuration file.
+///
+/// The actor registers peers at runtime; rewriting the whole runtime
+/// [`NetworkConfig`] would (a) drop the handwritten `[log]` section and (b)
+/// persist `--virtual-ip/--tun-name/--mtu` overrides (SPEC §8.2). This reads
+/// the current TOML, keeps `[network]`/`[tun]`/`[log]` and the file's network
+/// values, swaps the peer table, validates the result and writes it
+/// atomically. A missing or invalid file is reported without writing anything.
+pub fn write_peers_atomic(
+    path: &Path,
+    peers: &[PeerConfig],
+    owner: Option<Owner>,
+) -> Result<(), ConfigError> {
+    let mut file = read_config_file(path)?;
+    file.peers = peers
+        .iter()
+        .map(|peer| PeerSection {
+            ip: peer.virtual_ip,
+            label: peer.label.clone(),
+        })
+        .collect();
+    // Validate against the file's own network values, not the runtime
+    // overrides, so an override cannot make an invalid peer set look valid.
+    let expected = file.clone().into_network_config()?;
+    let text = render_config_file(&file)?;
+    write_secret_file(path, text.as_bytes(), owner)?;
+
+    let reloaded = read_config_file(path)?.into_network_config()?;
+    if reloaded != expected {
+        return Err(ConfigError::Io(
+            "peer write-back did not roundtrip through TOML".to_string(),
         ));
     }
     Ok(())
@@ -286,6 +325,95 @@ mod tests {
         assert_eq!(mode(&path), SECRET_FILE_MODE);
         assert_eq!(mode(&base.join("p2p-net")), CONFIG_DIR_MODE);
         assert_eq!(load_config(&path).expect("reload"), config());
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn write_peers_atomic_preserves_the_log_section_and_file_network_values() {
+        let base = unique_dir("peers-preserve");
+        let path = base.join("config.toml");
+        // The runtime may have `--virtual-ip/--tun-name/--mtu` overrides; the
+        // file keeps the handwritten values and the `[log]` section.
+        std::fs::write(
+            &path,
+            r#"
+[network]
+name = "handwritten"
+virtual_ip = "10.77.0.1"
+prefix_len = 24
+mtu = 1000
+
+[tun]
+name = "handtun0"
+
+[[peers]]
+ip = "10.77.0.2"
+label = "desktop"
+
+[log]
+level = "debug"
+"#,
+        )
+        .expect("seed config");
+
+        let peers = vec![
+            PeerConfig {
+                virtual_ip: "10.77.0.2".parse().unwrap(),
+                label: Some("desktop".to_string()),
+            },
+            PeerConfig {
+                virtual_ip: "10.77.0.3".parse().unwrap(),
+                label: None,
+            },
+        ];
+        write_peers_atomic(&path, &peers, None).expect("replace peers");
+
+        let file = crate::config::read_config_file(&path).expect("reload raw config");
+        assert_eq!(file.network.virtual_ip, "10.77.0.1".parse().unwrap());
+        assert_eq!(file.network.mtu, 1000);
+        assert_eq!(file.tun.name, "handtun0");
+        assert_eq!(
+            file.log.as_ref().map(|log| log.level.as_str()),
+            Some("debug"),
+            "the [log] section must survive a runtime peer write-back"
+        );
+        assert_eq!(file.peers.len(), 2);
+        assert_eq!(file.peers[1].ip, "10.77.0.3".parse().unwrap());
+        assert_eq!(mode(&path), SECRET_FILE_MODE);
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn write_peers_atomic_rejects_peers_the_file_network_would_reject() {
+        let base = unique_dir("peers-invalid");
+        let path = base.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[network]
+name = "handwritten"
+virtual_ip = "10.77.0.1"
+prefix_len = 24
+mtu = 1160
+
+[tun]
+name = "p2pnet0"
+
+[log]
+level = "info"
+"#,
+        )
+        .expect("seed config");
+        let before = std::fs::read(&path).expect("read seed");
+        let peers = vec![PeerConfig {
+            virtual_ip: "10.77.0.1".parse().unwrap(),
+            label: None,
+        }];
+
+        let error = write_peers_atomic(&path, &peers, None).expect_err("self peer is invalid");
+
+        assert!(matches!(error, ConfigError::PeerIsSelf(_)), "{error:?}");
+        assert_eq!(std::fs::read(&path).expect("read after failure"), before);
         fs::remove_dir_all(&base).ok();
     }
 

@@ -148,7 +148,7 @@ impl NetworkConfig {
 }
 
 /// Raw TOML file layout (SPEC §8.2).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
     /// `[network]` section.
@@ -164,7 +164,7 @@ pub struct ConfigFile {
 }
 
 /// `[network]` section.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkSection {
     /// Display/logging name.
@@ -178,7 +178,7 @@ pub struct NetworkSection {
 }
 
 /// `[tun]` section.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TunSection {
     /// Interface name.
@@ -186,7 +186,7 @@ pub struct TunSection {
 }
 
 /// `[[peers]]` entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerSection {
     /// Peer virtual IP.
@@ -197,7 +197,7 @@ pub struct PeerSection {
 }
 
 /// `[log]` section.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogSection {
     /// Log level: `error`, `warn`, `info` or `debug`.
@@ -292,6 +292,20 @@ pub fn render_config(config: &NetworkConfig) -> Result<String, ConfigError> {
 pub fn load_config(path: &Path) -> Result<NetworkConfig, ConfigError> {
     let text = std::fs::read_to_string(path).map_err(|err| ConfigError::Io(err.to_string()))?;
     parse_config_str(&text)
+}
+
+/// Read the raw TOML file model without converting it to [`NetworkConfig`].
+///
+/// Runtime peer write-back uses this so `[network]`, `[tun]` and `[log]` keep
+/// their handwritten values (and CLI overrides are never persisted).
+pub fn read_config_file(path: &Path) -> Result<ConfigFile, ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|err| ConfigError::Io(err.to_string()))?;
+    toml::from_str(&text).map_err(map_toml_error)
+}
+
+/// Render a raw [`ConfigFile`] back to TOML.
+pub fn render_config_file(file: &ConfigFile) -> Result<String, ConfigError> {
+    toml::to_string_pretty(file).map_err(|err| ConfigError::Parse(err.to_string()))
 }
 
 /// Resolve the default config path from explicit `XDG_CONFIG_HOME` and `HOME`
