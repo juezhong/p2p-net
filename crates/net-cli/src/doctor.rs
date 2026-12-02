@@ -249,7 +249,7 @@ fn capability_check(env: &DoctorEnv) -> Check {
         Ok(Some(_)) => Check {
             label: LABEL,
             result: CheckResult::Fail(Severity::TunRoute),
-            detail: "CapEff 缺少 CAP_NET_ADMIN；使用 root 或 systemd AmbientCapabilities"
+            detail: "CapEff 缺少 CAP_NET_ADMIN；以 root（sudo）运行，或授予 CAP_NET_ADMIN"
                 .to_string(),
         },
         Ok(None) => Check {

@@ -348,10 +348,9 @@ pub enum NetError {
 
 ### 7.2 权限
 
-- 需要 `CAP_NET_ADMIN`（root 或 ambient capability）。
-- 推荐部署：systemd system unit + `User=p2pnet` + `AmbientCapabilities=CAP_NET_ADMIN` + `CapabilityBoundingSet=CAP_NET_ADMIN`；`DeviceAllow=/dev/net/tun rw`；不要 `PrivateDevices=yes`。
-- 不使用 setuid root；不推荐全局 root 长期运行。
-- 缺少权限时启动即失败，错误信息给出所需 capability，不尝试提权。
+- 需要 root 或 `CAP_NET_ADMIN`；程序以调用者已有的权限运行。
+- 不提供服务管理器 unit；不使用 setuid root，不自行提权。
+- 缺少权限时启动即失败，错误信息给出所需 capability。
 
 ### 7.3 地址、路由、MTU
 
@@ -371,10 +370,12 @@ ip route add 10.77.0.0/24 dev p2pnet0
 - 处理 `SIGINT`/`SIGTERM`，走同一清理路径；`SIGKILL` 无法清理时依赖“关闭 fd 内核删除接口”的语义。
 - 启动时若发现同名接口，报错并提示 `ip link del`，不自动删除（可能是其他程序）。
 
-### 7.5 服务化
+### 7.5 运行生命周期
 
-- v0.1 提供 systemd unit 示例（`packaging/p2p-net.service`），`Restart=on-failure`。
-- 日志走 stderr/stdout，由 journald 收集；不写自定义日志文件。
+- v0.1 不提供服务管理器 unit；通过交互式 `p2p-net` 或前台 `p2p-net run` 按需运行。
+- TUN 设备、路由与控制 socket 仅在进程运行期间存在；`q`/`SIGINT`/`SIGTERM` 退出时走同一 RAII 清理路径。
+- 不设 `TUNSETPERSIST`；即使异常终止，关闭 fd 后内核也会删除接口与路由。
+- 日志走 stderr/stdout；不写自定义日志文件。
 
 ## 8. 虚拟 IP 与配置
 
@@ -594,7 +595,7 @@ p2p-net doctor
 
 ### M4：CLI 完整
 
-- `peers/disconnect/doctor/status --json/config check`、日志脱敏、systemd 示例、发布产物。
+- `peers/disconnect/doctor/status --json/config check`、日志脱敏、发布产物。
 - 验收：v0.1 Gate 全部通过。
 
 ## 14. 版本路线（非 v0.1 交付物）
@@ -629,7 +630,7 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
 | `NoDirectPath` 的触发条件（ICE 未提名且无认证 QUIC）是否符合真实 NAT 失败形态 | 【未验证】API 已明确，真实网络未实测 | M3 NAT 实测；文案只承诺“无直连路径” |
 | 无应用层分片导致 PMTU 缩小时丢包 | 设计取舍 | M3 超大包/ICMP 测试；必要时 v0.2 引入分片 |
 | 多节点 full mesh 的配对成本与并发稳定性 | 【未验证】 | 3–5 节点实测；8 节点仅做配置上限，不承诺体验 |
-| 真机 TUN 创建与 rp_filter 行为 | 【未验证】宿主无 root，仅有无特权 userns | M1 用无特权 netns 覆盖；真实宿主（systemd/capability）仍待手工验收 |
+| 真机 TUN 创建与 rp_filter 行为 | 【未验证】宿主无 root，仅有无特权 userns | M1 用无特权 netns 覆盖；真实宿主（capability）仍待手工验收 |
 | Android VpnService/JNI 性能与后台存活 | 【未实现】 | v0.2 原型验证；本规格不承诺 |
 
 ## 17. 交付约定
