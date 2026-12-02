@@ -11,6 +11,7 @@
   - 配置免 root：`config init/path/show` 写 `$XDG_CONFIG_HOME/p2p-net/`（默认 `~/.config/p2p-net/`）；`sudo` 时读取调用者配置；删除 `/etc` 默认；root 只用于启动引擎/创建 TUN。
   - 顺序地址：邀请方从持久地址簿分配 `.2/.3/.4…`，离线保留、永不复用，INVITE 携带 `assigned_ip` 与 `roster`；`10.77.0.0/24` 可用 `.1`–`.254` 共 253 个，目标 2–5 台，硬上限 8 个 peer。
   - peer 介绍：A-B、A-C 直连后，A 通过已认证 QUIC 控制流把 C 介绍给 B，B-C 自动直连；A 只转发配对信令，不转发数据。介绍配对**自动确认，信任介绍人**；首次手工配对仍人工核对比较码。该信任边界是已知安全风险。
+- 票 021 已实现于 `feat/021-introduction`（提交 `4fa6054`/`9a69952`/`4d52011`/`fb9d006`）：控制流 `u32 长度 + JSON`、`Roster/PairOffer/PairAnswer/PairCommit/PairReject`、去重、单跳转发、确定性发起、目标校验、自动确认、介绍事件与状态。自动化证据：三节点 actor 模拟（A 数据转发计数 0，断开 A 后 B-C 仍直连）与真实 SDK 三节点 QUIC loopback 控制流/数据面共存；`cargo test --workspace` 全部通过。**真实三机介绍建链仍未验证**，归票 015；本记录不写成真实三机成功。
 - 任务图见票 017–022；真实三机验收归票 015（blocked_by 022）。
 
 ## 2026-12-02：v0.1.0-rc.2 发布准备

@@ -540,6 +540,7 @@ level = "info"        # error|warn|info|debug
 | `Roster` | `members: [VirtualIp], epoch` | 发送方地址簿；接收方按 §9.3 合并，并可继续介绍。 |
 | `PairOffer` | `from, to, session_id, invite, roster` | 创建方发给目标；通常经介绍人单跳转发。 |
 | `PairAnswer` | `from, to, session_id, reply` | 加入方回复，沿介绍人回传。 |
+| `PairCommit` | `from, to, session_id` | 创建方已接受 REPLY，通知目标可以自动确认并连接；用于消除创建方尚未 Ready 的时序竞争。 |
 | `PairReject`（可选） | `from, to, session_id, reason` | 目标拒绝或校验失败。 |
 
 #### 9.6.3 自动建链流程
@@ -547,8 +548,8 @@ level = "info"        # error|warn|info|debug
 1. 直连配对确认后，向所有已连接 peer 发送 `Roster`。
 2. 对地址簿中尚未连接的 peer，按确定性规则发起：**虚拟 IP 较小的一方为创建方**，较大的一方等待，避免双向同时发起。
 3. 创建方生成针对目标 IP 的 INVITE，通过能到达目标的已连接 peer（介绍人）发送 `PairOffer`。介绍人收到 `to != self` 的消息只做**单跳转发**，不再向外扩散。
-4. 目标收到发给自己的 `PairOffer` 后校验字段，自动 `JoinInvite`，生成 `PairAnswer` 沿介绍人回传；创建方 `SubmitReply`。
-5. **自动确认**：介绍配对不要求人工比较码，直接 `Confirm { accept: true }`；日志/事件记录 `introducer`、`session_id`，并明确标注“信任介绍人”。
+4. 目标收到发给自己的 `PairOffer` 后校验字段，自动 `JoinInvite`，生成 `PairAnswer` 沿介绍人回传；创建方 `SubmitReply` 成功后发送 `PairCommit`，目标收到后才确认并连接，避免创建方尚未 Ready 的时序竞争。
+5. **自动确认**：介绍配对不要求人工比较码，`PairAnswer`（创建方）与 `PairCommit`（目标）到达后直接 `Confirm { accept: true }`；日志/事件记录 `introducer`、`session_id`，并明确标注“信任介绍人”。
 
 - 已连接、正在配对、或在地址簿中且状态满足的 peer 跳过；失败可重试，但必须设置上限/退避，避免风暴。
 - 介绍人离线或目标不可达：记录事件，等待下一次 `Roster`/连接事件后重试；不允许数据中继，`NoDirectPath` 仍按 §10.1 失败。
