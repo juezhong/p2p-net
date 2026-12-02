@@ -12,6 +12,8 @@ use net_core::control::{
 use net_core::domain::{Command, Event, PairAction, PairingPrompt, SessionState};
 use net_core::error::NetError;
 
+use crate::labels::{engine_state_zh, session_state_zh};
+
 /// Message used whenever the control socket cannot be reached (SPEC §11).
 const RUN_FIRST: &str = "先运行 p2p-net run";
 
@@ -119,7 +121,7 @@ fn snapshot_or_error(response: &ControlResponse) -> Result<&StatusSnapshot, Exit
 /// state is explicitly rendered as “未连接/未信任” so the listing never implies
 /// that a configured or idle peer is trusted (SPEC §9.2).
 pub(crate) fn peers_report(snapshot: &StatusSnapshot) -> String {
-    let mut output = format!("引擎: {}\n", snapshot.engine.zh());
+    let mut output = format!("引擎: {}\n", engine_state_zh(snapshot.engine));
     if snapshot.peers.is_empty() {
         output.push_str("没有配置 peer\n");
         return output;
@@ -149,7 +151,11 @@ fn peer_details(peer: &PeerStatus) -> String {
 
 fn peer_line(peer: &PeerStatus) -> String {
     if peer.state != SessionState::Connected {
-        return format!("peer {}: 未连接/未信任（{}）", peer.peer, peer.state.zh());
+        return format!(
+            "peer {}: 未连接/未信任（{}）",
+            peer.peer,
+            session_state_zh(peer.state)
+        );
     }
     format!("peer {}: 已连接{}", peer.peer, peer_details(peer))
 }
@@ -216,7 +222,7 @@ fn report_pair(response: &ControlResponse) -> ExitCode {
         match event {
             Event::PairingPrompt(prompt) => print_prompt(prompt),
             Event::PeerState { peer, state } => {
-                println!("peer {peer}: {}", state.zh());
+                println!("peer {peer}: {}", session_state_zh(*state));
             }
             Event::Error(error) => eprintln!("错误: {error}"),
             _ => {}
@@ -235,7 +241,7 @@ fn print_prompt(prompt: &PairingPrompt) {
 }
 
 pub(crate) fn print_status(snapshot: &StatusSnapshot) {
-    println!("引擎: {}", snapshot.engine.zh());
+    println!("引擎: {}", engine_state_zh(snapshot.engine));
     println!(
         "未知目的丢包: {}，非法包丢包: {}",
         snapshot.drop_unknown_destination, snapshot.drop_invalid
@@ -244,7 +250,7 @@ pub(crate) fn print_status(snapshot: &StatusSnapshot) {
         println!(
             "peer {}: {}{}",
             peer.peer,
-            peer.state.zh(),
+            session_state_zh(peer.state),
             peer_details(peer)
         );
         println!(
