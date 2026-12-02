@@ -2,7 +2,7 @@
 
 安全 P2P 虚拟网络（L3 TUN / 游戏）
 
-> **状态：v0.1.0-rc.3 已发布（prerelease）；rc.2 双机通过；rc.3 三机介绍/真实 NAT 未验证。** Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.3>。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
+> **状态：v0.1.0-rc.4 发布准备；rc.3 已发布（prerelease）；rc.2 双机通过；rc.4/rc.3 三机介绍与真实 NAT 未验证。** rc.4 新增全局 `--config PATH` 与加入邀请前置提示；Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.3>（rc.4 待发布）。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
 
 ## 产品目标
 

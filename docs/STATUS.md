@@ -2,6 +2,16 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：v0.1.0-rc.4 发布准备
+
+- 背景：rc.3 实测时加入方在尚未取得 INVITE 时看到粘贴提示，误以为流程卡死；同时需要把配置迁移到非 XDG 目录。
+- 变更（票 023）：
+  - 全局 `--config PATH`：无子命令交互、`config init/path/show/check`、`run`、`doctor` 均可显式指定配置；`sudo p2p-net --config PATH` 可用。
+  - `config init` 加入前提示“创建方先运行 `sudo p2p-net` 生成 INVITE，未取得按 Ctrl+C”；创建方成功后提示生成 INVITE；`config path` 提示迁移时连同 `pending-*` 一起移动。
+  - 默认仍为 `$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时 `~/.config/p2p-net/`）；不恢复 `/etc`。
+- 本地验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（302 唯一用例）、`cargo build --locked --release --workspace` 通过；手工验证 `--config` 前置/后置、`config init/path/show/check`、待办同目录。
+- 发布动作：tag `v0.1.0-rc.4`、GitHub Release、资产校验待执行。
+
 ## 2026-12-02：v0.1.0-rc.3 发布
 
 - 发布基线：`main` @ `d4b52d8`（tag `v0.1.0-rc.3`）。票 017–021 与 rc.3 审查修复均已合入。
@@ -54,9 +64,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 分支 | `main` @ `d4b52d8`（017–021 与审查修复已合入） |
-| 验收基线 tip | tag `v0.1.0-rc.3`（指向 `d4b52d8`）；上一发布 tag `v0.1.0-rc.2`（指向 `d7b54a5`） |
-| 阶段 | **rc.3 预编译产物已发布（prerelease）；真实多机 Gate 未执行。** |
+| 分支 | `feat/rc4-config-path` @ `000fc90`（基于 `main` `5214468`） |
+| 验收基线 tip | rc.4 候选 `000fc90`；上一发布 tag `v0.1.0-rc.3`（指向 `d4b52d8`） |
+| 阶段 | **rc.4 发布准备；真实多机 Gate 未执行。** |
 | 验证环境 | Linux 5.4.0-150-generic x86_64；rustc 1.100.0；cargo 1.100.0；GitHub Actions `ubuntu-latest`（CI/Release） |
 | SDK | `p2p-sdk` **0.2.0** @ `e2f5cfb`，GitHub（`https://github.com/juezhong/p2p-sdk`） |
 
@@ -192,6 +202,8 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [020](../issues/020-sequential-address-roster.md) | 多节点 | 顺序地址与地址簿 | closed（`1b29cd7`） |
 | [021](../issues/021-peer-introduction.md) | 多节点 | 介绍与自动建链 | closed（`3408340`，审查修复 `c4238f7`/`75d04bc`） |
 | [022](../issues/022-release-rc3.md) | 发布 | rc.3 构建与发布 | closed（tag `v0.1.0-rc.3`，Release run `46810535528`） |
+| [023](../issues/023-explicit-config-path-and-join-guidance.md) | UX | 显式配置路径与加入提示 | closed（`000fc90`） |
+| [024](../issues/024-release-rc4.md) | 发布 | rc.4 构建与发布 | in-progress（发布准备） |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 
