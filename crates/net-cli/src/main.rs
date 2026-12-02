@@ -87,6 +87,15 @@ enum Commands {
         #[arg(long, group = "pair_action")]
         reject: bool,
     },
+    /// 配置阶段地址预留（不是连接阶段的 SDK `invite`）。
+    ///
+    /// 裸 `reserve` 分配下一个地址、生成短入网凭证并广播；`reserve ack`
+    /// 粘贴加入方的 `p2pack1:` 回执；`reserve cancel` 显式释放；
+    /// `reserve forget` 在本机删除一条孤儿远程预留。
+    Reserve {
+        #[command(subcommand)]
+        action: Option<ReserveCommands>,
+    },
     /// 列出已配置的 peer 及其实时会话状态。
     ///
     /// 没有实时会话的 peer 标记为“未连接/未信任”；列出 peer 从不表示它已被信任。
@@ -111,6 +120,31 @@ enum Commands {
     },
     /// 诊断 TUN、能力、配置、控制 socket 与 DATAGRAM。
     Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+enum ReserveCommands {
+    /// 粘贴加入方回传的 `p2pack1:` 回执，推进到半确认并广播。
+    Ack {
+        /// 回执文本（`-` 表示从 stdin 读取）。
+        #[arg(value_name = "RECEIPT", allow_hyphen_values = true)]
+        receipt: String,
+    },
+    /// 邀请方显式释放某地址的本地预留（写 Released 后广播）。
+    Cancel {
+        /// 要释放的地址。
+        peer: VirtualIp,
+    },
+    /// 成员在本机删除一条孤儿远程预留（不广播）。
+    Forget {
+        /// 原邀请方地址。
+        inviter: VirtualIp,
+        /// 要忘记的分配地址。
+        peer: VirtualIp,
+        /// 跳过交互确认（脚本使用）。
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -181,6 +215,20 @@ fn main() -> ExitCode {
         },
         Some(Commands::Peers) => client::peers(),
         Some(Commands::Status { json }) => client::status(json),
+        Some(Commands::Reserve { action }) => match action {
+            None => client::reserve(),
+            Some(ReserveCommands::Ack { receipt }) => match read_text(receipt) {
+                Ok(receipt) => client::reserve_ack(receipt),
+                Err(message) => {
+                    eprintln!("reserve ack: {message}");
+                    ExitCode::from(2)
+                }
+            },
+            Some(ReserveCommands::Cancel { peer }) => client::reserve_cancel(peer),
+            Some(ReserveCommands::Forget { inviter, peer, yes }) => {
+                client::reserve_forget(inviter, peer, yes)
+            }
+        },
         Some(Commands::Disconnect { peer, all }) => client::disconnect(peer, all),
         Some(Commands::Doctor) => doctor::run(config.as_deref()),
     }
@@ -481,6 +529,52 @@ mod tests {
         let cli = parse(&["p2p-net", "--config", "/data/p2p/config.toml"]).unwrap();
         assert!(cli.command.is_none());
         assert_eq!(cli.config, Some(PathBuf::from("/data/p2p/config.toml")));
+    }
+
+    #[test]
+    fn reserve_subcommands_parse() {
+        assert!(matches!(
+            parse(&["p2p-net", "reserve"]).unwrap().command,
+            Some(Commands::Reserve { action: None })
+        ));
+        match parse(&["p2p-net", "reserve", "ack", "p2pack1:AAAA"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Reserve {
+                action: Some(ReserveCommands::Ack { receipt }),
+            }) => assert_eq!(receipt, "p2pack1:AAAA"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&["p2p-net", "reserve", "cancel", "10.77.0.3"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Reserve {
+                action: Some(ReserveCommands::Cancel { peer }),
+            }) => assert_eq!(peer.to_string(), "10.77.0.3"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&[
+            "p2p-net",
+            "reserve",
+            "forget",
+            "10.77.0.1",
+            "10.77.0.3",
+            "--yes",
+        ])
+        .unwrap()
+        .command
+        {
+            Some(Commands::Reserve {
+                action: Some(ReserveCommands::Forget { inviter, peer, yes }),
+            }) => {
+                assert_eq!(inviter.to_string(), "10.77.0.1");
+                assert_eq!(peer.to_string(), "10.77.0.3");
+                assert!(yes);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

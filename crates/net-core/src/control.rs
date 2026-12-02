@@ -505,6 +505,7 @@ mod tests {
             unpersisted_peers: Vec::new(),
             config_path: None,
             reservations: Vec::new(),
+            reservation_error: None,
             drop_unknown_destination: 0,
             drop_invalid: 0,
             introduction: crate::actor::IntroductionStatus::default(),

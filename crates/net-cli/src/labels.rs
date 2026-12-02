@@ -5,6 +5,16 @@
 
 use net_core::config_path::ConfigSource;
 use net_core::domain::{EngineState, SessionState};
+use net_core::reservation::ReservationState;
+
+/// Chinese label for a config-stage reservation state (ticket 033).
+pub fn reservation_state_zh(state: ReservationState) -> &'static str {
+    match state {
+        ReservationState::Offered => "半预留",
+        ReservationState::Acknowledged => "半确认",
+        ReservationState::Released => "已释放",
+    }
+}
 
 /// Chinese label for a config path source (SPEC §8.2, §11.2).
 pub fn config_source_zh(source: ConfigSource) -> &'static str {
