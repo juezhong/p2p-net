@@ -44,6 +44,42 @@ pub enum ConfigInitError {
     /// The generated config failed the SPEC §8.3 validation rules.
     #[error("configuration error: {0}")]
     InvalidConfig(#[from] ConfigError),
+    /// The address supplied by the inviter is not a joinable address.
+    #[error("invalid join address: {0}")]
+    InvalidAddress(String),
+}
+
+/// Whether `address` is a valid address handed to a joiner by the inviter.
+///
+/// v0.1 is fixed to `10.77.0.0/24`; joinable addresses are `.2`–`.254`
+/// (`.1` belongs to the inviter). `.0`/`.255` are already rejected by
+/// [`VirtualIp`](crate::config::VirtualIp), so this only has to reject the
+/// wrong subnet and `.1`.
+pub fn validate_join_address(address: VirtualIp) -> Result<(), ConfigInitError> {
+    let octets = address.get().octets();
+    if octets[..3] != [10, 77, 0] {
+        return Err(ConfigInitError::InvalidAddress(format!(
+            "{address} 不在 10.77.0.0/24 子网内"
+        )));
+    }
+    if !(2..=254).contains(&octets[3]) {
+        return Err(ConfigInitError::InvalidAddress(format!(
+            "{address} 不是可加入地址（.2–.254）"
+        )));
+    }
+    Ok(())
+}
+
+/// Joining-side config from the address the inviter handed out.
+///
+/// Ticket 026: `config init` only registers the local address and an empty
+/// address book. The full roster is imported later from the INVITE when the
+/// user runs the menu `join` action (SPEC §11.1).
+pub fn config_for_joiner_address(address: VirtualIp) -> Result<NetworkConfig, ConfigInitError> {
+    validate_join_address(address)?;
+    let config = config_with_peers(address, Vec::new());
+    config.validate()?;
+    Ok(config)
 }
 
 /// Initial config for the INVITE creator: `.1` with no peers yet.
@@ -125,7 +161,7 @@ fn config_with_peers(self_ip: VirtualIp, peers: Vec<VirtualIp>) -> NetworkConfig
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pairing::{encode_invite_v2, encode_pairing_text};
+    use crate::pairing::{decode_envelope, encode_invite_v2, encode_pairing_text};
 
     fn ip(text: &str) -> VirtualIp {
         text.parse().expect("valid test ip")
@@ -156,6 +192,53 @@ mod tests {
                 "never the network or broadcast address"
             );
         }
+    }
+
+    #[test]
+    fn joiner_address_config_accepts_only_2_through_254() {
+        for last in [2u8, 3, 100, 253, 254] {
+            let address = ip(&format!("10.77.0.{last}"));
+            let config = config_for_joiner_address(address).expect("joinable address");
+            assert_eq!(config.virtual_ip, address);
+            assert!(config.peers.is_empty(), "config init writes no peers");
+            config.validate().expect("joiner config validates");
+        }
+        for address in ["10.77.0.1", "10.88.0.2", "10.77.1.2"] {
+            let error = config_for_joiner_address(ip(address)).unwrap_err();
+            assert!(
+                matches!(error, ConfigInitError::InvalidAddress(_)),
+                "{address}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_synced_non_creator_can_invite_the_next_member() {
+        // A (.1) invited B (.2); B imported A's roster and is now `.2`.
+        let b = config_with_peers(ip("10.77.0.2"), vec![ip("10.77.0.1")]);
+        let assigned = crate::roster::next_address(&b).expect("next address");
+        assert_eq!(assigned, ip("10.77.0.3"), "B allocates .3, not .2");
+
+        // B's INVITE carries its own address, C's assigned address and every
+        // known member (including offline A).
+        let mut book = crate::roster::address_book(&b);
+        book.push(assigned);
+        let invite = encode_invite_v2("sdk-invite", b.virtual_ip, assigned, &book);
+        let envelope = decode_envelope(&invite).expect("valid invite");
+        assert_eq!(envelope.ip, ip("10.77.0.2"));
+        assert_eq!(envelope.assigned_ip, Some(ip("10.77.0.3")));
+        assert_eq!(envelope.roster, Some(book.clone()));
+
+        // C imports the roster minus itself.
+        let c = config_for_invite(&invite).expect("C joins from B's invite");
+        assert_eq!(c.virtual_ip, ip("10.77.0.3"));
+        let peers: Vec<VirtualIp> = c.peers.iter().map(|peer| peer.virtual_ip).collect();
+        assert_eq!(peers, vec![ip("10.77.0.2"), ip("10.77.0.1")]);
+        c.validate().expect("C config validates");
+        assert_eq!(
+            envelope.address_summary().as_deref(),
+            Some("本机: .2\n已用: .2, .1, .3\n给你的地址: .3")
+        );
     }
 
     #[test]

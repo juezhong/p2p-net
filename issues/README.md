@@ -27,7 +27,7 @@
 | [012](012-interactive-cli.md) | UX：交互式 CLI |
 | [013](013-zero-handwritten-config.md) | UX：零手写配置 |
 | [014](014-release-rc2.md) | 发布 rc.2 |
-| [015](015-real-two-machine-acceptance.md) | 手工 Gate（rc.3） |
+| [015](015-real-two-machine-acceptance.md) | 手工 Gate（rc.5） |
 | [016](016-no-systemd.md) | UX：完全移除 systemd |
 | [017](017-spec-v01-introduction.md) | 规格：单层交互/XDG/顺序地址/介绍 |
 | [018](018-config-path-privilege.md) | UX：配置路径与免 root |
@@ -37,6 +37,11 @@
 | [022](022-release-rc3.md) | 发布 rc.3 |
 | [023](023-explicit-config-path-and-join-guidance.md) | UX：显式配置路径与加入提示 |
 | [024](024-release-rc4.md) | 发布 rc.4 |
+| [025](025-config-directory-path.md) | UX：配置目录路径与诊断 |
+| [026](026-explicit-pending-and-address-semantics.md) | UX：移除 pending，邀请方分配连续地址 |
+| [027](027-invite-address-lifetime.md) | 地址：邀请失败不占用地址 |
+| [028](028-verify-local-no-release.md) | 本地验证（不发布） |
+| [029](029-release-rc5.md) | 发布 rc.5 |
 
 ## SDK 基线
 

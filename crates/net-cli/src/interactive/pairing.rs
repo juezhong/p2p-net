@@ -4,11 +4,10 @@
 //! is duplicated and the comparison-code confirmation is never skipped.
 
 use net_core::actor::StatusSnapshot;
-use net_core::config::{NetworkConfig, VirtualIp, MAX_PEERS};
+use net_core::config::{NetworkConfig, VirtualIp};
 use net_core::control::ControlResponse;
 use net_core::domain::{Command as CoreCommand, Event, PairAction, PairingPrompt};
-use net_core::pairing::decode_envelope;
-use net_core::roster;
+use net_core::pairing::{address_mismatch_message, decode_envelope};
 
 use crate::client::{self, ClientError};
 use crate::labels::session_state_zh;
@@ -17,6 +16,7 @@ use super::ask_yes_no;
 
 #[derive(Default)]
 struct PairingTexts {
+    peer: Option<VirtualIp>,
     invite: Option<String>,
     reply: Option<String>,
     code: Option<String>,
@@ -36,8 +36,9 @@ fn handle_response(response: &ControlResponse) -> Result<PairingTexts, String> {
     let mut texts = PairingTexts::default();
     for event in &response.events {
         match event {
-            Event::PairingPrompt(PairingPrompt::Invite { text, .. }) => {
+            Event::PairingPrompt(PairingPrompt::Invite { peer, text }) => {
                 println!("邀请码 (INVITE):\n{text}\n");
+                texts.peer = Some(*peer);
                 texts.invite = Some(text.clone());
             }
             Event::PairingPrompt(PairingPrompt::Reply { text, .. }) => {
@@ -108,8 +109,24 @@ fn select_peer(config: &NetworkConfig) -> Result<VirtualIp, String> {
     }
 }
 
+/// Explicit outcome of the comparison-code prompt.
+///
+/// Accepting and rejecting both complete the command successfully, but only an
+/// accepted pairing may report that the INVITE roster was imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    Accepted,
+    Rejected,
+}
+
+impl Confirmation {
+    fn accepted(self) -> bool {
+        matches!(self, Confirmation::Accepted)
+    }
+}
+
 /// Ask the user to compare the 6-digit code and send the confirmation.
-fn confirm_pairing(peer: VirtualIp) -> Result<(), String> {
+fn confirm_pairing(peer: VirtualIp) -> Result<Confirmation, String> {
     let accept = ask_yes_no("两边显示的 6 位比较码一致吗？[y/N]: ", false)?;
     let response = send_command(CoreCommand::Pair {
         peer,
@@ -118,77 +135,93 @@ fn confirm_pairing(peer: VirtualIp) -> Result<(), String> {
     handle_response(&response)?;
     if accept {
         println!("配对确认完成。");
+        Ok(Confirmation::Accepted)
     } else {
         println!("已拒绝本次配对。");
+        Ok(Confirmation::Rejected)
     }
-    Ok(())
 }
 
-/// Allocate the next sequential virtual IP from the startup configuration
-/// plus the engine's live (runtime-registered) peers.
-fn allocate_next_peer(
-    config: &NetworkConfig,
-    runtime_peers: &[VirtualIp],
-) -> Result<VirtualIp, String> {
-    let mut book = config.clone();
-    roster::merge_peers(&mut book, runtime_peers)
-        .map_err(|error| format!("地址簿无效: {error}"))?;
-    if book.peers.len() >= MAX_PEERS {
-        return Err(format!("peer 已达上限 {MAX_PEERS}，无法分配新地址"));
-    }
-    roster::next_address(&book).map_err(|error| format!("地址分配失败: {error}"))
-}
-
-/// Peer IP named by an INVITE, without requiring it in the local config.
-fn invite_peer(invite: &str) -> Result<VirtualIp, String> {
-    let envelope = decode_envelope(invite).map_err(|error| format!("邀请码无效: {error}"))?;
-    envelope
-        .validate()
-        .map_err(|error| format!("邀请码无效: {error}"))?;
-    Ok(envelope.ip)
-}
-
-/// Bare `invite`: allocate the next sequential address, then invite it (020).
-pub(super) fn pair_create(config: &NetworkConfig) -> Result<(), String> {
-    let snapshot = fetch_snapshot()?;
-    let runtime_peers: Vec<VirtualIp> = snapshot.peers.iter().map(|peer| peer.peer).collect();
-    let peer = allocate_next_peer(config, &runtime_peers)?;
+/// Bare `invite`: ask the actor to allocate the next temporary address.
+///
+/// Ticket 027 removed CLI-side allocation: the actor is the single writer and
+/// holds the live reservation table, so two concurrent invites cannot receive
+/// the same address from a stale status snapshot.
+pub(super) fn pair_create() -> Result<(), String> {
+    let response = send_command(CoreCommand::CreateNewInvite)?;
+    let texts = handle_response(&response)?;
+    let Some(peer) = texts.peer else {
+        return Err("引擎没有返回分配地址".to_string());
+    };
+    let Some(invite) = texts.invite.as_deref() else {
+        return Err("引擎没有返回 INVITE".to_string());
+    };
     println!("已分配地址: {peer}");
-    pair_create_for(peer)
+    continue_invite(peer, invite)
 }
 
-/// `invite <IP>` and the allocated path: create an INVITE for `peer` without
-/// allocating a new address, then show the REPLY flow and comparison code.
+/// `invite <IP>`: reuse the configured or already reserved address for `peer`.
 pub(super) fn pair_create_for(peer: VirtualIp) -> Result<(), String> {
     let response = send_command(CoreCommand::Pair {
         peer,
         action: PairAction::CreateInvite,
     })?;
     let texts = handle_response(&response)?;
-    if texts.invite.is_none() {
+    let Some(invite) = texts.invite.as_deref() else {
         return Err("引擎没有返回 INVITE".to_string());
+    };
+    continue_invite(peer, invite)
+}
+
+/// Show the INVITE, take the REPLY and drive the comparison-code confirmation.
+fn continue_invite(peer: VirtualIp, invite: &str) -> Result<(), String> {
+    if let Ok(envelope) = decode_envelope(invite) {
+        if let Some(summary) = envelope.address_summary() {
+            println!("{summary}\n");
+        }
     }
     println!("把上面的 INVITE 发给对方。");
     let reply = super::prompt("对方回复后粘贴 REPLY（直接回车跳过）: ")?;
     if reply.is_empty() {
-        println!("已生成 INVITE；稍后可再执行 `invite` 继续。");
+        // Ticket 027: abandoning the flow releases the temporary address so a
+        // later bare `invite` can reuse it instead of burning a slot.
+        let _ = send_command(CoreCommand::CancelPairing { peer });
+        println!("已取消本次邀请；稍后可再次执行 `invite`。");
         return Ok(());
     }
     let response = send_command(CoreCommand::Pair {
         peer,
         action: PairAction::SubmitReply { reply },
     })?;
-    let texts = handle_response(&response)?;
+    let texts = match handle_response(&response) {
+        Ok(texts) => texts,
+        Err(error) => {
+            let _ = send_command(CoreCommand::CancelPairing { peer });
+            return Err(error);
+        }
+    };
     if texts.code.is_none() {
+        let _ = send_command(CoreCommand::CancelPairing { peer });
         return Err("引擎没有返回比较码".to_string());
     }
-    confirm_pairing(peer)
+    confirm_pairing(peer).map(|_| ())
 }
 
-pub(super) fn pair_join(invite: &str) -> Result<(), String> {
-    // Ticket 020: joining no longer requires the creator to be pre-configured;
-    // the engine registers it and merges the INVITE roster.
-    let remote_ip = invite_peer(invite)?;
+pub(super) fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), String> {
+    // Ticket 026: the joiner pastes the INVITE once. Before pairing, check
+    // that the address the inviter assigned is the address this node
+    // registered with `config init`; otherwise tell the user exactly how to
+    // correct it. The engine repeats the check authoritatively.
+    let envelope = decode_envelope(invite).map_err(|error| format!("邀请码无效: {error}"))?;
+    envelope
+        .validate()
+        .map_err(|error| format!("邀请码无效: {error}"))?;
+    let remote_ip = envelope.ip;
+    if let Some(assigned) = envelope.assigned_ip {
+        if assigned != config.virtual_ip {
+            return Err(address_mismatch_message(assigned, config.virtual_ip));
+        }
+    }
     let response = send_command(CoreCommand::Pair {
         peer: remote_ip,
         action: PairAction::JoinInvite {
@@ -200,7 +233,10 @@ pub(super) fn pair_join(invite: &str) -> Result<(), String> {
         return Err("引擎没有返回 REPLY".to_string());
     }
     println!("把上面的 REPLY 发给对方。");
-    confirm_pairing(remote_ip)
+    if confirm_pairing(remote_ip)?.accepted() {
+        println!("地址簿已从 INVITE 导入。");
+    }
+    Ok(())
 }
 
 /// Bare `disconnect`: ask which configured peer to close, then close it.
@@ -276,60 +312,26 @@ mod tests {
     }
 
     #[test]
-    fn allocator_starts_at_two_and_counts_runtime_peers() {
-        let config = config("10.77.0.1", &[]);
-        assert_eq!(allocate_next_peer(&config, &[]).unwrap(), ip("10.77.0.2"));
-        assert_eq!(
-            allocate_next_peer(&config, &[ip("10.77.0.2"), ip("10.77.0.3")]).unwrap(),
-            ip("10.77.0.4")
-        );
+    fn only_an_accepted_confirmation_reports_the_import() {
+        assert!(Confirmation::Accepted.accepted());
+        assert!(!Confirmation::Rejected.accepted());
     }
 
     #[test]
-    fn allocator_never_reuses_a_hole() {
-        let config = config("10.77.0.1", &["10.77.0.2", "10.77.0.4"]);
-        assert_eq!(allocate_next_peer(&config, &[]).unwrap(), ip("10.77.0.5"));
-    }
-
-    #[test]
-    fn allocator_refuses_when_the_peer_cap_is_reached() {
-        let config = config(
-            "10.77.0.1",
-            &[
-                "10.77.0.2",
-                "10.77.0.3",
-                "10.77.0.4",
-                "10.77.0.5",
-                "10.77.0.6",
-                "10.77.0.7",
-                "10.77.0.8",
-                "10.77.0.9",
-            ],
-        );
-        let error = allocate_next_peer(&config, &[]).unwrap_err();
-        assert!(error.contains("上限"), "{error}");
-    }
-
-    #[test]
-    fn an_invite_from_an_unknown_peer_is_accepted() {
-        // The local config has no peers, but the INVITE names `10.77.0.1`.
+    fn join_with_a_mismatched_assigned_address_points_at_restarting_the_engine() {
+        let config = config("10.77.0.2", &[]);
         let invite = encode_invite_v2(
             "sdk-invite",
             ip("10.77.0.1"),
-            ip("10.77.0.4"),
-            &[ip("10.77.0.1"), ip("10.77.0.4")],
+            ip("10.77.0.3"),
+            &[ip("10.77.0.1"), ip("10.77.0.3")],
         );
-        assert_eq!(invite_peer(&invite).unwrap(), ip("10.77.0.1"));
-    }
-
-    #[test]
-    fn a_legacy_invite_is_still_accepted() {
-        let invite = net_core::pairing::encode_pairing_text("sdk-invite", ip("10.77.0.1"));
-        assert_eq!(invite_peer(&invite).unwrap(), ip("10.77.0.1"));
-    }
-
-    #[test]
-    fn malformed_invites_are_rejected() {
-        assert!(invite_peer("not-an-invite").is_err());
+        let error = pair_join(&config, &invite).unwrap_err();
+        assert_eq!(
+            error,
+            address_mismatch_message(ip("10.77.0.3"), ip("10.77.0.2"))
+        );
+        assert!(error.contains("退出正在运行的引擎"), "{error}");
+        assert!(error.contains("config set-address 10.77.0.3"), "{error}");
     }
 }

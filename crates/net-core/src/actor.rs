@@ -9,7 +9,7 @@
 //! (a new request supersedes the previous one), a 120 s step timeout and a
 //! `Connected` session only after the link reports a usable DATAGRAM size.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,20 +21,21 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 use tracing::{debug, info, warn};
 
-use crate::config::{NetworkConfig, VirtualIp};
+use crate::config::{NetworkConfig, VirtualIp, MAX_PEERS};
+use crate::config_init::derive_self_ip;
 use crate::config_store::{write_peers_atomic, Owner};
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
 use crate::domain::{
     Command, EngineState, Event, PairAction, PairingOrigin, PairingPrompt, SessionState,
 };
 use crate::engine::DataPlaneHandle;
-use crate::error::{NetError, PairingError};
+use crate::error::{ConfigError, NetError, PairingError};
 use crate::introduction::{
     is_deterministic_creator, select_introducer, validate_pair_offer, ControlBody, ControlDedup,
     ControlMessage, ControlTransport,
 };
 use crate::link::{LinkStats, PacketLink};
-use crate::pairing::{decode_envelope, Pairing};
+use crate::pairing::{address_mismatch_message, decode_envelope, Pairing};
 use crate::roster;
 use crate::sdk_link::transport_tuning;
 use crate::util::catch_panic;
@@ -173,6 +174,19 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// One temporary address reserved by an in-flight invitation (ticket 027).
+///
+/// A reservation exists only in the running actor. It is not a configured
+/// peer: `status`/`peers` list it separately so an address that has merely
+/// been handed out in an INVITE is never mistaken for a persisted member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReservationStatus {
+    /// Temporarily reserved virtual IP.
+    pub peer: VirtualIp,
+    /// Session state that currently owns the reservation.
+    pub state: SessionState,
+}
+
 /// Aggregate introduction activity for `status`/`doctor` (ticket 021).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct IntroductionStatus {
@@ -212,6 +226,11 @@ pub struct StatusSnapshot {
     pub engine: EngineState,
     /// One entry per configured peer, in configuration order.
     pub peers: Vec<PeerStatus>,
+    /// Temporary addresses reserved by in-flight invitations, sorted by
+    /// address (ticket 027). Never persisted and released on cancel, reject,
+    /// timeout, connection failure or process exit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reservations: Vec<ReservationStatus>,
     /// Data-plane-wide count of packets with no known destination.
     pub drop_unknown_destination: u64,
     /// Data-plane-wide count of malformed packets (SPEC §5.3).
@@ -360,6 +379,7 @@ impl ActorHandle {
             backend,
             controls: HashMap::new(),
             rosters: HashMap::new(),
+            reservations: HashSet::new(),
             introduced_by: HashMap::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
@@ -457,6 +477,10 @@ struct PairingStart {
     kind: PromptKind,
     invite: Option<String>,
     assignment: Option<(VirtualIp, Vec<VirtualIp>)>,
+    /// Peers to merge into the local address book and persist only after the
+    /// authenticated connection succeeds (ticket 026). Cancellation, failure
+    /// and timeout leave the configuration untouched.
+    commit: Option<Vec<VirtualIp>>,
     origin: PairingOrigin,
     introduced_by: Option<VirtualIp>,
     reply: Option<oneshot::Sender<CommandOutcome>>,
@@ -491,6 +515,8 @@ struct PeerRecord {
     /// When this peer's pairing flow started, for `duration_ms` audit logs.
     started_at: Option<Instant>,
     pending: Option<oneshot::Sender<CommandOutcome>>,
+    /// Peers to commit (persist + broadcast) once the connection succeeds.
+    commit: Option<Vec<VirtualIp>>,
     /// Manual pairing or introduced pairing.
     origin: PairingOrigin,
     /// Introducer for an introduced session.
@@ -507,6 +533,7 @@ impl PeerRecord {
             deadline: None,
             started_at: None,
             pending: None,
+            commit: None,
             origin: PairingOrigin::Manual,
             introduced_by: None,
         }
@@ -583,6 +610,7 @@ impl SessionTable {
                 deadline: Some(deadline),
                 started_at: Some(Instant::now()),
                 pending: None,
+                commit: None,
                 origin: PairingOrigin::Manual,
                 introduced_by: None,
             },
@@ -637,16 +665,6 @@ fn fail_command(
 ) {
     let _ = events.send(Event::Error(error.clone()));
     let _ = reply.send(CommandOutcome::failure(error));
-}
-
-fn ensure_configured(config: &NetworkConfig, peer: VirtualIp) -> Result<(), NetError> {
-    if config.peers.iter().any(|entry| entry.virtual_ip == peer) {
-        Ok(())
-    } else {
-        Err(NetError::Internal(format!(
-            "peer {peer} is not present in the configuration"
-        )))
-    }
 }
 
 /// Which half of an introduced pairing this node is running.
@@ -704,6 +722,9 @@ struct Actor {
     controls: HashMap<VirtualIp, Arc<dyn ControlTransport>>,
     /// Latest address book received from each peer.
     rosters: HashMap<VirtualIp, Vec<VirtualIp>>,
+    /// In-memory temporary addresses reserved by in-flight invitations
+    /// (ticket 027). Dropped with the actor; never written to disk.
+    reservations: HashSet<VirtualIp>,
     /// Peers successfully introduced by an authenticated introducer.
     introduced_by: HashMap<VirtualIp, VirtualIp>,
     /// In-flight introduced pairing per peer (creator or target side).
@@ -783,6 +804,7 @@ impl Actor {
                 let _ = reply.send(CommandOutcome::default());
             }
             Command::Pair { peer, action } => self.handle_pair(peer, action, reply),
+            Command::CreateNewInvite => self.create_invite(None, reply),
             Command::CancelPairing { peer } => self.handle_cancel_pairing(peer, reply),
             Command::Disconnect { peer } => self.handle_disconnect(peer, reply),
             Command::DisconnectAll => self.handle_disconnect_all(reply),
@@ -802,60 +824,170 @@ impl Actor {
         action: PairAction,
         reply: oneshot::Sender<CommandOutcome>,
     ) {
-        // Ticket 020: creating an invite for an unknown peer registers it in
-        // the address book (and persists that) before any INVITE exists;
-        // joining an invite registers the creator and merges its roster.
+        // Ticket 026: nothing is persisted or broadcast until the
+        // authenticated connection succeeds. `commit` carries the peers to
+        // merge on success; cancellation, rejection, timeout and process exit
+        // simply drop it (the address stays available for a later invite).
         match action {
-            PairAction::CreateInvite => {
-                if let Err(error) = self.register_peer_and_persist(peer) {
-                    return fail_command(&self.events, error, reply);
-                }
-                let assigned = peer;
-                let book = roster::address_book(&self.config);
-                let _ = self.start_pairing(PairingStart {
-                    peer,
-                    kind: PromptKind::Invite,
-                    invite: None,
-                    assignment: Some((assigned, book)),
-                    origin: PairingOrigin::Manual,
-                    introduced_by: None,
-                    reply: Some(reply),
-                });
-            }
+            PairAction::CreateInvite => self.create_invite(Some(peer), reply),
             PairAction::JoinInvite { invite } => {
                 let candidates = match self.merge_invite_roster(&invite, peer) {
                     Ok(candidates) => candidates,
                     Err(error) => return fail_command(&self.events, error, reply),
                 };
-                if let Err(error) = self.merge_peers_and_persist(&candidates) {
-                    return fail_command(&self.events, error, reply);
+                // Validate the imported roster now (self/duplicate/subnet/peer
+                // limit) without writing it; the write happens only after the
+                // connection succeeds (ticket 026).
+                let mut probe = self.config.clone();
+                if let Err(error) = roster::merge_peers(&mut probe, &candidates) {
+                    return fail_command(&self.events, error.into(), reply);
                 }
                 let _ = self.start_pairing(PairingStart {
                     peer,
                     kind: PromptKind::Reply,
                     invite: Some(invite),
                     assignment: None,
+                    // Import the INVITE address book only after connecting.
+                    commit: Some(candidates),
                     origin: PairingOrigin::Manual,
                     introduced_by: None,
                     reply: Some(reply),
                 });
             }
-            PairAction::SubmitReply { reply: text } => {
-                if let Err(error) = ensure_configured(&self.config, peer) {
-                    return fail_command(&self.events, error, reply);
+            PairAction::SubmitReply { reply: text } => self.submit_reply(peer, text, reply),
+            PairAction::Confirm { accept } => self.confirm_pairing(peer, accept, reply),
+        }
+    }
+
+    /// Drop a temporary address reservation so a later invite may reuse it
+    /// (ticket 027). Process exit drops the whole table automatically.
+    fn release_reservation(&mut self, peer: VirtualIp) {
+        if self.reservations.remove(&peer) {
+            debug!(
+                peer = %peer,
+                event = "invite_reservation_released",
+                category = "pairing",
+                "temporary invite address returned to the available pool"
+            );
+        }
+    }
+
+    /// Start an invitation, allocating a temporary address when `requested`
+    /// is `None` (bare `invite`) and reserving a lease for a peer that is not
+    /// yet persisted (ticket 027).
+    ///
+    /// This runs inside the actor's serial command loop, so a second bare
+    /// invite sees the first reservation and receives a distinct address even
+    /// before either pairing is confirmed. The reservation is in-memory only
+    /// and is removed when the session ends without a successful commit.
+    fn create_invite(
+        &mut self,
+        requested: Option<VirtualIp>,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
+        let (assigned, needs_commit) = match self.resolve_invite_address(requested) {
+            Ok(resolved) => resolved,
+            Err(error) => return fail_command(&self.events, error, reply),
+        };
+        // The INVITE roster must name the inviter, every known member and the
+        // freshly assigned temporary address (ticket 026 §3, ticket 027).
+        let mut book = roster::address_book(&self.config);
+        if !book.contains(&assigned) {
+            book.push(assigned);
+        }
+        let started = self.start_pairing(PairingStart {
+            peer: assigned,
+            kind: PromptKind::Invite,
+            invite: None,
+            assignment: Some((assigned, book)),
+            commit: needs_commit.then(|| vec![assigned]),
+            origin: PairingOrigin::Manual,
+            introduced_by: None,
+            reply: Some(reply),
+        });
+        if started && needs_commit {
+            self.reservations.insert(assigned);
+        }
+    }
+
+    /// Resolve the address an INVITE should assign.
+    ///
+    /// `None` allocates the next address from configured peers plus live
+    /// reservations. An explicit address (ticket 026 `invite <IP>`) is only
+    /// for an already configured peer or an existing reservation; a brand-new
+    /// member must use bare `invite`, otherwise any same-subnet address could
+    /// be "reserved" and silently skip the address book.
+    fn resolve_invite_address(
+        &self,
+        requested: Option<VirtualIp>,
+    ) -> Result<(VirtualIp, bool), NetError> {
+        match requested {
+            Some(peer) => {
+                if self
+                    .config
+                    .peers
+                    .iter()
+                    .any(|entry| entry.virtual_ip == peer)
+                {
+                    return Ok((peer, false));
                 }
-                self.submit_reply(peer, text, reply)
+                if peer == self.config.virtual_ip {
+                    return Err(ConfigError::PeerIsSelf(peer.get()).into());
+                }
+                if !self.config.virtual_ip.is_same_subnet(peer) {
+                    return Err(ConfigError::PeerNotInSubnet(peer.get()).into());
+                }
+                if self.reservations.contains(&peer) {
+                    return Ok((peer, true));
+                }
+                Err(ConfigError::PeerNotConfigured(peer.get()).into())
             }
-            PairAction::Confirm { accept } => {
-                if let Err(error) = ensure_configured(&self.config, peer) {
-                    return fail_command(&self.events, error, reply);
-                }
-                self.confirm_pairing(peer, accept, reply)
+            None => {
+                self.ensure_may_allocate_new_address()?;
+                self.ensure_invite_capacity()?;
+                let mut reserved: Vec<VirtualIp> = self.reservations.iter().copied().collect();
+                reserved.sort();
+                let assigned = roster::next_address_with_reserved(&self.config, &reserved)?;
+                Ok((assigned, true))
             }
         }
     }
 
-    /// Decode and validate a joining INVITE, returning the peers to register.
+    /// Reject a new invitation when the persisted peers plus live reservations
+    /// already fill the hard peer limit. This is a configuration-category
+    /// error (exit 2), not an internal failure.
+    fn ensure_invite_capacity(&self) -> Result<(), NetError> {
+        let occupied = self
+            .config
+            .peers
+            .len()
+            .saturating_add(self.reservations.len());
+        if occupied >= MAX_PEERS {
+            return Err(ConfigError::TooManyPeers(occupied).into());
+        }
+        Ok(())
+    }
+
+    /// A node may hand out a brand-new address only with a merged address
+    /// book: either it is the initial `.1` creator with no peers, or it has a
+    /// connected control stream **and** has received at least one roster from
+    /// that peer. A control stream alone is not enough—it may still carry a
+    /// stale book.
+    fn ensure_may_allocate_new_address(&self) -> Result<(), NetError> {
+        if !self.controls.is_empty() && !self.rosters.is_empty() {
+            return Ok(());
+        }
+        if self.config.peers.is_empty() && self.config.virtual_ip.to_string() == "10.77.0.1" {
+            return Ok(());
+        }
+        Err(NetError::Internal(
+            "本机已有 peer（或不是初始 .1），但地址簿尚未合并（还没有收到已连接 peer 的 roster）；请先连接并完成地址簿同步后再分配新地址"
+                .to_string(),
+        ))
+    }
+
+    /// Decode and validate a joining INVITE, returning the peers to register
+    /// once the connection succeeds.
     fn merge_invite_roster(
         &self,
         invite: &str,
@@ -872,19 +1004,27 @@ impl Actor {
         }
         if let Some(assigned) = envelope.assigned_ip {
             if assigned != self.config.virtual_ip {
+                return Err(PairingError::InvalidText(address_mismatch_message(
+                    assigned,
+                    self.config.virtual_ip,
+                ))
+                .into());
+            }
+        } else {
+            // SPEC §9.1: legacy INVITEs are decode-only. The old rule derived
+            // the joiner address from the creator's address; this node does
+            // not change its address here, it requires the configuration made
+            // by `config init` to already match that rule.
+            let expected = derive_self_ip(envelope.ip);
+            if expected != self.config.virtual_ip {
                 return Err(PairingError::InvalidText(format!(
-                    "invite assigns {assigned}, but this node is configured as {}",
+                    "旧版 INVITE 未携带 assigned_ip/roster；按 legacy 规则本机地址应为 {expected}，但当前配置为 {}。请退出正在运行的引擎，运行 config set-address {expected} 后重新启动，或让邀请方生成新版 INVITE",
                     self.config.virtual_ip
                 ))
                 .into());
             }
         }
         Ok(envelope.roster.unwrap_or_else(|| vec![envelope.ip]))
-    }
-
-    /// Register one peer in memory and persist it atomically.
-    fn register_peer_and_persist(&mut self, peer: VirtualIp) -> Result<(), NetError> {
-        self.merge_peers_and_persist(&[peer])
     }
 
     /// Merge peers into the address book, then persist the new book.
@@ -894,15 +1034,23 @@ impl Actor {
     fn merge_peers_and_persist(&mut self, peers: &[VirtualIp]) -> Result<(), NetError> {
         let mut next = self.config.clone();
         roster::merge_peers(&mut next, peers)?;
-        if next == self.config {
-            return Ok(());
+        if next != self.config {
+            if let Some(path) = self.config_path.as_deref() {
+                // Only the peer table changes; handwritten `[log]` and runtime
+                // `--virtual-ip/--tun-name/--mtu` overrides are preserved.
+                write_peers_atomic(path, &next.peers, self.owner)?;
+            }
+            self.config = next;
         }
-        if let Some(path) = self.config_path.as_deref() {
-            // Only the peer table changes; handwritten `[log]` and runtime
-            // `--virtual-ip/--tun-name/--mtu` overrides are preserved.
-            write_peers_atomic(path, &next.peers, self.owner)?;
-        }
-        self.config = next;
+        // A roster merge may make a temporarily reserved address a persisted
+        // peer; it must not also remain listed as a pending reservation.
+        let persisted: HashSet<VirtualIp> = self
+            .config
+            .peers
+            .iter()
+            .map(|peer| peer.virtual_ip)
+            .collect();
+        self.reservations.retain(|peer| !persisted.contains(peer));
         Ok(())
     }
 
@@ -912,6 +1060,7 @@ impl Actor {
             kind,
             invite,
             assignment,
+            commit,
             origin,
             introduced_by,
             reply,
@@ -930,6 +1079,7 @@ impl Actor {
         };
         if let Some(record) = self.sessions.get_mut(peer) {
             record.pending = reply;
+            record.commit = commit;
             record.origin = origin;
             record.introduced_by = introduced_by;
         }
@@ -1069,7 +1219,9 @@ impl Actor {
             )));
             record.pairing = None;
             record.deadline = None;
+            record.commit = None;
             record.state = SessionState::Idle;
+            self.release_reservation(peer);
             let _ = self.events.send(idle_event.clone());
             if let Some(reply) = reply.take() {
                 let _ = reply.send(CommandOutcome::success(vec![idle_event]));
@@ -1090,6 +1242,8 @@ impl Actor {
         if let Err(error) = pairing.confirm() {
             record.state = SessionState::Failed;
             record.deadline = None;
+            record.commit = None;
+            self.release_reservation(peer);
             let _ = self.events.send(Event::PeerState {
                 peer,
                 state: SessionState::Failed,
@@ -1151,7 +1305,9 @@ impl Actor {
         )));
         record.pairing = None;
         record.deadline = None;
+        record.commit = None;
         record.state = SessionState::Idle;
+        self.release_reservation(peer);
         let _ = self.events.send(idle_event.clone());
         let _ = reply.send(CommandOutcome::success(vec![idle_event]));
     }
@@ -1233,6 +1389,7 @@ impl Actor {
         }
         self.controls.remove(&peer);
         self.introductions.remove(&peer);
+        self.release_reservation(peer);
         if let Some(plane) = self.data_plane.as_ref() {
             plane.remove_peer(peer);
         }
@@ -1317,9 +1474,11 @@ impl Actor {
                             record.pairing = None;
                             record.job = None;
                             record.deadline = None;
+                            record.commit = None;
                             record.state = SessionState::Failed;
                             record.resolve(CommandOutcome::failure(error.clone()));
                         }
+                        self.release_reservation(peer);
                         if origin == PairingOrigin::Introduced {
                             let introducer = self.control_introducer(peer);
                             self.fail_introduction(peer, introducer, error);
@@ -1379,7 +1538,7 @@ impl Actor {
                             origin = ?origin,
                             "peer connected"
                         );
-                        if let Some(record) = self.sessions.get_mut(peer) {
+                        let commit = if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Connected;
                             record.job = None;
                             record.deadline = None;
@@ -1390,6 +1549,30 @@ impl Actor {
                                 peer,
                                 state: SessionState::Connected,
                             }]));
+                            record.commit.take()
+                        } else {
+                            None
+                        };
+                        // Ticket 026/027: only a successful pairing commits the
+                        // new peer / imported roster to disk and frees the
+                        // temporary reservation. A write failure is surfaced
+                        // but keeps the reservation so the still-connected
+                        // address cannot be handed out again.
+                        match commit {
+                            Some(peers) => match self.merge_peers_and_persist(&peers) {
+                                Ok(()) => self.release_reservation(peer),
+                                Err(error) => {
+                                    warn!(
+                                        peer = %peer,
+                                        event = "roster_commit_failed",
+                                        category = "pairing",
+                                        error = %error,
+                                        "connected but could not persist the address book"
+                                    );
+                                    let _ = self.events.send(Event::Error(error));
+                                }
+                            },
+                            None => self.release_reservation(peer),
                         }
                         let session_id = self
                             .introductions
@@ -1437,8 +1620,10 @@ impl Actor {
                             record.state = SessionState::Failed;
                             record.job = None;
                             record.deadline = None;
+                            record.commit = None;
                             record.resolve(CommandOutcome::failure(error.clone()));
                         }
+                        self.release_reservation(peer);
                         if origin == PairingOrigin::Introduced {
                             let introducer =
                                 introduced_by.unwrap_or_else(|| self.control_introducer(peer));
@@ -1561,7 +1746,15 @@ impl Actor {
         // merges the offered roster. Every other addressed message must come
         // from a peer we already know.
         let is_offer = matches!(&message.body, ControlBody::PairOffer { .. });
-        if !is_offer && ensure_configured(&self.config, message.from).is_err() {
+        let known = self
+            .config
+            .peers
+            .iter()
+            .any(|entry| entry.virtual_ip == message.from)
+            // An introduced target has not persisted the creator yet; the
+            // in-flight introduction is the authority until it succeeds.
+            || self.introductions.contains_key(&message.from);
+        if !is_offer && !known {
             self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
             return;
         }
@@ -1671,11 +1864,11 @@ impl Actor {
             return;
         }
 
-        // Accept the creator's address book first: the target may not know
-        // every member yet, so merge and persist the roster before starting
-        // the JoinInvite (SPEC §9.6.2/§9.6.3). A rejected merge sends a pair
-        // reject and leaves the state untouched.
-        if let Err(error) = self.merge_peers_and_persist(&validated.roster) {
+        // Ticket 027: validate the offered roster without writing it. The
+        // merge/persist happens only after the introduced pairing connects, so
+        // a failed or timed-out introduction leaves no orphan peers.
+        let mut probe = self.config.clone();
+        if let Err(error) = roster::merge_peers(&mut probe, &validated.roster) {
             self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
             warn!(
                 peer = %validated.creator,
@@ -1724,6 +1917,9 @@ impl Actor {
             kind: PromptKind::Reply,
             invite: Some(validated.invite),
             assignment: None,
+            // Merge and persist the offered roster only after the introduced
+            // pairing succeeds (ticket 027); a failure leaves no orphan peer.
+            commit: Some(validated.roster),
             origin: PairingOrigin::Introduced,
             introduced_by: Some(introducer),
             reply: None,
@@ -1853,12 +2049,14 @@ impl Actor {
             .remove(&peer)
             .map(|session| session.session_id().to_string())
             .unwrap_or_default();
+        self.release_reservation(peer);
         if let Some(record) = self.sessions.get_mut(peer) {
             if record.origin == PairingOrigin::Introduced {
                 record.abort_job();
                 record.pairing = None;
                 record.job = None;
                 record.deadline = None;
+                record.commit = None;
                 if record.state == SessionState::Pairing {
                     record.state = SessionState::Failed;
                 }
@@ -2001,6 +2199,7 @@ impl Actor {
             invite: None,
             // The target keeps its already assigned address.
             assignment: Some((target, book)),
+            commit: None,
             origin: PairingOrigin::Introduced,
             introduced_by: Some(introducer),
             reply: None,
@@ -2115,6 +2314,9 @@ impl Actor {
                 plane.remove_peer(peer);
             }
         }
+        if matches!(state, SessionState::Closed | SessionState::Failed) {
+            self.release_reservation(peer);
+        }
     }
 
     fn expire_deadlines(&mut self) {
@@ -2169,6 +2371,8 @@ impl Actor {
             record.abort_job();
             record.pairing = None;
             record.deadline = None;
+            // A timed-out invitation never commits an address (ticket 026).
+            record.commit = None;
             // A pairing step (INVITE/REPLY/confirm wait) returns to `Idle`
             // (SPEC §9.1); a hung connect phase is a terminal failure (§6.4).
             record.state = timed_out_state(previous_state);
@@ -2180,6 +2384,8 @@ impl Actor {
                     plane.remove_peer(peer);
                 }
             }
+            // A timeout never commits the temporary address (ticket 027).
+            self.release_reservation(peer);
             if previous_state == SessionState::Pairing {
                 warn!(
                     peer = %peer,
@@ -2235,6 +2441,15 @@ impl Actor {
                 }
             })
             .collect();
+        let mut reserved: Vec<VirtualIp> = self.reservations.iter().copied().collect();
+        reserved.sort();
+        let reservations = reserved
+            .into_iter()
+            .map(|peer| ReservationStatus {
+                peer,
+                state: self.sessions.state(peer),
+            })
+            .collect();
         let mut introduction = self.intro_stats;
         let malformed = self
             .controls
@@ -2245,6 +2460,7 @@ impl Actor {
         StatusSnapshot {
             engine: self.engine,
             peers,
+            reservations,
             drop_unknown_destination: self
                 .data_plane
                 .as_ref()
@@ -2379,36 +2595,73 @@ mod tests {
         }
     }
 
+    fn invite_text(outcome: &CommandOutcome) -> String {
+        outcome
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::PairingPrompt(PairingPrompt::Invite { text, .. }) => Some(text.clone()),
+                _ => None,
+            })
+            .expect("an INVITE prompt")
+    }
+
+    /// The address named by the INVITE prompt (ticket 027).
+    fn invite_peer(outcome: &CommandOutcome) -> VirtualIp {
+        outcome
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::PairingPrompt(PairingPrompt::Invite { peer, .. }) => Some(*peer),
+                _ => None,
+            })
+            .expect("an INVITE prompt")
+    }
+
     #[tokio::test]
-    async fn create_invite_registers_an_unknown_peer_and_persists_it() {
-        let dir = unique_dir("create-persist");
+    async fn create_invite_defers_persistence_until_the_connection_succeeds() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("create-defer");
         let path = dir.join("config.toml");
         seed_config_file(&path, &creator_config());
-        let handle = persistent_fixture(creator_config(), &path);
+        let node = spawn_node_persistent(&net, creator_config(), &path);
 
-        let command_handle = handle.clone();
-        let invite_task = tokio::spawn(async move {
-            command_handle
-                .execute(Command::Pair {
-                    peer: ip("10.77.0.2"),
-                    action: PairAction::CreateInvite,
-                })
-                .await
-        });
+        let invite = node.handle.execute(Command::CreateNewInvite).await;
+        assert!(invite.error.is_none());
+        let _invite_text = invite_text(&invite);
+        let peer = invite_peer(&invite);
+        assert_eq!(peer, ip("10.77.0.2"));
+        assert!(
+            crate::config::load_config(&path)
+                .expect("load after invite")
+                .peers
+                .is_empty(),
+            "creating an INVITE must not write the peer table"
+        );
+
+        let reply = encode_pairing_text("reply", peer);
+        assert!(node
+            .handle
+            .execute(Command::Pair {
+                peer,
+                action: PairAction::SubmitReply { reply },
+            })
+            .await
+            .error
+            .is_none());
+        let confirmed = node
+            .handle
+            .execute(Command::Pair {
+                peer,
+                action: PairAction::Confirm { accept: true },
+            })
+            .await;
+        assert!(confirmed.error.is_none(), "{:?}", confirmed.error);
 
         let saved = wait_for_persisted_peers(&path, 1).await;
         assert_eq!(saved.virtual_ip, ip("10.77.0.1"));
-        assert_eq!(saved.peers[0].virtual_ip, ip("10.77.0.2"));
-
-        let status = handle.execute(Command::QueryStatus).await;
-        let snapshot = status.status.expect("status snapshot");
-        assert!(snapshot
-            .peers
-            .iter()
-            .any(|peer| peer.peer == ip("10.77.0.2")));
-
-        handle.shutdown().await;
-        let _ = invite_task.await;
+        assert_eq!(saved.peers[0].virtual_ip, peer);
+        node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2434,34 +2687,37 @@ level = "debug"
         )
         .expect("seed config");
 
-        // `run --virtual-ip/--tun-name/--mtu` overrides only the runtime
-        // config; registering a peer must not persist them.
+        // `run --tun-name/--mtu` overrides only the runtime config; committing
+        // a peer must not persist them (SPEC §8.2).
         let runtime = NetworkConfig {
-            virtual_ip: ip("10.77.0.9"),
             tun_name: "overridetun".to_string(),
             mtu: 1000,
             peers: Vec::new(),
             ..creator_config()
         };
-        let handle = persistent_fixture(runtime, &path);
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, runtime, &path);
 
-        let command_handle = handle.clone();
-        let invite_task = tokio::spawn(async move {
-            command_handle
-                .execute(Command::Pair {
-                    peer: ip("10.77.0.2"),
-                    action: PairAction::CreateInvite,
-                })
-                .await
-        });
+        let invite = node.handle.execute(Command::CreateNewInvite).await;
+        assert!(invite.error.is_none());
+        let peer = invite_peer(&invite);
+        assert_eq!(peer, ip("10.77.0.2"));
+        let reply = encode_pairing_text("reply", peer);
+        node.handle
+            .execute(Command::Pair {
+                peer,
+                action: PairAction::SubmitReply { reply },
+            })
+            .await;
+        node.handle
+            .execute(Command::Pair {
+                peer,
+                action: PairAction::Confirm { accept: true },
+            })
+            .await;
         wait_for_persisted_peers(&path, 1).await;
 
         let file = crate::config::read_config_file(&path).expect("raw config");
-        assert_eq!(
-            file.network.virtual_ip,
-            ip("10.77.0.1"),
-            "a runtime --virtual-ip override must not be persisted"
-        );
         assert_eq!(file.tun.name, "handtun0");
         assert_eq!(file.network.mtu, 1000);
         assert_eq!(
@@ -2470,59 +2726,68 @@ level = "debug"
             "the handwritten [log] section must be preserved"
         );
         assert_eq!(file.peers.len(), 1);
-        assert_eq!(file.peers[0].ip, ip("10.77.0.2"));
+        assert_eq!(file.peers[0].ip, peer);
 
-        handle.shutdown().await;
-        let _ = invite_task.await;
+        node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
-    async fn create_invite_writeback_failure_rolls_back_and_reports() {
+    async fn commit_write_failure_surfaces_without_keeping_the_peer() {
         let dir = unique_dir("create-fail");
         // A regular file where the config directory should be makes the
         // atomic write fail without touching any other node's data.
         let blocker = dir.join("blocked");
         std::fs::write(&blocker, b"not a directory").expect("blocker file");
         let path = blocker.join("config.toml");
-        let handle = persistent_fixture(creator_config(), &path);
-        let mut events = handle.subscribe();
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+        let mut events = node.handle.subscribe();
 
-        let outcome = handle
+        let invite = node.handle.execute(Command::CreateNewInvite).await;
+        assert!(invite.error.is_none());
+        let peer = invite_peer(&invite);
+        assert_eq!(peer, ip("10.77.0.2"));
+        let reply = encode_pairing_text("reply", peer);
+        node.handle
             .execute(Command::Pair {
-                peer: ip("10.77.0.2"),
-                action: PairAction::CreateInvite,
+                peer,
+                action: PairAction::SubmitReply { reply },
             })
             .await;
+        // The connection succeeds; only the deferred write fails.
+        let confirmed = node
+            .handle
+            .execute(Command::Pair {
+                peer,
+                action: PairAction::Confirm { accept: true },
+            })
+            .await;
+        assert!(confirmed.error.is_none(), "{:?}", confirmed.error);
 
-        assert!(
-            matches!(outcome.error, Some(NetError::Config(_))),
-            "write failure must surface as a config error: {:?}",
-            outcome.error
-        );
-        assert!(outcome.events.is_empty(), "no INVITE may be produced");
-        // No invite prompt escaped while the write failed.
+        let mut saw_write_error = false;
         while let Ok(event) = events.try_recv() {
-            assert!(
-                !matches!(event, Event::PairingPrompt(PairingPrompt::Invite { .. })),
-                "a failed write must not generate an INVITE"
-            );
+            if matches!(event, Event::Error(NetError::Config(_))) {
+                saw_write_error = true;
+            }
         }
-        let status = handle.execute(Command::QueryStatus).await;
+        assert!(saw_write_error, "the failed write must surface as an error");
+        let status = node.handle.execute(Command::QueryStatus).await;
         assert!(
             status.status.expect("status").peers.is_empty(),
-            "memory must roll back"
+            "a failed commit must not enter the in-memory address book"
         );
         assert!(!path.exists());
 
-        handle.shutdown().await;
+        node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
-    async fn join_invite_merges_the_roster_and_persists_peers() {
+    async fn join_invite_defers_roster_import_until_the_connection_succeeds() {
         use crate::pairing::encode_invite_v2;
 
+        let net = Arc::new(MockNet::default());
         let dir = unique_dir("join-merge");
         let path = dir.join("config.toml");
         let config = NetworkConfig {
@@ -2531,35 +2796,567 @@ level = "debug"
             ..creator_config()
         };
         seed_config_file(&path, &config);
-        let handle = persistent_fixture(config, &path);
+        let node = spawn_node_persistent(&net, config, &path);
         let invite = encode_invite_v2(
             "sdk-invite",
             ip("10.77.0.1"),
             ip("10.77.0.4"),
             &[ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.4")],
         );
+        let creator = ip("10.77.0.1");
 
-        let command_handle = handle.clone();
-        let join_task = tokio::spawn(async move {
-            command_handle
-                .execute(Command::Pair {
-                    peer: ip("10.77.0.1"),
-                    action: PairAction::JoinInvite { invite },
-                })
-                .await
-        });
+        let joined = node
+            .handle
+            .execute(Command::Pair {
+                peer: creator,
+                action: PairAction::JoinInvite { invite },
+            })
+            .await;
+        assert!(joined.error.is_none());
+        assert!(
+            crate::config::load_config(&path)
+                .expect("load after join")
+                .peers
+                .is_empty(),
+            "validating the INVITE must not write the roster yet"
+        );
+
+        let confirmed = node
+            .handle
+            .execute(Command::Pair {
+                peer: creator,
+                action: PairAction::Confirm { accept: true },
+            })
+            .await;
+        assert!(confirmed.error.is_none(), "{:?}", confirmed.error);
 
         let saved = wait_for_persisted_peers(&path, 2).await;
         let peers: Vec<VirtualIp> = saved.peers.iter().map(|peer| peer.virtual_ip).collect();
         assert_eq!(peers, vec![ip("10.77.0.1"), ip("10.77.0.2")]);
 
-        let status = handle.execute(Command::QueryStatus).await;
+        let status = node.handle.execute(Command::QueryStatus).await;
         let snapshot = status.status.expect("status");
         assert_eq!(snapshot.peers.len(), 2);
 
-        handle.shutdown().await;
-        let _ = join_task.await;
+        node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_invite_does_not_write_and_the_peer_can_be_invited_again() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("cancel-invite");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        let first = node.handle.execute(Command::CreateNewInvite).await;
+        assert!(first.error.is_none());
+        let peer = invite_peer(&first);
+        assert_eq!(peer, ip("10.77.0.2"));
+        assert!(crate::config::load_config(&path)
+            .expect("load after invite")
+            .peers
+            .is_empty());
+
+        let cancel = node.handle.execute(Command::CancelPairing { peer }).await;
+        assert!(cancel.error.is_none());
+        assert!(
+            crate::config::load_config(&path)
+                .expect("load after cancel")
+                .peers
+                .is_empty(),
+            "a cancelled invitation must not consume an address"
+        );
+
+        // The same address is allocated again after the cancellation.
+        let again = node.handle.execute(Command::CreateNewInvite).await;
+        assert!(again.error.is_none());
+        assert_eq!(invite_peer(&again), peer);
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn concurrent_bare_invites_reserve_distinct_addresses_before_confirmation() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("concurrent-bare-invite");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        let (first, second) = tokio::join!(
+            node.handle.execute(Command::CreateNewInvite),
+            node.handle.execute(Command::CreateNewInvite),
+        );
+        assert!(first.error.is_none(), "{:?}", first.error);
+        assert!(second.error.is_none(), "{:?}", second.error);
+
+        let mut assigned = vec![invite_peer(&first), invite_peer(&second)];
+        assigned.sort();
+        assert_eq!(
+            assigned,
+            vec![ip("10.77.0.2"), ip("10.77.0.3")],
+            "the actor must serialize allocation and reserve both addresses"
+        );
+        assert!(
+            crate::config::load_config(&path)
+                .expect("load after invites")
+                .peers
+                .is_empty(),
+            "invitations alone must not persist peers"
+        );
+
+        let status = status_of(&node).await;
+        assert!(status.peers.is_empty(), "no peer is confirmed yet");
+        let reserved: Vec<(VirtualIp, SessionState)> = status
+            .reservations
+            .iter()
+            .map(|reservation| (reservation.peer, reservation.state))
+            .collect();
+        assert_eq!(
+            reserved,
+            vec![
+                (ip("10.77.0.2"), SessionState::Pairing),
+                (ip("10.77.0.3"), SessionState::Pairing)
+            ],
+            "status must distinguish pending reservations from persisted peers"
+        );
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_reserved_invite_returns_its_address_to_the_pool() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("cancel-reservation");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        let first = node.handle.execute(Command::CreateNewInvite).await;
+        let peer = invite_peer(&first);
+        assert_eq!(peer, ip("10.77.0.2"));
+        assert_eq!(status_of(&node).await.reservations.len(), 1);
+
+        let cancel = node.handle.execute(Command::CancelPairing { peer }).await;
+        assert!(cancel.error.is_none());
+        assert!(
+            status_of(&node).await.reservations.is_empty(),
+            "cancelling must release the temporary address"
+        );
+
+        let again = node.handle.execute(Command::CreateNewInvite).await;
+        assert_eq!(invite_peer(&again), ip("10.77.0.2"));
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn confirming_persists_the_address_and_the_next_invite_skips_it() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("confirm-reservation");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        let first = node.handle.execute(Command::CreateNewInvite).await;
+        let peer = invite_peer(&first);
+        assert_eq!(peer, ip("10.77.0.2"));
+        let reply = encode_pairing_text("reply", peer);
+        let submitted = node
+            .handle
+            .execute(Command::Pair {
+                peer,
+                action: PairAction::SubmitReply { reply },
+            })
+            .await;
+        assert!(submitted.error.is_none(), "{:?}", submitted.error);
+        let confirmed = node
+            .handle
+            .execute(Command::Pair {
+                peer,
+                action: PairAction::Confirm { accept: true },
+            })
+            .await;
+        assert!(confirmed.error.is_none(), "{:?}", confirmed.error);
+
+        let saved = wait_for_persisted_peers(&path, 1).await;
+        assert_eq!(saved.peers[0].virtual_ip, peer);
+        assert!(
+            status_of(&node).await.reservations.is_empty(),
+            "a confirmed address becomes a persisted peer, not a reservation"
+        );
+
+        // A fresh address now requires a merged roster from a connected peer.
+        // The mock peer half sends its roster; without it the allocator must
+        // refuse (see the dedicated roster test).
+        let roster = ControlMessage::new(
+            "roster-confirm-1",
+            ip("10.77.0.2"),
+            ip("10.77.0.1"),
+            ControlBody::Roster {
+                members: vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                epoch: 1,
+            },
+        );
+        let sender = net
+            .mailboxes
+            .lock()
+            .expect("mock mailbox lock")
+            .get(&(ip("10.77.0.1"), ip("10.77.0.2")))
+            .cloned()
+            .expect("the node has a control mailbox for .2");
+        sender.send(roster).await.expect("deliver roster");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let second = loop {
+            let outcome = node.handle.execute(Command::CreateNewInvite).await;
+            if outcome.error.is_none() {
+                break outcome;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the roster was never merged: {:?}",
+                outcome.error
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(
+            invite_peer(&second),
+            ip("10.77.0.3"),
+            "the committed address must remain allocated"
+        );
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn repeated_invites_for_the_same_peer_reuse_one_reservation() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("repeat-reservation");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        let first = node.handle.execute(Command::CreateNewInvite).await;
+        assert!(first.error.is_none(), "{:?}", first.error);
+        let peer = invite_peer(&first);
+        assert_eq!(peer, ip("10.77.0.2"));
+
+        for _ in 0..2 {
+            let outcome = node
+                .handle
+                .execute(Command::Pair {
+                    peer,
+                    action: PairAction::CreateInvite,
+                })
+                .await;
+            assert!(outcome.error.is_none(), "{:?}", outcome.error);
+            assert_eq!(invite_peer(&outcome), peer);
+        }
+
+        let status = status_of(&node).await;
+        assert_eq!(status.reservations.len(), 1);
+        assert_eq!(status.reservations[0].peer, peer);
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn timed_out_invites_are_not_persisted_and_can_be_reused() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("timeout-reservation");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let node =
+            spawn_node_persistent_timeout(&net, creator_config(), &path, Duration::from_millis(50));
+
+        let first = node.handle.execute(Command::CreateNewInvite).await;
+        assert_eq!(invite_peer(&first), ip("10.77.0.2"));
+        let handle = node.handle.clone();
+        wait_until("the invitation reservation to expire", move || {
+            let handle = handle.clone();
+            Box::pin(async move { status_of_handle(&handle).await.reservations.is_empty() })
+        })
+        .await;
+        assert!(
+            crate::config::load_config(&path)
+                .expect("load after timeout")
+                .peers
+                .is_empty(),
+            "a timed-out invitation must not persist a peer"
+        );
+
+        let again = node.handle.execute(Command::CreateNewInvite).await;
+        assert_eq!(invite_peer(&again), ip("10.77.0.2"));
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn process_restart_discards_temporary_reservations() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("restart-reservation");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+
+        let first_node = spawn_node_persistent(&net, creator_config(), &path);
+        let first = first_node.handle.execute(Command::CreateNewInvite).await;
+        assert_eq!(invite_peer(&first), ip("10.77.0.2"));
+        first_node.handle.shutdown().await;
+        assert!(crate::config::load_config(&path)
+            .expect("load after shutdown")
+            .peers
+            .is_empty());
+
+        // A new actor only knows the persisted configuration, so `.2` is free.
+        let second_node = spawn_node_persistent(&net, creator_config(), &path);
+        let again = second_node.handle.execute(Command::CreateNewInvite).await;
+        assert_eq!(invite_peer(&again), ip("10.77.0.2"));
+
+        second_node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn inviting_a_configured_peer_reuses_its_address_without_writing() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("reinvite-existing");
+        let path = dir.join("config.toml");
+        let config = NetworkConfig {
+            peers: vec![crate::config::PeerConfig {
+                virtual_ip: ip("10.77.0.2"),
+                label: None,
+            }],
+            ..creator_config()
+        };
+        seed_config_file(&path, &config);
+        let node = spawn_node_persistent(&net, config, &path);
+
+        let outcome = node
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.2"),
+                action: PairAction::CreateInvite,
+            })
+            .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let envelope = decode_envelope(&invite_text(&outcome)).expect("valid invite");
+        assert_eq!(envelope.assigned_ip, Some(ip("10.77.0.2")));
+        assert_eq!(
+            crate::config::load_config(&path)
+                .expect("load after re-invite")
+                .peers
+                .len(),
+            1,
+            "re-pairing an existing peer must not add or allocate a peer"
+        );
+        assert!(
+            status_of(&node).await.reservations.is_empty(),
+            "an existing peer is persisted, not a temporary reservation"
+        );
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn merging_a_roster_clears_reservations_for_persisted_peers() {
+        let (mut actor, _events) = bare_actor(creator_config());
+        actor.reservations.insert(ip("10.77.0.2"));
+
+        actor
+            .merge_peers_and_persist(&[ip("10.77.0.2")])
+            .expect("merge");
+
+        assert_eq!(actor.config.peers.len(), 1);
+        assert!(
+            actor.reservations.is_empty(),
+            "a persisted peer must not also be listed as a pending reservation"
+        );
+    }
+
+    #[test]
+    fn the_actor_reports_address_exhaustion_without_allocating() {
+        let config = test_config("10.77.0.1", &["10.77.0.254"]);
+        let (mut actor, _events) = bare_actor(config);
+        // A connected control stream satisfies the fresh-address-book rule,
+        // so the allocator proceeds to the address check.
+        actor.controls.insert(
+            ip("10.77.0.9"),
+            MockControlTransport::new(
+                Arc::new(MockNet::default()),
+                ip("10.77.0.1"),
+                ip("10.77.0.9"),
+            ),
+        );
+        actor
+            .rosters
+            .insert(ip("10.77.0.9"), vec![ip("10.77.0.1"), ip("10.77.0.254")]);
+
+        let error = actor
+            .resolve_invite_address(None)
+            .expect_err("the address book is full");
+        assert!(
+            matches!(error, NetError::Config(ConfigError::AddressExhausted)),
+            "unexpected error: {error:?}"
+        );
+        assert!(actor.reservations.is_empty(), "nothing may be reserved");
+    }
+
+    #[test]
+    fn the_actor_refuses_a_new_reservation_above_the_peer_limit() {
+        let full: Vec<String> = (2..=9).map(|last| format!("10.77.0.{last}")).collect();
+        let peers: Vec<&str> = full.iter().map(String::as_str).collect();
+        let config = test_config("10.77.0.1", &peers);
+        let (mut actor, _events) = bare_actor(config);
+        actor.controls.insert(
+            ip("10.77.0.9"),
+            MockControlTransport::new(
+                Arc::new(MockNet::default()),
+                ip("10.77.0.1"),
+                ip("10.77.0.9"),
+            ),
+        );
+        let roster: Vec<VirtualIp> = actor
+            .config
+            .peers
+            .iter()
+            .map(|peer| peer.virtual_ip)
+            .collect();
+        actor.rosters.insert(ip("10.77.0.9"), roster);
+
+        let error = actor
+            .resolve_invite_address(None)
+            .expect_err("the peer limit is reached");
+        assert!(
+            matches!(error, NetError::Config(ConfigError::TooManyPeers(8))),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            error.exit_code(),
+            2,
+            "peer-limit exhaustion is a stable config-category error"
+        );
+    }
+
+    #[test]
+    fn an_explicit_invite_only_accepts_configured_or_reserved_addresses() {
+        let config = test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]);
+        let (actor, _events) = bare_actor(config);
+
+        // `invite .2` re-pairs an existing configured peer without allocating.
+        assert_eq!(
+            actor.resolve_invite_address(Some(ip("10.77.0.2"))).unwrap(),
+            (ip("10.77.0.2"), false)
+        );
+
+        // An arbitrary same-subnet address is not a new-member invitation.
+        let error = actor
+            .resolve_invite_address(Some(ip("10.77.0.9")))
+            .expect_err("unconfigured addresses must be rejected");
+        assert!(
+            matches!(
+                error,
+                NetError::Config(ConfigError::PeerNotConfigured(address))
+                    if address == ip("10.77.0.9").get()
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_new_address_requires_a_merged_roster_not_just_a_control_stream() {
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        actor.controls.insert(
+            ip("10.77.0.2"),
+            MockControlTransport::new(
+                Arc::new(MockNet::default()),
+                ip("10.77.0.1"),
+                ip("10.77.0.2"),
+            ),
+        );
+
+        let error = actor
+            .resolve_invite_address(None)
+            .expect_err("a control stream without a roster is not a fresh book");
+        assert!(
+            matches!(&error, NetError::Internal(message) if message.contains("地址簿尚未合并")),
+            "unexpected error: {error:?}"
+        );
+
+        actor
+            .handle_roster(ip("10.77.0.2"), vec![ip("10.77.0.1"), ip("10.77.0.2")])
+            .await;
+        let (assigned, needs_commit) = actor
+            .resolve_invite_address(None)
+            .expect("after a roster merge, allocation is allowed");
+        assert_eq!(assigned, ip("10.77.0.3"));
+        assert!(needs_commit);
+    }
+
+    #[tokio::test]
+    async fn legacy_invite_join_requires_the_configured_address_to_match_the_old_rule() {
+        let net = Arc::new(MockNet::default());
+        let config = NetworkConfig {
+            virtual_ip: ip("10.77.0.5"),
+            peers: Vec::new(),
+            ..creator_config()
+        };
+        let node = spawn_node(&net, config);
+        let invite = encode_pairing_text("sdk-invite", ip("10.77.0.1"));
+
+        let outcome = node
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite { invite },
+            })
+            .await;
+        match outcome.error {
+            Some(NetError::Pairing(PairingError::InvalidText(message))) => {
+                assert!(message.contains("旧版 INVITE"), "{message}");
+                assert!(message.contains("本机地址应为 10.77.0.2"), "{message}");
+                assert!(message.contains("当前配置为 10.77.0.5"), "{message}");
+                assert!(
+                    message.contains("config set-address 10.77.0.2"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a legacy mismatch rejection, got {other:?}"),
+        }
+        node.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_invite_join_proceeds_when_the_configured_address_matches() {
+        let net = Arc::new(MockNet::default());
+        let config = NetworkConfig {
+            virtual_ip: ip("10.77.0.2"),
+            peers: Vec::new(),
+            ..creator_config()
+        };
+        let node = spawn_node(&net, config);
+        let invite = encode_pairing_text("sdk-invite", ip("10.77.0.1"));
+
+        let outcome = node
+            .handle
+            .execute(Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::JoinInvite { invite },
+            })
+            .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        node.handle.shutdown().await;
     }
 
     #[tokio::test]
@@ -2576,9 +3373,11 @@ level = "debug"
         seed_config_file(&path, &config);
         let before = std::fs::read(&path).expect("read seed");
         let handle = persistent_fixture(config, &path);
-        let roster: Vec<VirtualIp> = (1..=10)
+        let mut roster: Vec<VirtualIp> = (1..=10)
             .map(|last| ip(&format!("10.77.0.{last}")))
             .collect();
+        // The address book must name the assigned address (ticket 026).
+        roster.push(ip("10.77.0.20"));
         let invite = encode_invite_v2("sdk-invite", ip("10.77.0.1"), ip("10.77.0.20"), &roster);
 
         let outcome = handle
@@ -2632,9 +3431,10 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn pairing_steps_with_an_unknown_peer_are_rejected() {
-        // Ticket 020 lets `CreateInvite`/`JoinInvite` register a new peer, but
-        // later steps must still target a registered peer.
+    async fn pairing_steps_without_a_session_are_rejected() {
+        // Ticket 026 defers persistence, so a peer need not be configured
+        // before it is invited; but a later step still requires a live
+        // pairing session.
         let (handle, _peer) = fixture();
         let outcome = handle
             .execute(Command::Pair {
@@ -2647,11 +3447,11 @@ level = "debug"
         match outcome.error {
             Some(NetError::Internal(message)) => {
                 assert!(
-                    message.contains("not present"),
+                    message.contains("no pairing in progress"),
                     "unexpected message: {message}"
                 );
             }
-            other => panic!("expected an unknown-peer rejection, got {other:?}"),
+            other => panic!("expected a no-session rejection, got {other:?}"),
         }
         // The actor still answers commands afterwards.
         let status = handle.execute(Command::QueryStatus).await;
@@ -3084,6 +3884,17 @@ level = "debug"
         config: NetworkConfig,
         path: &std::path::Path,
     ) -> TestNode {
+        spawn_node_persistent_timeout(net, config, path, PAIRING_TIMEOUT)
+    }
+
+    /// Like [`spawn_node_persistent`] with an explicit pairing step timeout, so
+    /// tests can exercise reservation expiry without waiting 120 seconds.
+    fn spawn_node_persistent_timeout(
+        net: &Arc<MockNet>,
+        config: NetworkConfig,
+        path: &std::path::Path,
+        pairing_timeout: Duration,
+    ) -> TestNode {
         let self_ip = config.virtual_ip;
         let io = MockIo::new();
         let (events, _events_rx) = broadcast::channel(256);
@@ -3100,7 +3911,7 @@ level = "debug"
             config,
             plane,
             events,
-            PAIRING_TIMEOUT,
+            pairing_timeout,
             Some(path.to_path_buf()),
             None,
             backend,
@@ -3441,6 +4252,7 @@ level = "debug"
             }),
             controls: HashMap::new(),
             rosters: HashMap::new(),
+            reservations: HashSet::new(),
             introduced_by: HashMap::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
@@ -3656,28 +4468,27 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn target_accepts_and_merges_an_offer_with_unknown_roster_members() {
+    async fn failed_introduced_offer_leaves_no_orphan_peers() {
         let net = Arc::new(MockNet::default());
         let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.5"]));
-        let dir = unique_dir("offer-merge");
+        let dir = unique_dir("offer-no-orphan");
         let path = dir.join("config.toml");
         let b_config = test_config("10.77.0.5", &["10.77.0.1"]);
         seed_config_file(&path, &b_config);
-        let b = spawn_node_persistent(&net, b_config, &path);
+        // A short timeout proves the failure path without waiting 120 s.
+        let b = spawn_node_persistent_timeout(&net, b_config, &path, Duration::from_millis(500));
         manual_pair(&a, &b).await;
 
-        // A roster whose creator `.3` and member `.4` are not in B's local
-        // address book must still be accepted, merged and persisted.
         let creator = ip("10.77.0.3");
         let extra = ip("10.77.0.4");
         let roster = vec![creator, extra, a.ip, b.ip];
         let invite = encode_invite_v2("offered-invite", creator, b.ip, &roster);
         let message = ControlMessage::new(
-            "offer-merge-1",
+            "offer-no-orphan-1",
             creator,
             b.ip,
             ControlBody::PairOffer {
-                session_id: "s-merge".to_string(),
+                session_id: "s-no-orphan".to_string(),
                 invite,
                 roster,
             },
@@ -3691,27 +4502,72 @@ level = "debug"
             .expect("B has a control mailbox for A");
         sender.send(message).await.expect("inject offer");
 
-        wait_until("B accepts the offer", {
+        wait_until("the introduced offer to fail", {
             let handle = b.handle.clone();
             move || {
                 let handle = handle.clone();
-                Box::pin(async move { status_of_handle(&handle).await.introduction.started >= 1 })
+                Box::pin(async move { status_of_handle(&handle).await.introduction.failed >= 1 })
             }
         })
         .await;
 
-        let saved = wait_for_persisted_peers(&path, 3).await;
-        let mut peers: Vec<VirtualIp> = saved.peers.iter().map(|peer| peer.virtual_ip).collect();
-        peers.sort();
-        assert_eq!(peers, vec![a.ip, creator, extra]);
-
+        let saved = crate::config::load_config(&path).expect("load after failure");
+        assert_eq!(saved.peers.len(), 1, "only the manual peer may persist");
+        assert_eq!(saved.peers[0].virtual_ip, a.ip);
         let status = status_of(&b).await;
         assert!(
-            status.peers.iter().any(|peer| peer.peer == extra),
-            "the previously unknown roster member is now registered"
+            status.reservations.is_empty(),
+            "a failed introduction must not leave a reservation"
         );
 
         for node in [&a, &b] {
+            node.handle.shutdown().await;
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn introduced_pairing_persists_the_roster_only_after_it_connects() {
+        let net = Arc::new(MockNet::default());
+        let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.3", "10.77.0.5"]));
+        let dir = unique_dir("offer-persist");
+        let path = dir.join("config.toml");
+        let b_config = test_config("10.77.0.5", &["10.77.0.1"]);
+        seed_config_file(&path, &b_config);
+        let b = spawn_node_persistent(&net, b_config, &path);
+        // C knows `.4`, but neither A nor B does. The introduced offer is the
+        // only way `.4` can reach B, and it must arrive only after success.
+        let extra = ip("10.77.0.4");
+        let c = spawn_node(
+            &net,
+            test_config("10.77.0.3", &["10.77.0.1", "10.77.0.5", "10.77.0.4"]),
+        );
+
+        // B learns C from A's roster during the manual pairing, but `.4` stays
+        // unknown to both A and B until the introduced pairing commits.
+        manual_pair(&a, &b).await;
+        manual_pair(&a, &c).await;
+
+        // C (`.3`, the smaller address) introduces itself to B through A.
+        wait_connected(&b, c.ip).await;
+        wait_connected(&c, b.ip).await;
+
+        let saved = wait_for_persisted_peers(&path, 3).await;
+        let mut peers: Vec<VirtualIp> = saved.peers.iter().map(|peer| peer.virtual_ip).collect();
+        peers.sort();
+        assert_eq!(
+            peers,
+            vec![a.ip, c.ip, extra],
+            "B persists the introduced creator and the roster's extra member"
+        );
+        let status = status_of(&b).await;
+        assert!(
+            status.peers.iter().any(|peer| peer.peer == extra),
+            "the previously unknown roster member is registered after success"
+        );
+        assert!(status.reservations.is_empty());
+
+        for node in [&a, &b, &c] {
             node.handle.shutdown().await;
         }
         std::fs::remove_dir_all(&dir).ok();

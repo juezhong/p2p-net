@@ -2,7 +2,7 @@
 
 安全 P2P 虚拟网络（L3 TUN / 游戏）
 
-> **状态：v0.1.0-rc.4 发布准备；rc.3 已发布（prerelease）；rc.2 双机通过；rc.4/rc.3 三机介绍与真实 NAT 未验证。** rc.4 新增全局 `--config PATH` 与加入邀请前置提示；Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.3>（rc.4 待发布）。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
+> **状态：v0.1.0-rc.5 已发布（prerelease）；rc.2 双机通过；三机介绍与真实 NAT 未验证。** rc.5 移除 pending、配置初始化只登记地址、邀请方连续分配地址、配对成功后才持久化；Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.5>。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
 
 ## 产品目标
 
@@ -14,47 +14,69 @@
 - 高层结构与不变量：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 当前进度：[docs/STATUS.md](docs/STATUS.md)
 
-## 配置先行快速开始（rc.3，无需手写配置）
+## 配置先行快速开始（rc.5，无需手写配置）
 
-rc.3 起采用**配置先行、单层交互**：普通用户先运行 `p2p-net config init`（唯一的角色选择点），再运行 `sudo p2p-net` 启动引擎。无需手写 `virtual_ip`、`prefix_len`、`mtu` 或 peer 表。
+采用**配置先行、配置与连接分离**：普通用户先运行 `p2p-net config init`（唯一的角色选择点），再运行 `sudo p2p-net` 启动引擎。`config init` 只登记本机地址与已知地址簿，不连接、不配对、不分配其他节点的地址；启动后直接进入命令菜单，用 `invite` / `join` 显式建立连接。无需手写 `virtual_ip`、`prefix_len`、`mtu` 或 peer 表。
 
-1. **创建方**以普通用户运行：
+先运行 `p2p-net config init`，在唯一的角色选择点选择：
 
-   ```bash
-   p2p-net config init     # 选择“创建”
-   sudo p2p-net            # 消费“待创建邀请”标记，自动生成 INVITE
-   ```
+```text
+1) 邀请方：创建网络并邀请其他机器（本机 10.77.0.1）
+2) 加入方：接受邀请（输入邀请方给你的地址，例如 10.77.0.2）
+```
 
-   配置写入 `virtual_ip = 10.77.0.1`；把显示的 INVITE 通过带外渠道发给加入方。
-
-2. **加入方**以普通用户运行，粘贴收到的 INVITE：
+1. **邀请方（A，`.1`）**先启动并生成邀请：
 
    ```bash
-   p2p-net config init     # 选择“加入”，粘贴 INVITE
-   sudo p2p-net            # 消费待办，自动 JoinInvite
+   p2p-net config init     # 选择 1，写入 virtual_ip = 10.77.0.1，peer 表为空
+   sudo p2p-net            # 启动引擎，直接进入命令菜单
+   p2p-net> invite         # 为新成员分配下一个地址（.2）并生成 INVITE
    ```
 
-   加入方必须先取得创建方运行 `sudo p2p-net` 后生成的 INVITE；还没有 INVITE 时按 `Ctrl+C` 退出，取得后重新运行。加入方读取邀请中的 `assigned_ip`/`roster` 生成本机地址与地址簿；INVITE 暂存为配置目录下的 0600 一次性待办文件（路径由 `config path` 与启动提示显示），首次创建/加入动作成功后删除（失败保留），不写日志。
+   菜单会显示末段摘要（`本机: .1` / `已用: .1` / `给你的地址: .2`）。把 INVITE 通过带外渠道发给加入方。
 
-3. 双方按提示交换 REPLY、核对 6 位比较码并确认。`sudo p2p-net` 启动时只消费待办，不再询问角色；待办只在首次创建/加入动作成功后删除，失败时保留到下次启动，也可在命令菜单用 `invite`/`join` 重试。
+2. **加入方（B）**只输入邀请方给出的地址，不粘贴 INVITE：
 
-4. 进入命令菜单后可用 `status`、`peers`、`invite`、`join`、`disconnect`、`doctor`、`config`、`help`、`quit`。菜单只在启动时打印一次，提示符为 `p2p-net> `。
+   ```bash
+   p2p-net config init     # 选择 2，输入 10.77.0.2
+   sudo p2p-net            # 启动引擎，直接进入命令菜单
+   p2p-net> join           # 粘贴一次 INVITE
+   ```
 
-创建方按地址簿顺序分配 `.2`、`.3`…，永不复用离线地址；加入方不得自行推导地址。`.1` 固定为创建方，`.2`–`.254` 共 253 个可加入地址，地址簿含自身最多 254 个；目标 2–5 台、硬上限 8 个 peer，可加入地址用尽后明确报错。
+   引擎校验 INVITE 的 `assigned_ip` 等于本机配置地址，通过后显示 REPLY 与 6 位比较码；**只有确认接受且连接成功后**才把 INVITE 的地址簿导入并提示“地址簿已从 INVITE 导入”，拒绝时不提示。若地址不一致，会提示先退出正在运行的引擎，运行 `config set-address 10.77.0.x`，再重新启动：运行中的引擎只在启动时读取配置，改文件后不会热加载。
+
+3. 邀请方按提示粘贴 REPLY、双方核对 6 位比较码并确认。**只有配对成功才写入 peer 表并广播完整地址簿**；取消/失败/超时/进程退出不写配置，临时地址可再次使用。裸 `invite` 的地址由引擎在单写路径内分配，两个并发邀请也会拿到不同地址（如 `.2`/`.3`）；`status`/`peers` 把“已持久化 peer”和“待确认邀请占用地址（未持久化）”分开展示。
+
+4. 任意已完成一次地址簿同步的节点都可以继续邀请：例如 B 与 A 连通后，B 也可用 `invite` 给 C 分配下一个地址（`.3`）。`.1` 只是最初的网络创建者，不是常驻中心，也不转发数据。
+
+5. 菜单命令：`status`、`peers`、`invite`、`join`、`disconnect`、`doctor`、`config`、`help`、`quit`。菜单只在启动时打印一次，提示符为 `p2p-net> `。
+
+地址规则：邀请方从地址簿取最大末位 `+1`，从 `.2` 开始，`.254` 为最后可加入地址，已持久化地址单调递增且永不复用离线地址；加入方不得自行推导地址。地址簿 = 本机 + 全部已知 peer（含离线成员）。`.1` 固定且永不复用。目标 2–5 台、硬上限 8 个 peer，可加入地址用尽后明确报错。已有 peer 的节点必须先连接到一个 peer 并收到其 roster（完成地址簿合并），才能分配新地址；只有控制连接但尚未收到 roster 时会拒绝分配。初始 `.1` 无 peer 时可直接邀请第一个成员。邀请创建只做会话内临时预留，取消/拒绝/超时/重启即回收；介绍配对同样只在成功后持久化 roster。旧版 INVITE 仅做解码兼容；`join` 时本机已配置地址必须等于旧规则推导值，不匹配会报错，不会自动修改本机地址。
+
+重新配对已有成员时使用 `invite <已有IP>`：只接受已有配置 peer 或当前会话已预留的地址，复用原地址，不分配新地址；对未配置的地址（如地址簿只有 `.1`–`.3` 时输入 `.9`）会报配置类错误并提示新成员改用裸 `invite`。全部节点退出后，2、3 可在没有 1 的情况下互相 `invite <已有IP>` + `join` 重组原网络；1 返回后可和任一成员重新配对。
+
+加入方也可用 `p2p-net config init --address 10.77.0.3` 非交互登记地址；在尚未加入（peer 表为空）时可用 `p2p-net config set-address 10.77.0.3` 纠正地址。已有 peer 时拒绝修改。
 
 配置写在用户自己的 XDG 目录：`$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `~/.config/p2p-net/config.toml`）；`sudo p2p-net` 通过 `SUDO_UID` 读取调用者配置，不写 `/etc` 或 root 配置。文件 0600、新建目录 0700、属主为调用者。路径优先级为 `P2P_NET_CONFIG` > 显式 `--config` > sudo 调用者 XDG > 当前用户 XDG。
 
-需要把配置放到别的目录（例如迁移）时，配置命令和交互模式都支持全局 `--config PATH`：
+需要把配置放到别的目录（例如迁移）时，配置命令和交互模式都支持全局 `--config PATH`。`PATH` 可以是配置文件，也可以是目录：
 
 ```bash
+# 指向目录：写入 /data/p2p-net/config.toml（目录不存在时按尾随 / 创建）
+p2p-net config init --config /data/p2p-net/
+p2p-net config path --config /data/p2p-net/
+sudo p2p-net --config /data/p2p-net/
+
+# 指向文件：行为与 rc.4 相同
 p2p-net config init --config /data/p2p-net/config.toml
-p2p-net config path --config /data/p2p-net/config.toml
 sudo p2p-net --config /data/p2p-net/config.toml
 ```
 
-待办文件（`pending-create`/`pending-join.txt`）与配置同目录；迁移时把两者一起移动。`P2P_NET_CONFIG` 仍可作为环境变量覆盖，但通过 `sudo` 时是否保留取决于 sudo 配置，推荐显式 `--config`。
+目录判定规则：基准路径已存在且是目录，或以 `/` 结尾（即使目录尚不存在），解析为 `<路径>/config.toml`；已存在的普通文件，或不存在但未以 `/` 结尾的路径，视为配置文件本身。已存在但既不是普通文件也不是目录的路径（FIFO、socket、设备等）会明确报“路径类型不支持”，不会落到“配置已存在”。目录内已有 `config.toml` 时仍拒绝静默覆盖。`config init` 打印最终配置文件绝对路径；发生目录规范化时额外打印一行 `配置目录: … → 配置文件: …`。
 
-`p2p-net config path` 打印当前配置路径、来源与待办路径；`p2p-net config show` 打印配置内容（不含 INVITE/REPLY）；`p2p-net config check` 复查。需要自定义参数时，仍可手写配置并用 `p2p-net run --config PATH` 启动（见下方「从源码构建」与 [docs/SPEC.md](docs/SPEC.md) §8.2）。
+配置目录迁移**只需移动 `config.toml`**；不再有 `pending-*` 文件。`P2P_NET_CONFIG` 仍可作为环境变量覆盖，但通过 `sudo` 时是否保留取决于 sudo 配置，推荐显式 `--config`。
+
+`p2p-net config path` 分别打印配置目录与配置文件（含来源）；`p2p-net config show` 打印配置内容（不含 INVITE/REPLY）；`p2p-net config check` 复查。需要自定义参数时，仍可手写配置并用 `p2p-net run --config PATH` 启动（见下方「从源码构建」与 [docs/SPEC.md](docs/SPEC.md) §8.2）。
 
 ## 安装
 
@@ -65,7 +87,7 @@ sudo p2p-net --config /data/p2p-net/config.toml
 从 GitHub Release 下载对应产物。`musl` 为静态链接，不依赖目标机 glibc：
 
 ```bash
-VERSION=v0.1.0-rc.3   # 最新已发布版本（prerelease）
+VERSION=v0.1.0-rc.5   # 最新已发布版本（prerelease）
 # 较新的发行版（glibc ≥ 2.38；旧发行版请用下面的 musl）
 curl -LO "https://github.com/juezhong/p2p-net/releases/download/${VERSION}/p2p-net-${VERSION}-linux-x86_64-gnu"
 # 任意 Linux x86_64（静态，推荐）
@@ -79,6 +101,8 @@ sudo install -m 0755 "p2p-net-${VERSION}-linux-x86_64-musl" /usr/local/bin/p2p-n
 ```
 
 发布产物命名与校验规则见 [docs/ARTIFACTS.md](docs/ARTIFACTS.md)。
+
+升级提示：rc.5 的裸 `invite` 使用新的控制命令 `CreateNewInvite`，旧引擎不认识。升级后请先停止旧引擎再启动新引擎；附着中的引擎不会被 `quit` 停止，需另行结束其进程。不承诺新 CLI 与旧引擎跨版本互通。
 
 ### 从源码构建
 
@@ -113,14 +137,14 @@ label = "desktop"
 
 p2p-net 默认按需运行，不提供常驻服务，也不提供任何服务管理器 unit。TUN 设备、虚拟子网路由与控制 socket 只在进程运行期间存在；`q`、`SIGINT` 或 `SIGTERM` 退出时自动删除，不设 `TUNSETPERSIST`。
 
-首次使用先以普通用户生成配置与待办，再启动引擎：
+首次使用先以普通用户登记本机地址，再启动引擎：
 
 ```bash
-p2p-net config init     # 唯一角色选择点：创建或加入
-sudo p2p-net            # 消费一次性待办，直接进入 INVITE/REPLY 与比较码流程
+p2p-net config init     # 唯一角色选择点：邀请方或加入方（只写 config.toml）
+sudo p2p-net            # 启动引擎，直接进入命令菜单（不生成 INVITE、不分配地址）
 ```
 
-之后再次运行 `sudo p2p-net`（有待办则消费，没有则直接进入命令菜单）。交互式界面可完成配对、查看 peer 与状态；`quit`/`q` 退出时，若引擎由本次启动，会先让引擎走清理路径再退出。
+之后在菜单用 `invite` 生成邀请并分配地址，或 `join` 粘贴一次 INVITE。交互式界面可完成配对、查看 peer 与状态；`quit`/`q` 退出时，若引擎由本次启动，会先让引擎走清理路径再退出。
 
 也可以前台运行引擎；其余子命令都通过本地控制 socket 控制这个进程：
 
@@ -140,7 +164,8 @@ p2p-net disconnect --all       # 断开全部会话，TUN 与 run 保持运行
 手工配对（两台机器反向执行；配对文本不进入配置/日志，只通过用户选择的带外渠道交换）：
 
 ```bash
-# A（也可在交互菜单用 invite，默认自动分配下一个地址）
+# A：为新成员分配地址请用交互菜单的裸 `invite`（actor 分配下一个地址）；
+# 脚本 `pair <PEER> --create` 只用于已有配置 peer 的重新配对。
 p2p-net pair 10.77.0.2 --create
 # B：把 A 的 INVITE 粘贴给 --join
 p2p-net pair 10.77.0.1 --join '<INVITE>'
@@ -150,13 +175,13 @@ p2p-net pair 10.77.0.2 --reply '<REPLY>'
 p2p-net pair 10.77.0.2 --confirm
 ```
 
-`--join`/`--reply` 后接 `-` 可从 stdin 读取文本，避免进入 shell 历史。比较码不一致时必须 `--reject`。唯一落盘例外是加入方从 `config init` 到首次启动之间的一次性 0600 待办，消费后删除。v0.1 不持久化身份或信任，进程重启后会话需重新建立；地址簿地址持久化在配置中。
+`--join`/`--reply` 后接 `-` 可从 stdin 读取文本，避免进入 shell 历史。比较码不一致时必须 `--reject`。配对文本不落盘；只有配对成功后才会把 peer/地址簿写入配置。v0.1 不持久化身份或信任，进程重启后会话需重新建立；地址簿地址持久化在配置中，重启沿用原地址且不重新分配。
 
 三台及以上时，A-B、A-C 手工配对后，B、C 会经 A 的介绍配对自动建立直连；A 只转发配对信令，不转发数据。介绍配对自动确认并**信任介绍人**，只应在自己控制的介绍人网络中使用；首次手工配对仍须核对比较码。
 
 ## 日志与脱敏
 
-日志是 `tracing` 结构化事件，字段包括 `peer`、`session_generation`、`event`、`category`、`duration_ms`。默认不打印公网 IP/端口，也不打印配对文本；`p2p-net run --verbose` 才显示地址与端口，且始终不打印密钥、配对文本、一次性待办内容或 IP 包内容。
+日志是 `tracing` 结构化事件，字段包括 `peer`、`session_generation`、`event`、`category`、`duration_ms`。默认不打印公网 IP/端口，也不打印配对文本；`p2p-net run --verbose` 才显示地址与端口，且始终不打印密钥、配对文本或 IP 包内容。
 
 ## 常见问题
 

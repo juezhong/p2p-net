@@ -28,6 +28,11 @@ pub enum ConfigError {
     /// A peer used the same address as this node.
     #[error("peer {0} equals the local virtual IP")]
     PeerIsSelf(Ipv4Addr),
+    /// An explicit `invite <IP>` named an address that is neither a configured
+    /// peer nor a live temporary reservation. New members must use bare
+    /// `invite` so the actor allocates the next address.
+    #[error("peer {0} is not configured; use bare `invite` to allocate a new address")]
+    PeerNotConfigured(Ipv4Addr),
     /// Two peers shared one virtual IP.
     #[error("duplicate peer {0}")]
     DuplicatePeer(Ipv4Addr),
@@ -48,7 +53,7 @@ pub enum ConfigError {
         "invalid tun interface name {0:?}: must be 1..=15 characters without '/' or whitespace"
     )]
     InvalidTunName(String),
-    /// A configuration or pending file path was unsafe (for example a symlink).
+    /// A configuration file path was unsafe (for example a symlink).
     #[error("unsafe configuration path: {0}")]
     UnsafePath(String),
 }

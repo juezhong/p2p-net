@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use net_core::actor::{PeerStatus, StatusSnapshot};
 use net_core::config::{load_config, NetworkConfig, MIN_MTU};
-use net_core::config_path::resolve_config_path;
+use net_core::config_path::resolve_config_target;
 use net_core::control::default_socket_path;
 use net_core::domain::{Command, SessionState};
 use net_core::tun::{caps_have_net_admin, interface_exists, read_cap_eff, TUN_DEV_PATH};
@@ -125,11 +125,9 @@ impl DoctorEnv {
     /// Collect the real host inputs.
     pub fn production(explicit: Option<&Path>) -> Self {
         // Same resolver as `run`, `config check` and the interactive CLI:
-        // env, explicit `--config`, sudo caller, then current user (ticket 018).
-        let config_path = resolve_config_path(explicit).map(|resolved| resolved.path);
-        let config = config_path
-            .as_deref()
-            .map(|path| load_config(path).map_err(|error| error.to_string()));
+        // env, explicit `--config`, sudo caller, then current user, with a
+        // directory target normalized to `<dir>/config.toml` (ticket 018/025).
+        let (config_path, config) = resolve_doctor_config(explicit);
         let interface_exists = match &config {
             Some(Ok(config)) => {
                 Some(interface_exists(&config.tun_name).map_err(|error| error.to_string()))
@@ -144,6 +142,27 @@ impl DoctorEnv {
             interface_exists,
             daemon: probe_daemon(),
         }
+    }
+}
+
+/// Resolve and load the configuration for the doctor.
+///
+/// An unsupported target (FIFO/socket/device) is surfaced as a configuration
+/// error keyed by its path, so the doctor reports “路径类型不支持” instead of
+/// falling back to the generic “no path” message.
+fn resolve_doctor_config(
+    explicit: Option<&Path>,
+) -> (Option<PathBuf>, Option<Result<NetworkConfig, String>>) {
+    match resolve_config_target(explicit) {
+        Ok(Some(resolved)) => {
+            let config = load_config(&resolved.path).map_err(|error| error.to_string());
+            (Some(resolved.path), Some(config))
+        }
+        Ok(None) => (None, None),
+        Err(error) => (
+            Some(error.path().to_path_buf()),
+            Some(Err(error.to_string())),
+        ),
     }
 }
 
@@ -553,6 +572,7 @@ mod tests {
                 introduced_by: None,
                 control_available: false,
             }],
+            reservations: Vec::new(),
             drop_unknown_destination: 0,
             drop_invalid: 0,
             introduction: net_core::actor::IntroductionStatus::default(),
@@ -714,6 +734,25 @@ mod tests {
         assert!(caps_have_net_admin(0x1000));
         fs::write(&status, "Name:\ttest\n").unwrap();
         assert_eq!(read_cap_eff(&status).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unsupported_config_target_is_a_config_failure() {
+        let dir = unique_dir("special-target");
+        let fifo = dir.join("config.toml");
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("path");
+        // SAFETY: `mkfifo` only reads the NUL-terminated path and mode.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let (path, config) = resolve_doctor_config(Some(&fifo));
+
+        assert_eq!(path.as_deref(), Some(fifo.as_path()));
+        let error = config
+            .expect("config result present")
+            .expect_err("unsupported target");
+        assert!(error.contains("类型不支持"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

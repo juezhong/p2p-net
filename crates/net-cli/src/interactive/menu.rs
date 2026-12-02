@@ -62,11 +62,11 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         usage: "invite [IP]",
-        description: "生成 INVITE；省略 IP 自动分配下一个地址，指定 IP 用于重新配对",
+        description: "生成邀请（为新成员分配地址）",
     },
     CommandEntry {
         usage: "join",
-        description: "粘贴 INVITE，生成 REPLY 并核对比较码",
+        description: "加入网络（粘贴 INVITE）",
     },
     CommandEntry {
         usage: "disconnect <IP> | --all",
@@ -169,7 +169,9 @@ pub(super) fn help_text() -> String {
     for entry in COMMANDS {
         text.push_str(&format!("  {:<32} {}\n", entry.usage, entry.description));
     }
-    text.push_str("提示：`invite` 自动分配下一个地址，`invite <IP>` 重新配对一个 peer；`join` 粘贴 INVITE。\n");
+    text.push_str(
+        "提示：`invite` 为新成员分配下一个地址；`invite <IP>` 复用原地址重新配对已有 peer；`join` 粘贴一次 INVITE。\n",
+    );
     text
 }
 
