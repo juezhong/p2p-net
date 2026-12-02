@@ -37,6 +37,10 @@
 | [022](022-release-rc3.md) | 发布 rc.3 |
 | [023](023-explicit-config-path-and-join-guidance.md) | UX：显式配置路径与加入提示 |
 | [024](024-release-rc4.md) | 发布 rc.4 |
+| [025](025-config-directory-path.md) | UX：配置目录路径与诊断 |
+| [026](026-explicit-pending-and-address-semantics.md) | UX：移除 pending，邀请方分配连续地址 |
+| [027](027-invite-address-lifetime.md) | 地址：邀请失败不占用地址 |
+| [028](028-verify-local-no-release.md) | 本地验证（不发布） |
 
 ## SDK 基线
 
