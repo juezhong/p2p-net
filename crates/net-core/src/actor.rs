@@ -1028,15 +1028,23 @@ impl Actor {
     fn merge_peers_and_persist(&mut self, peers: &[VirtualIp]) -> Result<(), NetError> {
         let mut next = self.config.clone();
         roster::merge_peers(&mut next, peers)?;
-        if next == self.config {
-            return Ok(());
+        if next != self.config {
+            if let Some(path) = self.config_path.as_deref() {
+                // Only the peer table changes; handwritten `[log]` and runtime
+                // `--virtual-ip/--tun-name/--mtu` overrides are preserved.
+                write_peers_atomic(path, &next.peers, self.owner)?;
+            }
+            self.config = next;
         }
-        if let Some(path) = self.config_path.as_deref() {
-            // Only the peer table changes; handwritten `[log]` and runtime
-            // `--virtual-ip/--tun-name/--mtu` overrides are preserved.
-            write_peers_atomic(path, &next.peers, self.owner)?;
-        }
-        self.config = next;
+        // A roster merge may make a temporarily reserved address a persisted
+        // peer; it must not also remain listed as a pending reservation.
+        let persisted: HashSet<VirtualIp> = self
+            .config
+            .peers
+            .iter()
+            .map(|peer| peer.virtual_ip)
+            .collect();
+        self.reservations.retain(|peer| !persisted.contains(peer));
         Ok(())
     }
 
@@ -3141,6 +3149,22 @@ level = "debug"
 
         node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn merging_a_roster_clears_reservations_for_persisted_peers() {
+        let (mut actor, _events) = bare_actor(creator_config());
+        actor.reservations.insert(ip("10.77.0.2"));
+
+        actor
+            .merge_peers_and_persist(&[ip("10.77.0.2")])
+            .expect("merge");
+
+        assert_eq!(actor.config.peers.len(), 1);
+        assert!(
+            actor.reservations.is_empty(),
+            "a persisted peer must not also be listed as a pending reservation"
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@
   - 介绍配对改为：`PairOffer` 通过时只做只读合并校验，连接成功后才合并/持久化 roster 并广播；失败/超时/拒绝不留下孤儿 peer 或预留。目标端在成功前允许来自在途介绍创建方的控制消息。
   - 地址耗尽与 peer 上限仍显式报错。
 - 文档：更新 SPEC §8.1/§9.6.3/§9.7/§11.4/§12.1/§16 与 README；移除 STATUS 中“迁移时连同 `pending-*` 一起移动”的旧表述。
-- 自动化证据（本分支，Linux x86_64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全部通过；唯一用例 **327**（net-core 单元 233、net-cli 单元 71、`config_check` 4、`config_commands` 12、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 3），0 failed / 0 ignored。新增覆盖：并发裸邀请分配 `.2/.3`、取消/超时/重启回收、确认后持久化并分配 `.3`、重复邀请复用一个预留、地址耗尽与 peer 上限、介绍失败无孤儿、介绍成功后才持久化未知 roster 成员。
+- 自动化证据（本分支，Linux x86_64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全部通过；唯一用例 **328**（net-core 单元 234、net-cli 单元 71、`config_check` 4、`config_commands` 12、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 3），0 failed / 0 ignored。新增覆盖：并发裸邀请分配 `.2/.3`、取消/超时/重启回收、确认后持久化并分配 `.3`、重复邀请复用一个预留、地址耗尽与 peer 上限、roster 合并清除已持久化预留、介绍失败无孤儿、介绍成功后才持久化未知 roster 成员。
 - 状态：实现位于 `feat/027-address-lifetime` 分支，尚未推送/合并；`netns_e2e` 超大包子断言仍按既有原因 SKIP。真实双机/三机与真实 NAT 仍归票 015。
 
 ## 2026-12-02：v0.1.0-rc.4 发布准备
