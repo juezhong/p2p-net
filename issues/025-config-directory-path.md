@@ -1,9 +1,10 @@
 ---
 id: 025
 title: 配置路径支持目录并明确诊断
-status: open
+status: closed
 blocked_by: []
 blocks: [028]
+assignee: Claude Code
 ---
 
 # 配置路径支持目录并明确诊断
@@ -50,3 +51,10 @@ config init: 配置已存在：/…/binarys/net/（拒绝静默覆盖）
 - `p2p-net config init --config /data/p2p-net/` 正常在 `/data/p2p-net/config.toml` 写配置与待办。
 - `sudo p2p-net --config /data/p2p-net/` 读取同一文件。
 - 错误信息能区分“目录已规范化为配置文件”“配置文件已存在”“路径类型不支持”。
+
+## Resolution
+
+- 分支：`feat/025-config-directory`；提交 `e90e102`；合入 `02fcaf6`。
+- 实现：`config_path` 增加目录目标规范化（已存在目录或尾随 `/` → `<dir>/config.toml`；FIFO/socket/设备明确拒绝）；`config init/path/show/check`、`run`、`doctor`、交互模式统一使用最终配置文件；目录内已有 `config.toml` 仍拒绝覆盖；诊断打印配置目录/配置文件与来源。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；集成后 324 唯一用例（rc.5 全分支最终为 333）。
+- 遗留：无功能遗留；真实多机验收归票 015。

@@ -1,9 +1,10 @@
 ---
 id: 026
 title: 移除 pending，邀请方分配连续地址
-status: open
+status: closed
 blocked_by: []
 blocks: [028]
+assignee: Claude Code
 ---
 
 # 移除 pending，邀请方分配连续地址
@@ -102,3 +103,11 @@ rc.4 实测中，`sudo p2p-net` 因默认配置目录里遗留的 `pending-creat
 - 任意已同步节点都能邀请，并分到连续、未被占用的地址；B-C 互相记录全部成员。
 - 地址输入错误时能用 `config set-address` 纠正；INVITE 与本机地址不匹配时有明确提示。
 - 配置目录迁移只需移动 `config.toml`。
+
+## Resolution
+
+- 分支：`feat/026-address-init`；提交 `ace7087`（合并 `9d067e7`）；合入集成 `7679966`；审查修复 `0c2bae9`/`c3d8f14`。
+- 实现：删除全部 pending 机制；`config init` 只写 `config.toml`（邀请方 `.1`、加入方只登记 `.2`–`.254` 地址）；新增 `config init --address` 与 `config set-address`；UI 统一“邀请方/加入方”；裸 `invite` 由 actor 单写路径连续分配，任意已同步节点可邀请；`invite <IP>` 仅复用已配置/已预留地址；INVITE 地址段使用末段编码并保留完整 IP/legacy 解码；只有配对成功才写 peer 表并广播 roster；配置与连接分离写入 SPEC/README。
+- 审查修复：roster 同步门禁改为“已连接控制流 + 至少一次 roster 合并”；peer 上限改配置类错误；显式未配置地址拒绝；legacy join 校验旧推导地址；拒绝配对不再误报导入成功；地址不匹配提示需退出引擎、`config set-address`、重启；集中末段格式化与错误文案。
+- 验证：集成后 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；最终 333 唯一用例，0 failed / 0 ignored。
+- 已知限制：附着旧引擎的 Ctrl+C 延迟回收、旧引擎不认识 `CreateNewInvite`，均已在 STATUS/SPEC 如实记录，不声称跨版本/立即回收；真实多机归票 015。

@@ -1,9 +1,10 @@
 ---
 id: 027
 title: 邀请地址只在配对成功后持久化
-status: open
+status: closed
 blocked_by: [026]
 blocks: [028]
+assignee: Claude Code
 ---
 
 # 邀请地址只在配对成功后持久化
@@ -49,3 +50,10 @@ blocks: [028]
 
 - 附着的引擎（不是本次交互进程拉起的 `run`）在配对提示处按 Ctrl+C 时，交互进程直接退出，**不会**向引擎发送 `CancelPairing`；该临时预留要等 120 s 步骤超时才回收，不是立即释放。
 - 由本次交互拉起的引擎会收到 SIGTERM 并走正常停止路径，actor 退出时预留随之释放。SPEC §9.1/§9.7 中“Ctrl+C 即回收”只对能正常清理的路径成立，不能据此声称附着路径立即释放。
+
+## Resolution
+
+- 分支：`feat/027-address-lifetime`；提交 `912b1f5`、`3aafeac`；合入 `4fe4cf8`；审查修复 `0c2bae9`/`c3d8f14`。
+- 实现：actor 新增仅内存的临时预留表；裸 `invite` 通过 `CreateNewInvite` 在 actor 单写路径上基于“持久地址簿 + 活跃预留”分配，两个并发邀请得到 `.2/.3`；取消/拒绝/失败/超时/引擎停止释放预留；只有确认配对成功才持久化并广播；`invite <IP>` 复用原地址；`status`/`peers` 区分已持久化 peer 与待确认预留；介绍配对仅在连接成功后合并/持久化 roster，失败无孤儿；roster 合并转正时清理预留。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；最终 333 唯一用例，0 failed / 0 ignored。新增覆盖并发邀请、取消/超时/重启回收、确认后 `.3`、预留转正、介绍失败回滚。
+- 已知限制：附着模式 Ctrl+C 的预留回收最多延迟 120 s（已在 STATUS 记录）；真实多机介绍与 NAT 归票 015。

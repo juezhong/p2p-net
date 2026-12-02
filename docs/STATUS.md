@@ -270,9 +270,9 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [023](../issues/023-explicit-config-path-and-join-guidance.md) | UX | 显式配置路径与加入提示 | closed（`000fc90`） |
 | [024](../issues/024-release-rc4.md) | 发布 | rc.4 构建与发布 | closed（tag `v0.1.0-rc.4`） |
 | 025 | 配置 | 配置路径支持目录 | closed（`02fcaf6`） |
-| 026 | 多节点 | 移除 pending、邀请方连续分配、配对成功才持久化 | closed（`7679966`） |
-| [027](../issues/027-invite-address-lifetime.md) | 地址生命周期 | 邀请地址临时预留、确认后持久化、介绍配对延迟提交 | 已合入 rc.5 分支基线（`4fe4cf8`），待整体验收/发布 |
-| [028](../issues/028-verify-local-no-release.md) | 验证 | 本地构建与单机流程验证（不发布） | 本地验证完成（`feat/028-local-verify`）；真实多机待 015 |
+| 026 | 多节点 | 移除 pending、邀请方连续分配、配对成功才持久化 | closed（`7679966`，审查修复 `c3d8f14`） |
+| [027](../issues/027-invite-address-lifetime.md) | 地址生命周期 | 邀请地址临时预留、确认后持久化、介绍配对延迟提交 | closed（`4fe4cf8`，审查修复 `c3d8f14`） |
+| [028](../issues/028-verify-local-no-release.md) | 验证 | 本地构建与单机流程验证（不发布） | closed（`28dfcf8`，审查修复 `c3d8f14`）；真实多机待 015 |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 

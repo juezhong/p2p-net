@@ -1,9 +1,10 @@
 ---
 id: 028
 title: 本地验证配置与启动修复（不发布）
-status: open
+status: closed
 blocked_by: [025, 026, 027]
 blocks: [015]
+assignee: Claude Code
 ---
 
 # 本地验证配置与启动修复（不发布）
@@ -44,3 +45,10 @@ blocks: [015]
 
 - 附着的引擎在配对提示处 Ctrl+C 不会立即取消配对，临时预留最多保留到 120 s 超时；本地验证只覆盖正常取消/退出路径，不声称附着路径立即释放。
 - 新 CLI 的裸 `invite` 使用 `CreateNewInvite`，不兼容已在运行的旧引擎；升级后必须先停止旧引擎再启动新引擎，不验证也不承诺跨版本互通。
+
+## Resolution
+
+- 分支：`feat/028-local-verify`；提交 `0b59069`；合入 `28dfcf8`；审查修复 `0c2bae9`/`c3d8f14`。
+- 验证：`cargo build --locked --release` 通过；`target/release/p2p-net --version` 为 `p2p-net 0.1.0`；`cargo fmt/clippy/test` 全绿，最终 333 唯一用例。单机实测覆盖目录配置、`--address`/`set-address`、无 pending、三配置目录、迁移、非 root 与真实 sudo 启动头、userns 菜单、sudo 单机 invite/取消/quit 清理。
+- 文档：`docs/STATUS.md` 记录 rc.5 本地验证与限制；票 015 更新为 rc.5 流程（`blocked_by: [028]`）；未创建 tag、未发布 Release、未下载资产。
+- 未验证：真实双机/三机、LAN/NAT/CGNAT、`NoDirectPath`、重连、跨平台；全部归票 015，真实多机证据不得由本票替代。
