@@ -38,9 +38,10 @@ pub struct Owner {
 /// Write `config` to `path` atomically, then re-read and compare it.
 ///
 /// The rendered TOML is written with mode 0600 to a temporary file in the same
-/// directory and renamed into place. A symlink at `path` is rejected instead
-/// of followed. After the rename the file is parsed again; a serializer bug
-/// must not leave a config the engine would reject unknown.
+/// directory, verified *before* the rename, and then renamed into place. A
+/// symlink at `path` is rejected instead of followed. Verifying the temporary
+/// file means a serializer bug can never replace a good config with one the
+/// engine would reject unknown.
 pub fn write_config_atomic(
     path: &Path,
     config: &NetworkConfig,
@@ -48,15 +49,54 @@ pub fn write_config_atomic(
 ) -> Result<(), ConfigError> {
     config.validate()?;
     let text = render_config(config)?;
-    write_secret_file(path, text.as_bytes(), owner)?;
+    let expected = config.clone();
+    let verify = move |temp: &Path| -> Result<(), ConfigError> {
+        if load_config(temp)? != expected {
+            return Err(ConfigError::Io(
+                "generated config did not roundtrip through TOML".to_string(),
+            ));
+        }
+        Ok(())
+    };
+    write_secret_file_inner(
+        path,
+        text.as_bytes(),
+        owner,
+        WriteMode::Replace,
+        Some(&verify),
+    )
+}
 
-    let reloaded = load_config(path)?;
-    if reloaded != *config {
-        return Err(ConfigError::Io(
-            "generated config did not roundtrip through TOML".to_string(),
-        ));
-    }
-    Ok(())
+/// Write a brand-new configuration without ever replacing an existing entry.
+///
+/// `config init` uses this: the temporary file is created with `O_EXCL` and
+/// linked into place (`link(2)` fails with `EEXIST` if anything exists), so a
+/// concurrent `config init` or an engine write-back cannot be silently
+/// overwritten after the last "does it exist?" check. The file is still
+/// validated through a same-directory temporary file before the link.
+pub fn write_config_atomic_new(
+    path: &Path,
+    config: &NetworkConfig,
+    owner: Option<Owner>,
+) -> Result<(), ConfigError> {
+    config.validate()?;
+    let text = render_config(config)?;
+    let expected = config.clone();
+    let verify = move |temp: &Path| -> Result<(), ConfigError> {
+        if load_config(temp)? != expected {
+            return Err(ConfigError::Io(
+                "generated config did not roundtrip through TOML".to_string(),
+            ));
+        }
+        Ok(())
+    };
+    write_secret_file_inner(
+        path,
+        text.as_bytes(),
+        owner,
+        WriteMode::CreateNew,
+        Some(&verify),
+    )
 }
 
 /// Replace only `[[peers]]` in an existing configuration file.
@@ -84,8 +124,33 @@ pub fn write_peers_atomic(
     // overrides, so an override cannot make an invalid peer set look valid.
     let expected = file.clone().into_network_config()?;
     let text = render_config_file(&file)?;
-    write_secret_file(path, text.as_bytes(), owner)?;
+    {
+        let expected = expected.clone();
+        let verify = move |temp: &Path| -> Result<(), ConfigError> {
+            if read_config_file(temp)?.into_network_config()? != expected {
+                return Err(ConfigError::Io(
+                    "peer write-back did not roundtrip through TOML".to_string(),
+                ));
+            }
+            Ok(())
+        };
+        write_secret_file_inner(
+            path,
+            text.as_bytes(),
+            owner,
+            WriteMode::Replace,
+            Some(&verify),
+        )?;
+    }
 
+    // Re-read after the rename as a defense in depth. If it fails, the caller
+    // must treat the write as failed and reconcile memory from disk: the
+    // rename may already have replaced the file.
+    if readback_failure_injected() {
+        return Err(ConfigError::Io(
+            "peer write-back read-back failed".to_string(),
+        ));
+    }
     let reloaded = read_config_file(path)?.into_network_config()?;
     if reloaded != expected {
         return Err(ConfigError::Io(
@@ -109,8 +174,30 @@ pub fn write_virtual_ip_atomic(
     file.network.virtual_ip = virtual_ip;
     let expected = file.clone().into_network_config()?;
     let text = render_config_file(&file)?;
-    write_secret_file(path, text.as_bytes(), owner)?;
+    {
+        let expected = expected.clone();
+        let verify = move |temp: &Path| -> Result<(), ConfigError> {
+            if read_config_file(temp)?.into_network_config()? != expected {
+                return Err(ConfigError::Io(
+                    "address write-back did not roundtrip through TOML".to_string(),
+                ));
+            }
+            Ok(())
+        };
+        write_secret_file_inner(
+            path,
+            text.as_bytes(),
+            owner,
+            WriteMode::Replace,
+            Some(&verify),
+        )?;
+    }
 
+    if readback_failure_injected() {
+        return Err(ConfigError::Io(
+            "address write-back read-back failed".to_string(),
+        ));
+    }
     let reloaded = read_config_file(path)?.into_network_config()?;
     if reloaded != expected {
         return Err(ConfigError::Io(
@@ -130,18 +217,103 @@ pub fn write_secret_file(
     contents: &[u8],
     owner: Option<Owner>,
 ) -> Result<(), ConfigError> {
+    write_secret_file_inner(path, contents, owner, WriteMode::Replace, None)
+}
+
+/// Whether the final rename/link may replace an existing target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    /// Replace the target atomically (`rename`).
+    Replace,
+    /// Create the target only if absent (`link`, which is atomic).
+    CreateNew,
+}
+
+// Tracks a read-back failure injected by a test (see `inject_readback_failure`).
+#[cfg(test)]
+thread_local! {
+    static READBACK_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Make the next atomic write report a post-rename read-back failure.
+///
+/// Tests use this to exercise the "rename succeeded, read-back failed" state
+/// without a real I/O fault.
+#[cfg(test)]
+pub(crate) fn inject_readback_failure() {
+    READBACK_FAILURES.with(|failures| failures.set(failures.get().saturating_add(1)));
+}
+
+fn readback_failure_injected() -> bool {
+    #[cfg(test)]
+    {
+        READBACK_FAILURES.with(|failures| {
+            let remaining = failures.get();
+            if remaining == 0 {
+                false
+            } else {
+                failures.set(remaining - 1);
+                true
+            }
+        })
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Validates the temporary file before it is linked or renamed into place.
+type TempVerifier<'a> = &'a dyn Fn(&Path) -> Result<(), ConfigError>;
+
+fn write_secret_file_inner(
+    path: &Path,
+    contents: &[u8],
+    owner: Option<Owner>,
+    mode: WriteMode,
+    verify: Option<TempVerifier<'_>>,
+) -> Result<(), ConfigError> {
     ensure_parent_dir(path, owner)?;
     let temp = write_temp_file(path, contents, owner)?;
-    match fs::rename(&temp, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
+    if let Some(verify) = verify {
+        if let Err(error) = verify(&temp) {
             let _ = fs::remove_file(&temp);
-            Err(ConfigError::Io(format!(
-                "rename {} to {} failed: {error}",
-                temp.display(),
-                path.display()
-            )))
+            return Err(error);
         }
+    }
+    match mode {
+        WriteMode::Replace => match fs::rename(&temp, path) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                Err(ConfigError::Io(format!(
+                    "rename {} to {} failed: {error}",
+                    temp.display(),
+                    path.display()
+                )))
+            }
+        },
+        WriteMode::CreateNew => match fs::hard_link(&temp, path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&temp);
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&temp);
+                Err(ConfigError::Io(format!(
+                    "refusing to overwrite existing {}",
+                    path.display()
+                )))
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                Err(ConfigError::Io(format!(
+                    "link {} to {} failed: {error}",
+                    temp.display(),
+                    path.display()
+                )))
+            }
+        },
     }
 }
 
@@ -549,6 +721,122 @@ level = "info"
                 dir.display()
             );
         }
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn write_config_atomic_new_refuses_to_replace_an_existing_config() {
+        let base = unique_dir("create-new-existing");
+        let path = base.join("config.toml");
+        let existing = config();
+        write_config_atomic(&path, &existing, None).expect("seed config");
+        let before = std::fs::read(&path).expect("read seed");
+
+        let mut replacement = config();
+        replacement.name = "replacement".to_string();
+        let error =
+            write_config_atomic_new(&path, &replacement, None).expect_err("must not overwrite");
+
+        assert!(matches!(error, ConfigError::Io(_)), "{error:?}");
+        assert_eq!(std::fs::read(&path).expect("read after"), before);
+        assert_eq!(load_config(&path).expect("reload"), existing);
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn concurrent_new_config_writes_create_exactly_one_valid_config() {
+        use std::sync::{Arc, Barrier};
+
+        let base = unique_dir("create-new-concurrent");
+        let path = base.join("config.toml");
+        let barrier = Arc::new(Barrier::new(2));
+
+        let mut left = config();
+        left.name = "left".to_string();
+        let mut right = config();
+        right.name = "right".to_string();
+
+        let run = |config: NetworkConfig| {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                write_config_atomic_new(&path, &config, None)
+            })
+        };
+        let left = run(left);
+        let right = run(right);
+        let left = left.join().expect("left thread");
+        let right = right.join().expect("right thread");
+
+        assert!(
+            left.is_ok() ^ right.is_ok(),
+            "exactly one concurrent config init may win: left={left:?} right={right:?}"
+        );
+        let saved = load_config(&path).expect("exactly one valid config");
+        assert!(
+            saved.name == "left" || saved.name == "right",
+            "the winner must be written intact: {saved:?}"
+        );
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn readback_failure_is_reported_as_a_persistence_failure_on_new_disk_content() {
+        let base = unique_dir("readback-fail");
+        let path = base.join("config.toml");
+        let peers = vec![PeerConfig {
+            virtual_ip: "10.77.0.2".parse().unwrap(),
+            label: None,
+        }];
+        // Seed a config whose peer table is empty.
+        let mut seed = config();
+        seed.peers.clear();
+        write_config_atomic(&path, &seed, None).expect("seed config");
+
+        inject_readback_failure();
+        let error = write_peers_atomic(&path, &peers, None).expect_err("injected read-back fails");
+
+        assert!(matches!(error, ConfigError::Io(_)), "{error:?}");
+        // The rename already happened, so disk has the new content. The actor
+        // must reconcile its memory from disk rather than keep the old config.
+        let on_disk = load_config(&path).expect("disk stays readable");
+        assert_eq!(on_disk.peers.len(), 1);
+        assert_eq!(on_disk.peers[0].virtual_ip, "10.77.0.2".parse().unwrap());
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn virtual_ip_readback_failure_is_reported_as_a_persistence_failure() {
+        let base = unique_dir("vip-readback-fail");
+        let path = base.join("config.toml");
+        write_config_atomic(&path, &config(), None).expect("seed config");
+        let new_ip: VirtualIp = "10.77.0.9".parse().unwrap();
+
+        inject_readback_failure();
+        let error =
+            write_virtual_ip_atomic(&path, new_ip, None).expect_err("injected read-back fails");
+
+        assert!(matches!(error, ConfigError::Io(_)), "{error:?}");
+        // The rename already happened; the caller must treat this as a failed
+        // write while the disk (not the old in-memory value) is authoritative.
+        assert_eq!(
+            load_config(&path).expect("disk stays readable").virtual_ip,
+            new_ip
+        );
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn write_config_atomic_new_roundtrips_and_sets_permissions() {
+        let base = unique_dir("create-new-ok");
+        let path = base.join("p2p-net").join("config.toml");
+
+        write_config_atomic_new(&path, &config(), None).expect("write new config");
+
+        assert_eq!(mode(&path), SECRET_FILE_MODE);
+        assert_eq!(mode(&base.join("p2p-net")), CONFIG_DIR_MODE);
+        assert_eq!(load_config(&path).expect("reload"), config());
         fs::remove_dir_all(&base).ok();
     }
 

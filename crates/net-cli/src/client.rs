@@ -132,6 +132,17 @@ pub(crate) fn peers_report(snapshot: &StatusSnapshot) -> String {
             output.push('\n');
         }
     }
+    if !snapshot.unpersisted_peers.is_empty() {
+        output.push_str(&format!(
+            "已连接但未持久化: {}\n",
+            snapshot.unpersisted_peers.len()
+        ));
+        for peer in &snapshot.unpersisted_peers {
+            output.push_str(&format!(
+                "peer {peer}: 已连接（地址簿未保存，后续成功写盘后会持久化）\n"
+            ));
+        }
+    }
     if !snapshot.reservations.is_empty() {
         output.push_str(&format!(
             "待确认邀请占用地址: {}\n",
@@ -299,6 +310,12 @@ pub(crate) fn print_status(snapshot: &StatusSnapshot) {
             peer.stats.drop_reconnecting
         );
     }
+    if !snapshot.unpersisted_peers.is_empty() {
+        println!("已连接但未持久化: {}", snapshot.unpersisted_peers.len());
+        for peer in &snapshot.unpersisted_peers {
+            println!("peer {peer}: 已连接（地址簿未保存，后续成功写盘后会持久化）");
+        }
+    }
     if !snapshot.reservations.is_empty() {
         println!("待确认邀请占用地址: {}", snapshot.reservations.len());
         for reservation in &snapshot.reservations {
@@ -355,6 +372,8 @@ mod tests {
                     control_available: false,
                 },
             ],
+            unpersisted_peers: Vec::new(),
+            config_path: None,
             reservations: Vec::new(),
             drop_unknown_destination: 7,
             drop_invalid: 9,
@@ -483,10 +502,26 @@ mod tests {
     }
 
     #[test]
+    fn peers_report_lists_a_connected_but_unpersisted_peer() {
+        let mut snapshot = snapshot();
+        snapshot.unpersisted_peers = vec![vip("10.77.0.4")];
+
+        let report = peers_report(&snapshot);
+
+        assert!(report.contains("已连接但未持久化: 1"), "{report}");
+        assert!(
+            report.contains("peer 10.77.0.4: 已连接（地址簿未保存"),
+            "{report}"
+        );
+    }
+
+    #[test]
     fn empty_peer_list_is_reported_explicitly() {
         let report = peers_report(&StatusSnapshot {
             engine: EngineState::Running,
             peers: Vec::new(),
+            unpersisted_peers: Vec::new(),
+            config_path: None,
             reservations: Vec::new(),
             drop_unknown_destination: 0,
             drop_invalid: 0,
@@ -500,6 +535,8 @@ mod tests {
         let report = peers_report(&StatusSnapshot {
             engine: EngineState::Running,
             peers: Vec::new(),
+            unpersisted_peers: Vec::new(),
+            config_path: None,
             reservations: vec![net_core::actor::ReservationStatus {
                 peer: vip("10.77.0.2"),
                 state: SessionState::Pairing,

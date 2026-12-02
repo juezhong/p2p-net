@@ -10,7 +10,7 @@
 //! or connection timeout, and a `Connected` session only after the link
 //! reports a usable DATAGRAM size.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::config::{NetworkConfig, VirtualIp, MAX_PEERS};
+use crate::config::{load_config, NetworkConfig, PeerConfig, VirtualIp, MAX_PEERS};
 use crate::config_init::derive_self_ip;
 use crate::config_store::{write_peers_atomic, Owner};
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
@@ -225,6 +225,20 @@ pub struct StatusSnapshot {
     pub engine: EngineState,
     /// One entry per configured peer, in configuration order.
     pub peers: Vec<PeerStatus>,
+    /// Peers that connected successfully but whose address-book write failed.
+    ///
+    /// They are still connected, so `status`/`peers` must not hide them; a
+    /// later successful merge persists them. Omitted while empty so existing
+    /// snapshots stay byte-for-byte stable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpersisted_peers: Vec<VirtualIp>,
+    /// Absolute path of the configuration file the engine loaded, if any.
+    ///
+    /// Attaching clients compare this with their requested path so two
+    /// different configurations are never silently mixed. Omitted when the
+    /// engine has no writable configuration path (old-output compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<PathBuf>,
     /// Temporary addresses reserved by invitations, sorted by address
     /// (ticket 027). Never confused with persisted peers. Pairing cancel,
     /// rejection, connection failure or engine exit does not release them;
@@ -359,6 +373,7 @@ impl ActorHandle {
             controls: HashMap::new(),
             rosters: HashMap::new(),
             reservations: HashSet::new(),
+            unpersisted: BTreeSet::new(),
             introduced_by: HashMap::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
@@ -681,6 +696,9 @@ struct Actor {
     /// In-memory temporary addresses reserved by in-flight invitations
     /// (ticket 027). Dropped with the actor; never written to disk.
     reservations: HashSet<VirtualIp>,
+    /// Connected peers whose address-book write failed. Kept in memory so
+    /// `status` cannot hide them and a later merge cannot drop them.
+    unpersisted: BTreeSet<VirtualIp>,
     /// Peers successfully introduced by an authenticated introducer.
     introduced_by: HashMap<VirtualIp, VirtualIp>,
     /// In-flight introduced pairing per peer (creator or target side).
@@ -966,28 +984,71 @@ impl Actor {
     /// Merge peers into the address book, then persist the new book.
     ///
     /// The merge happens on a clone, so a validation or write failure leaves
-    /// the in-memory address book untouched (rollback).
+    /// the in-memory address book untouched *unless* the write failed after
+    /// the rename. In that case the file may already hold the new table, so
+    /// memory is reconciled from disk instead of keeping the old config (a
+    /// later write must never resurrect the old peer table).
+    ///
+    /// Peers that are connected but whose earlier write failed are always
+    /// included, so a merge built from a stale `self.config` cannot drop them.
     fn merge_peers_and_persist(&mut self, peers: &[VirtualIp]) -> Result<(), NetError> {
         let mut next = self.config.clone();
         roster::merge_peers(&mut next, peers)?;
+        for peer in &self.unpersisted {
+            if *peer != next.virtual_ip && !next.peers.iter().any(|known| known.virtual_ip == *peer)
+            {
+                next.peers.push(PeerConfig {
+                    virtual_ip: *peer,
+                    label: None,
+                });
+            }
+        }
+        next.validate()?;
         if next != self.config {
-            if let Some(path) = self.config_path.as_deref() {
+            if let Some(path) = self.config_path.clone() {
                 // Only the peer table changes; handwritten `[log]` and runtime
                 // `--virtual-ip/--tun-name/--mtu` overrides are preserved.
-                write_peers_atomic(path, &next.peers, self.owner)?;
+                if let Err(error) = write_peers_atomic(&path, &next.peers, self.owner) {
+                    // The rename may already have replaced the file: re-read
+                    // it and make memory match disk before reporting failure.
+                    self.reconcile_from_disk(&path);
+                    self.prune_persisted();
+                    return Err(error.into());
+                }
             }
             self.config = next;
         }
-        // A roster merge may make a temporarily reserved address a persisted
-        // peer; it must not also remain listed as a pending reservation.
+        self.prune_persisted();
+        Ok(())
+    }
+
+    /// Re-read the configuration file after a failed write so memory and disk
+    /// cannot diverge. A read failure is logged; memory is left unchanged.
+    fn reconcile_from_disk(&mut self, path: &std::path::Path) {
+        match load_config(path) {
+            Ok(config) => self.config = config,
+            Err(error) => warn!(
+                event = "config_reconcile_failed",
+                category = "config",
+                path = %path.display(),
+                error = %error,
+                "could not re-read the configuration after a failed write"
+            ),
+        }
+    }
+
+    /// Drop reservations and unpersisted markers for peers now in the config.
+    fn prune_persisted(&mut self) {
         let persisted: HashSet<VirtualIp> = self
             .config
             .peers
             .iter()
             .map(|peer| peer.virtual_ip)
             .collect();
+        // A roster merge may make a temporarily reserved address a persisted
+        // peer; it must not also remain listed as a pending reservation.
         self.reservations.retain(|peer| !persisted.contains(peer));
-        Ok(())
+        self.unpersisted.retain(|peer| !persisted.contains(peer));
     }
 
     fn start_pairing(&mut self, start: PairingStart) -> bool {
@@ -1152,7 +1213,7 @@ impl Actor {
             record.state = SessionState::Idle;
             let _ = self.events.send(idle_event.clone());
             if let Some(reply) = reply.take() {
-                let _ = reply.send(CommandOutcome::success(vec![idle_event]));
+                let _ = reply.send(CommandOutcome::failure(PairingError::Rejected.into()));
             }
             return Ok(());
         }
@@ -1454,27 +1515,50 @@ impl Actor {
                         let commit = if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Connected;
                             record.job = None;
-                            // The engine independently broadcasts `Connected`;
-                            // include it here so the requesting CLI can report
-                            // the completed transition.
-                            record.resolve(CommandOutcome::success(vec![Event::PeerState {
-                                peer,
-                                state: SessionState::Connected,
-                            }]));
                             record.commit.take()
                         } else {
                             None
                         };
-                        // Ticket 026/027: only a successful pairing commits the
-                        // new peer / imported roster to disk and frees the
-                        // temporary reservation. A write failure is surfaced
-                        // but keeps the reservation so the still-connected
-                        // address cannot be handed out again.
-                        if let Some(peers) = commit {
-                            // A successful commit promotes the reserved
-                            // address to a persisted peer; the merge above
-                            // already removed it from the reservation table.
-                            if let Err(error) = self.merge_peers_and_persist(&peers) {
+                        // Ticket 026/027/032: persist BEFORE reporting
+                        // success. Only a successful write may resolve the
+                        // command as success or broadcast the roster.
+                        let persist_result = match commit {
+                            Some(peers) => self.merge_peers_and_persist(&peers),
+                            None => Ok(()),
+                        };
+                        let persisted = persist_result.is_ok();
+                        match persist_result {
+                            Ok(()) => {
+                                self.unpersisted.remove(&peer);
+                                // The successful merge promoted the reserved
+                                // address to a persisted peer and already
+                                // removed it from the reservation table.
+                                if let Some(record) = self.sessions.get_mut(peer) {
+                                    record.resolve(CommandOutcome::success(vec![
+                                        Event::PeerState {
+                                            peer,
+                                            state: SessionState::Connected,
+                                        },
+                                    ]));
+                                }
+                            }
+                            Err(error) => {
+                                // The transport is up even though the book was
+                                // not written. Never let `status` hide it, and
+                                // keep it protected from stale merges (the
+                                // reservation is also kept, matching the
+                                // existing failed-write policy).
+                                if !self
+                                    .config
+                                    .peers
+                                    .iter()
+                                    .any(|known| known.virtual_ip == peer)
+                                {
+                                    self.unpersisted.insert(peer);
+                                }
+                                let error = NetError::Config(ConfigError::Persist(format!(
+                                    "peer {peer} 已连接，但地址簿未保存：{error}；请修复配置权限后重试，或断开该 peer"
+                                )));
                                 warn!(
                                     peer = %peer,
                                     event = "roster_commit_failed",
@@ -1482,9 +1566,18 @@ impl Actor {
                                     error = %error,
                                     "connected but could not persist the address book"
                                 );
+                                if let Some(record) = self.sessions.get_mut(peer) {
+                                    record.resolve(CommandOutcome::failure(error.clone()));
+                                }
                                 let _ = self.events.send(Event::Error(error));
                             }
                         }
+                        // The engine independently broadcasts `Connected`.
+                        // Announce it in both outcomes: the link is usable.
+                        let _ = self.events.send(Event::PeerState {
+                            peer,
+                            state: SessionState::Connected,
+                        });
                         let session_id = self
                             .introductions
                             .remove(&peer)
@@ -1495,8 +1588,8 @@ impl Actor {
                         if origin == PairingOrigin::Introduced {
                             let introducer =
                                 introduced_by.unwrap_or_else(|| self.control_introducer(peer));
-                            {
-                                self.introduced_by.insert(peer, introducer);
+                            self.introduced_by.insert(peer, introducer);
+                            if persisted {
                                 self.intro_stats.succeeded =
                                     self.intro_stats.succeeded.saturating_add(1);
                                 info!(
@@ -1514,8 +1607,10 @@ impl Actor {
                                 });
                             }
                         }
-                        self.broadcast_roster().await;
-                        self.evaluate_introductions().await;
+                        if persisted {
+                            self.broadcast_roster().await;
+                            self.evaluate_introductions().await;
+                        }
                     }
                     Err(error) => {
                         let duration_ms = self.sessions.elapsed_ms(peer).unwrap_or(0);
@@ -2275,6 +2370,8 @@ impl Actor {
         StatusSnapshot {
             engine: self.engine,
             peers,
+            unpersisted_peers: self.unpersisted.iter().copied().collect(),
+            config_path: self.config_path.clone(),
             reservations,
             drop_unknown_destination: self
                 .data_plane
@@ -2548,7 +2645,7 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn commit_write_failure_surfaces_without_keeping_the_peer() {
+    async fn commit_write_failure_fails_the_command_but_keeps_the_connected_peer_visible() {
         let dir = unique_dir("create-fail");
         // A regular file where the config directory should be makes the
         // atomic write fail without touching any other node's data.
@@ -2570,7 +2667,8 @@ level = "debug"
                 action: PairAction::SubmitReply { reply },
             })
             .await;
-        // The connection succeeds; only the deferred write fails.
+        // The connection succeeds; only the deferred write fails. Success must
+        // not be reported before the write completes.
         let confirmed = node
             .handle
             .execute(Command::Pair {
@@ -2578,24 +2676,143 @@ level = "debug"
                 action: PairAction::Confirm { accept: true },
             })
             .await;
-        assert!(confirmed.error.is_none(), "{:?}", confirmed.error);
+        let error = confirmed
+            .error
+            .expect("a failed write must fail the command");
+        assert!(
+            matches!(error, NetError::Config(ConfigError::Persist(_))),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("已连接"), "{error}");
+        assert!(error.to_string().contains("地址簿未保存"), "{error}");
+        assert_eq!(error.exit_code(), 2);
 
         let mut saw_write_error = false;
         while let Ok(event) = events.try_recv() {
-            if matches!(event, Event::Error(NetError::Config(_))) {
+            if matches!(
+                event,
+                Event::Error(NetError::Config(ConfigError::Persist(_)))
+            ) {
                 saw_write_error = true;
             }
         }
         assert!(saw_write_error, "the failed write must surface as an error");
         let status = node.handle.execute(Command::QueryStatus).await;
+        let status = status.status.expect("status");
         assert!(
-            status.status.expect("status").peers.is_empty(),
-            "a failed commit must not enter the in-memory address book"
+            status.peers.is_empty(),
+            "a failed commit must not become a persisted peer"
+        );
+        assert_eq!(
+            status.unpersisted_peers,
+            vec![peer],
+            "a connected peer whose write failed must still be listed, not hidden"
         );
         assert!(!path.exists());
 
         node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_later_merge_persists_a_connected_but_unpersisted_peer() {
+        let dir = unique_dir("unpersisted-merge");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let (mut actor, _events) = bare_actor_with_path(creator_config(), &path);
+        actor.unpersisted.insert(ip("10.77.0.2"));
+
+        // A roster merge built from the old config (which lacks .2) must not
+        // drop the connected peer; the union is written instead.
+        actor
+            .merge_peers_and_persist(&[ip("10.77.0.3")])
+            .expect("merge");
+
+        let saved = crate::config::load_config(&path).expect("disk config");
+        let mut saved_peers: Vec<String> = saved
+            .peers
+            .iter()
+            .map(|peer| peer.virtual_ip.to_string())
+            .collect();
+        saved_peers.sort();
+        assert_eq!(saved_peers, vec!["10.77.0.2", "10.77.0.3"]);
+        assert!(
+            actor.unpersisted.is_empty(),
+            "the merge persisted the peer, so it is no longer unpersisted"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn readback_failure_reconciles_memory_from_disk_instead_of_diverging() {
+        let dir = unique_dir("readback-reconcile");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let (mut actor, _events) = bare_actor_with_path(creator_config(), &path);
+
+        crate::config_store::inject_readback_failure();
+        let error = actor
+            .merge_peers_and_persist(&[ip("10.77.0.2")])
+            .expect_err("injected read-back failure");
+        assert!(
+            matches!(error, NetError::Config(ConfigError::Io(_))),
+            "{error:?}"
+        );
+
+        // The rename already replaced the file, so memory must match disk.
+        let on_disk = crate::config::load_config(&path).expect("disk config");
+        assert_eq!(on_disk.peers.len(), 1);
+        assert_eq!(actor.config, on_disk, "memory must be reconciled from disk");
+
+        // A later successful merge must build on the disk state, not the stale
+        // empty peer table.
+        actor
+            .merge_peers_and_persist(&[ip("10.77.0.3")])
+            .expect("later merge");
+        let saved = crate::config::load_config(&path).expect("disk config");
+        assert_eq!(saved.peers.len(), 2, "{saved:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn status_reports_the_engine_config_path_and_unpersisted_peers() {
+        let dir = unique_dir("status-fields");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let (mut actor, _events) = bare_actor_with_path(creator_config(), &path);
+        actor.unpersisted.insert(ip("10.77.0.2"));
+
+        let status = actor.status();
+
+        assert_eq!(status.config_path.as_deref(), Some(path.as_path()));
+        assert_eq!(status.unpersisted_peers, vec![ip("10.77.0.2")]);
+        assert!(status.peers.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn manual_rejection_is_a_pairing_error_with_exit_code_five() {
+        let peer = ip("10.77.0.2");
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &[]));
+        {
+            let record = actor
+                .sessions
+                .records
+                .entry(peer)
+                .or_insert_with(PeerRecord::idle);
+            record.state = SessionState::Pairing;
+        }
+        let (reply, response) = oneshot::channel();
+
+        actor.confirm_pairing(peer, false, reply);
+
+        let outcome = response.blocking_recv().expect("confirm reply");
+        let error = outcome.error.expect("rejection must be a failure");
+        assert!(
+            matches!(error, NetError::Pairing(PairingError::Rejected)),
+            "{error:?}"
+        );
+        assert_eq!(error.exit_code(), 5);
     }
 
     #[tokio::test]
@@ -4048,6 +4265,7 @@ level = "debug"
             controls: HashMap::new(),
             rosters: HashMap::new(),
             reservations: HashSet::new(),
+            unpersisted: BTreeSet::new(),
             introduced_by: HashMap::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
@@ -4056,6 +4274,16 @@ level = "debug"
             intro_next_at: HashMap::new(),
             message_counter: 1,
         };
+        (actor, events_rx)
+    }
+
+    /// A bare actor with a writable config path for persistence paths.
+    fn bare_actor_with_path(
+        config: NetworkConfig,
+        path: &std::path::Path,
+    ) -> (Actor, broadcast::Receiver<Event>) {
+        let (mut actor, events_rx) = bare_actor(config);
+        actor.config_path = Some(path.to_path_buf());
         (actor, events_rx)
     }
 
