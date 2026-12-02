@@ -128,13 +128,28 @@ pub fn config_for_invite(invite: &str) -> Result<NetworkConfig, ConfigInitError>
     envelope.validate()?;
     let (self_ip, roster) = match (envelope.assigned_ip, envelope.roster) {
         (Some(assigned), Some(roster)) => (assigned, roster),
-        _ => {
+        (None, None) => {
             warn!(
                 event = "legacy_invite",
                 category = "pairing",
                 "legacy INVITE without assigned_ip/roster; deriving the joiner address"
             );
             (derive_self_ip(envelope.ip), vec![envelope.ip])
+        }
+        (None, Some(_)) => {
+            // Ticket 034: the connection-stage INVITE no longer names a
+            // configuration address, so it cannot bootstrap a config. The
+            // config stage uses the short `p2pjoin1:` credential instead.
+            return Err(ConfigInitError::InvalidInvite(PairingError::InvalidText(
+                "连接阶段 INVITE 不含本机配置地址；请在 config init 粘贴 p2pjoin1: 短入网凭证"
+                    .to_string(),
+            )));
+        }
+        (Some(_), None) => {
+            // `envelope.validate()` already rejected this shape.
+            return Err(ConfigInitError::InvalidInvite(PairingError::InvalidText(
+                "INVITE 的 assigned_ip 缺少 roster".to_string(),
+            )));
         }
     };
     let mut peers: Vec<VirtualIp> = Vec::with_capacity(roster.len());
@@ -283,10 +298,7 @@ mod tests {
         let peers: Vec<VirtualIp> = c.peers.iter().map(|peer| peer.virtual_ip).collect();
         assert_eq!(peers, vec![ip("10.77.0.2"), ip("10.77.0.1")]);
         c.validate().expect("C config validates");
-        assert_eq!(
-            envelope.address_summary().as_deref(),
-            Some("本机: .2\n已用: .2, .1, .3\n给你的地址: .3")
-        );
+        assert_eq!(envelope.assigned_ip, Some(assigned));
     }
 
     #[test]
