@@ -19,6 +19,9 @@ use net_core::pending;
 
 use crate::labels::config_source_zh;
 
+/// Hint shown before asking a joining user to paste an INVITE.
+pub const JOIN_HINT: &str =
+    "加入方需要创建方先运行 `sudo p2p-net` 生成 INVITE；还没有 INVITE 时请按 Ctrl+C 退出，取得后重新运行本命令。";
 /// Guidance shown when no caller config exists (SPEC §11.1).
 pub const NEXT_STEP: &str = "先以普通用户运行 `p2p-net config init`，再运行 `sudo p2p-net`。";
 /// Exit code for usage/config errors (SPEC §10.1).
@@ -33,9 +36,9 @@ pub(crate) struct InitFiles {
     pub pending: PathBuf,
 }
 
-/// Execute `p2p-net config init` interactively.
-pub fn init() -> ExitCode {
-    let resolved = match resolve_or_report(None) {
+/// Execute `p2p-net config init`.
+pub fn init(explicit: Option<&Path>) -> ExitCode {
+    let resolved = match resolve_or_report(explicit) {
         Ok(resolved) => resolved,
         Err(error) => {
             eprintln!("config init: {error}");
@@ -73,6 +76,7 @@ pub fn init() -> ExitCode {
         }
     };
     let invite = if role == InitRole::Joiner {
+        println!("{JOIN_HINT}");
         match prompt("粘贴对方的 INVITE（整段粘贴后回车）: ") {
             Ok(invite) => Some(invite),
             Err(error) => {
@@ -88,7 +92,28 @@ pub fn init() -> ExitCode {
         Ok(files) => {
             println!("已写入配置：{}", absolute_path(&files.config).display());
             println!("待办：{}", absolute_path(&files.pending).display());
-            println!("下一步：运行 `sudo p2p-net` 启动引擎。");
+            match role {
+                InitRole::Creator => {
+                    println!(
+                        "下一步：在创建方运行 `sudo p2p-net` 生成 INVITE，再把 INVITE 发给加入方。"
+                    );
+                    if explicit.is_some() {
+                        println!(
+                            "自定义路径启动：`sudo p2p-net --config {}`",
+                            absolute_path(&files.config).display()
+                        );
+                    }
+                }
+                InitRole::Joiner => {
+                    println!("下一步：运行 `sudo p2p-net` 启动并自动加入。");
+                    if explicit.is_some() {
+                        println!(
+                            "自定义路径启动：`sudo p2p-net --config {}`",
+                            absolute_path(&files.config).display()
+                        );
+                    }
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -99,8 +124,8 @@ pub fn init() -> ExitCode {
 }
 
 /// Execute `p2p-net config path`.
-pub fn path() -> ExitCode {
-    let resolved = match resolve_or_report(None) {
+pub fn path(explicit: Option<&Path>) -> ExitCode {
+    let resolved = match resolve_or_report(explicit) {
         Ok(resolved) => resolved,
         Err(error) => {
             eprintln!("config path: {error}");
@@ -123,12 +148,13 @@ pub fn path() -> ExitCode {
             absolute_path(&pending_path).display()
         );
     }
+    println!("提示：迁移时把 config.toml 与同目录 pending-* 一起移动，再用 --config 指向新路径。");
     ExitCode::SUCCESS
 }
 
 /// Execute `p2p-net config show`.
-pub fn show() -> ExitCode {
-    let resolved = match resolve_or_report(None) {
+pub fn show(explicit: Option<&Path>) -> ExitCode {
+    let resolved = match resolve_or_report(explicit) {
         Ok(resolved) => resolved,
         Err(error) => {
             eprintln!("config show: {error}");
@@ -151,8 +177,8 @@ pub fn show() -> ExitCode {
 }
 
 /// Execute `p2p-net config check [--config PATH]`.
-pub fn check(explicit: Option<PathBuf>) -> ExitCode {
-    let resolved = match resolve_or_report(explicit.as_deref()) {
+pub fn check(explicit: Option<&Path>) -> ExitCode {
+    let resolved = match resolve_or_report(explicit) {
         Ok(resolved) => resolved,
         Err(error) => {
             eprintln!("config: {error}");
@@ -435,5 +461,22 @@ mod tests {
         assert_eq!(config_source_zh(ConfigSource::Explicit), "显式 --config");
         assert_eq!(config_source_zh(ConfigSource::SudoCaller), "sudo 调用者");
         assert_eq!(config_source_zh(ConfigSource::CurrentUser), "当前用户");
+    }
+
+    #[test]
+    fn explicit_config_is_reported_for_config_commands() {
+        let dir = unique_dir("explicit");
+        let path = dir.join("data").join("p2p-net").join("config.toml");
+        let resolved = resolve_or_report(Some(&path)).expect("explicit path resolves");
+        assert_eq!(resolved.path, path);
+        assert_eq!(resolved.source, ConfigSource::Explicit);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn join_prompt_tells_the_user_to_generate_the_invite_first() {
+        assert!(JOIN_HINT.contains("sudo p2p-net"));
+        assert!(JOIN_HINT.contains("INVITE"));
+        assert!(JOIN_HINT.contains("Ctrl+C"));
     }
 }

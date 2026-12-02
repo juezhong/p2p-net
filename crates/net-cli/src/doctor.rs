@@ -7,7 +7,7 @@
 //! and informational checks (such as “需已连接 peer 才能验证 DATAGRAM”) do not
 //! fail the command.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use net_core::actor::{PeerStatus, StatusSnapshot};
 use net_core::config::{load_config, NetworkConfig, MIN_MTU};
@@ -123,10 +123,10 @@ pub struct DoctorEnv {
 
 impl DoctorEnv {
     /// Collect the real host inputs.
-    pub fn production() -> Self {
-        // Same resolver as `run`, `config check` and the interactive CLI: env,
-        // explicit (none here), sudo caller, then current user (ticket 018).
-        let config_path = resolve_config_path(None).map(|resolved| resolved.path);
+    pub fn production(explicit: Option<&Path>) -> Self {
+        // Same resolver as `run`, `config check` and the interactive CLI:
+        // env, explicit `--config`, sudo caller, then current user (ticket 018).
+        let config_path = resolve_config_path(explicit).map(|resolved| resolved.path);
         let config = config_path
             .as_deref()
             .map(|path| load_config(path).map_err(|error| error.to_string()));
@@ -148,8 +148,8 @@ impl DoctorEnv {
 }
 
 /// Run the doctor with the real environment.
-pub fn run() -> std::process::ExitCode {
-    let report = diagnose(&DoctorEnv::production());
+pub fn run(explicit: Option<&Path>) -> std::process::ExitCode {
+    let report = diagnose(&DoctorEnv::production(explicit));
     for check in &report.checks {
         println!("{} {}: {}", marker(check.result), check.label, check.detail);
     }

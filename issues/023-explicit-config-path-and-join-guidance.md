@@ -1,7 +1,7 @@
 ---
 id: 023
 title: 显式配置路径与加入邀请提示
-status: in-progress
+status: closed
 blocked_by: []
 blocks: [024]
 assignee: Claude Code
@@ -43,4 +43,9 @@ rc.3 实测时，用户在一台机器执行 `config init` 选择“创建”，
 
 ## Resolution
 
-（实现后填写：分支、提交 SHA、测试结果。）
+- 分支：`feat/rc4-config-path`（基于 `main` `5214468`）。
+- 全局 `--config PATH`：`Cli` 顶层 global 参数，支持 `config init/path/show/check`、`run`、`doctor` 与无子命令交互；`run --config` 旧用法保持。
+- 加入提示：`config init` 选择加入前打印“创建方先运行 `sudo p2p-net` 生成 INVITE，未取得按 Ctrl+C”；创建方成功后提示生成 INVITE 及自定义路径启动命令；`config path` 增加迁移提示。
+- 文档：SPEC §8.2/§11、README 配置先行章节补充显式路径与迁移说明；默认仍为 XDG，不恢复 `/etc`。
+- 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通过（302 唯一用例）；手工验证 `config init --config /tmp/...`、`config path --config`、`config check --config`、`config show --config` 与 `--config` 前置形式。
+- 提交 SHA 与发布证据见票 024/STATUS。

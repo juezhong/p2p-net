@@ -34,7 +34,7 @@ rc.3 起采用**配置先行、单层交互**：普通用户先运行 `p2p-net c
    sudo p2p-net            # 消费待办，自动 JoinInvite
    ```
 
-   加入方读取邀请中的 `assigned_ip`/`roster` 生成本机地址与地址簿；INVITE 暂存为配置目录下的 0600 一次性待办文件（路径由 `config path` 与启动提示显示），首次创建/加入动作成功后删除（失败保留），不写日志。
+   加入方必须先取得创建方运行 `sudo p2p-net` 后生成的 INVITE；还没有 INVITE 时按 `Ctrl+C` 退出，取得后重新运行。加入方读取邀请中的 `assigned_ip`/`roster` 生成本机地址与地址簿；INVITE 暂存为配置目录下的 0600 一次性待办文件（路径由 `config path` 与启动提示显示），首次创建/加入动作成功后删除（失败保留），不写日志。
 
 3. 双方按提示交换 REPLY、核对 6 位比较码并确认。`sudo p2p-net` 启动时只消费待办，不再询问角色；待办只在首次创建/加入动作成功后删除，失败时保留到下次启动，也可在命令菜单用 `invite`/`join` 重试。
 
@@ -43,6 +43,16 @@ rc.3 起采用**配置先行、单层交互**：普通用户先运行 `p2p-net c
 创建方按地址簿顺序分配 `.2`、`.3`…，永不复用离线地址；加入方不得自行推导地址。`.1` 固定为创建方，`.2`–`.254` 共 253 个可加入地址，地址簿含自身最多 254 个；目标 2–5 台、硬上限 8 个 peer，可加入地址用尽后明确报错。
 
 配置写在用户自己的 XDG 目录：`$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `~/.config/p2p-net/config.toml`）；`sudo p2p-net` 通过 `SUDO_UID` 读取调用者配置，不写 `/etc` 或 root 配置。文件 0600、新建目录 0700、属主为调用者。路径优先级为 `P2P_NET_CONFIG` > 显式 `--config` > sudo 调用者 XDG > 当前用户 XDG。
+
+需要把配置放到别的目录（例如迁移）时，配置命令和交互模式都支持全局 `--config PATH`：
+
+```bash
+p2p-net config init --config /data/p2p-net/config.toml
+p2p-net config path --config /data/p2p-net/config.toml
+sudo p2p-net --config /data/p2p-net/config.toml
+```
+
+待办文件（`pending-create`/`pending-join.txt`）与配置同目录；迁移时把两者一起移动。`P2P_NET_CONFIG` 仍可作为环境变量覆盖，但通过 `sudo` 时是否保留取决于 sudo 配置，推荐显式 `--config`。
 
 `p2p-net config path` 打印当前配置路径、来源与待办路径；`p2p-net config show` 打印配置内容（不含 INVITE/REPLY）；`p2p-net config check` 复查。需要自定义参数时，仍可手写配置并用 `p2p-net run --config PATH` 启动（见下方「从源码构建」与 [docs/SPEC.md](docs/SPEC.md) §8.2）。
 

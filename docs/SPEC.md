@@ -414,7 +414,7 @@ ip route add 10.77.0.0/24 dev p2pnet0
 手写配置与 `config init` 共用同一 TOML 结构。配置路径按以下优先级解析：
 
 1. `P2P_NET_CONFIG` 环境变量。
-2. 显式 `--config`（`run`/`config check` 等支持该参数的子命令）。
+2. 显式 `--config PATH`（全局选项，可用于无子命令交互、`config init/path/show/check`、`run`、`doctor`）。
 3. `sudo` 调用者的配置：以 `SUDO_UID` 查询 passwd 得到调用者 home，使用其 `~/.config/p2p-net/config.toml`。不读取 root 的 `HOME`。调用者的 `XDG_CONFIG_HOME` 在 `sudo` 下通常不保留、不可靠，v0.1 不承诺读取；需要非默认位置时由调用者设置 `P2P_NET_CONFIG` 或显式 `--config`。
 4. 当前用户的 XDG 配置：`$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `$HOME/.config/p2p-net/config.toml`）。直接 root 登录时使用 root 自己的 XDG 配置。
 
@@ -616,9 +616,10 @@ level = "info"        # error|warn|info|debug
 二进制名 `p2p-net`。rc.3 起采用**配置先行、单层交互**：普通用户先运行 `p2p-net config init`（唯一的角色选择点），再运行 `sudo p2p-net` 启动引擎。子命令：
 
 ```text
-p2p-net config init
-p2p-net config path
-p2p-net config show
+p2p-net [--config PATH]
+p2p-net config init [--config PATH]
+p2p-net config path [--config PATH]
+p2p-net config show [--config PATH]
 p2p-net config check [--config PATH]
 p2p-net run [--config PATH] [--tun-name NAME] [--mtu N] [--dry-run]
 p2p-net pair <PEER_IP> --create
@@ -628,15 +629,15 @@ p2p-net pair <PEER_IP> --confirm | --reject
 p2p-net peers
 p2p-net status [--json]
 p2p-net disconnect <PEER_IP> | --all
-p2p-net doctor
+p2p-net doctor [--config PATH]
 ```
 
 #### 11.1 首次使用顺序
 
-1. 普通用户运行 `p2p-net config init`，选择“创建”或“加入”。这是**唯一**的角色选择点；不需要 root。
+1. 普通用户运行 `p2p-net config init [--config PATH]`，选择“创建”或“加入”。这是**唯一**的角色选择点；不需要 root。加入角色必须先取得创建方运行 `sudo p2p-net` 后生成的 INVITE；还没有 INVITE 时按 Ctrl+C 退出，取得后重新运行。
    - 创建：写本机 `10.77.0.1` 配置，并写一次性“待创建邀请”标记。
    - 加入：粘贴 INVITE，读取 `assigned_ip` 与 `roster` 生成配置，并把 INVITE 写入同目录 0600 待办文件（如 `pending-join.txt`）。
-2. 运行 `sudo p2p-net` 启动引擎。启动时消费一次性待办，**不再询问角色**：
+2. 运行 `sudo p2p-net [--config PATH]` 启动引擎。启动时消费一次性待办，**不再询问角色**：
    - 创建待办：启动引擎 → 自动生成 INVITE → 提示粘贴 REPLY → 提交 → 显示比较码并确认 → 进入命令菜单。
    - 加入待办：启动引擎 → 用待办中的 INVITE 自动 `JoinInvite` → 显示 REPLY 与比较码 → 确认 → 进入命令菜单 → 删除待办。
 3. 待办只消费一次，且在引擎可达后、首次创建/加入动作成功后才删除；动作失败时保留待办与可用会话（引擎已启动则继续菜单），可在菜单用 `invite`/`join` 重试，下次启动仍可消费同一待办。
@@ -645,9 +646,9 @@ p2p-net doctor
 
 #### 11.2 配置命令
 
-- `config init`：普通用户可运行；按选择生成配置与一次性待办。文件 0600、新建目录 0700、属主为当前用户；`sudo` 场景下写回时归 `SUDO_UID:SUDO_GID`。
-- `config path`：打印当前配置的绝对路径、来源（env / 显式 `--config` / sudo 调用者 / 当前用户），以及待办文件路径（若存在）。
-- `config show`：打印配置内容；**不显示 INVITE/REPLY**，待办不属于配置内容。
+- `config init [--config PATH]`：普通用户可运行；按选择生成配置与一次性待办。文件 0600、新建目录 0700、属主为当前用户；`sudo` 场景下写回时归 `SUDO_UID:SUDO_GID`。待办始终与配置同目录。
+- `config path [--config PATH]`：打印当前配置的绝对路径、来源（env / 显式 `--config` / sudo 调用者 / 当前用户），以及待办文件路径（若存在）；迁移时需把 `config.toml` 与同目录 `pending-*` 一起移动。
+- `config show [--config PATH]`：打印配置内容；**不显示 INVITE/REPLY**，待办不属于配置内容。
 - `config check [--config PATH]`：只做解析与校验，不启动引擎。
 - 交互模式启动时始终打印“配置: <路径>（<来源>）”；存在待办时再打印“待办: <路径>”。
 
