@@ -13,7 +13,7 @@ use std::process::ExitCode;
 
 use net_core::config::load_config;
 use net_core::config_init::{config_for_creator, config_for_invite, ConfigInitError, InitRole};
-use net_core::config_path::{resolve_config_path, sudo_owner, ResolvedConfigPath};
+use net_core::config_path::{resolve_config_target, sudo_owner, ResolvedConfigPath};
 use net_core::config_store::Owner;
 use net_core::pending;
 
@@ -45,6 +45,9 @@ pub fn init(explicit: Option<&Path>) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    if let Some(line) = directory_diagnostic(&resolved) {
+        println!("{line}");
+    }
     if entry_exists(&resolved.path) {
         eprintln!(
             "config init: 配置已存在：{}（拒绝静默覆盖）",
@@ -132,12 +135,9 @@ pub fn path(explicit: Option<&Path>) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
-    let path = absolute_path(&resolved.path);
-    println!(
-        "配置: {}（来源: {}）",
-        path.display(),
-        config_source_zh(resolved.source)
-    );
+    let (directory, file) = path_lines(&resolved);
+    println!("{directory}");
+    println!("{file}");
     if !entry_exists(&resolved.path) {
         println!("状态: 尚未创建");
         println!("下一步: {NEXT_STEP}");
@@ -285,10 +285,45 @@ pub(crate) fn absolute_path(path: &Path) -> PathBuf {
     }
 }
 
-fn resolve_or_report(explicit: Option<&Path>) -> Result<ResolvedConfigPath, String> {
-    resolve_config_path(explicit).ok_or_else(|| {
-        format!("无法确定配置路径：请设置 P2P_NET_CONFIG，或设置 XDG_CONFIG_HOME/HOME。{NEXT_STEP}")
+/// One-line diagnostic when a directory target was normalized to a file
+/// (SPEC §8.2, ticket 025). `None` when the user already named a file.
+pub(crate) fn directory_diagnostic(resolved: &ResolvedConfigPath) -> Option<String> {
+    resolved.directory.then(|| {
+        format!(
+            "配置目录: {} → 配置文件: {}",
+            absolute_path(&resolved.requested).display(),
+            absolute_path(&resolved.path).display()
+        )
     })
+}
+
+/// The two `config path` lines: the containing directory and the config file
+/// (with its source). The directory is derived from the final file path so it
+/// stays correct for both file and directory targets.
+pub(crate) fn path_lines(resolved: &ResolvedConfigPath) -> (String, String) {
+    let path = absolute_path(&resolved.path);
+    let directory = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| path.clone());
+    (
+        format!("配置目录: {}", directory.display()),
+        format!(
+            "配置文件: {}（来源: {}）",
+            path.display(),
+            config_source_zh(resolved.source)
+        ),
+    )
+}
+
+fn resolve_or_report(explicit: Option<&Path>) -> Result<ResolvedConfigPath, String> {
+    resolve_config_target(explicit)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "无法确定配置路径：请设置 P2P_NET_CONFIG，或设置 XDG_CONFIG_HOME/HOME。{NEXT_STEP}"
+            )
+        })
 }
 
 fn entry_exists(path: &Path) -> bool {
@@ -478,5 +513,107 @@ mod tests {
         assert!(JOIN_HINT.contains("sudo p2p-net"));
         assert!(JOIN_HINT.contains("INVITE"));
         assert!(JOIN_HINT.contains("Ctrl+C"));
+    }
+
+    #[test]
+    fn a_directory_target_is_normalized_before_init_writes() {
+        let dir = unique_dir("dir-target");
+        let requested = PathBuf::from(format!("{}/", dir.display()));
+
+        let resolved = resolve_or_report(Some(&requested)).expect("resolve directory target");
+
+        assert_eq!(resolved.path, dir.join("config.toml"));
+        assert!(resolved.directory);
+        assert!(
+            !entry_exists(&resolved.path),
+            "a bare directory must not be treated as an existing config"
+        );
+        assert!(directory_diagnostic(&resolved)
+            .expect("directory diagnostic")
+            .contains("配置目录"));
+
+        let files =
+            init_at(&resolved.path, InitRole::Creator, None, None).expect("init into directory");
+        assert_eq!(files.config, dir.join("config.toml"));
+        assert_eq!(files.pending, dir.join("pending-create"));
+        assert_eq!(mode(&dir.join("config.toml")), 0o600);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_existing_config_inside_a_directory_target_is_still_refused() {
+        let dir = unique_dir("dir-exists");
+        fs::write(dir.join("config.toml"), "original").expect("pre-existing config");
+        let requested = PathBuf::from(format!("{}/", dir.display()));
+
+        let resolved = resolve_or_report(Some(&requested)).expect("resolve directory target");
+        assert!(entry_exists(&resolved.path));
+        let error =
+            init_at(&resolved.path, InitRole::Creator, None, None).expect_err("must refuse");
+
+        assert!(error.contains("已存在"), "{error}");
+        assert_eq!(
+            fs::read_to_string(dir.join("config.toml")).expect("read"),
+            "original"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_directory_with_a_trailing_slash_is_created_with_0700() {
+        let parent = unique_dir("dir-new");
+        let requested = PathBuf::from(format!("{}/nested/", parent.display()));
+
+        let resolved = resolve_or_report(Some(&requested)).expect("resolve missing directory");
+        assert_eq!(resolved.path, parent.join("nested").join("config.toml"));
+
+        init_at(&resolved.path, InitRole::Creator, None, None).expect("init creates directory");
+
+        assert_eq!(mode(&parent.join("nested")), 0o700);
+        assert!(parent.join("nested").join("config.toml").is_file());
+        fs::remove_dir_all(&parent).ok();
+    }
+
+    #[test]
+    fn special_files_are_reported_as_unsupported_before_init() {
+        let dir = unique_dir("special");
+        let fifo = dir.join("config.toml");
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("path");
+        // SAFETY: `mkfifo` only reads the NUL-terminated path and mode.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let error = resolve_or_report(Some(&fifo)).expect_err("unsupported path");
+
+        assert!(error.contains("类型不支持"), "{error}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn config_path_output_distinguishes_the_directory_and_the_file() {
+        let dir = unique_dir("path-output");
+        let requested = PathBuf::from(format!("{}/", dir.display()));
+        let resolved = resolve_or_report(Some(&requested)).expect("resolve directory target");
+
+        let (directory, file) = path_lines(&resolved);
+
+        assert!(directory.starts_with("配置目录: "), "{directory}");
+        assert_eq!(directory, format!("配置目录: {}", dir.display()));
+        assert!(file.starts_with("配置文件: "), "{file}");
+        assert!(file.contains("config.toml"), "{file}");
+        assert!(file.contains("显式 --config"), "{file}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_file_target_has_no_directory_normalization_diagnostic() {
+        let dir = unique_dir("path-file");
+        let resolved = resolve_or_report(Some(&dir.join("custom.toml"))).expect("resolve file");
+
+        assert!(directory_diagnostic(&resolved).is_none());
+        let (directory, file) = path_lines(&resolved);
+        assert_eq!(directory, format!("配置目录: {}", dir.display()));
+        assert!(file.contains("custom.toml"), "{file}");
+        fs::remove_dir_all(&dir).ok();
     }
 }
