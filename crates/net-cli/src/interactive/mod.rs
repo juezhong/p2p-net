@@ -315,9 +315,11 @@ fn handle_menu_action(
         menu::MenuAction::Peers => pairing::show_peers()?,
         menu::MenuAction::CreateInvite => pairing::pair_create(require_config(config)?)?,
         menu::MenuAction::JoinInvite => {
-            let config = require_config(config)?;
+            // Only the local node's identity is needed; the creator is
+            // registered from the INVITE itself (ticket 020).
+            require_config(config)?;
             let invite = prompt("粘贴对方的 INVITE: ")?;
-            pairing::pair_join(config, &invite)?;
+            pairing::pair_join(&invite)?;
         }
         menu::MenuAction::DisconnectPeer => pairing::disconnect(require_config(config)?)?,
         menu::MenuAction::DisconnectAll => pairing::disconnect_all()?,
