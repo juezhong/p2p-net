@@ -2,6 +2,31 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：票 028 本地验证（rc.5 分支，不发布）
+
+- 基线：`feat/rc5-config-address` @ `4fe4cf8`（含票 025/026/027）；验证分支 `feat/028-local-verify`。未创建 tag、未发布 GitHub Release、未下载或修改 Release 资产。
+- 本地构建（先 `source /home/jrlc/workspace/github_projects/P2P-Proj/env.sh`）：
+  - `cargo build --locked --release` → 退出码 0，`Finished release profile [optimized] target(s) in 12.15s`。
+  - 产物为共享 `CARGO_TARGET_DIR` 下的 `release/p2p-net`（本机 `CARGO_TARGET_DIR=<workspace>/.tmp/cargo-target`）；`--version` 输出 `p2p-net 0.1.0`。
+- 自动化（同一工作树）：
+  - `cargo fmt --all -- --check` → 退出码 0，无输出。
+  - `cargo clippy --workspace --all-targets -- -D warnings` → 退出码 0，`Finished dev profile ... in 4.16s`。
+  - `cargo test --workspace` → 退出码 0，**328 个唯一用例，0 failed / 0 ignored**：net-core 单元 234、net-cli 单元 71、`config_check` 4、`config_commands` 12、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 3、doc-tests 0。`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 会经 `unshare -Urn` 重入，日志中同一用例出现外层/内层两行 `test result`，不是额外用例。
+  - `netns_e2e` 的超大包子断言仍按既有原因 SKIP（内核分片/拒绝，由 003 组件测试覆盖），不计为通过。
+- 手工单机验证（同一台 Linux 5.4 x86_64，使用上述本地 release 产物）：
+  - `config init --config DIR`：已存在目录（有/无尾斜杠）均写入 `DIR/config.toml`，打印 `配置目录: … → 配置文件: …`；配置文件 0600、新建目录 0700；目录内只有 `config.toml`，没有 `pending-*`。
+  - 目录内已有 `config.toml` 时 `config init` 退出码 2 并拒绝覆盖，原内容不变。
+  - `config init --address 10.77.0.2` 写入加入方 `.2` 与空 peer 表；`--address 10.77.0.1`、`10.77.0.0`、`10.77.0.255`、`10.88.0.2`、`10.77.1.2` 全部退出码 2 且不写文件。
+  - `config set-address` 在 peer 表为空时修改成功；非法地址退出码 2；手工加入一个 `[[peers]]` 后拒绝修改（退出码 2）。
+  - 三个独立 XDG 配置目录：A `.1`（角色 1）、B `.2`（`config init --address`）、C `.3`（交互角色 2）；各自 `config path/show/check` 正常，目录内仅 `config.toml`，无 `pending-*`；C 在空 peer 表时 `config set-address 10.77.0.4` 成功。
+  - 迁移：只复制 `config.toml` 到新目录，`config path/check/show --config NEWDIR/` 均正常，无需其他文件。
+  - `config path`、`config show`、非 root 交互启动头与真实 `sudo` 启动头均不再出现“待办”。
+  - 用户命名空间模拟（`unshare -Urn --map-root-user`，非真实 sudo）：启动直接进入菜单、不自动生成 INVITE；`invite` 分配 `.2`，回车取消后再次 `invite` 仍分配 `.2`；`peers` 显示“没有已持久化 peer”，`config.toml` 无 `[[peers]]`，退出后引擎停止。
+  - 真实 `sudo`（单机、显式临时 `--config`）：无运行中引擎时启动并直接进入菜单；`invite` 分配 `.2`，取消后不写 peer；`quit` 停止本次引擎；退出后 `p2pnet0`、`10.77.0.0/24` 路由、控制 socket 与进程均无残留。
+  - 真实 `sudo` 且无调用者配置：只打印“未找到调用者配置。请先以普通用户运行 `p2p-net config init`…”并退出码 0；未创建 `~/.config/p2p-net/config.toml`、`/etc/p2p-net` 或 root 配置，未启动引擎。
+- **结论边界**：以上全部是**单机、单进程 namespace/loopback 或本机真实 sudo**证据，不证明真实多机。真实两台/三台独立 Linux、真实 LAN/NAT/CGNAT/对称 NAT、防火墙 `NoDirectPath`、拔网/切网重连与跨平台仍未验证，归票 015 手工执行；不得用本节或 CI/netns 结果替代。票 027 的取消/超时/并发回收与介绍配对延迟提交仍由自动化测试覆盖，本轮未改代码；介绍配对“信任介绍人”的既有安全边界不变。
+- 发布：本轮不创建 tag、不发布 GitHub Release、不修改或下载 Release 资产。下方 §1–§7 仍为 rc.4 发布时的基线与证据快照。
+
 ## 2026-12-02：票 027 邀请地址生命周期（rc.5 分支）
 
 - 背景：票 026 已把配对成功作为持久化提交点，但地址分配仍由 CLI 基于状态快照执行，两个并发裸 `invite` 可能都拿到 `.2`；也没有会话级预留表。票 027 收紧地址生命周期与并发行为。
@@ -167,7 +192,7 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 - 路径 MTU 与 `max_datagram_size()` 的真实分布（MTU 1160 对 DATAGRAM 上限余量很小）。
 - SDK `UdpOwner` 单收包循环的吞吐/CPU/pps；大流量 TCP 表现。
 - 3–8 节点 full mesh 的配对成本、并发稳定性与体验。
-- 交互式两机首次配置、自动 `JoinInvite` 与比较码确认的端到端流程（票 015）。
+- 交互式两机首次配置、菜单 `invite`/`join`（加入方粘贴一次 INVITE）与比较码确认的端到端流程（票 015）。
 - Android/macOS/Windows 平台；真实宿主 `rp_filter`、默认路由/DNS 不受影响的行为。
 - 真实双机拔网/切网后的重连与失败分类（单机状态机与缓冲有测试，真实网络未实测）。
 
@@ -180,9 +205,9 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 
 ## 7. 手工验收清单（SPEC §12.2，均未勾选）
 
-两台独立 Linux x86_64，各自配置互为对端（见 README 的 `config.toml` 示例）。以下命令在 `p2p-net` 已安装、`run`（以 root/`sudo` 启动）正在运行的前提下执行；TUN、路由与控制 socket 在退出后自动清理。
+两台独立 Linux x86_64。先各自运行 `p2p-net config init`（邀请方选 1；加入方选 2 并输入邀请方分配的地址；也可手写 `config.toml`），再以 `sudo p2p-net` 启动菜单。以下命令在 `p2p-net` 已安装、`run`（以 root/`sudo` 启动）正在运行的前提下执行；TUN、路由与控制 socket 在退出后自动清理。
 
-- [ ] **1. LAN 直连**：在 A/B 上 `p2p-net doctor`；完成 `pair --create/--join/--reply/--confirm`；`ping -c 4 10.77.0.2`；`iperf3 -s` / `iperf3 -c 10.77.0.2`；UDP：`iperf3 -s -u` / `iperf3 -c 10.77.0.2 -u -b 50M`；记录 `p2p-net status --json`。
+- [ ] **1. LAN 直连**：在 A/B 上 `p2p-net doctor`；在菜单用 `invite` 生成 INVITE、`join` 粘贴一次 INVITE、邀请方粘贴 REPLY 并核对比较码（脚本可用 `pair --create/--join/--reply/--confirm`）；`ping -c 4 10.77.0.2`；`iperf3 -s` / `iperf3 -c 10.77.0.2`；UDP：`iperf3 -s -u` / `iperf3 -c 10.77.0.2 -u -b 50M`；记录 `p2p-net status --json`。
 - [ ] **2. NAT**：两台机器分别位于家用路由 NAT 后，重复第 1 步；记录脱敏日志与 `doctor` 输出。
 - [ ] **3. 无直连路径**：在路由/主机防火墙临时丢弃两端之间全部 UDP（例如 `nft add rule inet filter output udp drop`）；重新配对/连接，确认 `p2p-net status --json` 或 `peers` 显示失败类别 `NoDirectPath`（退出码 4），且无任何中继回退；测试后删除规则。
 - [ ] **4. 拔网/切网重连**：连接成功后 `sudo ip link set <physical> down`，确认进入 `Reconnecting`；恢复后确认回到 `Connected` 且 `session_generation` 递增；无法恢复时确认 `Failed` 而非静默黑洞。
@@ -210,7 +235,7 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [012](../issues/012-interactive-cli.md) | UX | 无子命令交互式 CLI | closed |
 | [013](../issues/013-zero-handwritten-config.md) | UX | 零手写配置与自动虚拟 IP | closed |
 | [014](../issues/014-release-rc2.md) | 发布 | rc.2 构建与发布 | closed |
-| [015](../issues/015-real-two-machine-acceptance.md) | Gate | 真实多机手工验收（rc.3） | open（用户执行） |
+| [015](../issues/015-real-two-machine-acceptance.md) | Gate | 真实多机手工验收（rc.5） | open（用户执行，blocked_by 028） |
 | 016 | UX | 完全移除服务管理器交付 | closed |
 | [017](../issues/017-spec-v01-introduction.md) | 规格 | 单层交互、XDG、顺序地址、介绍 | closed（`2d1bd69`） |
 | [018](../issues/018-config-path-privilege.md) | UX | 配置路径与免 root | closed（`e4d402a`） |
@@ -222,7 +247,8 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [024](../issues/024-release-rc4.md) | 发布 | rc.4 构建与发布 | closed（tag `v0.1.0-rc.4`） |
 | 025 | 配置 | 配置路径支持目录 | closed（`02fcaf6`） |
 | 026 | 多节点 | 移除 pending、邀请方连续分配、配对成功才持久化 | closed（`7679966`） |
-| [027](../issues/027-invite-address-lifetime.md) | 地址生命周期 | 邀请地址临时预留、确认后持久化、介绍配对延迟提交 | 实现完成（`feat/027-address-lifetime`，待合并） |
+| [027](../issues/027-invite-address-lifetime.md) | 地址生命周期 | 邀请地址临时预留、确认后持久化、介绍配对延迟提交 | 已合入 rc.5 分支基线（`4fe4cf8`），待整体验收/发布 |
+| [028](../issues/028-verify-local-no-release.md) | 验证 | 本地构建与单机流程验证（不发布） | 本地验证完成（`feat/028-local-verify`）；真实多机待 015 |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 
