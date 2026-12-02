@@ -28,6 +28,7 @@
 | [013](013-zero-handwritten-config.md) | UX：零手写配置 |
 | [014](014-release-rc2.md) | 发布 rc.2 |
 | [015](015-real-two-machine-acceptance.md) | 手工 Gate |
+| [016](016-no-systemd.md) | UX：完全移除 systemd |
 
 ## SDK 基线
 

@@ -2,7 +2,7 @@
 id: 014
 title: v0.1.0-rc.2 构建与发布
 status: open
-blocked_by: [010, 011, 012, 013]
+blocked_by: [010, 011, 012, 013, 016]
 blocks: [015]
 assignee: Claude Code
 ---
