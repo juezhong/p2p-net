@@ -682,7 +682,7 @@ p2p-net doctor
 | 层 | 内容 |
 | --- | --- |
 | 单元 | 配置校验、虚拟 IP 解析、状态机迁移、队列丢弃策略、MTU 计算、错误映射；顺序地址分配（`.2/.3/.4`、离线保留、不复用空洞、`.254` 后耗尽报错）；INVITE v2 往返与 legacy 兼容；地址簿合并/去重/上限；配置路径优先级、`SUDO_UID` 映射、0600/0700 与属主、原子写入/符号链接拒绝；待办生成/成功后才删除/失败保留/不写日志；命令解析与单层待办决策 |
-| 组件 | `MockLink` 双向回环：TUN 读写泵、peer 路由、断链/重连 generation 重置；介绍控制帧编解码、64 KiB 上限、坏帧不影响数据面、去重、确定性发起方、单跳转发、目标字段校验；介绍人业务数据计数为 0 |
+| 组件 | `MockLink` 双向回环：TUN 读写泵、peer 路由、断链/重连 generation 重置；介绍控制帧编解码、64 KiB 上限、坏帧不影响数据面、去重、确定性发起方、单跳转发、目标字段校验；介绍人数据面收发包计数为 0 |
 | 内核 TUN | 无特权 user+network namespace（测试自动 `unshare -Urn` 重入，需 `unshare`/`ip`）：地址、MTU、子网路由、读写 IP 包、退出无残留 |
 | 集成（命名空间/loopback） | 两个 netns（PID 方式，不依赖 `ip netns`）+ veth + 两个 TUN：真实 SDK 配对后 ping、TCP、UDP、超大包丢弃、路由清理；三节点模拟或 QUIC loopback：A-B、A-C 直连后 B-C 自动建链，A 不转发数据 |
 | 静态 | `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` |

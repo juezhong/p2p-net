@@ -62,7 +62,7 @@ assignee: Claude Code
 - 实现要点：`u32 BE` 长度前缀 + JSON、单帧 ≤64 KiB、`version/msg_id/from/to/kind`；`Roster/PairOffer/PairAnswer/PairCommit/PairReject`；`(from,msg_id)` 去重；控制 accept loop 随 generation 重建；发送前重新 `current()`；DATAGRAM 数据面不变。确定性发起方为虚拟 IP 较小者；介绍人只单跳转发；目标按本地地址簿校验 `from/to/assigned/roster`；配对自动确认并记录 `introducer`/`session_id`，事件/日志明确“信任介绍人”。介绍路径不转发业务数据；`NoDirectPath` 仍失败。
 - 自动化证据：
   - `cargo test --workspace`：**net-core 单元 203 passed；quic_loopback 3 passed；net-cli 58 passed**；`netns_e2e`、`tun_kernel`、`cleanup`、`run_dry_run` 等集成测试通过。`netns_e2e` 的超大包子断言仍为显式 SKIP（与本次改动无关）。
-  - 三节点**模拟**（`actor.rs::three_nodes_introduce_the_missing_edge_without_relaying_data`）：A-B、A-C 手工配对后，B 经 A 自动介绍与 C 建立直连；B/C 均标记 `origin=introduced`、`introduced_by=A`；A `forwarded ≥ 3`、`data_relayed=0` 且数据面收发计数为 0；B→C 包直达；`disconnect --all`（A）后 B-C 仍 Connected 且数据可用。
+  - 三节点**模拟**（`actor.rs::three_nodes_introduce_the_missing_edge_without_relaying_data`）：A-B、A-C 手工配对后，B 经 A 自动介绍与 C 建立直连；B/C 均标记 `origin=introduced`、`introduced_by=A`；A `forwarded ≥ 3` 且数据面收发计数为 0（审查后恒 0 的 `data_relayed` 字段已删除）；B→C 包直达；`disconnect --all`（A）后 B-C 仍 Connected 且数据可用。
   - 目标校验（`target_rejects_a_pair_offer_that_contradicts_its_address_book`）：伪造的 assigned 地址被拒绝，目标状态保持 Idle 并计数 `rejected`。
   - 真实 SDK **三节点 QUIC loopback**（`quic_loopback.rs::three_node_control_streams_coexist_with_datagrams`）：A-B、A-C 已认证连接上互发控制帧，DATAGRAM 数据面不受影响；B-C 独立直连收发。
 - 边界：以上 loopback/模拟只证明控制流与自动编排逻辑，**不冒充真实三机**；真实三机介绍建链与断开介绍人后的数据可用性仍由票 015 验证（当前【未验证】）。
