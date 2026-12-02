@@ -11,6 +11,7 @@ use net_core::control::ControlResponse;
 use net_core::domain::{Command as CoreCommand, Event, PairAction, PairingPrompt};
 use net_core::error::{NetError, PairingError};
 use net_core::pairing::{address_mismatch_message, decode_envelope};
+use net_core::reservation::ReservationState;
 
 use crate::client::{self, ClientError};
 use crate::labels::session_state_zh;
@@ -165,22 +166,21 @@ fn auto_confirm(peer: VirtualIp) -> Result<(), String> {
     Ok(())
 }
 
-/// Bare `invite`: ask the actor to allocate the next temporary address.
+/// Bare `invite`: ask the actor to reuse the sole acknowledged reservation.
 ///
-/// Ticket 027 removed CLI-side allocation: the actor is the single writer and
-/// holds the live reservation table, so two concurrent invites cannot receive
-/// the same address from a stale status snapshot.
+/// Ticket 034: the connection stage never allocates or recommends an address.
+/// The actor resolves the reservation from its live table; the CLI only prints
+/// the copy/paste INVITE text.
 pub(super) fn pair_create() -> Result<(), String> {
     let response = send_command(CoreCommand::CreateNewInvite)?;
     let texts = handle_response(&response)?;
     let Some(peer) = texts.peer else {
-        return Err("引擎没有返回分配地址".to_string());
-    };
-    let Some(invite) = texts.invite.as_deref() else {
         return Err("引擎没有返回 INVITE".to_string());
     };
-    println!("已分配地址: {peer}（连接阶段 INVITE 已包含，加入方无需记忆 IP）");
-    continue_invite(peer, invite)
+    if texts.invite.is_none() {
+        return Err("引擎没有返回 INVITE".to_string());
+    }
+    continue_invite(peer)
 }
 
 /// `invite <IP>`: reuse the configured or already reserved address for `peer`.
@@ -190,10 +190,10 @@ pub(super) fn pair_create_for(peer: VirtualIp) -> Result<(), String> {
         action: PairAction::CreateInvite,
     })?;
     let texts = handle_response(&response)?;
-    let Some(invite) = texts.invite.as_deref() else {
+    if texts.invite.is_none() {
         return Err("引擎没有返回 INVITE".to_string());
-    };
-    continue_invite(peer, invite)
+    }
+    continue_invite(peer)
 }
 
 /// Show the INVITE, take the REPLY and drive automatic confirmation.
@@ -201,22 +201,16 @@ pub(super) fn pair_create_for(peer: VirtualIp) -> Result<(), String> {
 /// The wait has no timeout. The user can cancel by pressing Enter (or an
 /// explicit cancel from another terminal); a malformed REPLY is re-prompted
 /// without regenerating the INVITE.
-fn continue_invite(peer: VirtualIp, invite: &str) -> Result<(), String> {
-    if let Ok(envelope) = decode_envelope(invite) {
-        if let Some(summary) = envelope.address_summary() {
-            println!("{summary}\n");
-        }
-    }
-    println!("把上面的 INVITE 发给对方（连接阶段使用）。");
-    println!(
-        "提示：config 阶段的短入网凭证由邀请方的地址预留流程生成；加入方在 `config init` 粘贴该凭证，不需要输入 IP。"
-    );
-    println!("等待 REPLY；没有超时，可直接回车取消本次邀请。");
+fn continue_invite(peer: VirtualIp) -> Result<(), String> {
+    // Ticket 034: the connection stage prints only the copy/paste INVITE and
+    // one line telling the peer to run `join`. No configuration address,
+    // credential or config-stage wording appears here.
+    println!("把上面的 INVITE 发给对方，让对方启动引擎后运行 `join` 粘贴。");
     loop {
         let reply = super::prompt("对方回复后粘贴 REPLY（直接回车取消）: ")?;
         if reply.is_empty() {
             let _ = send_command(CoreCommand::CancelPairing { peer });
-            println!("已取消本次邀请（临时地址预留保留，配对会话已结束）。");
+            println!("已取消本次邀请。");
             return Ok(());
         }
         let response = send_command(CoreCommand::Pair {
@@ -240,10 +234,12 @@ fn continue_invite(peer: VirtualIp, invite: &str) -> Result<(), String> {
 }
 
 pub(super) fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), String> {
-    // Ticket 026: the joiner pastes the INVITE once. Before pairing, check
-    // that the address the inviter assigned is the address this node
-    // registered with `config init`; otherwise tell the user exactly how to
-    // correct it. The engine repeats the check authoritatively.
+    // Ticket 034: the joiner keeps the address already written by
+    // `config init`. The INVITE must not need to assign one; a roster-bearing
+    // INVITE must name this address. A legacy `assigned_ip` is still decoded,
+    // but a mismatch tells the user to have the inviter re-invite the same
+    // reservation address -- never to change this node's configuration. The
+    // engine repeats the check authoritatively.
     let envelope = decode_envelope(invite).map_err(|error| format!("邀请码无效: {error}"))?;
     envelope
         .validate()
@@ -252,6 +248,14 @@ pub(super) fn pair_join(config: &NetworkConfig, invite: &str) -> Result<(), Stri
     if let Some(assigned) = envelope.assigned_ip {
         if assigned != config.virtual_ip {
             return Err(address_mismatch_message(assigned, config.virtual_ip));
+        }
+    }
+    if let Some(roster) = &envelope.roster {
+        if !roster.contains(&config.virtual_ip) {
+            return Err(format!(
+                "INVITE 的地址簿不包含本机配置地址 {}；连接阶段不分配地址，请让邀请方使用同一预留地址重新 invite",
+                config.virtual_ip
+            ));
         }
     }
     let response = send_command(CoreCommand::Pair {
@@ -293,7 +297,28 @@ pub(super) fn reserve_ack() -> Result<(), String> {
         return Ok(());
     }
     let response = send_command(CoreCommand::ReserveAck { receipt })?;
-    handle_reservation_response(&response)
+    handle_reservation_response(&response)?;
+    // Ticket 034: the acknowledged address is reused by the connection stage;
+    // it is never allocated again. Several active reservations require an
+    // explicit `invite <IP>` choice.
+    let acknowledged = response.events.iter().find_map(|event| match event {
+        Event::ReservationState {
+            assigned,
+            state: ReservationState::Acknowledged,
+            owner: true,
+            ..
+        } => Some(*assigned),
+        _ => None,
+    });
+    if let Some(assigned) = acknowledged {
+        println!(
+            "下一步（连接阶段）：对方启动引擎后，运行 `invite {assigned}` 生成连接 INVITE；它会复用该预留地址，不会重新分配。"
+        );
+        println!(
+            "若本机有多条预留，请用 `invite <IP>` 显式选择（`reserve list` 查看），不会自动选择。"
+        );
+    }
+    Ok(())
 }
 
 /// `reserve cancel <IP>`: explicit owner release; persisted then broadcast.
@@ -454,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn join_with_a_mismatched_assigned_address_points_at_restarting_the_engine() {
+    fn join_with_a_legacy_mismatched_assigned_address_asks_the_inviter_to_reinvite() {
         let config = config("10.77.0.2", &[]);
         let invite = encode_invite_v2(
             "sdk-invite",
@@ -467,7 +492,40 @@ mod tests {
             error,
             address_mismatch_message(ip("10.77.0.3"), ip("10.77.0.2"))
         );
-        assert!(error.contains("退出正在运行的引擎"), "{error}");
-        assert!(error.contains("config set-address 10.77.0.3"), "{error}");
+        assert!(error.contains("重新执行 invite"), "{error}");
+        assert!(!error.contains("config set-address"), "{error}");
+    }
+
+    #[test]
+    fn join_with_a_roster_only_invite_uses_the_configured_address() {
+        let config = config("10.77.0.2", &["10.77.0.1"]);
+        let invite = net_core::pairing::encode_invite_roster(
+            "sdk-invite",
+            ip("10.77.0.1"),
+            &[ip("10.77.0.1"), ip("10.77.0.2")],
+        );
+        let envelope = decode_envelope(&invite).expect("valid invite");
+        assert_eq!(envelope.assigned_ip, None);
+        assert!(envelope.roster.is_some());
+        // The actor performs the authoritative validation; this test only
+        // asserts the pre-check accepts a roster naming the local address.
+        assert!(envelope
+            .roster
+            .as_ref()
+            .is_some_and(|roster| roster.contains(&config.virtual_ip)));
+    }
+
+    #[test]
+    fn join_with_a_roster_missing_the_local_address_asks_for_a_reinvite() {
+        let config = config("10.77.0.2", &["10.77.0.1"]);
+        let invite = net_core::pairing::encode_invite_roster(
+            "sdk-invite",
+            ip("10.77.0.1"),
+            &[ip("10.77.0.1"), ip("10.77.0.3")],
+        );
+        let error = pair_join(&config, &invite).unwrap_err();
+        assert!(error.contains("不包含本机配置地址"), "{error}");
+        assert!(error.contains("重新 invite"), "{error}");
+        assert!(!error.contains("config set-address"), "{error}");
     }
 }

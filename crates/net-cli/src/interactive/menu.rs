@@ -76,7 +76,7 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         usage: "invite [IP]",
-        description: "生成邀请（为新成员分配地址）",
+        description: "生成连接 INVITE（复用配置或已确认预留地址，不分配新地址）",
     },
     CommandEntry {
         usage: "join",
@@ -209,7 +209,7 @@ pub(super) fn help_text() -> String {
         text.push_str(&format!("  {:<32} {}\n", entry.usage, entry.description));
     }
     text.push_str(
-        "提示：`invite` 为连接阶段为新成员分配地址；`invite <IP>` 复用原地址重新配对已有 peer；`join` 粘贴一次 INVITE。\n",
+        "提示：`invite` 为连接阶段，复用配置中的地址或已确认的地址预留，不分配新地址；`invite <IP>` 显式选择地址；`join` 粘贴一次 INVITE。\n",
     );
     text.push_str(
         "配置阶段地址预留：`reserve` 生成短入网凭证；`reserve ack` 粘贴回执；`reserve cancel <IP>` 显式释放；`reserve forget <邀请方> <IP>` 仅删除本机远程孤儿预留（需确认）。\n",

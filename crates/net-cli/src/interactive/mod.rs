@@ -467,9 +467,9 @@ fn handle_menu_action(
             // config so the menu gives the same guidance as other actions.
             require_config(config, resolved)?;
             match peer {
-                // `invite <IP>` re-pairs with a configured peer without
-                // allocating a new address; bare `invite` allocates the next
-                // one (020/027).
+                // `invite <IP>` reuses a configured peer or active local
+                // reservation; bare `invite` reuses the sole acknowledged
+                // reservation. Neither allocates a new address (ticket 034).
                 Some(peer) => pairing::pair_create_for(peer)?,
                 None => pairing::pair_create()?,
             }
