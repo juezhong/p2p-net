@@ -5,6 +5,7 @@
 //! DATAGRAM channel whose payload is one complete IPv4 packet. SDK/QUIC types
 //! stay private; callers only see [`PacketLink`].
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,16 +17,228 @@ use p2p_sdk::transport_session::{
 };
 use p2p_sdk::TransportTuning;
 use quinn::{Connection, SendDatagramError};
-use tokio::sync::watch;
+use tokio::io::AsyncReadExt;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::error::{NetError, TransportError};
+use crate::introduction::{
+    decode_frame, encode_frame, ControlMessage, ControlSendError, ControlStats, ControlTransport,
+    MAX_CONTROL_WIRE_BYTES,
+};
 use crate::link::{effective_mtu, LinkError, LinkState, LinkStats, PacketLink, SendError};
 use crate::util::lock;
 
 /// How long [`QuicDatagramLink::new`] waits for the first authenticated link
 /// generation before reporting a closed transport.
 const FIRST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on opening and finishing one control stream.
+const CONTROL_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Control-channel counters shared by the accept loop and senders.
+#[derive(Debug, Default)]
+struct ControlCounters {
+    sent: AtomicU64,
+    send_failures: AtomicU64,
+    received: AtomicU64,
+    malformed: AtomicU64,
+}
+
+impl ControlCounters {
+    fn snapshot(&self) -> ControlStats {
+        ControlStats {
+            sent: self.sent.load(Ordering::Relaxed),
+            send_failures: self.send_failures.load(Ordering::Relaxed),
+            received: self.received.load(Ordering::Relaxed),
+            malformed: self.malformed.load(Ordering::Relaxed),
+            replays: 0,
+        }
+    }
+}
+
+/// Control transport over the peer's authenticated managed QUIC link.
+///
+/// The runner follows `ManagedLinkStatus::generation`: every new connected
+/// generation gets a fresh `accept_bi` loop and the previous loop is aborted.
+/// Sending always re-reads `ManagedAuthenticatedLink::current()`, so a cached
+/// `Connection` can never outlive a reconnect (SPEC §9.6.1).
+pub struct PeerControl {
+    link: Arc<Mutex<Option<ManagedAuthenticatedLink>>>,
+    incoming_tx: mpsc::UnboundedSender<ControlMessage>,
+    incoming_rx: Mutex<Option<mpsc::UnboundedReceiver<ControlMessage>>>,
+    counters: Arc<ControlCounters>,
+    runner: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PeerControl {
+    fn new(
+        link: Arc<Mutex<Option<ManagedAuthenticatedLink>>>,
+        status: watch::Receiver<ManagedLinkStatus>,
+    ) -> Self {
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let counters = Arc::new(ControlCounters::default());
+        let runner = tokio::spawn(control_runner(
+            status.clone(),
+            incoming_tx.clone(),
+            Arc::clone(&counters),
+        ));
+        Self {
+            link,
+            incoming_tx,
+            incoming_rx: Mutex::new(Some(incoming_rx)),
+            counters,
+            runner: Mutex::new(Some(runner)),
+        }
+    }
+
+    fn current_connection(&self) -> Option<Connection> {
+        let link = lock(&self.link);
+        link.as_ref().and_then(ManagedAuthenticatedLink::current)
+    }
+
+    fn stop(&self) {
+        if let Some(handle) = lock(&self.runner).take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for PeerControl {
+    fn drop(&mut self) {
+        self.stop();
+        if let Ok(mut runner) = self.runner.lock() {
+            runner.take();
+        }
+        // Dropping the sender closes the incoming channel, which lets the
+        // actor's pump task exit.
+        let _ = &self.incoming_tx;
+    }
+}
+
+#[async_trait]
+impl ControlTransport for PeerControl {
+    async fn send_control(&self, message: &ControlMessage) -> Result<(), ControlSendError> {
+        let frame = encode_frame(message)?;
+        let connection = self.current_connection().ok_or(ControlSendError::Closed)?;
+        let send = async {
+            let (mut send, _recv) = connection
+                .open_bi()
+                .await
+                .map_err(|error| ControlSendError::Io(error.to_string()))?;
+            send.write_all(&frame)
+                .await
+                .map_err(|error| ControlSendError::Io(error.to_string()))?;
+            send.finish()
+                .map_err(|error| ControlSendError::Io(error.to_string()))?;
+            Ok::<(), ControlSendError>(())
+        };
+        match tokio::time::timeout(CONTROL_SEND_TIMEOUT, send).await {
+            Ok(Ok(())) => {
+                self.counters.sent.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                self.counters.send_failures.fetch_add(1, Ordering::Relaxed);
+                Err(error)
+            }
+            Err(_) => {
+                self.counters.send_failures.fetch_add(1, Ordering::Relaxed);
+                Err(ControlSendError::Io("control send timed out".to_string()))
+            }
+        }
+    }
+
+    fn take_incoming(&self) -> Option<mpsc::UnboundedReceiver<ControlMessage>> {
+        lock(&self.incoming_rx).take()
+    }
+
+    fn stats(&self) -> ControlStats {
+        self.counters.snapshot()
+    }
+}
+
+/// Watch link generations and rebuild the accept loop for each connection.
+async fn control_runner(
+    mut status: watch::Receiver<ManagedLinkStatus>,
+    incoming: mpsc::UnboundedSender<ControlMessage>,
+    counters: Arc<ControlCounters>,
+) {
+    let mut generation = None;
+    let mut accept: Option<JoinHandle<()>> = None;
+    loop {
+        let snapshot = status.borrow().clone();
+        let desired = if snapshot.phase == ManagedLinkPhase::Connected {
+            snapshot
+                .connection
+                .clone()
+                .map(|connection| (snapshot.generation, connection))
+        } else {
+            None
+        };
+        match desired {
+            Some((current, connection)) if generation != Some(current) => {
+                if let Some(previous) = accept.take() {
+                    previous.abort();
+                }
+                let incoming = incoming.clone();
+                let counters = Arc::clone(&counters);
+                accept = Some(tokio::spawn(accept_loop(connection, incoming, counters)));
+                generation = Some(current);
+            }
+            None => {
+                if let Some(previous) = accept.take() {
+                    previous.abort();
+                }
+                generation = None;
+            }
+            _ => {}
+        }
+        if status.changed().await.is_err() {
+            break;
+        }
+    }
+    if let Some(accept) = accept.take() {
+        accept.abort();
+    }
+}
+
+/// Accept one bidirectional stream per control message on `connection`.
+async fn accept_loop(
+    connection: Connection,
+    incoming: mpsc::UnboundedSender<ControlMessage>,
+    counters: Arc<ControlCounters>,
+) {
+    while let Ok((_send, recv)) = connection.accept_bi().await {
+        let incoming = incoming.clone();
+        let counters = Arc::clone(&counters);
+        tokio::spawn(async move {
+            match read_control_frame(recv).await {
+                Ok(message) => {
+                    counters.received.fetch_add(1, Ordering::Relaxed);
+                    let _ = incoming.send(message);
+                }
+                Err(_) => {
+                    counters.malformed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+}
+
+async fn read_control_frame(
+    recv: quinn::RecvStream,
+) -> Result<ControlMessage, crate::introduction::ControlError> {
+    let mut frame = Vec::new();
+    let mut limited = recv.take((MAX_CONTROL_WIRE_BYTES + 1) as u64);
+    limited
+        .read_to_end(&mut frame)
+        .await
+        .map_err(|error| crate::introduction::ControlError::InvalidJson(error.to_string()))?;
+    if frame.len() > MAX_CONTROL_WIRE_BYTES {
+        return Err(crate::introduction::ControlError::TooLarge(frame.len()));
+    }
+    decode_frame(&frame)
+}
 
 /// v0.1 DATAGRAM buffer tuning (SPEC §5.5).
 ///
@@ -42,11 +255,15 @@ pub fn transport_tuning() -> TransportTuning {
 
 /// A peer link carrying IPv4 packets over QUIC DATAGRAM.
 pub struct QuicDatagramLink {
-    /// Managed link worker; taken out by `shutdown` so it can be awaited.
-    link: Mutex<Option<ManagedAuthenticatedLink>>,
+    /// Managed link worker, shared with the control runner; taken out by
+    /// `shutdown` so it can be awaited.
+    link: Arc<Mutex<Option<ManagedAuthenticatedLink>>>,
     /// SDK state/generation/current connection source (read without holding a
     /// lock across `.await`).
     status: watch::Receiver<ManagedLinkStatus>,
+    /// Control-stream handle; the actor clones it before the link moves into
+    /// the data-plane task (SPEC §9.6.1).
+    control: Arc<PeerControl>,
     /// Keeps the mapped state channel alive after the monitor stops.
     _state_tx: watch::Sender<LinkState>,
     state_rx: watch::Receiver<LinkState>,
@@ -134,14 +351,24 @@ impl QuicDatagramLink {
             }
         });
 
+        let link = Arc::new(Mutex::new(Some(manager)));
+        let control = Arc::new(PeerControl::new(Arc::clone(&link), status.clone()));
         Ok(Self {
-            link: Mutex::new(Some(manager)),
+            link,
             status,
+            control,
             _state_tx: state_tx,
             state_rx,
             monitor: Mutex::new(Some(monitor)),
             stats: Mutex::new(LinkStats::default()),
         })
+    }
+
+    /// Control-stream handle for this peer.
+    ///
+    /// The actor clones it before boxing the link into the data-plane task.
+    pub fn control(&self) -> Arc<PeerControl> {
+        Arc::clone(&self.control)
     }
 
     /// Snapshot the current authenticated connection without holding the lock.
@@ -263,6 +490,10 @@ impl PacketLink for QuicDatagramLink {
         self.state_rx.clone()
     }
 
+    fn control(&self) -> Option<Arc<dyn ControlTransport>> {
+        Some(Arc::clone(&self.control) as Arc<dyn ControlTransport>)
+    }
+
     fn stats(&self) -> LinkStats {
         let snapshot = self.status.borrow().clone();
         let mut stats = *lock(&self.stats);
@@ -285,6 +516,7 @@ impl PacketLink for QuicDatagramLink {
     }
 
     async fn shutdown(&self) {
+        self.control.stop();
         let monitor = lock(&self.monitor).take();
         if let Some(handle) = monitor {
             handle.abort();

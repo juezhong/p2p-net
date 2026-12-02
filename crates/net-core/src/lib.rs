@@ -10,6 +10,7 @@ pub mod control;
 pub mod domain;
 pub mod engine;
 pub mod error;
+pub mod introduction;
 pub mod io;
 #[cfg(any(test, feature = "test-util"))]
 pub mod io_mock;
