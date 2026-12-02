@@ -426,7 +426,7 @@ fn probe_daemon() -> DaemonProbe {
                 Some(status) => DaemonProbe::Snapshot(status),
                 None => DaemonProbe::Failed {
                     exit_code: 7,
-                    detail: "engine returned no status snapshot".to_string(),
+                    detail: "引擎未返回状态快照".to_string(),
                 },
             }
         }
