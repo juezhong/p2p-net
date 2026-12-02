@@ -9,7 +9,7 @@
 - 发布 tag：`v0.1.0-rc.1`，GitHub Release 标记为 prerelease。
 - 发布资产已下载复验：SHA256 全部匹配；`linux-x86_64-musl` 在旧 glibc 主机上可直接运行 `--version`。`linux-x86_64-gnu` 在 Ubuntu 24.04 构建，要求 `glibc ≥ 2.38`，旧主机请用 musl。
 - 本地复验（2026-12-02，Linux x86_64，从 GitHub rev 构建）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（**150 passed / 0 failed / 0 ignored**）、`cargo build --locked --release --workspace` 全部通过。`netns_e2e` 真实执行；超大包子断言仍按原记录 SKIP。
-- **仍未验证**：真实两台 Linux（LAN/NAT/CGNAT/对称 NAT）、真实防火墙下的 `NoDirectPath`、拔网/切网重连、systemd 实际部署。Release 产物只证明可构建、可启动，不证明真实网络可用。
+- **仍未验证**：真实两台 Linux（LAN/NAT/CGNAT/对称 NAT）、真实防火墙下的 `NoDirectPath`、拔网/切网重连。Release 产物只证明可构建、可启动，不证明真实网络可用。
 
 ## 1. 基线与结论
 
@@ -33,7 +33,7 @@
 - **数据面**（`crates/net-core/src/engine.rs`、`packet.rs`）：每 peer 任务、IPv4 解析与目的路由、每 peer 256 包队列（第 257 包丢最旧）、链式 MTU = min(配置 MTU, DATAGRAM 上限) 且不低于 576、DF 包超 MTU 时回送 ICMPv4 frag-needed、未知目的/坏包/超限统计。
 - **失败语义与重连缓冲**：50 ms 重连窗口、截止后丢弃并计入 `drop_reconnecting`、generation 变化重置统计；`MtuTooSmall`/`DatagramUnsupported` 将 peer 置 `Failed`；TUN 读写致命错误退出 `run`。
 - **CLI 与控制 socket**（`crates/net-cli/src/`、`crates/net-core/src/control.rs`）：`run/pair/peers/status/disconnect/doctor/config`；前台 `run` 提供 `$XDG_RUNTIME_DIR/p2p-net/control.sock`（0600），JSON Lines 协议、64 KiB 上限、坏 JSON 不致命、陈旧 socket 替换。
-- **doctor、日志与部署**：`doctor` 检查 TUN、`CapEff`、同名接口、配置、控制 socket 与 DATAGRAM；tracing 结构化日志默认脱敏 IPv4/端口/配对文本；`packaging/p2p-net.service` 以 `User=p2pnet` + ambient `CAP_NET_ADMIN` 运行。
+- **doctor 与日志**：`doctor` 检查 TUN、`CapEff`、同名接口、配置、控制 socket 与 DATAGRAM；tracing 结构化日志默认脱敏 IPv4/端口/配对文本。默认按需运行，TUN/路由/控制 socket 只在进程运行期间存在。
 
 ## 3. 自动化证据（本次真实执行）
 
@@ -97,7 +97,6 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 - 路径 MTU 与 `max_datagram_size()` 的真实分布（MTU 1160 对 DATAGRAM 上限余量很小）。
 - SDK `UdpOwner` 单收包循环的吞吐/CPU/pps；大流量 TCP 表现。
 - 3–8 节点 full mesh 的配对成本、并发稳定性与体验。
-- 真实 systemd 部署（ambient capability、`/dev/net/tun`、journald、重启行为）。
 - Android/macOS/Windows 平台；真实宿主 `rp_filter`、默认路由/DNS 不受影响的行为。
 - 真实双机拔网/切网后的重连与失败分类（单机状态机与缓冲有测试，真实网络未实测）。
 
@@ -110,7 +109,7 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 
 ## 7. 手工验收清单（SPEC §12.2，均未勾选）
 
-两台独立 Linux x86_64，各自配置互为对端（见 README 的 `config.toml` 示例）。以下命令在 `p2p-net` 已安装、`run` 正在运行的前提下执行；systemd 部署需加 `sudo -u p2pnet XDG_RUNTIME_DIR=/run`。
+两台独立 Linux x86_64，各自配置互为对端（见 README 的 `config.toml` 示例）。以下命令在 `p2p-net` 已安装、`run`（以 root/`sudo` 启动）正在运行的前提下执行；TUN、路由与控制 socket 在退出后自动清理。
 
 - [ ] **1. LAN 直连**：在 A/B 上 `p2p-net doctor`；完成 `pair --create/--join/--reply/--confirm`；`ping -c 4 10.77.0.2`；`iperf3 -s` / `iperf3 -c 10.77.0.2`；UDP：`iperf3 -s -u` / `iperf3 -c 10.77.0.2 -u -b 50M`；记录 `p2p-net status --json`。
 - [ ] **2. NAT**：两台机器分别位于家用路由 NAT 后，重复第 1 步；记录脱敏日志与 `doctor` 输出。
@@ -133,8 +132,10 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [005](../issues/005-quic-link-pairing.md) | M2 | QUIC DATAGRAM 链路与手工配对 | closed |
 | [006](../issues/006-cli-run-pair-status.md) | M2 | `run/pair/status` 与控制 socket | closed |
 | [007](../issues/007-failure-mtu-reconnect.md) | M3 | 失败语义、MTU/ICMP、重连缓冲、清理 | closed |
-| [008](../issues/008-cli-complete-packaging.md) | M4 | CLI 补全、doctor/日志脱敏、systemd | closed |
+| [008](../issues/008-cli-complete-packaging.md) | M4 | CLI 补全、doctor/日志脱敏 | closed |
 | [009](../issues/009-acceptance-status.md) | Gate | 验收、状态与交接 | closed |
+
+> 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 移除，v0.1 默认按需运行。
 
 提交 SHA 见各票的 `## Resolution` 与 wayfinder tracker；本文件不编造 PR 链接。
 
