@@ -49,21 +49,14 @@ pub fn write_config_atomic(
 ) -> Result<(), ConfigError> {
     config.validate()?;
     let text = render_config(config)?;
-    let expected = config.clone();
-    let verify = move |temp: &Path| -> Result<(), ConfigError> {
-        if load_config(temp)? != expected {
-            return Err(ConfigError::Io(
-                "generated config did not roundtrip through TOML".to_string(),
-            ));
-        }
-        Ok(())
-    };
-    write_secret_file_inner(
+    write_network_config_verified(
         path,
-        text.as_bytes(),
+        &text,
+        config,
         owner,
         WriteMode::Replace,
-        Some(&verify),
+        load_config,
+        "generated config",
     )
 }
 
@@ -81,21 +74,14 @@ pub fn write_config_atomic_new(
 ) -> Result<(), ConfigError> {
     config.validate()?;
     let text = render_config(config)?;
-    let expected = config.clone();
-    let verify = move |temp: &Path| -> Result<(), ConfigError> {
-        if load_config(temp)? != expected {
-            return Err(ConfigError::Io(
-                "generated config did not roundtrip through TOML".to_string(),
-            ));
-        }
-        Ok(())
-    };
-    write_secret_file_inner(
+    write_network_config_verified(
         path,
-        text.as_bytes(),
+        &text,
+        config,
         owner,
         WriteMode::CreateNew,
-        Some(&verify),
+        load_config,
+        "generated config",
     )
 }
 
@@ -124,40 +110,15 @@ pub fn write_peers_atomic(
     // overrides, so an override cannot make an invalid peer set look valid.
     let expected = file.clone().into_network_config()?;
     let text = render_config_file(&file)?;
-    {
-        let expected = expected.clone();
-        let verify = move |temp: &Path| -> Result<(), ConfigError> {
-            if read_config_file(temp)?.into_network_config()? != expected {
-                return Err(ConfigError::Io(
-                    "peer write-back did not roundtrip through TOML".to_string(),
-                ));
-            }
-            Ok(())
-        };
-        write_secret_file_inner(
-            path,
-            text.as_bytes(),
-            owner,
-            WriteMode::Replace,
-            Some(&verify),
-        )?;
-    }
-
-    // Re-read after the rename as a defense in depth. If it fails, the caller
-    // must treat the write as failed and reconcile memory from disk: the
-    // rename may already have replaced the file.
-    if readback_failure_injected() {
-        return Err(ConfigError::Io(
-            "peer write-back read-back failed".to_string(),
-        ));
-    }
-    let reloaded = read_config_file(path)?.into_network_config()?;
-    if reloaded != expected {
-        return Err(ConfigError::Io(
-            "peer write-back did not roundtrip through TOML".to_string(),
-        ));
-    }
-    Ok(())
+    write_network_config_verified(
+        path,
+        &text,
+        &expected,
+        owner,
+        WriteMode::Replace,
+        read_file_network,
+        "peer write-back",
+    )
 }
 
 /// Replace only `[network].virtual_ip` in an existing configuration file.
@@ -174,37 +135,15 @@ pub fn write_virtual_ip_atomic(
     file.network.virtual_ip = virtual_ip;
     let expected = file.clone().into_network_config()?;
     let text = render_config_file(&file)?;
-    {
-        let expected = expected.clone();
-        let verify = move |temp: &Path| -> Result<(), ConfigError> {
-            if read_config_file(temp)?.into_network_config()? != expected {
-                return Err(ConfigError::Io(
-                    "address write-back did not roundtrip through TOML".to_string(),
-                ));
-            }
-            Ok(())
-        };
-        write_secret_file_inner(
-            path,
-            text.as_bytes(),
-            owner,
-            WriteMode::Replace,
-            Some(&verify),
-        )?;
-    }
-
-    if readback_failure_injected() {
-        return Err(ConfigError::Io(
-            "address write-back read-back failed".to_string(),
-        ));
-    }
-    let reloaded = read_config_file(path)?.into_network_config()?;
-    if reloaded != expected {
-        return Err(ConfigError::Io(
-            "address write-back did not roundtrip through TOML".to_string(),
-        ));
-    }
-    Ok(())
+    write_network_config_verified(
+        path,
+        &text,
+        &expected,
+        owner,
+        WriteMode::Replace,
+        read_file_network,
+        "address write-back",
+    )
 }
 
 /// Write arbitrary secret bytes (a config or a secret file) atomically.
@@ -218,6 +157,51 @@ pub fn write_secret_file(
     owner: Option<Owner>,
 ) -> Result<(), ConfigError> {
     write_secret_file_inner(path, contents, owner, WriteMode::Replace, None)
+}
+
+/// Reader used by [`write_network_config_verified`] to validate a file.
+type ConfigReader = fn(&Path) -> Result<NetworkConfig, ConfigError>;
+
+/// Read a raw config file and validate it as a runtime configuration.
+fn read_file_network(path: &Path) -> Result<NetworkConfig, ConfigError> {
+    read_config_file(path)?.into_network_config()
+}
+
+/// Write one generated config file, verify the temporary file, then re-read
+/// the renamed file and compare it with `expected`.
+///
+/// The shared helper keeps the write→verify→rename→read-back sequence in one
+/// place. The read-back after the rename is defense in depth: if it fails the
+/// caller must treat the write as failed and reconcile memory from disk, since
+/// the rename may already have replaced the file.
+fn write_network_config_verified(
+    path: &Path,
+    text: &str,
+    expected: &NetworkConfig,
+    owner: Option<Owner>,
+    mode: WriteMode,
+    read: ConfigReader,
+    label: &str,
+) -> Result<(), ConfigError> {
+    let verify_expected = expected.clone();
+    let verify = move |temp: &Path| -> Result<(), ConfigError> {
+        if read(temp)? != verify_expected {
+            return Err(ConfigError::Io(format!(
+                "{label} did not roundtrip through TOML"
+            )));
+        }
+        Ok(())
+    };
+    write_secret_file_inner(path, text.as_bytes(), owner, mode, Some(&verify))?;
+    if readback_failure_injected() {
+        return Err(ConfigError::Io(format!("{label} read-back failed")));
+    }
+    if read(path)? != *expected {
+        return Err(ConfigError::Io(format!(
+            "{label} did not roundtrip through TOML"
+        )));
+    }
+    Ok(())
 }
 
 /// Whether the final rename/link may replace an existing target.
@@ -244,7 +228,11 @@ pub(crate) fn inject_readback_failure() {
     READBACK_FAILURES.with(|failures| failures.set(failures.get().saturating_add(1)));
 }
 
-fn readback_failure_injected() -> bool {
+/// Whether a test-injected post-rename read-back failure is pending.
+///
+/// Shared with the reservation store so both atomic writers exercise the same
+/// "rename succeeded, verification failed" state.
+pub(crate) fn readback_failure_injected() -> bool {
     #[cfg(test)]
     {
         READBACK_FAILURES.with(|failures| {

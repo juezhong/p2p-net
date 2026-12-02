@@ -70,9 +70,10 @@ rc.5 真实双机测试中，邀请方执行 `invite` 生成 INVITE 后在终端
    - 新增 `PairingError::NoActiveSession`、`NotReady`、`AlreadyConnected` 等用户可纠正的变体；`NetError` 映射到退出码 5，CLI 显示中文可操作提示（例如“配对会话已取消或不存在，请重新执行 invite”）。
    - “地址簿尚未合并”改为配对/配置类错误；“peer 已有活动会话”提示先 `disconnect`；“手工拒绝”使用 `PairingError::Rejected`。
    - 不再让这些条件落到 `internal error`/退出码 7。
-4. **REPLY 可重试**
-   - actor：任何 `receive_reply_now` 失败都要恢复 `AwaitingReply(pending)`（或等价的可用状态），只有明确取消/已连接才销毁配对。
-   - CLI：envelope 解码失败、peer mismatch、SDK 文本无效时重新提示“REPLY 无效，请重新粘贴（直接回车取消）”；只有空行/显式取消/会话不存在才发 `CancelPairing`。
+4. **REPLY 可重试（仅限信封层）**
+   - actor：信封解码、对端不符、分配地址不符等**未进入 SDK** 的错误要恢复 `AwaitingReply(pending)`（或等价的可用状态），只有明确取消/已连接才销毁配对。
+   - `PendingCreator::receive_reply_now` 在失败时也会消耗一次性状态；因此 **SDK 层拒绝**（SDK 文本无效、截断或与本次 INVITE 不匹配）后不能沿用同一 INVITE。actor 必须清空该会话并返回明确文案“本次 INVITE 已消耗，请重新生成新的 INVITE”，不得让后续粘贴落到误导性的 `pairing is not ready`。
+   - CLI：信封解码失败、peer mismatch、分配地址不符时重新提示“REPLY 无效，请重新粘贴（直接回车取消）”；SDK 层拒绝则提示重新 `invite`。只有空行/显式取消/会话不存在才发 `CancelPairing`。
    - 加入方失败路径也统一清理会话：缺 REPLY、确认发送失败时向 actor 发送 `CancelPairing`（能连上时）；地址预留仍保留。
 5. **流程清晰**
    - `invite` 生成 INVITE 后明确打印：把 INVITE 发给对方；对方在 `config init` 粘贴（票 030）；之后用 `reply` 粘贴 REPLY，收到后立即连接。
@@ -81,7 +82,7 @@ rc.5 真实双机测试中，邀请方执行 `invite` 生成 INVITE 后在终端
    - Ctrl+C 不再是因为“卡住只能 C-c”的唯一出路：提供显式取消（回车跳过/`cancel`），并说明会停止本次启动的引擎。
 6. **测试**
    - 删除/改写依赖 120 秒超时的测试；新增“等待数分钟后 reply 仍能拿到结果”的等价测试（用可控时间/事件，不用 120 秒）。
-   - 无效 envelope / SDK 层拒绝后，修正 REPLY 可重试。
+   - 无效 envelope / peer mismatch 后，修正 REPLY 可重试；SDK 层拒绝 REPLY 后返回“需要新的 INVITE”，同一 INVITE 不再可用。
    - 会话取消/不存在时返回 `PairingError` 而非 `Internal`，CLI 文案可操作。
    - 手工 `join` /`invite` 不再出现 `[y/N]` 比较码提示；自动确认后直接进入连接。
    - `pair_join` 失败路径释放配对会话，但不释放地址预留。
@@ -90,7 +91,7 @@ rc.5 真实双机测试中，邀请方执行 `invite` 生成 INVITE 后在终端
 ## 验收
 
 - 按日志的真实顺序：邀请方 `invite` → 加入方 `config init`/启动/`join` → 邀请方 `reply`，中间间隔数分钟仍能完成配对；不会出现 `no pairing in progress`。
-- 粘贴错误/截断的 REPLY 时提示重试，不需要重新生成 INVITE。
+- 粘贴错误/截断的信封 REPLY 时提示重试，不需要重新生成 INVITE；若 SDK 已拒绝 REPLY（一次性状态被消耗），明确提示需要重新生成新的 INVITE。
 - 手工配对不再显示/要求 6 位码；INVITE/REPLY 交换后直接连接，并有安全提示。
 - 没有应用层 120 秒配对或连接超时；配对会话由用户/显式取消/连接结果结束，地址预留由显式 `reserve cancel`/删除决定。
 - Ctrl+C 不再是“卡住”的唯一出路；显式取消/退出路径清晰。

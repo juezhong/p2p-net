@@ -2,6 +2,7 @@
 //! domain types, error model and the packet-link seams.
 
 pub mod actor;
+pub mod address;
 pub mod config;
 pub mod config_init;
 pub mod config_path;

@@ -321,21 +321,9 @@ pub(super) fn reserve_forget(inviter: VirtualIp, peer: VirtualIp) -> Result<(), 
 }
 
 fn handle_reservation_response(response: &ControlResponse) -> Result<(), String> {
-    if let Some(error) = &response.error {
-        return Err(format!("引擎返回错误：{error}"));
-    }
-    for event in &response.events {
-        match event {
-            Event::JoinCredential { credential, .. } => {
-                client::print_join_credential(credential);
-            }
-            Event::ReservationState { .. } | Event::ReservationConflict { .. } => {
-                client::print_reservation_event(event);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    // Reservation commands emit the same credential/state events as the pairing
+    // flow; reuse one renderer so their wording and persistence markers match.
+    handle_response(response).map(|_| ())
 }
 
 /// Bare `disconnect`: ask which configured peer to close, then close it.

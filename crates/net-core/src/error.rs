@@ -184,6 +184,15 @@ pub enum PairingError {
     /// The peer has no session that could be disconnected.
     #[error("peer 未连接；无需 disconnect。如需重新配对，请执行 invite")]
     NotConnected,
+    /// The SDK rejected a REPLY and consumed the one-time creator state.
+    ///
+    /// Envelope-level errors are retryable, but the SDK's `PendingCreator` is
+    /// consumed by `receive_reply_now` even on failure. The inviter must
+    /// generate a fresh INVITE; the same INVITE cannot be retried.
+    #[error(
+        "SDK 已拒绝该 REPLY，本次 INVITE 的一次性状态已消耗；请重新执行 invite 生成新的 INVITE，并让加入方重新 join"
+    )]
+    FreshInviteRequired,
 }
 
 /// Transport/link errors.
@@ -311,6 +320,7 @@ mod tests {
             ),
             (NetError::Pairing(PairingError::AlreadyConnected), 5),
             (NetError::Pairing(PairingError::NotConnected), 5),
+            (NetError::Pairing(PairingError::FreshInviteRequired), 5),
             (NetError::Transport(TransportError::LinkClosed), 6),
             (NetError::Transport(TransportError::DatagramUnsupported), 6),
             (NetError::Transport(TransportError::MtuTooSmall), 6),
@@ -367,6 +377,10 @@ mod tests {
                 "先执行 disconnect",
             ),
             (NetError::Pairing(PairingError::NotConnected), "peer 未连接"),
+            (
+                NetError::Pairing(PairingError::FreshInviteRequired),
+                "新的 INVITE",
+            ),
             (
                 NetError::Pairing(PairingError::NotReady("地址簿尚未合并".into())),
                 "地址簿尚未合并",

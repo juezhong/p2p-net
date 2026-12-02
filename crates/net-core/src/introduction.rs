@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::config::VirtualIp;
+use crate::credential::JoinNonce;
 use crate::pairing::{decode_envelope, PairingEnvelope};
 use crate::reservation::{
     validate_addresses, validate_host_address, validate_roster, Reservation, ReservationState,
@@ -88,7 +89,11 @@ pub enum ControlBody {
         /// Address handed to the joiner.
         assigned: VirtualIp,
         /// Nonce shared with the short credential/receipt.
-        nonce: [u8; crate::reservation::NONCE_LEN],
+        ///
+        /// Stored as a typed `JoinNonce`; the serde helper keeps the existing
+        /// JSON array (`[u8; 8]`) wire shape.
+        #[serde(with = "crate::credential::nonce_array")]
+        nonce: JoinNonce,
         /// Optional hint roster; never merged into the peer table.
         #[serde(default)]
         roster: Vec<VirtualIp>,
@@ -607,7 +612,7 @@ mod tests {
                 state: ReservationState::Offered,
                 inviter: ip("10.77.0.1"),
                 assigned: ip("10.77.0.3"),
-                nonce: [7; crate::reservation::NONCE_LEN],
+                nonce: [7; crate::reservation::NONCE_LEN].into(),
                 roster: vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.3")],
                 epoch: 4,
                 origin: ip("10.77.0.1"),
@@ -914,6 +919,24 @@ mod tests {
         assert_eq!(message.kind(), "address_reservation");
         assert!(message.session_id().is_none());
         assert!(message.is_forwardable(), "ttl=1 permits one hop");
+    }
+
+    #[test]
+    fn address_reservation_nonce_keeps_the_array_wire_shape() {
+        let message = reservation_message();
+        let value = serde_json::to_value(&message).expect("serialize control message");
+        let nonce = value.get("nonce").expect("flattened nonce field");
+        assert!(
+            nonce.is_array(),
+            "the nonce wire shape must stay a byte array: {value}"
+        );
+        assert_eq!(
+            nonce.as_array().expect("array").len(),
+            crate::reservation::NONCE_LEN
+        );
+        let decoded: ControlMessage =
+            serde_json::from_value(value).expect("deserialize control message");
+        assert_eq!(decoded, message);
     }
 
     #[test]

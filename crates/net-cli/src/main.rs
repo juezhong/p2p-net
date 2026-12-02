@@ -80,10 +80,10 @@ enum Commands {
             allow_hyphen_values = true
         )]
         reply: Option<String>,
-        /// 接受显示的比较码并连接。
+        /// 自动确认本端比较码并连接（脚本/兼容用途；交互配对已自动确认）。
         #[arg(long, group = "pair_action")]
         confirm: bool,
-        /// 拒绝显示的比较码。
+        /// 中止本次配对（不连接）。
         #[arg(long, group = "pair_action")]
         reject: bool,
     },
@@ -305,7 +305,11 @@ mod tests {
             .render_help()
             .to_string();
         assert!(pair_help.contains("配对"), "{pair_help}");
-        assert!(pair_help.contains("比较码"), "{pair_help}");
+        assert!(pair_help.contains("自动确认"), "{pair_help}");
+        assert!(
+            !pair_help.contains("显示的比较码"),
+            "manual pairing must not ask the user to compare codes: {pair_help}"
+        );
     }
 
     #[test]

@@ -132,8 +132,11 @@ pub fn reserve() -> ExitCode {
 /// Print the short credential and the joiner's `config init` steps exactly
 /// once. The credential is never written to logs or files.
 pub(crate) fn print_join_credential(credential: &str) {
-    println!("入网凭证（请发给加入方，只需这一个短文本）:");
+    println!("入网凭证（配置阶段使用；请发给加入方，只需这一个短文本）:");
     println!("{credential}\n");
+    println!(
+        "说明：这是配置阶段的短凭证，不是连接阶段的 INVITE；连接阶段的长 INVITE 稍后由 `invite` 生成并交换。"
+    );
     println!("加入方步骤（无需 root）:");
     println!("  1) 运行 `p2p-net config init`");
     println!("  2) 选择 2（加入方）");
@@ -436,11 +439,20 @@ fn report_pair(response: &ControlResponse) -> ExitCode {
 }
 
 /// Print each pairing prompt exactly once (SPEC §9.1, §11).
+///
+/// Manual pairing auto-confirms the locally computed comparison code, so it is
+/// never shown as a user step. It is logged at DEBUG level for diagnostics.
 fn print_prompt(prompt: &PairingPrompt) {
     match prompt {
         PairingPrompt::Invite { text, .. } => println!("邀请码 (INVITE):\n{text}"),
         PairingPrompt::Reply { text, .. } => println!("回复码 (REPLY):\n{text}"),
-        PairingPrompt::ComparisonCode { code, .. } => println!("比较码: {code}"),
+        PairingPrompt::ComparisonCode { peer, code } => tracing::debug!(
+            peer = %peer,
+            comparison_code = %code,
+            event = "pairing_comparison_code",
+            category = "pairing",
+            "comparison code is internal; the CLI auto-confirms it"
+        ),
     }
 }
 
