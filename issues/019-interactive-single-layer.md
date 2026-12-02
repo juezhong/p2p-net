@@ -52,9 +52,12 @@ assignee: Claude Code
   - 本文件提交：`docs(issues): 填写票 019 Resolution`
 - 待办消费接口：
   - `interactive::plan_session(StartupAction, config_exists, Option<PendingAction>) -> StartupPlan`：纯决策函数，创建待办 → `CreateInvite`，加入待办 → `JoinInvite(String)`，无待办 → `Menu`，无调用者配置 → `GuideNoCallerConfig`，非 root 无引擎 → `ConfigManagement`；不再二次询问角色。
-  - `consume_pending` 调用 `pending::take_pending`（读 + 删一次）；待办损坏时只告警并清理，绝不记录 INVITE 内容。
-  - 创建待办启动后走 `pairing::pair_create`（020 自动分配下一个地址）→ INVITE → 粘贴 REPLY → 比较码确认 → 菜单；加入待办走 `pairing::pair_join(&invite)` → REPLY/比较码确认 → 菜单。失败只打印错误并保留引擎/会话进入菜单；join 待办已消费，提示用 `join` 重新粘贴。
-  - 附着已有引擎时不重复启动；有待办按同一规则消费，否则直接菜单。
+  - `read_pending_action` 只调用 `pending::read_pending`（不删除）；待办损坏时只告警并清理，绝不记录 INVITE 内容。
+  - 创建待办启动后走 `pairing::pair_create`（020 自动分配下一个地址）→ INVITE → 粘贴 REPLY → 比较码确认 → 菜单；加入待办走 `pairing::pair_join(&invite)` → REPLY/比较码确认 → 菜单。失败只打印错误并保留引擎/会话进入菜单，**同时保留待办**供下次启动重试；仅当首次创建/加入动作成功后才由 `finish_pending` 删除待办。
+  - 附着已有引擎时不重复启动；有待办按同一规则读取，否则直接菜单。
+- rc.3 审查修复（019 偏差修正）：
+  - 原实现用 `take_pending` 在首次动作前读+删，join 失败后待办已丢失；现改为先 `read_pending`，动作成功后 `clear_pending`，失败保留。损坏待办仍告警并清理。
+  - 测试：`pending_is_read_without_being_consumed_before_the_first_action`、`pending_is_cleared_only_after_a_successful_first_action`、`corrupt_pending_is_warned_about_and_cleared`。
 - 菜单接口：
   - `interactive::menu::parse_menu(&str) -> Option<MenuAction>`；动作 `Status | Peers | Invite { peer: Option<VirtualIp> } | Join | Disconnect { target: Select|Peer(VirtualIp)|All } | Doctor | Config { action: Path|Show|Init } | Help | Quit`。
   - `menu_text()` 在启动时打印一次，`help_text()` 供 `help` 重印；数字 1–9 与旧别名仅作兼容解析，菜单与帮助只展示命令。

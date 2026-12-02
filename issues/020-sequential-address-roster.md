@@ -14,7 +14,7 @@ assignee: Claude Code
 1. **地址分配器（net-core）**
    - 地址簿 = 本机虚拟 IP + 配置中的全部 peer；分配下一个 = 地址簿中最大末位 + 1。
    - 从 `.2` 开始（创建者固定 `.1`）；跳过 `.0`/`.255`；超过 `.254` 返回明确错误。
-   - 可用地址共 253 个（`.1`–`.254`）；目标规模 2–5 台，硬上限 8 个 peer；253 的上限写入 SPEC 与错误提示。
+   - `.1` 固定创建方；`.2`–`.254` 共 253 个可加入地址；地址簿含自身最多 254 个（`.1`–`.254`）。目标规模 2–5 台，硬上限 8 个 peer；该上限写入 SPEC 与错误提示。
    - 分配单调递增、**永不复用空洞**：`.3` 掉线后仍保留 `.3`，下一个新节点取当前最大 +1（例如 `.6`），`.3` 重启继续用自己的配置地址。
    - 邀请创建即预占并持久化；邀请未完成也不回收（v0.1 明确接受地址消耗）。
    - 加入方不得重新分配：从 INVITE 的 `assigned_ip` 读取；缺失时按兼容规则处理并记录。
@@ -54,7 +54,7 @@ assignee: Claude Code
   - `bcd1d4a` feat(net-cli): 对接顺序地址与 v2 加入流程
   - 本票文档为独立 `docs(issues)` 提交。
 - 关键接口：
-  - `net_core::roster::{address_book, next_address, merge_peers}`；`ConfigError::AddressExhausted`（文案含 253 可用）。
+  - `net_core::roster::{address_book, next_address, merge_peers}`；`ConfigError::AddressExhausted`（文案含 `.2`–`.254` 共 253 个可加入地址；地址簿含自身最多 254 个）。
   - `net_core::pairing::{encode_invite_v2, decode_envelope, PairingEnvelope, Pairing::create_assigning, Pairing::create_assigning_with}`；`encode_pairing_text`/`decode_pairing_text` 保持旧信封兼容。
   - `ActorHandle::spawn_persistent(config, data_plane, events, config_path, owner)`；`ActorHandle::spawn` 仍用于无持久化测试。
 - 测试命令与结果（Linux x86_64，先 `source env.sh`）：
@@ -63,3 +63,4 @@ assignee: Claude Code
   - `cargo test --workspace`：通过。net-core 单元 187；net-cli 单元 57；`config_check` 4；`cleanup`、`run_dry_run`、`netns_e2e`、`tun_kernel` 各 1；`quic_loopback` 2（含 v2 信封往返）。
   - `netns_e2e` 的超大包子断言仍为 SKIP（内核不可稳定复现，由 003 组件测试覆盖），不计为通过。
 - 未纳入本票：019 的启动待办消费与最终命令菜单、021 介绍控制流、真实三机验收（015）。
+- rc.3 审查修复：运行时配置写回改为 `write_peers_atomic`，只替换 `[[peers]]`，保留手写 `[network]/[tun]/[log]` 与文件值，不持久化 CLI 覆盖（见票 018 Resolution）。地址上限措辞统一为“`.1` 固定创建方；`.2`–`.254` 共 253 个可加入地址；地址簿含自身最多 254 个”，`roster.rs` 实现不变。

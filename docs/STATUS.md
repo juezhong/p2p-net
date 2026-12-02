@@ -9,10 +9,16 @@
   - 配置先行：普通用户先运行 `p2p-net config init`（唯一的角色选择点），再运行 `sudo p2p-net` 启动引擎；无配置的 `sudo p2p-net` 只打印引导，不写 root/`/etc` 配置。创建/加入待办只消费一次。
   - 单层交互：`config init` 选择创建/加入后直接生成配置与一次性待办；`sudo p2p-net` 首次启动直接进入 INVITE 或 REPLY/比较码流程，不再二次选择；命令式菜单启动时打印一次。
   - 配置免 root：`config init/path/show` 写 `$XDG_CONFIG_HOME/p2p-net/`（默认 `~/.config/p2p-net/`）；`sudo` 时读取调用者配置；删除 `/etc` 默认；root 只用于启动引擎/创建 TUN。
-  - 顺序地址：邀请方从持久地址簿分配 `.2/.3/.4…`，离线保留、永不复用，INVITE 携带 `assigned_ip` 与 `roster`；`10.77.0.0/24` 可用 `.1`–`.254` 共 253 个，目标 2–5 台，硬上限 8 个 peer。
+  - 顺序地址：邀请方从持久地址簿分配 `.2/.3/.4…`，离线保留、永不复用，INVITE 携带 `assigned_ip` 与 `roster`；`.1` 固定为创建方，`.2`–`.254` 共 253 个可加入地址，地址簿含自身最多 254 个；目标 2–5 台，硬上限 8 个 peer。
   - peer 介绍：A-B、A-C 直连后，A 通过已认证 QUIC 控制流把 C 介绍给 B，B-C 自动直连；A 只转发配对信令，不转发数据。介绍配对**自动确认，信任介绍人**；首次手工配对仍人工核对比较码。该信任边界是已知安全风险。
 - 票 021 已实现于 `feat/021-introduction`（提交 `4fa6054`/`9a69952`/`4d52011`/`fb9d006`）：控制流 `u32 长度 + JSON`、`Roster/PairOffer/PairAnswer/PairCommit/PairReject`、去重、单跳转发、确定性发起、目标校验、自动确认、介绍事件与状态。自动化证据：三节点 actor 模拟（A 数据转发计数 0，断开 A 后 B-C 仍直连）与真实 SDK 三节点 QUIC loopback 控制流/数据面共存；`cargo test --workspace` 全部通过。**真实三机介绍建链仍未验证**，归票 015；本记录不写成真实三机成功。
 - 任务图见票 017–022；真实三机验收归票 015（blocked_by 022）。
+- rc.3 审查修复（分支 `feat/rc3-review-fixes`，基于 `feat/v0.1-rc3-intro` tip `3408340`）：
+  - 提交：`5378543` 待办成功后才清理；`1bd6c66` 配置写回只替换 peers；`c4238f7` 介绍超时/roster/控制通道；`75d04bc` 介绍事件 session_id；本文件与 SPEC/README/票面为独立 `docs` 提交。
+  - 修复要点：待办失败保留；`write_peers_atomic` 保留 `[log]` 与文件值、不持久化 CLI 覆盖；介绍步骤超时清理并可重试、次数不双计；目标接受未知 roster 成员并先合并持久化；`PairOffer.roster` 取自 INVITE；reject 按 `(channel_from, session_id)` 关联；事件/日志补 `session_id`；`replays` 归入 `IntroductionStatus`、删除恒 0 的 `data_relayed`；控制 incoming 有界 64、并发 16、读超时 10 s、旧流用 `JoinSet` 取消。
+  - 文档：地址上限统一为“`.1` 固定创建方；`.2`–`.254` 共 253 个可加入地址；地址簿含自身最多 254 个”；SPEC §6.3 补 `control()`；§8.2 `sudo` 使用调用者 home；§9.1 说明 `assigned_ip` 可作为自身槽位出现在 roster；§11.3 待办在引擎可达且首次动作成功后才删除；§6.2/§10.2 补 session_id。
+  - 验证（2026-12-02，Linux 5.4 x86_64，先 `source env.sh`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 均通过；唯一用例 299 个（net-core 单元 215、net-cli 单元 65、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`config_check` 4、`config_commands` 8、`quic_loopback` 3），0 failed / 0 ignored。`netns_e2e` 的超大包子断言仍按既有原因 SKIP，不计为通过。
+  - 票状态保持 open；真实双机/三机（015）、rc.3 打包发布（022）仍未验证。
 
 ## 2026-12-02：v0.1.0-rc.2 发布准备
 

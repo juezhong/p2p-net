@@ -12,9 +12,9 @@ assignee: Claude Code
 ## 交付
 
 1. **路径解析（net-core）**
-   - 优先级：`P2P_NET_CONFIG` > 显式 `--config`（`run`）> `sudo` 调用者的 XDG 配置 > 当前用户 XDG 配置。
+   - 优先级：`P2P_NET_CONFIG` > 显式 `--config`（`run`）> `sudo` 调用者 home 的配置 > 当前用户 XDG 配置。
    - 普通用户：`$XDG_CONFIG_HOME/p2p-net/config.toml`，未设置时 `$HOME/.config/p2p-net/config.toml`。
-   - `sudo` 时以 `SUDO_UID` 查询 passwd 得到调用者 home，使用其 `~/.config/p2p-net/config.toml`；不读取 root 的 `HOME`，不使用 `/etc`。
+   - `sudo` 时以 `SUDO_UID` 查询 passwd 得到调用者 home，使用其 `~/.config/p2p-net/config.toml`；不读取 root 的 `HOME`，不使用 `/etc`。调用者的 `XDG_CONFIG_HOME` 在 `sudo` 下通常不保留，v0.1 不承诺读取；非默认位置请用 `P2P_NET_CONFIG` 或显式 `--config`。
    - 彻底删除 `/etc/p2p-net/config.toml` 默认；直接 root 登录时使用 root 自己的 XDG 配置。
    - 解析结果附带来源（env / 显式参数 / sudo 调用者 / 当前用户），供 `config path` 展示。
 2. **配置管理命令**
@@ -61,3 +61,4 @@ assignee: Claude Code
   - `net_core::config_store::{write_config_atomic, write_secret_file, Owner}`：同目录 temp + rename、0600/0700、符号链接拒绝、属主恢复。
   - `net_core::pending::{PendingAction::{CreateInvite, JoinInvite(String)}, read_pending, clear_pending, take_pending, write_pending_create, write_pending_join}`；待办文件为 `<config_dir>/pending-create` 与 `<config_dir>/pending-join.txt`，本票不实现启动自动消费。
 - 遗留：启动自动消费待办归票 019；顺序地址与 INVITE v2 归票 020；真实 `sudo`/双机手工流程归票 015 验证。
+- rc.3 审查修复：新增 `config_store::write_peers_atomic`（读取现有 TOML，只替换 `[[peers]]`，保留 `[network]/[tun]/[log]` 与文件值，再原子写），actor 写回改用它，避免 `--virtual-ip/--tun-name/--mtu` 覆盖被持久化、避免丢失手写 `[log]`。测试：`write_peers_atomic_preserves_the_log_section_and_file_network_values`、`write_peers_atomic_rejects_peers_the_file_network_would_reject`、`runtime_overrides_are_not_written_back_and_the_log_section_is_kept`。`sudo` 路径措辞改为调用者 home 的 `~/.config/p2p-net/config.toml`，明确不承诺调用者的 `XDG_CONFIG_HOME`。

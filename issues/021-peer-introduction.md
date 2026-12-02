@@ -66,3 +66,12 @@ assignee: Claude Code
   - 目标校验（`target_rejects_a_pair_offer_that_contradicts_its_address_book`）：伪造的 assigned 地址被拒绝，目标状态保持 Idle 并计数 `rejected`。
   - 真实 SDK **三节点 QUIC loopback**（`quic_loopback.rs::three_node_control_streams_coexist_with_datagrams`）：A-B、A-C 已认证连接上互发控制帧，DATAGRAM 数据面不受影响；B-C 独立直连收发。
 - 边界：以上 loopback/模拟只证明控制流与自动编排逻辑，**不冒充真实三机**；真实三机介绍建链与断开介绍人后的数据可用性仍由票 015 验证（当前【未验证】）。
+- rc.3 审查修复（`feat/rc3-review-fixes`）：
+  - 介绍步骤超时不再只置 `Idle` 后永久跳过：`expire_deadlines` 对 `origin=Introduced && previous_state=Pairing` 调 `fail_introduction`（清 introductions、发 `IntroductionFailed`、退避、下次 Roster/连接可重试）；尝试次数只在 `start_introduction` 计一次，`fail_introduction` 仅读取用于退避，`MAX_INTRODUCTIONS` 语义恢复为“已发起的自动尝试次数”。
+  - 目标接受 `PairOffer` 不再要求 roster 每个成员都在本地地址簿：roster 去重、同 /24、含创建方与自身、peer 数可被 `merge_peers` 接受；接受后先合并并持久化 roster，再 `JoinInvite`。
+  - `PairOffer.roster` 直接取自 INVITE 信封（legacy 时才回退当前地址簿），避免生成后地址簿变化导致 offer 与 envelope roster 不一致。
+  - `PairReject` 按 `(channel_from, session_id)` 关联；介绍人无路径时生成的 reject（`from=介绍人`）也能正确失败对应介绍。
+  - `IntroductionStarted/Succeeded/Failed` 事件与日志补齐 `session_id`，serde 默认值保持旧 JSON 兼容。
+  - `replays` 计入 `IntroductionStatus`（去重命中时递增），`ControlStats` 不再暴露恒 0 字段；删除恒 0 的 `data_relayed`，三节点测试改用数据面包计数断言 A 不转发数据。
+  - 控制通道资源上限：incoming 改为有界 64，满时丢弃并计数 `dropped`；每连接最多并发读 16 帧（Semaphore），单帧读超时 10 s，generation 切换/runner 退出用 `JoinSet` 取消旧流；移除 no-op。
+  - 测试：`introduced_pairing_timeout_fails_the_introduction_and_allows_retry`、`target_accepts_and_merges_an_offer_with_unknown_roster_members`、`pair_offer_uses_the_invite_roster_even_if_the_address_book_changed`、`no_path_reject_from_the_introducer_fails_the_matching_introduction`、`introducer_without_a_path_rejects_and_the_creator_recovers`、`replayed_control_messages_are_counted_as_replays_not_rejected`、`full_incoming_queue_drops_and_counts_instead_of_growing`；domain 旧 JSON 兼容测试。

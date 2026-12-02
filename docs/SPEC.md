@@ -37,7 +37,7 @@
 - 公网自动发现与无人值守的“一键组网”；介绍配对只能由已认证的既有成员发起，首次成员关系仍需人工建立。
 - NAT 变化后的自动重配对。
 - 持久身份与 known-peer 信任持久化（v0.2 再定）。
-- 超过 8 个 peer 的大规模 full mesh 及其体验承诺；253 个可用地址用尽后不再分配。
+- 超过 8 个 peer 的大规模 full mesh 及其体验承诺；`.2`–`.254` 的 253 个可加入地址用尽后不再分配。
 - IPv6、Android、Windows/macOS、TUI/GUI（版本路线见 §14）。
 - 应用层分片/重组、FEC/冗余、自定义加密 UDP 后端、多路径调度。
 
@@ -68,7 +68,7 @@
 ### 3.1 虚拟网络模型
 
 - 纯 L3：只承诺“虚拟 IP 可达”，等价于一条点对点/多点的 IP 链路。
-- 默认虚拟子网 `10.77.0.0/24`；`.0` 为网络地址、`.255` 为广播地址，均不可分配；可用地址为 `.1`–`.254`，共 253 个。
+- 默认虚拟子网 `10.77.0.0/24`；`.0` 为网络地址、`.255` 为广播地址，均不可分配。`.1` 固定为创建方；可加入地址为 `.2`–`.254`，共 253 个；地址簿含自身最多 254 个（`.1`–`.254`）。
 - 每个节点用自己的虚拟 IP 和地址簿（已知 peer 的虚拟 IP）。创建邀请时邀请方按 §8.1 顺序分配并持久化地址；加入方从 INVITE 的 `assigned_ip` 取得地址；不做 DHCP。
 - 首次成员关系由用户手工建立；此后已连接节点可通过介绍配对扩展 full mesh（§9.6）。介绍人只转发配对信令，业务数据始终由两端直连收发。
 - 路由：只添加虚拟子网路由到 TUN，**不接管默认路由**，不修改 DNS。
@@ -256,9 +256,9 @@ pub enum Event {
     EngineState(EngineState),               // Starting/Running/Stopping/Stopped
     PeerState { peer: VirtualIp, state: SessionState },
     PairingPrompt(PairingPrompt),           // 需要用户带外传递的文本/比较码
-    IntroductionStarted { peer: VirtualIp, introducer: VirtualIp },
-    IntroductionSucceeded { peer: VirtualIp, introducer: VirtualIp },
-    IntroductionFailed { peer: VirtualIp, introducer: VirtualIp, error: NetError },
+    IntroductionStarted { peer: VirtualIp, introducer: VirtualIp, session_id: String },
+    IntroductionSucceeded { peer: VirtualIp, introducer: VirtualIp, session_id: String },
+    IntroductionFailed { peer: VirtualIp, introducer: VirtualIp, session_id: String, error: NetError },
     LinkStats { peer: VirtualIp, stats: LinkStats },
     Error(NetError),
     Log(LogRecord),
@@ -267,7 +267,7 @@ pub enum Event {
 
 - core 以单个 actor 任务串行处理 Command，向外广播 Event；UI 不做业务判断。
 - 同一 peer 同一时间只允许一个配对流程；新 `Pair` 覆盖旧的 `Pairing` 会话前必须先取消。
-- `Event` 必须可序列化（CLI `--json` 与未来 GUI 复用），不含 SDK 类型。
+- `Event` 必须可序列化（CLI `--json` 与未来 GUI 复用），不含 SDK 类型。介绍事件的 `session_id` 带 `serde(default)`，旧 JSON 缺少该字段时按空串解码。
 
 ### 6.3 PacketLink 抽象
 
@@ -287,13 +287,16 @@ pub trait PacketLink: Send + Sync {
     fn subscribe_state(&self) -> watch::Receiver<LinkState>;
     fn stats(&self) -> LinkStats;
 
+    /// 该链路已认证 QUIC 上的控制通道（介绍信令）；测试链路可返回 `None`。
+    fn control(&self) -> Option<Arc<dyn ControlTransport>>;
+
     async fn shutdown(&self);
 }
 
 pub enum SendError { Full, TooLarge, Closed, Unsupported }
 ```
 
-- 只有 6 个方法；不预设计“多路径调度器”接口。
+- 只有 7 个方法；不预设计“多路径调度器”接口。`control()` 是介绍信令复用已认证连接的唯一接缝，不新增数据通道。
 - `QuicDatagramLink` 是唯一生产实现，内部持有 `ManagedAuthenticatedLink`（保活）与 `quinn::Connection`。
 - 测试用 `LoopbackLink`/`MockLink` 实现同一 trait，不引入 SDK。
 - `generation` 变化时，core 重置该 peer 的统计窗口并重新计算有效 MTU；发送队列按 §9.4 的 50 ms 重连缓冲处理——超过 50 ms 的包丢弃并计数，未超时的包在重连成功后继续发送（不无条件清空）。
@@ -396,7 +399,7 @@ ip route add 10.77.0.0/24 dev p2pnet0
 
 ### 8.1 子网与地址
 
-- 默认 `10.77.0.0/24`；v0.1 只支持 /24（校验拒绝其他前缀）。`.0`/`.255` 拒绝，可用地址为 `.1`–`.254`，共 **253 个**。
+- 默认 `10.77.0.0/24`；v0.1 只支持 /24（校验拒绝其他前缀）。`.0`/`.255` 拒绝。`.1` 固定为创建方；`.2`–`.254` 共 **253 个**可加入地址；地址簿含自身最多 254 个（`.1`–`.254`）。
 - 创建方固定使用 `10.77.0.1`。地址簿 = 本机虚拟 IP + 配置中的全部 `[[peers]]`。
 - 邀请方从地址簿顺序分配：取地址簿中最大末位 `+1`，从 `.2` 开始（`.1` 已属自身），跳过 `.0`/`.255`，超过 `.254` 返回明确的地址耗尽错误，不分配、不生成 INVITE。
 - 分配是**单调递增且永不复用空洞**：某地址离线或缺席仍保留，后续新节点取当前最大末位 `+1`；重启/重入必须沿用自己配置中的地址，不重新分配。
@@ -404,7 +407,7 @@ ip route add 10.77.0.0/24 dev p2pnet0
 - 加入方不得自行推导或重新分配：从 INVITE 的 `assigned_ip` 读取自身地址；旧版 INVITE 缺少该字段时，按旧的“对方 IP `+1`（`.254` 时 `-1`）”兼容规则推导并标注 legacy（§9.1）。
 - 手写配置仍可直接指定地址；但运行 `invite`/介绍分配时必须满足上述顺序规则与上限。
 - v0.1 不做 DHCP、不做主动冲突探测；启动时只做本地配置校验。两端配置相同虚拟 IP 时，配对阶段检测并拒绝（比较码确认前报 `PairingError::Conflict`）。
-- 规模：目标 2–5 台，硬上限 8 个 peer（配置校验拒绝超过 8 个 peer）；253 个地址用尽后拒绝新增，不因上限 8 而放宽地址规则。
+- 规模：目标 2–5 台，硬上限 8 个 peer（配置校验拒绝超过 8 个 peer）；`.2`–`.254` 的 253 个可加入地址用尽后拒绝新增，不因上限 8 而放宽地址规则。
 
 ### 8.2 配置文件
 
@@ -412,14 +415,14 @@ ip route add 10.77.0.0/24 dev p2pnet0
 
 1. `P2P_NET_CONFIG` 环境变量。
 2. 显式 `--config`（`run`/`config check` 等支持该参数的子命令）。
-3. `sudo` 调用者的 XDG 配置：以 `SUDO_UID` 查询 passwd 得到调用者 home，使用其 `$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `~/.config/p2p-net/config.toml`）。不读取 root 的 `HOME`。
+3. `sudo` 调用者的配置：以 `SUDO_UID` 查询 passwd 得到调用者 home，使用其 `~/.config/p2p-net/config.toml`。不读取 root 的 `HOME`。调用者的 `XDG_CONFIG_HOME` 在 `sudo` 下通常不保留、不可靠，v0.1 不承诺读取；需要非默认位置时由调用者设置 `P2P_NET_CONFIG` 或显式 `--config`。
 4. 当前用户的 XDG 配置：`$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `$HOME/.config/p2p-net/config.toml`）。直接 root 登录时使用 root 自己的 XDG 配置。
 
 - **不存在 `/etc/p2p-net/config.toml` 默认路径**。root 只用于启动引擎与创建 TUN；提权不会把配置写进 root 或 `/etc`。
 - 配置文件 0600、新建 `p2p-net` 目录 0700、属主为调用者。`sudo` 场景由 root 写入后 `chown` 到 `SUDO_UID:SUDO_GID`；已存在的共享父目录不修改权限。
 - 写入使用同目录临时文件 + `rename` 的原子方式，拒绝跟随符号链接覆盖。
 - `config init`/配置写回后重新解析并校验，失败时打印具体字段且不启动引擎。生成后的文件仍是普通 TOML 配置，可继续手工编辑。
-- 一次性待办文件（§9.1）位于同一配置目录；它**不是配置内容**，`config show` 不显示，启动消费后删除，绝不打日志。
+- 一次性待办文件（§9.1）位于同一配置目录；它**不是配置内容**，`config show` 不显示，启动时首次创建/加入动作成功后才删除（失败保留），绝不打日志。
 
 TOML：
 
@@ -484,7 +487,7 @@ level = "info"        # error|warn|info|debug
   - `ip`：创建方自己的虚拟 IP。
   - `assigned_ip`：创建方分配给加入方的地址，必须由加入方直接使用。
   - `roster`：创建方当前地址簿，含自身。
-  - 加入方校验：`assigned_ip` 在 /24、非 `.0`/`.255`、不等于对端 IP、不与 `roster` 冲突；`roster` 去重且包含对端 IP。不满足则拒绝并报 `PairingError`。
+  - 加入方校验：`assigned_ip` 在 /24、非 `.0`/`.255`、不等于创建方（对端）IP；`roster` 去重、同一 /24 且包含创建方 IP。`assigned_ip` **允许**作为加入方自己的槽位在 `roster` 中出现一次，不要求它不在 `roster`；重复的 `roster` 条目或 `assigned_ip == 创建方 IP` 一律拒绝并报 `PairingError`。
   - 加入方生成的配置：`virtual_ip = assigned_ip`，`peers` 为 `roster` 去掉自身；legacy 时 `peers` 至少包含创建方 `ip`。不得把自身重复写入 peer 表。
   - 旧 `p2pnet1` 信封（无 `assigned_ip`/`roster`）仍可解码：按旧的“对方 IP `+1`（`.254` 时 `-1`）”规则兼容，并在日志中标注 legacy。
   - 新信封仍使用 `p2pnet1:` 前缀；未知字段保持 `deny_unknown_fields` 拒绝，不做版本协商。
@@ -541,7 +544,7 @@ level = "info"        # error|warn|info|debug
 | `PairOffer` | `from, to, session_id, invite, roster` | 创建方发给目标；通常经介绍人单跳转发。 |
 | `PairAnswer` | `from, to, session_id, reply` | 加入方回复，沿介绍人回传。 |
 | `PairCommit` | `from, to, session_id` | 创建方已接受 REPLY，通知目标可以自动确认并连接；用于消除创建方尚未 Ready 的时序竞争。 |
-| `PairReject`（可选） | `from, to, session_id, reason` | 目标拒绝或校验失败。 |
+| `PairReject`（可选） | `from, to, session_id, reason` | 目标拒绝、校验失败，或介绍人无路径时由介绍人代发。接收方按 `(channel_from, session_id)` 关联，不以 `from` 关联。 |
 
 #### 9.6.3 自动建链流程
 
@@ -551,10 +554,10 @@ level = "info"        # error|warn|info|debug
 4. 目标收到发给自己的 `PairOffer` 后校验字段，自动 `JoinInvite`，生成 `PairAnswer` 沿介绍人回传；创建方 `SubmitReply` 成功后发送 `PairCommit`，目标收到后才确认并连接，避免创建方尚未 Ready 的时序竞争。
 5. **自动确认**：介绍配对不要求人工比较码，`PairAnswer`（创建方）与 `PairCommit`（目标）到达后直接 `Confirm { accept: true }`；日志/事件记录 `introducer`、`session_id`，并明确标注“信任介绍人”。
 
-- 已连接、正在配对、或在地址簿中且状态满足的 peer 跳过；失败可重试，但必须设置上限/退避，避免风暴。
+- 已连接、正在配对、或在地址簿中且状态满足的 peer 跳过；失败可重试，但必须设置上限/退避，避免风暴。配对步骤超时属于失败：清理介绍会话、发出 `IntroductionFailed`、按次数退避，并在下一次 `Roster`/连接事件后允许重试；尝试次数只在发起介绍时计一次。
 - 介绍人离线或目标不可达：记录事件，等待下一次 `Roster`/连接事件后重试；不允许数据中继，`NoDirectPath` 仍按 §10.1 失败。
 - 控制消息不持久化 INVITE/REPLY；进程重启后按配置地址重新介绍/配对。
-- 目标必须校验 `PairOffer` 的 `from`/`to`/`assigned` 与地址簿一致；不符则拒绝并记录。
+- 目标必须校验 `PairOffer` 的 `from`/`to`/`assigned` 与 INVITE、`roster` 自洽：roster 去重、同 /24、含创建方与自身、可被地址簿合并（最多 8 个 peer）；不要求目标已有对称的本地地址簿。校验通过后先合并并持久化 roster，再开始 `JoinInvite`；不符则拒绝并记录。
 
 #### 9.6.4 信任边界（已知风险）
 
@@ -584,7 +587,7 @@ level = "info"        # error|warn|info|debug
 - 结构化日志（`tracing`），字段：`peer`、`session_generation`、`event`、`category`、`duration_ms`。
 - 默认脱敏：不打印公网 IP/端口、不打印配对文本；`--verbose` 才显示，且仍不打印密钥。
 - 一次性待办（含加入方 INVITE）绝不写入日志；消费/删除只记录路径事件，不记录内容。删除失败记录警告但不阻断启动。
-- 审计事件：配对开始/成功/失败、介绍的 started/succeeded/failed（含 `introducer`、`session_id`）、连接建立/断开、路由变更、致命错误。
+- 审计事件：配对开始/成功/失败、介绍的 started/succeeded/failed（事件与日志均含 `introducer`、`session_id`）、连接建立/断开、路由变更、致命错误。
 - 不记录 IP 包内容。
 
 ### 10.3 诊断
@@ -636,7 +639,7 @@ p2p-net doctor
 2. 运行 `sudo p2p-net` 启动引擎。启动时消费一次性待办，**不再询问角色**：
    - 创建待办：启动引擎 → 自动生成 INVITE → 提示粘贴 REPLY → 提交 → 显示比较码并确认 → 进入命令菜单。
    - 加入待办：启动引擎 → 用待办中的 INVITE 自动 `JoinInvite` → 显示 REPLY 与比较码 → 确认 → 进入命令菜单 → 删除待办。
-3. 待办只消费一次；首次动作失败时保留可用会话（引擎已启动则继续菜单），可在菜单用 `invite`/`join` 重试。
+3. 待办只消费一次，且在引擎可达后、首次创建/加入动作成功后才删除；动作失败时保留待办与可用会话（引擎已启动则继续菜单），可在菜单用 `invite`/`join` 重试，下次启动仍可消费同一待办。
 4. 没有待办或已有配置：直接进入命令菜单，不在菜单前再次询问角色。
 5. `sudo p2p-net` 发现没有**调用者**配置时，只打印“先用普通用户运行 `p2p-net config init`，再运行 `sudo p2p-net`”并退出；**绝不**生成 root 配置或 `/etc` 配置，也不进入角色选择。
 
@@ -656,8 +659,8 @@ p2p-net doctor
 - `status` 默认人类可读，`--json` 输出事件/状态快照；介绍建立的 peer 标注介绍人，手工配对标注 manual。
 - 本地 socket 不是网络服务：不监听 TCP、不跨用户、不转发业务数据。
 - 无子命令运行 `p2p-net` 进入交互模式（面向日常使用）；上面的子命令仍供脚本使用，行为不变：
-  - 控制 socket 已可达：附着到已运行的 `run`，不重复启动引擎。
-  - 控制 socket 不可达且 `euid == 0`：先消费待办；有调用者配置时以 `p2p-net run --config <path>` 启动引擎，子进程 stdout/stderr 追加到运行时目录下的 `p2p-net/interactive.log`（0600），等待控制 socket 就绪；子进程提前退出或等待超时时打印日志尾部并返回失败。
+  - 控制 socket 已可达：附着到已运行的 `run`，不重复启动引擎；有待办则按同一规则处理。
+  - 控制 socket 不可达且 `euid == 0`：有调用者配置时以 `p2p-net run --config <path>` 启动引擎，子进程 stdout/stderr 追加到运行时目录下的 `p2p-net/interactive.log`（0600），等待控制 socket 就绪；子进程提前退出或等待超时时打印日志尾部并返回失败。**待办只在引擎可达后被读取**，且仅当首次创建/加入动作成功后才删除；动作失败保留待办并进入命令菜单，便于下次启动重试。
   - 控制 socket 不可达且非 root：不因 `XDG_RUNTIME_DIR`/无法创建 TUN 直接退出；进入配置管理（至少 `config path/show/init`、`doctor`、`help`、`quit`），需要引擎的操作提示使用 `sudo p2p-net`。
 
 #### 11.4 命令菜单
@@ -678,7 +681,7 @@ p2p-net doctor
 
 | 层 | 内容 |
 | --- | --- |
-| 单元 | 配置校验、虚拟 IP 解析、状态机迁移、队列丢弃策略、MTU 计算、错误映射；顺序地址分配（`.2/.3/.4`、离线保留、不复用空洞、`.254` 后耗尽报错）；INVITE v2 往返与 legacy 兼容；地址簿合并/去重/上限；配置路径优先级、`SUDO_UID` 映射、0600/0700 与属主、原子写入/符号链接拒绝；待办生成/只消费一次/删除/不写日志；命令解析与单层待办决策 |
+| 单元 | 配置校验、虚拟 IP 解析、状态机迁移、队列丢弃策略、MTU 计算、错误映射；顺序地址分配（`.2/.3/.4`、离线保留、不复用空洞、`.254` 后耗尽报错）；INVITE v2 往返与 legacy 兼容；地址簿合并/去重/上限；配置路径优先级、`SUDO_UID` 映射、0600/0700 与属主、原子写入/符号链接拒绝；待办生成/成功后才删除/失败保留/不写日志；命令解析与单层待办决策 |
 | 组件 | `MockLink` 双向回环：TUN 读写泵、peer 路由、断链/重连 generation 重置；介绍控制帧编解码、64 KiB 上限、坏帧不影响数据面、去重、确定性发起方、单跳转发、目标字段校验；介绍人业务数据计数为 0 |
 | 内核 TUN | 无特权 user+network namespace（测试自动 `unshare -Urn` 重入，需 `unshare`/`ip`）：地址、MTU、子网路由、读写 IP 包、退出无残留 |
 | 集成（命名空间/loopback） | 两个 netns（PID 方式，不依赖 `ip netns`）+ veth + 两个 TUN：真实 SDK 配对后 ping、TCP、UDP、超大包丢弃、路由清理；三节点模拟或 QUIC loopback：A-B、A-C 直连后 B-C 自动建链，A 不转发数据 |
@@ -686,7 +689,7 @@ p2p-net doctor
 | 契约 | 断言 SDK `ManagedAuthenticatedLink::max_datagram_size()` 为 `Some`（SDK 升级后防静默失效） |
 
 - 三节点模拟/loopback 只证明控制流与自动建链逻辑，不冒充真实三机；真实三机由 §12.2 与票 015 执行。
-- 地址耗尽（253 个用尽）在自动化中用缩小上限或直接构造地址簿验证，不要求真实耗尽网络。
+- 地址耗尽（`.2`–`.254` 的 253 个可加入地址用尽）在自动化中用缩小上限或直接构造地址簿验证，不要求真实耗尽网络。
 
 - 无特权 netns 由测试自身创建：外层 `unshare -Urn --map-root-user` 重入测试二进制；两 netns 用子进程 `unshare -n` + `ip link set … netns <pid>` 建立（已验证内核 5.4 可行），不依赖 `ip netns add`（需要初始 userns 的 mount 权限）。
 - 若 `unshare`/`ip` 缺失或内核禁止 user namespace，测试必须显式 skip 并打印原因，不得伪装通过。
@@ -782,7 +785,7 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
 | 介绍配对“信任介绍人” | 已知且接受的安全边界 | 介绍人可冒充/替换成员；只在自己控制的介绍人网络使用；首次关系仍手工核对比较码 |
 | 介绍环路、重复消息与重试风暴 | 设计约束 | `(from,msg_id)` 去重、按 `session_id` 关联、虚拟 IP 小者确定性发起、单跳转发、重试退避；§12.1 组件测试 |
 | 介绍人离线或目标不可达 | 设计降级 | 记录并等待下一次 `Roster`/连接事件重试；不中继数据；`NoDirectPath` 仍失败 |
-| 地址永不复用导致耗尽 | 已知且接受；`10.77.0.0/24` 可用 `.1`–`.254` 共 253 个 | 目标 2–5 台、硬上限 8 peer；`.254` 后明确报错；§12.1 单元测试 |
+| 地址永不复用导致耗尽 | 已知且接受；`.1` 固定创建方；`.2`–`.254` 共 253 个可加入地址；地址簿含自身最多 254 个（`.1`–`.254`） | 目标 2–5 台、硬上限 8 peer；`.254` 后明确报错；§12.1 单元测试 |
 | 一次性待办文件残留/符号链接 | 设计约束 | 0600、仅加入角色的 INVITE、首次启动消费后删除、不写日志；原子写入并拒绝符号链接；删除失败记录警告 |
 | 配置属主/权限（`sudo` 调用者） | 设计约束 | `SUDO_UID` 映射、0600/0700、`chown` 调用者、路径来源展示；§12.1 与 §12.2 验证 |
 | 真机 TUN 创建与 rp_filter 行为 | 【未验证】宿主无 root，仅有无特权 userns | M1 用无特权 netns 覆盖；真实宿主（capability）仍待手工验收 |
