@@ -2,6 +2,14 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：票 034–037 完成（`feat/v0.1-rc6`，未发布）
+
+- 集成分支 `feat/v0.1-rc6` tip `8739420`；票 034（合并 `e798a9f`）、035（合并 `8e8771a`）、036（合并 `c95d920`）、037（合并 `a2d8b50`）已全部关闭；两轴评审修复 `323f9d7`/`7956969`（合并 `8739420`）。
+- 结果：连接阶段 `invite` 不再分配/推荐配置地址，新 INVITE 信封不含 `assigned_ip`（旧信封仅解码兼容），`join` 使用本机配置地址；config 模式仅初始 `.1` 且无 peer 时可离线 `reserve`/`reserve ack`（`pending_broadcast`，启动重播、冲突失败关闭）；`reserve` 子命令/帮助/未知命令提示与严格分阶段文案统一；`reserve ack` 成功后直接生成并打印连接 INVITE，推荐流程简化为 4 步，新增“邀请新成员”向导。
+- 审查修复：统一在线/离线分配与拒绝文案、预留列表渲染与解析；冲突检测覆盖已同步 roster；已提交 peer 的 pending 预留启动对账；邀请方一致性绑定收紧；`is_sensitive_input` 恢复前缀脱敏。
+- 自动化：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **460**（net-core 单元 330、net-cli 单元 101、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored（Linux x86_64，`source env.sh`）。
+- 未推送、未创建 tag/Release；真实双机/三机、LAN/NAT、分区验收仍归票 015。
+
 ## 2026-12-02：票 030–033 完成（`feat/v0.1-rc6`，未发布）
 
 - 集成分支 `feat/v0.1-rc6` tip `e06ea03`；票 030（合并 `46f10f5`）、031（`b3aeafc`）、032（`0b27a82`）、033（`f7a8322`）已全部合并并关闭；审查修复 `9315391`（合并 `e06ea03`）。
@@ -329,6 +337,14 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [027](../issues/027-invite-address-lifetime.md) | 地址生命周期 | 邀请地址临时预留、确认后持久化、介绍配对延迟提交 | closed（`4fe4cf8`，审查修复 `c3d8f14`） |
 | [028](../issues/028-verify-local-no-release.md) | 验证 | 本地构建与单机流程验证（不发布） | closed（`28dfcf8`，审查修复 `c3d8f14`）；真实多机待 015 |
 | [029](../issues/029-release-rc5.md) | 发布 | rc.5 构建与发布 | closed（tag `v0.1.0-rc.5`，run `46836404850`） |
+| [030](../issues/030-config-init-input-and-guidance.md) | UX | 配置阶段短凭证与引导 | closed（`46f10f5`，审查修复 `e06ea03`） |
+| [031](../issues/031-manual-pairing-timeout-and-reply.md) | 配对 | 取消应用层超时与 6 位码 | closed（`b3aeafc`，审查修复 `e06ea03`） |
+| [032](../issues/032-pairing-persistence-and-control-consistency.md) | 一致性 | 持久化与控制面一致性 | closed（`0b27a82`，审查修复 `e06ea03`） |
+| [033](../issues/033-address-reservation-ack-and-broadcast.md) | 地址 | 预留持久化、回执与广播 | closed（`f7a8322`，审查修复 `e06ea03`） |
+| [034](../issues/034-invite-reuses-reservation-address.md) | 地址 | 连接阶段 invite 不再分配/推荐地址 | closed（`e798a9f`，审查修复 `8739420`） |
+| [035](../issues/035-config-mode-reserve.md) | UX | config 模式离线预留与待广播 | closed（`8e8771a`，审查修复 `8739420`） |
+| [036](../issues/036-reserve-cli-syntax-and-help.md) | UX | reserve 语法、帮助与严格分阶段文案 | closed（`c95d920`，审查修复 `8739420`） |
+| [037](../issues/037-simplify-pairing-flow.md) | UX | 简化配对流程（4 步 + 向导） | closed（`a2d8b50`，审查修复 `8739420`） |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 

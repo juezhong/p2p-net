@@ -1,7 +1,7 @@
 ---
 id: 034
 title: 连接阶段 invite 不再分配或推荐地址
-status: open
+status: closed
 blocked_by: []
 blocks: [015, 037]
 assignee: Claude Code
@@ -75,3 +75,12 @@ rc.6 真实双机测试：
 
 - 依赖票 033 的预留持久化；与 035（config 模式 reserve）、036（语法/文案）、037（流程简化）配套。
 - 不改预留生命周期（无自动过期）；真实双机验收归票 015。
+
+## Resolution
+
+- 分支：`feat/034-invite-no-allocate`；合并提交 `e798a9f`（`--no-ff`）合入 `feat/v0.1-rc6`；最终审查修复 tip `8739420`。
+- 提交：`1f66679`（actor/分配：`invite` 只复用已配置 peer 或活跃本地预留，裸 `invite` 仅用唯一 `Acknowledged`，多预留/无预留拒绝）、`844a076`（连接阶段输出去除配置性地址）、`0b4b612`（SPEC 同步）。
+- 结果：`invite` 不再调用分配器；新 INVITE 信封为 `{sdk, ip, roster}`，不含 `assigned_ip`；`join` 使用本机 `virtual_ip` 并校验 roster 含邀请方与本机；旧 `assigned_ip` 信封仅解码兼容，不一致时提示邀请方用同一预留地址重新 `invite`。连接阶段只输出可复制粘贴文本与一句 `join` 提示。
+- 审查修复：`force_new` 改为 `ReserveMode`；空 peer 表时要求 legacy 派生地址匹配，否则要求先 `config init` 粘贴短凭证；相关文案去重。
+- 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 460，0 failed（Linux x86_64，`source env.sh`）。
+- 残余：真实双机/三机验收归票 015。

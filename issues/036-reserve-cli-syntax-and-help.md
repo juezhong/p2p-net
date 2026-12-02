@@ -1,7 +1,7 @@
 ---
 id: 036
 title: reserve 命令语法、帮助与严格分阶段文案
-status: open
+status: closed
 blocked_by: []
 blocks: [015, 037]
 assignee: Claude Code
@@ -85,3 +85,12 @@ p2p-net> reserve ack p2pack1:AQEC7Lo0o06JUdyfZEIQkYEoZg
 
 - 依赖票 033；与 034、035、037 配套。
 - 不改预留生命周期（无自动过期）。
+
+## Resolution
+
+- 分支：`feat/036-reserve-cli`；合并提交 `c95d920`（`--no-ff`）合入 `feat/v0.1-rc6`；最终审查修复 tip `8739420`。
+- 提交：`b6f8ce2`（reserve 语法/守卫/未知命令提示/配置模式直连）、`e20e387`（SPEC 同步）。
+- 结果：支持 `reserve`、`reserve new`、`reserve ack`、`reserve ack <RECEIPT>`（保留大小写）、`reserve cancel <IP>`、`reserve forget <INVITER> <IP> [--yes]`、`reserve list`；帮助与解析一致；活跃本地预留存在时裸 `reserve` 不分配；`p2pack1:`/`p2pjoin1:`/`ack` 给出对应命令提示并脱敏；配置模式直接 `path|show|init|set-address|doctor|help|quit`，保留 `config ...` 别名；config/connection 文案严格分层。
+- 审查修复：解析与列表渲染去重；`pending_broadcast` 在引擎列表可见；`is_sensitive_input` 恢复 `starts_with`。
+- 测试：同票 034 命令全绿；唯一用例 460，0 failed。
+- 残余：引擎 `reserve list` 的快照不含 `Released` 墓碑（离线模式显示）；真实多机归票 015。

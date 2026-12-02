@@ -1,7 +1,7 @@
 ---
 id: 035
 title: config 模式生成短入网凭证与离线冲突防护
-status: open
+status: closed
 blocked_by: []
 blocks: [015, 037]
 assignee: Claude Code
@@ -92,3 +92,12 @@ rc.6 测试中，用户在配置管理模式执行 `reserve`，得到“需要�
 
 - 依赖票 033；与 034（连接阶段不分配）、036（CLI）、037（流程）配套。
 - 不改“无自动过期/无租约”。
+
+## Resolution
+
+- 分支：`feat/035-config-mode-reserve`；合并提交 `8e8771a`（`--no-ff`）合入 `feat/v0.1-rc6`；最终审查修复 tip `8739420`。
+- 提交：`6a79201`（离线生成凭证与 `pending_broadcast`）、`00af7d6`（启动重播/冲突失败关闭）、`a1c990a`（配置模式接入）、`5e1f1e3`（SPEC/README）、`60393a2`（`reserve ack` 的 q/EOF 取消）。
+- 结果：方案 A 生效——仅本机 `.1` 且 `peers` 为空可离线 `reserve`/`reserve ack`；写 `Offered`/`Acknowledged`、0600/0700、无需 root，标记待广播；引擎启动加载预留、重播待广播项，广播成功后才清标记；与持久 peer/roster 或其他预留冲突时失败关闭并要求显式 `reserve cancel`；其他节点/场景提示启动引擎完成 roster 与预留快照同步后在线分配。
+- 审查修复：冲突检测并入已同步 `self.rosters`；已提交为 peer 的 pending 地址在启动时对账删除；在线/离线分配共用 `allocate_offered`；共享拒绝文案；root 所有权测试（非 root 环境 SKIP，不伪造）。
+- 测试：同票 034 命令全绿；唯一用例 460，0 failed。
+- 残余：分区下广播不是共识；真实 root 读写用户预留与真实多机归票 015。

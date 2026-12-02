@@ -1,7 +1,7 @@
 ---
 id: 037
 title: 简化配对流程（严格分阶段）
-status: open
+status: closed
 blocked_by: [034, 035, 036]
 blocks: [015]
 assignee: Claude Code
@@ -68,3 +68,12 @@ rc.6 实测的完整流程需要：
 
 - 依赖票 034/035/036；不改“无自动过期/无租约”。
 - 真实双机/三机验收仍归票 015。
+
+## Resolution
+
+- 分支：`feat/037-simplify-flow`；合并提交 `a2d8b50`（`--no-ff`）合入 `feat/v0.1-rc6`；最终审查修复 tip `8739420`。
+- 提交：`0522ae6`（actor：`reserve ack` 成功复用同一地址生成连接 INVITE）、`4ed2bc0`（严格分阶段输出与“邀请新成员”向导）、`d82f5c9`（4 步流程文档）。
+- 结果：推荐流程为 A `reserve` → C `config init` → A `reserve ack`（粘回执，打印连接 INVITE）→ C `join`；不再单独 `invite`，地址始终一致；`reserve ack` 输出显式分隔配置阶段与连接阶段，并说明复用同一地址不重分配；INVITE 生成失败不回滚 `Acknowledged`；离线 ack 只输出配置阶段并提示启动引擎后 `invite <IP>`；向导每步落盘、可取消，多预留必须显式选择，不自动连接/信任。
+- 审查修复：引擎 ack 增加“复用同一地址，不重新分配”；SPEC §11.4 加入 wizard 并澄清离线下一步文案。
+- 测试：同票 034 命令全绿；唯一用例 460，0 failed；新增 ack 生成 INVITE、端到端 join、无 `.4` 重分配、阶段文案隔离、多预留向导选择、回执错配拒绝等覆盖。
+- 残余：交互式 `reserve ack` 会等待 REPLY（与旧 `invite` 一致），脚本/子命令立即返回；真实双机/三机归票 015。
