@@ -5,6 +5,7 @@
 ## 2026-12-02：rc.5 审查修复（`fix/rc5-review`，不发布）
 
 - 基线与范围：`fix/rc5-review`，基于 `feat/rc5-config-address` @ `28dfcf8`（票 025–028）。按两轴审查修复实现与文档，不改变票状态、不创建 tag、不发布 Release。
+- 集成结果：分支 `feat/rc5-config-address`（审查合并 `c3d8f14`，票 025–028 已关闭）；015 仍开放等待真实多机验收；未推送、未发布。
 - 硬性/规格修复：
   - 删除 SPEC §8.2“待办文件始终与最终配置文件同目录”的过期表述。
   - SPEC §6.2 补 `Command::CreateNewInvite` 及对应 serde JSON 形态（`{"type":"create_new_invite"}`）。
