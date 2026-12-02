@@ -106,11 +106,38 @@ pub fn disconnect(peer: Option<VirtualIp>, all: bool) -> ExitCode {
     }
 }
 
-/// `reserve`: allocate an address, print only the short credential and the
-/// joiner's `config init` steps (ticket 033). This is the config stage, not the
-/// connection-stage SDK `invite`.
-pub fn reserve() -> ExitCode {
-    match send(Command::Reserve) {
+/// `reserve` / `reserve new`: allocate an address, print only the short
+/// credential and the joiner's `config init` steps (tickets 033/036). This is
+/// the config stage, not the connection-stage SDK `invite`.
+///
+/// Bare `reserve` first checks the live reservation table: when this node
+/// already has an active local reservation it lists it and refuses to allocate
+/// another one. `reserve new` is the explicit opt-in for a second joiner.
+pub fn reserve(force_new: bool) -> ExitCode {
+    if !force_new {
+        let response = match send(Command::QueryStatus) {
+            Ok(response) => response,
+            Err(error) => return report_client_error(error),
+        };
+        match snapshot_or_error(&response) {
+            Ok(snapshot) if has_active_local_reservation(snapshot) => {
+                print!("{}", reservations_report(snapshot));
+                println!(
+                    "本机已有活跃本地预留；裸 `reserve` 不会再次分配。请用 `reserve list` 查看，\
+                     `reserve ack` 确认回执，`reserve cancel <IP>` 释放，或显式 `reserve new` 为另一个加入方新建。"
+                );
+                return ExitCode::SUCCESS;
+            }
+            Ok(_) => {}
+            Err(code) => return code,
+        }
+    }
+    let command = if force_new {
+        Command::ReserveNew
+    } else {
+        Command::Reserve
+    };
+    match send(command) {
         Ok(response) => {
             if let Some(error) = &response.error {
                 eprintln!("{}: {error}", error.category());
@@ -129,21 +156,80 @@ pub fn reserve() -> ExitCode {
     }
 }
 
+/// `reserve list`: list the engine's active reservations.
+pub fn reserve_list() -> ExitCode {
+    match send(Command::QueryStatus) {
+        Ok(response) => match snapshot_or_error(&response) {
+            Ok(snapshot) => {
+                print!("{}", reservations_report(snapshot));
+                ExitCode::SUCCESS
+            }
+            Err(code) => code,
+        },
+        Err(error) => report_client_error(error),
+    }
+}
+
+/// Whether the snapshot has a reservation this node owns and still uses.
+pub(crate) fn has_active_local_reservation(snapshot: &StatusSnapshot) -> bool {
+    snapshot
+        .reservations
+        .iter()
+        .any(|entry| entry.owner && entry.state.is_active())
+}
+
+/// Render active reservations for `reserve list` and the bare-`reserve` guard.
+pub(crate) fn reservations_report(snapshot: &StatusSnapshot) -> String {
+    let mut output = String::from("地址预留（活跃）:\n");
+    if let Some(error) = &snapshot.reservation_error {
+        output.push_str(&format!("预留文件错误（已阻止新地址分配）: {error}\n"));
+    }
+    if snapshot.reservations.is_empty() {
+        output.push_str("没有活跃预留\n");
+        return output;
+    }
+    for entry in &snapshot.reservations {
+        let scope = if entry.owner { "本机" } else { "远程" };
+        let persistence = if entry.persisted {
+            "已持久化"
+        } else {
+            "未持久化"
+        };
+        output.push_str(&format!(
+            "  地址 {}: {}（{scope}，邀请方 {}，{persistence}）\n",
+            entry.peer,
+            reservation_state_zh(entry.state),
+            entry.inviter
+        ));
+    }
+    output
+}
+
 /// Print the short credential and the joiner's `config init` steps exactly
 /// once. The credential is never written to logs or files.
+///
+/// Ticket 036: this is config-stage output only. It must not mention the
+/// connection-stage `invite`/`join`/INVITE.
+pub(crate) fn join_credential_text(credential: &str) -> String {
+    let mut text = String::new();
+    text.push_str("入网凭证（配置阶段使用；请发给加入方，只需这一个短文本）:\n");
+    text.push_str(credential);
+    text.push_str("\n\n");
+    text.push_str(
+        "说明：这是配置阶段的短凭证，请只通过可信渠道发给加入方，并按下面的配置阶段步骤完成。\n",
+    );
+    text.push_str("加入方步骤（无需 root）:\n");
+    text.push_str("  1) 运行 `p2p-net config init`\n");
+    text.push_str("  2) 选择 2（加入方）\n");
+    text.push_str("  3) 粘贴上面的入网凭证\n");
+    text.push_str(
+        "加入方会生成一个 `p2pack1:` 回执；请把回执发回，然后执行 `p2p-net reserve ack <回执>`。\n",
+    );
+    text
+}
+
 pub(crate) fn print_join_credential(credential: &str) {
-    println!("入网凭证（配置阶段使用；请发给加入方，只需这一个短文本）:");
-    println!("{credential}\n");
-    println!(
-        "说明：这是配置阶段的短凭证，不是连接阶段的 INVITE；连接阶段的长 INVITE 稍后由 `invite` 生成并交换。"
-    );
-    println!("加入方步骤（无需 root）:");
-    println!("  1) 运行 `p2p-net config init`");
-    println!("  2) 选择 2（加入方）");
-    println!("  3) 粘贴上面的入网凭证");
-    println!(
-        "加入方会生成一个 `p2pack1:` 回执；请把回执发回，然后执行 `p2p-net reserve ack <回执>`。"
-    );
+    print!("{}", join_credential_text(credential));
 }
 
 /// `reserve ack`: paste the joiner's short receipt.
@@ -602,6 +688,57 @@ mod tests {
                 "drop_invalid": 9
             })
         );
+    }
+
+    #[test]
+    fn reserve_credential_text_stays_in_the_config_stage() {
+        let text = join_credential_text("TESTCREDENTIAL");
+        assert!(text.contains("TESTCREDENTIAL"), "{text}");
+        assert!(text.contains("config init"), "{text}");
+        assert!(text.contains("reserve ack <回执>"), "{text}");
+        for forbidden in ["INVITE", "invite", "`join`", "连接阶段"] {
+            assert!(
+                !text.contains(forbidden),
+                "config-stage reserve output must not contain {forbidden:?}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn reservations_report_lists_active_local_and_remote_entries() {
+        let mut snapshot = snapshot();
+        snapshot.reservations = vec![
+            net_core::actor::ReservationStatus {
+                peer: vip("10.77.0.2"),
+                inviter: vip("10.77.0.1"),
+                state: ReservationState::Offered,
+                session: SessionState::Idle,
+                owner: true,
+                persisted: true,
+            },
+            net_core::actor::ReservationStatus {
+                peer: vip("10.77.0.4"),
+                inviter: vip("10.77.0.3"),
+                state: ReservationState::Acknowledged,
+                session: SessionState::Idle,
+                owner: false,
+                persisted: false,
+            },
+        ];
+        assert!(has_active_local_reservation(&snapshot));
+
+        let report = reservations_report(&snapshot);
+        assert!(report.contains("地址 10.77.0.2: 半预留（本机"), "{report}");
+        assert!(report.contains("地址 10.77.0.4: 半确认（远程"), "{report}");
+        assert!(report.contains("未持久化"), "{report}");
+    }
+
+    #[test]
+    fn reservations_report_is_explicit_when_empty() {
+        let mut snapshot = snapshot();
+        snapshot.reservations.clear();
+        assert!(!has_active_local_reservation(&snapshot));
+        assert!(reservations_report(&snapshot).contains("没有活跃预留"));
     }
 
     #[test]

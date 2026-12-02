@@ -851,7 +851,8 @@ impl Actor {
             Command::CancelPairing { peer } => self.handle_cancel_pairing(peer, reply),
             Command::Disconnect { peer } => self.handle_disconnect(peer, reply),
             Command::DisconnectAll => self.handle_disconnect_all(reply),
-            Command::Reserve => self.handle_reserve(reply).await,
+            Command::Reserve => self.handle_reserve(false, reply).await,
+            Command::ReserveNew => self.handle_reserve(true, reply).await,
             Command::ReserveAck { receipt } => self.handle_reserve_ack(&receipt, reply).await,
             Command::ReserveCancel { peer } => self.handle_reserve_cancel(peer, reply).await,
             Command::ReserveForget { inviter, peer } => {
@@ -1051,7 +1052,36 @@ impl Actor {
     /// `reserve`: allocate the next address, generate the short credential,
     /// persist `Offered`, then broadcast. Nothing usable is printed before the
     /// write succeeds.
-    async fn handle_reserve(&mut self, reply: oneshot::Sender<CommandOutcome>) {
+    ///
+    /// Bare `reserve` refuses while this node owns an active local reservation
+    /// so a repeated command does not silently create orphan addresses;
+    /// `reserve new` is the explicit opt-in (ticket 036).
+    async fn handle_reserve(&mut self, force_new: bool, reply: oneshot::Sender<CommandOutcome>) {
+        if !force_new {
+            let active: Vec<VirtualIp> = self
+                .reservations
+                .active()
+                .filter(|entry| entry.owner)
+                .map(|entry| entry.assigned)
+                .collect();
+            if !active.is_empty() {
+                let list = active
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、");
+                return fail_command(
+                    &self.events,
+                    ConfigError::Reservation(format!(
+                        "本机已有活跃本地预留：{list}；裸 `reserve` 不会重复分配。\
+                         请用 `reserve list` 查看，`reserve ack <回执>` 确认，\
+                         `reserve cancel <IP>` 释放，或显式 `reserve new` 为另一个加入方新建"
+                    ))
+                    .into(),
+                    reply,
+                );
+            }
+        }
         match self.reserve_inner().await {
             Ok((entry, credential)) => {
                 // Only the short credential and the joiner steps are printed;
@@ -4153,7 +4183,8 @@ level = "debug"
 
         let first = reserve_and_acknowledge(&node).await;
         assert_eq!(first, ip("10.77.0.2"));
-        let reserved = node.handle.execute(Command::Reserve).await;
+        // Ticket 036: a second joiner requires the explicit `reserve new`.
+        let reserved = node.handle.execute(Command::ReserveNew).await;
         let (second, text) = credential_event(&reserved);
         assert_eq!(second, ip("10.77.0.3"));
         let credential = JoinCredential::decode(&text).expect("credential");
@@ -5519,6 +5550,48 @@ level = "debug"
         assert_eq!(status.reservations[0].state, ReservationState::Acknowledged);
         assert!(status.reservations[0].owner);
         assert!(status.reservations[0].persisted);
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn bare_reserve_refuses_an_active_local_entry_but_reserve_new_allocates() {
+        let dir = unique_dir("reserve-bare-gate");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+
+        let first = node.handle.execute(Command::Reserve).await;
+        assert!(first.error.is_none(), "{:?}", first.error);
+        assert_eq!(credential_event(&first).0, ip("10.77.0.2"));
+
+        let refused = node.handle.execute(Command::Reserve).await;
+        let error = refused
+            .error
+            .as_ref()
+            .expect("bare reserve refuses while a local reservation is active");
+        let message = error.to_string();
+        assert!(message.contains("10.77.0.2"), "{message}");
+        assert!(message.contains("reserve list"), "{message}");
+        assert!(message.contains("reserve ack"), "{message}");
+        assert!(message.contains("reserve cancel"), "{message}");
+        assert!(message.contains("reserve new"), "{message}");
+        let status = status_of(&node).await;
+        assert_eq!(
+            status.reservations.len(),
+            1,
+            "a refused bare reserve must not allocate another address"
+        );
+
+        let second = node.handle.execute(Command::ReserveNew).await;
+        assert!(second.error.is_none(), "{:?}", second.error);
+        assert_eq!(
+            credential_event(&second).0,
+            ip("10.77.0.3"),
+            "reserve new explicitly allocates another address"
+        );
 
         node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
