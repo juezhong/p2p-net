@@ -1,7 +1,7 @@
 ---
 id: 024
 title: v0.1.0-rc.4 构建与发布
-status: open
+status: closed
 blocked_by: [023]
 blocks: [015]
 assignee: Claude Code
@@ -34,4 +34,5 @@ assignee: Claude Code
 - 分支：`feat/rc4-config-path`，基于 `main` `5214468`；票 023 提交 `000fc90`。
 - 本地验证（2026-12-02，Linux 5.4 x86_64，先 `source env.sh`）：fmt/clippy/test（302 唯一用例）/`cargo build --locked --release --workspace` 通过；手工验证 `config init/path/show/check --config` 与 `--config` 前置形式。
 - 文档：README/STATUS/SPEC 已记录 rc.4 的 `--config` 与加入提示。
-- 待执行：tag `v0.1.0-rc.4`、push、GitHub Release、资产下载与 SHA256/启动校验。
+- 发布执行：`main` @ `782422a`；tag `v0.1.0-rc.4` 已推送；GitHub Release（prerelease）：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.4>。资产 `sha256sum -c` 全部 OK；musl `--version`/`--help` 正常；gnu 在本地旧 glibc 上按预期报 `GLIBC_2.38` 缺失。SHA256：musl `7f5ce818f289c71b39e5f90977a8e67d5eaf706056cbddbe033008c4a1ec6bf6`，gnu `a9dc23b107bdd0dad5fc17cef213d917531f5b4689ceaf05ed4b54bbbae8a725`。
+- 发布后仍未验证：真实双机/三机、真实 NAT、`NoDirectPath`、重连与清理，归票 015。
