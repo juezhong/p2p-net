@@ -18,6 +18,17 @@ use crate::labels::{engine_state_zh, reservation_state_zh, session_state_zh};
 /// Message used whenever the control socket cannot be reached (SPEC §11).
 const RUN_FIRST: &str = "先运行 p2p-net run";
 
+/// Connection-stage instruction printed right after an INVITE is generated.
+///
+/// Ticket 036/037: connection-stage output must not mention config-stage
+/// material (short credential, `config init`, `reserve`).
+pub(crate) const INVITE_NEXT_STEP: &str =
+    "把上面的 INVITE 发给对方，让对方启动引擎后运行 `join` 粘贴。";
+
+/// Header that clearly separates the connection-stage INVITE from the
+/// config-stage acknowledgement in `reserve ack` (ticket 037).
+pub(crate) const RESERVE_ACK_CONNECTION_HEADER: &str = "连接阶段（与上面的配置阶段分开）：";
+
 /// Client-side control-socket failure, shared with `doctor`.
 pub(crate) enum ClientError {
     /// The socket is missing or cannot be reached (SPEC §11).
@@ -232,10 +243,21 @@ pub(crate) fn print_join_credential(credential: &str) {
     print!("{}", join_credential_text(credential));
 }
 
-/// `reserve ack`: paste the joiner's short receipt.
+/// `reserve ack`: paste the joiner's short receipt. A successful engine-mode
+/// acknowledgement also returns the connection-stage INVITE for that same
+/// address (ticket 037).
 pub fn reserve_ack(receipt: String) -> ExitCode {
     match send(Command::ReserveAck { receipt }) {
-        Ok(response) => report_reservation_response(&response),
+        Ok(response) => {
+            // Print events first: when INVITE generation failed the
+            // acknowledgement already succeeded and must still be reported.
+            print_reserve_ack_events(&response.events);
+            if let Some(error) = &response.error {
+                eprintln!("{}: {error}", error.category());
+                return exit_code(error);
+            }
+            ExitCode::SUCCESS
+        }
         Err(error) => report_client_error(error),
     }
 }
@@ -284,8 +306,8 @@ fn report_reservation_response(response: &ControlResponse) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Print one reservation-related event shared by subcommands and the menu.
-pub(crate) fn print_reservation_event(event: &Event) {
+/// One reservation event rendered as a line, if it has a human-facing form.
+pub(crate) fn reservation_event_text(event: &Event) -> Option<String> {
     match event {
         Event::ReservationState {
             inviter,
@@ -300,10 +322,10 @@ pub(crate) fn print_reservation_event(event: &Event) {
             } else {
                 "未持久化（写盘失败，仍在内存中占用）"
             };
-            println!(
+            Some(format!(
                 "地址 {assigned}: {}（{scope}，邀请方 {inviter}，{persistence}）",
                 reservation_state_zh(*state)
-            );
+            ))
         }
         Event::ReservationConflict {
             assigned,
@@ -312,15 +334,66 @@ pub(crate) fn print_reservation_event(event: &Event) {
             local_lost,
         } => {
             if *local_lost {
-                eprintln!(
+                Some(format!(
                     "地址 {assigned} 冲突：本机（{inviter}）的预留已释放，胜方为 {winner}；请让加入方重新配置。"
-                );
+                ))
             } else {
-                eprintln!("地址 {assigned} 冲突：{inviter} 的预留已释放，胜方为 {winner}。");
+                Some(format!(
+                    "地址 {assigned} 冲突：{inviter} 的预留已释放，胜方为 {winner}。"
+                ))
             }
         }
-        _ => {}
+        _ => None,
     }
+}
+
+/// Print one reservation-related event shared by subcommands and the menu.
+pub(crate) fn print_reservation_event(event: &Event) {
+    let Some(text) = reservation_event_text(event) else {
+        return;
+    };
+    // Conflicts are warnings; state changes are normal output.
+    if matches!(event, Event::ReservationConflict { .. }) {
+        eprintln!("{text}");
+    } else {
+        println!("{text}");
+    }
+}
+
+/// Render a `reserve ack` outcome: the config-stage acknowledgement first,
+/// then a clearly separated connection-stage section with the copy/paste
+/// INVITE and one `join` instruction (ticket 037).
+///
+/// The connection section never mentions config-stage material (short
+/// credential, `config init`, `reserve`); without a generated INVITE the output
+/// stays config-only.
+pub(crate) fn reserve_ack_events_text(events: &[Event]) -> String {
+    let mut text = String::new();
+    for event in events {
+        match event {
+            Event::PairingPrompt(PairingPrompt::Invite { text: invite, .. }) => {
+                text.push('\n');
+                text.push_str(RESERVE_ACK_CONNECTION_HEADER);
+                text.push('\n');
+                text.push_str(&format!("邀请码 (INVITE):\n{invite}\n\n"));
+                text.push_str(INVITE_NEXT_STEP);
+                text.push('\n');
+            }
+            // The comparison code is never shown for human comparison.
+            Event::PairingPrompt(PairingPrompt::ComparisonCode { .. }) => {}
+            other => {
+                if let Some(line) = reservation_event_text(other) {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+            }
+        }
+    }
+    text
+}
+
+pub(crate) fn print_reserve_ack_events(events: &[Event]) {
+    print!("{}", reserve_ack_events_text(events));
 }
 
 fn snapshot_or_error(response: &ControlResponse) -> Result<&StatusSnapshot, ExitCode> {
@@ -700,6 +773,65 @@ mod tests {
             assert!(
                 !text.contains(forbidden),
                 "config-stage reserve output must not contain {forbidden:?}:\n{text}"
+            );
+        }
+    }
+
+    /// Ticket 037: one `reserve ack` outcome carries the config-stage
+    /// acknowledgement and the generated connection-stage INVITE. The renderer
+    /// must keep the two stages strictly separated.
+    #[test]
+    fn reserve_ack_text_keeps_the_connection_invite_in_its_own_section() {
+        let events = vec![
+            Event::ReservationState {
+                inviter: vip("10.77.0.1"),
+                assigned: vip("10.77.0.2"),
+                state: ReservationState::Acknowledged,
+                owner: true,
+                persisted: true,
+            },
+            Event::PairingPrompt(PairingPrompt::Invite {
+                peer: vip("10.77.0.2"),
+                text: "p2pnet1:INVITEBODY".to_string(),
+            }),
+        ];
+        let text = reserve_ack_events_text(&events);
+        let (config, connection) = text
+            .split_once(RESERVE_ACK_CONNECTION_HEADER)
+            .expect("the connection stage is explicitly separated");
+        assert!(config.contains("半确认"), "{text}");
+        for forbidden in ["INVITE", "invite", "`join`", "连接"] {
+            assert!(
+                !config.contains(forbidden),
+                "config-stage acknowledgement must not contain {forbidden:?}:\n{text}"
+            );
+        }
+        assert!(connection.contains("INVITEBODY"), "{text}");
+        assert!(connection.contains("启动引擎"), "{text}");
+        assert!(connection.contains("`join`"), "{text}");
+        for forbidden in ["p2pjoin1", "config init", "reserve"] {
+            assert!(
+                !connection.contains(forbidden),
+                "connection-stage section must not contain {forbidden:?}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn reserve_ack_text_without_an_invite_stays_config_only() {
+        let events = vec![Event::ReservationState {
+            inviter: vip("10.77.0.1"),
+            assigned: vip("10.77.0.2"),
+            state: ReservationState::Acknowledged,
+            owner: true,
+            persisted: true,
+        }];
+        let text = reserve_ack_events_text(&events);
+        assert!(text.contains("半确认"), "{text}");
+        for forbidden in ["INVITE", "invite", "`join`", "连接阶段"] {
+            assert!(
+                !text.contains(forbidden),
+                "without a generated INVITE the output is config-only:\n{text}"
             );
         }
     }

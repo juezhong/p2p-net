@@ -376,15 +376,15 @@ fn offline_reserve_text(outcome: &OfflineReservation, book_path: &Path) -> Strin
 }
 
 /// Execute `reserve ack [<RECEIPT>]` in root-less config mode (ticket 035).
+///
+/// Ticket 037: this path cannot generate the SDK INVITE (there is no engine),
+/// so it keeps the config-stage output only and points at the later
+/// connection-stage `invite <IP>`. It must not imply that a connection was
+/// made.
 pub(crate) fn reserve_ack_offline(resolved: &ResolvedConfigPath, receipt: &str) -> ExitCode {
     match acknowledge_offline(&resolved.path, receipt, sudo_owner()) {
         Ok(entry) => {
-            println!(
-                "已确认预留：{} -> {}（Acknowledged，待引擎启动后广播）",
-                entry.inviter, entry.assigned
-            );
-            println!("回执校验与预留写盘不需要 root；只有启动引擎（TUN/CAP_NET_ADMIN）需要 root。");
-            println!("可用 `reserve list` 查看本机/远程预留；启动引擎后只会补播，不会重新分配。");
+            print!("{}", offline_ack_text(&entry));
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -392,6 +392,26 @@ pub(crate) fn reserve_ack_offline(resolved: &ResolvedConfigPath, receipt: &str) 
             ExitCode::from(EXIT_USAGE)
         }
     }
+}
+
+/// Config-stage acknowledgement text plus a separately labelled pointer to the
+/// connection stage that requires a running engine (ticket 037).
+fn offline_ack_text(entry: &net_core::reservation::Reservation) -> String {
+    let mut text = String::new();
+    text.push_str(&format!(
+        "已确认预留：{} -> {}（{}，待引擎启动后广播）\n",
+        entry.inviter,
+        entry.assigned,
+        reservation_state_zh(entry.state)
+    ));
+    text.push_str("回执校验与预留写盘不需要 root；只有启动引擎（TUN/CAP_NET_ADMIN）需要 root。\n");
+    text.push_str("可用 `reserve list` 查看本机/远程预留；启动引擎后只会补播，不会重新分配。\n");
+    text.push_str(&format!(
+        "下一步（启动引擎后，连接阶段）：运行 `invite {}` 生成该预留的连接 INVITE；\
+         它只复用该地址，不会重新分配。\n",
+        entry.assigned
+    ));
+    text
 }
 
 /// Execute `reserve list` in root-less config mode: read `reservations.toml`
@@ -929,6 +949,38 @@ mod tests {
             source,
             directory: false,
         }
+    }
+
+    #[test]
+    fn offline_ack_text_stays_config_only_then_points_at_a_later_invite() {
+        let entry = net_core::reservation::Reservation::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            JoinNonce::from_bytes([7; 8]),
+            net_core::reservation::ReservationState::Acknowledged,
+            true,
+            2,
+            2,
+        );
+        let text = offline_ack_text(&entry);
+        let (config, next) = text
+            .split_once("下一步")
+            .expect("the follow-up connection step is separately labelled");
+        assert!(config.contains("半确认"), "{text}");
+        for forbidden in ["INVITE", "invite", "`join`", "连接阶段"] {
+            assert!(
+                !config.contains(forbidden),
+                "offline acknowledgement must stay config-only: {forbidden:?}\n{text}"
+            );
+        }
+        assert!(next.contains("启动引擎后"), "{text}");
+        assert!(next.contains("连接阶段"), "{text}");
+        assert!(next.contains("invite 10.77.0.2"), "{text}");
+        assert!(next.contains("不会重新分配"), "{text}");
+        assert!(
+            !next.contains("已连接") && !next.contains("配对成功"),
+            "offline acknowledgement must not imply a connection:\n{text}"
+        );
     }
 
     #[test]

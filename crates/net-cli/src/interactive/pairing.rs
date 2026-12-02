@@ -8,28 +8,18 @@
 use net_core::actor::StatusSnapshot;
 use net_core::config::{NetworkConfig, VirtualIp};
 use net_core::control::ControlResponse;
+use net_core::credential::JoinReceipt;
 use net_core::domain::{Command as CoreCommand, Event, PairAction, PairingPrompt};
 use net_core::error::{NetError, PairingError};
 use net_core::pairing::{address_mismatch_message, decode_envelope};
 use net_core::reservation::ReservationState;
 
-use crate::client::{self, ClientError};
-use crate::labels::session_state_zh;
+use crate::client::{self, ClientError, INVITE_NEXT_STEP};
+use crate::labels::{reservation_state_zh, session_state_zh};
 
 /// Security note shown before the automatic confirmation.
 pub(super) const SECURITY_WARNING: &str =
     "INVITE/REPLY 已验证；请确保两个连接码通过可信、私密渠道交换。";
-
-/// Connection-stage instruction printed right after an INVITE is generated.
-///
-/// Ticket 036: connection-stage output must not mention config-stage material
-/// (short credential, `config init`, `reserve`).
-pub(super) const INVITE_NEXT_STEP: &str =
-    "把上面的 INVITE 发给对方，让对方启动引擎后运行 `join` 粘贴。";
-
-/// Header that clearly separates the connection-stage follow-up from the
-/// config-stage acknowledgement output in `reserve ack`.
-pub(super) const RESERVE_ACK_CONNECTION_HEADER: &str = "连接阶段（与上面的配置阶段分开）：";
 
 #[derive(Default)]
 struct PairingTexts {
@@ -217,6 +207,12 @@ fn continue_invite(peer: VirtualIp) -> Result<(), String> {
     // one line telling the peer to run `join`. No configuration address,
     // credential or config-stage wording appears here.
     println!("{INVITE_NEXT_STEP}");
+    wait_for_reply(peer)
+}
+
+/// Take the REPLY and drive automatic confirmation after the INVITE has
+/// already been printed (ticket 037: `reserve ack` already printed it).
+fn wait_for_reply(peer: VirtualIp) -> Result<(), String> {
     loop {
         let reply = super::prompt("对方回复后粘贴 REPLY（直接回车取消）: ")?;
         if reply.is_empty() {
@@ -324,6 +320,11 @@ pub(super) fn reserve_create(force_new: bool) -> Result<(), String> {
 ///
 /// Ticket 036: inline receipts keep their original case. Empty input, EOF and
 /// `q` cancel the interactive prompt without writing.
+///
+/// Ticket 037: a successful engine-mode acknowledgement also generates the
+/// connection-stage INVITE for the same address; it is printed in a clearly
+/// separated section. If generation failed, the acknowledgement is still
+/// printed first and the actionable error is returned.
 pub(super) fn reserve_ack(receipt: Option<String>) -> Result<(), String> {
     let receipt = match receipt {
         Some(receipt) => receipt,
@@ -337,27 +338,149 @@ pub(super) fn reserve_ack(receipt: Option<String>) -> Result<(), String> {
         }
     };
     let response = send_command(CoreCommand::ReserveAck { receipt })?;
-    handle_reservation_response(&response)?;
-    // Ticket 034: the acknowledged address is reused by the connection stage;
-    // it is never allocated again. Several active reservations require an
-    // explicit `invite <IP>` choice.
-    let acknowledged = response.events.iter().find_map(|event| match event {
-        Event::ReservationState {
-            assigned,
-            state: ReservationState::Acknowledged,
-            owner: true,
-            ..
-        } => Some(*assigned),
+    client::print_reserve_ack_events(&response.events);
+    if let Some(error) = &response.error {
+        return Err(format!("引擎返回错误：{error}"));
+    }
+    // `reserve ack` replaces the old separate `invite`: after printing the
+    // connection-stage INVITE, wait for the joiner's REPLY and confirm, just
+    // like `invite` did. Empty input cancels without touching the reservation.
+    let peer = response.events.iter().find_map(|event| match event {
+        Event::PairingPrompt(PairingPrompt::Invite { peer, .. }) => Some(*peer),
         _ => None,
     });
-    if let Some(assigned) = acknowledged {
-        println!();
-        println!("{RESERVE_ACK_CONNECTION_HEADER}");
-        println!(
-            "对方启动引擎后，运行 `invite {assigned}` 生成连接 INVITE；它会复用该预留地址，不会重新分配。"
-        );
-        println!("若本机有多条活跃预留，请用 `invite <IP>` 显式选择，不会自动选择。");
+    if let Some(peer) = peer {
+        wait_for_reply(peer)?;
     }
+    Ok(())
+}
+
+/// What the "邀请新成员" wizard continues with after listing reservations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WizardChoice {
+    /// Use an already persisted active local reservation.
+    Existing(VirtualIp),
+    /// Explicitly create a new reservation.
+    New,
+}
+
+/// Map the user's choice to a reservation, never picking silently.
+///
+/// With zero reservations the only option is a new one; a single reservation
+/// may be continued without an extra choice; several reservations require an
+/// explicit 1-based index or `n`/`new` for a new one (ticket 037).
+fn choose_reservation(
+    active: &[(VirtualIp, ReservationState)],
+    input: &str,
+) -> Result<WizardChoice, String> {
+    let input = input.trim();
+    if input.eq_ignore_ascii_case("n") || input.eq_ignore_ascii_case("new") || input == "新建" {
+        return Ok(WizardChoice::New);
+    }
+    if input.is_empty() {
+        return match active {
+            [] => Ok(WizardChoice::New),
+            [only] => Ok(WizardChoice::Existing(only.0)),
+            many => {
+                let list = many
+                    .iter()
+                    .map(|(peer, state)| format!("{peer}（{}）", reservation_state_zh(*state)))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                Err(format!(
+                    "本机有多个活跃预留：{list}；请显式输入序号选择，或输入 n 新建预留；不会自动选择。"
+                ))
+            }
+        };
+    }
+    let index = input.parse::<usize>().map_err(|_| "无效序号".to_string())?;
+    let Some(index) = index.checked_sub(1) else {
+        return Err("无效序号：请从 1 开始".to_string());
+    };
+    active
+        .get(index)
+        .map(|(peer, _)| WizardChoice::Existing(*peer))
+        .ok_or_else(|| "无效序号：超出范围".to_string())
+}
+
+/// Refuse to acknowledge a receipt that belongs to another reservation, so an
+/// earlier explicit choice cannot be silently overridden (ticket 037).
+fn ensure_receipt_matches(text: &str, expected: VirtualIp) -> Result<(), String> {
+    let receipt = JoinReceipt::decode(text).map_err(|error| format!("回执无效：{error}"))?;
+    if receipt.assigned() != expected {
+        return Err(format!(
+            "回执属于地址 {}，但你选择了 {}；请重新选择或粘贴对应回执，未确认任何回执。",
+            receipt.assigned(),
+            expected
+        ));
+    }
+    Ok(())
+}
+
+/// "邀请新成员" wizard: chain the existing config-stage commands
+/// (`reserve` -> receipt -> `reserve ack`) and let `reserve ack` print the
+/// connection-stage INVITE (ticket 037).
+///
+/// It only orchestrates and prompts: every step persists through the actor,
+/// an empty line cancels, and failures stop the wizard. It never auto-connects
+/// or persists trust; the joiner still runs `join` explicitly.
+pub(super) fn invite_wizard() -> Result<(), String> {
+    println!("邀请新成员向导（配置阶段 → 连接阶段；每步可直接回车取消，失败即停止）。");
+    let snapshot = fetch_snapshot()?;
+    let active: Vec<(VirtualIp, ReservationState)> = snapshot
+        .reservations
+        .iter()
+        .filter(|entry| entry.owner && entry.state.is_active())
+        .map(|entry| (entry.peer, entry.state))
+        .collect();
+
+    let choice = if active.is_empty() {
+        println!("本机没有活跃本地预留，先在配置阶段新建一条。");
+        WizardChoice::New
+    } else if active.len() == 1 {
+        println!(
+            "使用已有预留 {}（{}）。",
+            active[0].0,
+            reservation_state_zh(active[0].1)
+        );
+        WizardChoice::Existing(active[0].0)
+    } else {
+        println!("本机有多个活跃预留，请显式选择：");
+        for (index, (peer, state)) in active.iter().enumerate() {
+            println!(
+                "  {}) {}（{}）",
+                index + 1,
+                peer,
+                reservation_state_zh(*state)
+            );
+        }
+        let answer = super::prompt("选择序号，或输入 n 新建预留（直接回车取消）: ")?;
+        if super::is_cancel_input(&answer) {
+            println!("已取消，未做任何更改。");
+            return Ok(());
+        }
+        choose_reservation(&active, &answer)?
+    };
+
+    if choice == WizardChoice::New {
+        // `reserve new` is the explicit opt-in when a local reservation already
+        // exists; bare `reserve` otherwise.
+        reserve_create(!active.is_empty())?;
+    }
+
+    let receipt = super::prompt(
+        "让加入方运行 `config init` 并粘贴凭证；收到 p2pack1: 回执后粘贴到这里（直接回车取消）: ",
+    )?;
+    if super::is_cancel_input(&receipt) {
+        println!("已取消，未确认任何回执。");
+        println!("预留保留为半预留，不会自动释放；如需释放请用 `reserve list` 找到地址后 `reserve cancel <IP>`。");
+        return Ok(());
+    }
+    if let WizardChoice::Existing(expected) = choice {
+        ensure_receipt_matches(&receipt, expected)?;
+    }
+    reserve_ack(Some(receipt))?;
+    println!("向导完成：上面的连接 INVITE 发给加入方，由其启动引擎后 `join`。");
     Ok(())
 }
 
@@ -449,7 +572,9 @@ pub(super) fn show_peers() -> Result<(), String> {
 mod tests {
     use super::*;
     use net_core::config::PeerConfig;
+    use net_core::credential::{JoinCredential, JoinNonce};
     use net_core::pairing::encode_invite_v2;
+    use net_core::reservation::ReservationState;
 
     fn ip(text: &str) -> VirtualIp {
         text.parse().expect("valid test ip")
@@ -535,8 +660,8 @@ mod tests {
                 "connection-stage invite output must not mention {forbidden:?}: {INVITE_NEXT_STEP}"
             );
         }
-        assert!(!RESERVE_ACK_CONNECTION_HEADER.contains("config init"));
-        assert!(!RESERVE_ACK_CONNECTION_HEADER.contains("reserve"));
+        assert!(!crate::client::RESERVE_ACK_CONNECTION_HEADER.contains("config init"));
+        assert!(!crate::client::RESERVE_ACK_CONNECTION_HEADER.contains("reserve"));
     }
 
     #[test]
@@ -588,5 +713,61 @@ mod tests {
         assert!(error.contains("不包含本机配置地址"), "{error}");
         assert!(error.contains("重新 invite"), "{error}");
         assert!(!error.contains("config set-address"), "{error}");
+    }
+
+    /// Ticket 037: with several active reservations the wizard must never pick
+    /// silently; every invalid or empty choice is rejected.
+    #[test]
+    fn wizard_requires_an_explicit_choice_when_several_reservations_exist() {
+        let active = vec![
+            (ip("10.77.0.2"), ReservationState::Offered),
+            (ip("10.77.0.3"), ReservationState::Acknowledged),
+        ];
+        for silent in ["", "  "] {
+            let error = choose_reservation(&active, silent).unwrap_err();
+            assert!(error.contains("显式"), "{error}");
+            assert!(error.contains("10.77.0.2"), "{error}");
+            assert!(error.contains("10.77.0.3"), "{error}");
+        }
+        for invalid in ["0", "3", "-1", "nope"] {
+            assert!(
+                choose_reservation(&active, invalid).is_err(),
+                "{invalid:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            choose_reservation(&active, "2").unwrap(),
+            WizardChoice::Existing(ip("10.77.0.3"))
+        );
+        assert_eq!(
+            choose_reservation(&active, "new").unwrap(),
+            WizardChoice::New
+        );
+    }
+
+    #[test]
+    fn wizard_uses_a_single_reservation_and_creates_one_when_none_exists() {
+        let one = vec![(ip("10.77.0.2"), ReservationState::Offered)];
+        assert_eq!(
+            choose_reservation(&one, "").unwrap(),
+            WizardChoice::Existing(ip("10.77.0.2"))
+        );
+        assert_eq!(choose_reservation(&[], "").unwrap(), WizardChoice::New);
+    }
+
+    #[test]
+    fn wizard_rejects_a_receipt_for_a_different_reservation() {
+        let credential = JoinCredential::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            vec![ip("10.77.0.1"), ip("10.77.0.2")],
+            JoinNonce::from_bytes([3; 8]),
+        )
+        .expect("credential");
+        let receipt = credential.receipt(JoinNonce::from_bytes([4; 8])).encode();
+        ensure_receipt_matches(&receipt, ip("10.77.0.2")).expect("matching receipt");
+        let error = ensure_receipt_matches(&receipt, ip("10.77.0.3")).unwrap_err();
+        assert!(error.contains("10.77.0.2"), "{error}");
+        assert!(error.contains("10.77.0.3"), "{error}");
     }
 }

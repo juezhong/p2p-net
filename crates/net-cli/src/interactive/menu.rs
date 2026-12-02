@@ -12,12 +12,23 @@ use net_core::config::VirtualIp;
 pub(super) enum MenuAction {
     Status,
     Peers,
-    Invite { peer: Option<VirtualIp> },
+    Invite {
+        peer: Option<VirtualIp>,
+    },
     Join,
-    Reserve { action: ReserveAction },
-    Disconnect { target: DisconnectTarget },
+    /// "邀请新成员" wizard: chains config-stage reserve/receipt/ack with the
+    /// connection-stage INVITE (ticket 037). It never auto-connects.
+    Wizard,
+    Reserve {
+        action: ReserveAction,
+    },
+    Disconnect {
+        target: DisconnectTarget,
+    },
     Doctor,
-    Config { action: ConfigAction },
+    Config {
+        action: ConfigAction,
+    },
     Help,
     Quit,
 }
@@ -89,6 +100,10 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         usage: "join",
         description: "加入网络（粘贴 INVITE）",
+    },
+    CommandEntry {
+        usage: "wizard",
+        description: "邀请新成员向导：reserve → 回执 → reserve ack → 连接 INVITE（每步可取消）",
     },
     CommandEntry {
         usage: "reserve | reserve new",
@@ -169,6 +184,7 @@ pub(super) fn parse_menu(input: &str) -> Option<MenuAction> {
         "join" | "j" | "4" | "加入" | "加入邀请" => {
             rest.is_empty().then_some(MenuAction::Join)
         }
+        "wizard" | "邀请新成员" => rest.is_empty().then_some(MenuAction::Wizard),
         "reserve" => parse_reserve(&rest_original),
         "disconnect" | "d" | "5" | "断开" | "断开peer" => parse_disconnect(&rest),
         "disconnect-all" | "disconnect_all" | "a" | "all" | "6" | "全部断开" => {
@@ -270,6 +286,9 @@ pub(super) fn help_text() -> String {
     text.push_str(
         "配置阶段地址预留：`reserve` 新建（本机已有活跃本地预留时不重复分配）；`reserve new` 显式为另一个加入方新建；`reserve ack` 交互粘贴回执，`reserve ack <回执>` 内联粘贴并保留回执原始大小写；`reserve list` 查看；`reserve cancel <IP>` 显式释放；`reserve forget <邀请方> <IP> [--yes]` 仅删除本机远程孤儿预留。\n",
     );
+    text.push_str(
+        "邀请新成员：`wizard`（或 `邀请新成员`）串联 reserve → 回执 → reserve ack → 连接 INVITE，每步可取消；多个活跃预留时必须显式选择，不会自动连接。\n",
+    );
     text
 }
 
@@ -311,6 +330,8 @@ mod tests {
             ("join", MenuAction::Join),
             ("j", MenuAction::Join),
             ("4", MenuAction::Join),
+            ("wizard", MenuAction::Wizard),
+            ("邀请新成员", MenuAction::Wizard),
             (
                 "reserve",
                 MenuAction::Reserve {
