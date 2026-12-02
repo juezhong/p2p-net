@@ -92,12 +92,78 @@ pub fn control_socket_path_in(runtime_dir: Option<&Path>) -> Option<PathBuf> {
         .map(|dir| dir.join("p2p-net").join("control.sock"))
 }
 
-/// Resolve the default control socket path from `$XDG_RUNTIME_DIR`.
-pub fn default_socket_path() -> Option<PathBuf> {
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+/// Resolve the default runtime directory for the control socket.
+///
+/// Precedence:
+/// 1. a non-empty `$XDG_RUNTIME_DIR`;
+/// 2. `/run` when running as root (socket becomes `/run/p2p-net/control.sock`);
+/// 3. `/run/user/<uid>` when it already exists and is owned by the user;
+/// 4. `$TMPDIR` (or `/tmp`) plus `p2p-net-<uid>`.
+///
+/// An existing candidate must be a directory owned by the effective uid;
+/// otherwise it is skipped so a stale directory owned by another user cannot
+/// capture the socket. Missing directories are accepted because the caller
+/// creates them with mode 0700.
+pub fn default_runtime_dir() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    control_socket_path_in(runtime_dir.as_deref())
+    let tmpdir = std::env::var_os("TMPDIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let euid = effective_uid();
+    runtime_dir_from(xdg.as_deref(), euid, &tmpdir, |path| {
+        runtime_dir_usable(path, euid)
+    })
+}
+
+/// Resolve the default control socket path.
+pub fn default_socket_path() -> Option<PathBuf> {
+    control_socket_path_in(default_runtime_dir().as_deref())
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and does not access Rust memory.
+    unsafe { libc::geteuid() }
+}
+
+fn runtime_dir_usable(path: &Path, euid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.is_dir() && metadata.uid() == euid,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn runtime_dir_from(
+    xdg: Option<&Path>,
+    euid: u32,
+    tmpdir: &Path,
+    usable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(dir) = xdg {
+        if usable(dir) {
+            return Some(dir.to_path_buf());
+        }
+    }
+    if euid == 0 {
+        let run = Path::new("/run");
+        if usable(run) {
+            return Some(run.to_path_buf());
+        }
+    }
+    let run_user = PathBuf::from(format!("/run/user/{euid}"));
+    if run_user.exists() && usable(&run_user) {
+        return Some(run_user);
+    }
+    let tmp = tmpdir.join(format!("p2p-net-{euid}"));
+    if usable(&tmp) {
+        return Some(tmp);
+    }
+    None
 }
 
 /// Removes the socket file when dropped, if it is still a Unix socket.
@@ -467,6 +533,46 @@ mod tests {
         );
         assert_eq!(control_socket_path_in(None), None);
         assert_eq!(control_socket_path_in(Some(Path::new(""))), None);
+    }
+
+    #[test]
+    fn runtime_dir_prefers_xdg() {
+        let xdg = Path::new("/run/user/1000");
+        assert_eq!(
+            runtime_dir_from(Some(xdg), 1000, Path::new("/tmp"), |_| true),
+            Some(xdg.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn root_runtime_dir_yields_run_p2p_net_socket() {
+        let runtime =
+            runtime_dir_from(None, 0, Path::new("/tmp"), |path| path == Path::new("/run"))
+                .expect("root runtime dir");
+        assert_eq!(runtime, PathBuf::from("/run"));
+        assert_eq!(
+            control_socket_path_in(Some(&runtime)),
+            Some(PathBuf::from("/run/p2p-net/control.sock"))
+        );
+    }
+
+    #[test]
+    fn non_root_runtime_dir_uses_per_uid_tmp() {
+        let uid = 4242;
+        assert_eq!(
+            runtime_dir_from(None, uid, Path::new("/tmp"), |path| {
+                path == Path::new("/tmp/p2p-net-4242")
+            }),
+            Some(PathBuf::from("/tmp/p2p-net-4242"))
+        );
+    }
+
+    #[test]
+    fn unusable_runtime_dirs_are_rejected() {
+        assert_eq!(
+            runtime_dir_from(None, 4242, Path::new("/tmp"), |_| false),
+            None
+        );
     }
 
     #[test]

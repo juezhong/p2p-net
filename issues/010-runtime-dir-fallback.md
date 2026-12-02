@@ -26,7 +26,7 @@ run: XDG_RUNTIME_DIR is not set; cannot place the control socket
 
 1. `net-core/src/control.rs` 新增 `default_runtime_dir()`，按优先级返回：
    - 非空的 `$XDG_RUNTIME_DIR`；
-   - `euid == 0` 时的 `/run/p2p-net`；
+   - `euid == 0` 时的 `/run`（socket 路径变为 `/run/p2p-net/control.sock`）；
    - 存在且属主为当前 euid 的 `/run/user/<uid>`；
    - `$TMPDIR`（或 `/tmp`）下的 `p2p-net-<uid>`。
    - 已存在的候选目录必须是目录且属主为当前 euid；否则跳过/报错，避免复用
