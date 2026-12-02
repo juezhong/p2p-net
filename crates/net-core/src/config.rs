@@ -311,9 +311,10 @@ pub fn render_config_file(file: &ConfigFile) -> Result<String, ConfigError> {
 /// Resolve the default config path from explicit `XDG_CONFIG_HOME` and `HOME`
 /// values. Empty values are treated as unset by the callers.
 ///
-/// All entry points use [`crate::config_path::resolve_config_path`], which adds
-/// `P2P_NET_CONFIG`, explicit `--config` and the `sudo` caller; this function is
-/// only the current-user XDG helper it reuses.
+/// All entry points use [`crate::config_path::resolve_config_target`], which adds
+/// `P2P_NET_CONFIG`, explicit `--config` and the `sudo` caller, and normalizes
+/// a directory target to `<dir>/config.toml`; this function is only the
+/// current-user XDG helper it reuses.
 pub fn config_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     match xdg_config_home {
         Some(dir) => Some(dir.join("p2p-net").join("config.toml")),

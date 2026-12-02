@@ -13,6 +13,9 @@
 //! never moves configuration into root's home or `/etc`.
 
 use std::ffi::{CStr, OsStr};
+use std::fmt;
+use std::fs;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -48,13 +51,107 @@ impl ConfigSource {
     }
 }
 
-/// A resolved configuration path plus its provenance.
+/// A resolved configuration file path plus its provenance and base target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedConfigPath {
-    /// Absolute or user-supplied configuration path.
+    /// Final configuration file path (`<dir>/config.toml` for a directory).
     pub path: PathBuf,
     /// Where the path came from.
     pub source: ConfigSource,
+    /// The base path exactly as selected, before directory normalization.
+    pub requested: PathBuf,
+    /// Whether the base path denoted a directory and was normalized to
+    /// `<requested>/config.toml`.
+    pub directory: bool,
+}
+
+/// Error classifying the selected configuration target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigTargetError {
+    /// The path exists but is neither a regular file nor a directory (FIFO,
+    /// socket, device, ...); using it as a configuration file is unsupported.
+    UnsupportedPath(PathBuf),
+    /// Inspecting the path failed (for example an unreadable parent).
+    Inspect {
+        /// Path that could not be inspected.
+        path: PathBuf,
+        /// Underlying error text.
+        error: String,
+    },
+}
+
+impl ConfigTargetError {
+    /// The path that caused the error.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::UnsupportedPath(path) | Self::Inspect { path, .. } => path,
+        }
+    }
+}
+
+impl fmt::Display for ConfigTargetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedPath(path) => write!(
+                f,
+                "配置路径类型不支持：{}（仅支持普通文件或目录）",
+                path.display()
+            ),
+            Self::Inspect { path, error } => {
+                write!(f, "无法检查配置路径 {}：{error}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigTargetError {}
+
+/// Normalize a selected base path into the final configuration file path
+/// (ticket 025, SPEC §8.2).
+///
+/// An existing directory, or a missing path with a trailing `/`, resolves to
+/// `<path>/config.toml`. A regular file (including a symlink) or a missing
+/// path without a trailing `/` is the configuration file itself. Any other
+/// existing file type is rejected with [`ConfigTargetError::UnsupportedPath`].
+pub fn normalize_config_target(
+    base: PathBuf,
+    source: ConfigSource,
+) -> Result<ResolvedConfigPath, ConfigTargetError> {
+    let requested = base;
+    let directory = match fs::symlink_metadata(&requested) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            if file_type.is_dir() {
+                true
+            } else if file_type.is_file() || file_type.is_symlink() {
+                false
+            } else {
+                return Err(ConfigTargetError::UnsupportedPath(requested));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => has_trailing_separator(&requested),
+        Err(error) => {
+            return Err(ConfigTargetError::Inspect {
+                path: requested,
+                error: error.to_string(),
+            })
+        }
+    };
+    let path = if directory {
+        requested.join("config.toml")
+    } else {
+        requested.clone()
+    };
+    Ok(ResolvedConfigPath {
+        path,
+        source,
+        requested,
+        directory,
+    })
+}
+
+fn has_trailing_separator(path: &Path) -> bool {
+    path.as_os_str().as_bytes().last() == Some(&b'/')
 }
 
 /// Injected environment for [`resolve_with`]; keeps the policy unit-testable
@@ -75,12 +172,15 @@ pub struct ConfigPathInputs {
     pub home: Option<PathBuf>,
 }
 
-/// Resolve the config path from injected inputs.
+/// Select the base path from injected inputs and normalize it (SPEC §8.2).
 ///
 /// `caller_home` maps `SUDO_UID` to the invoking user's home directory. When a
-/// `sudo` caller is detected but the lookup fails, this returns `None` instead
-/// of silently falling back to root's `HOME`.
-pub fn resolve_with<F>(inputs: &ConfigPathInputs, caller_home: F) -> Option<ResolvedConfigPath>
+/// `sudo` caller is detected but the lookup fails, this returns `Ok(None)`
+/// instead of silently falling back to root's `HOME`.
+pub fn resolve_with<F>(
+    inputs: &ConfigPathInputs,
+    caller_home: F,
+) -> Result<Option<ResolvedConfigPath>, ConfigTargetError>
 where
     F: FnOnce(u32) -> Option<PathBuf>,
 {
@@ -89,42 +189,38 @@ where
         .as_ref()
         .filter(|path| !path.as_os_str().is_empty())
     {
-        return Some(ResolvedConfigPath {
-            path: path.clone(),
-            source: ConfigSource::Env,
-        });
+        return normalize_config_target(path.clone(), ConfigSource::Env).map(Some);
     }
     if let Some(path) = inputs
         .explicit
         .as_ref()
         .filter(|path| !path.as_os_str().is_empty())
     {
-        return Some(ResolvedConfigPath {
-            path: path.clone(),
-            source: ConfigSource::Explicit,
-        });
+        return normalize_config_target(path.clone(), ConfigSource::Explicit).map(Some);
     }
     if inputs.euid == 0 {
         if let Some(uid) = inputs.sudo_uid {
             // The invoking user's home is the only trustworthy anchor; never
             // fall back to root's XDG/HOME when the lookup fails.
-            let home = caller_home(uid)?;
-            let path = config_path_from(None, Some(home.as_path()))?;
-            return Some(ResolvedConfigPath {
-                path,
-                source: ConfigSource::SudoCaller,
-            });
+            let Some(home) = caller_home(uid) else {
+                return Ok(None);
+            };
+            let Some(path) = config_path_from(None, Some(home.as_path())) else {
+                return Ok(None);
+            };
+            return normalize_config_target(path, ConfigSource::SudoCaller).map(Some);
         }
     }
-    let path = config_path_from(inputs.xdg_config_home.as_deref(), inputs.home.as_deref())?;
-    Some(ResolvedConfigPath {
-        path,
-        source: ConfigSource::CurrentUser,
-    })
+    match config_path_from(inputs.xdg_config_home.as_deref(), inputs.home.as_deref()) {
+        Some(path) => normalize_config_target(path, ConfigSource::CurrentUser).map(Some),
+        None => Ok(None),
+    }
 }
 
-/// Resolve the config path from the real process environment.
-pub fn resolve_config_path(explicit: Option<&Path>) -> Option<ResolvedConfigPath> {
+/// Select the base path from the real process environment and normalize it.
+pub fn resolve_config_target(
+    explicit: Option<&Path>,
+) -> Result<Option<ResolvedConfigPath>, ConfigTargetError> {
     let inputs = ConfigPathInputs {
         env_override: env_path(CONFIG_ENV),
         explicit: explicit
@@ -213,6 +309,7 @@ fn env_u32(name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
 
     fn home(path: &str) -> PathBuf {
         PathBuf::from(path)
@@ -229,6 +326,15 @@ mod tests {
         }
     }
 
+    fn resolve_one<F>(inputs: &ConfigPathInputs, caller_home: F) -> ResolvedConfigPath
+    where
+        F: FnOnce(u32) -> Option<PathBuf>,
+    {
+        resolve_with(inputs, caller_home)
+            .expect("resolution")
+            .expect("resolved")
+    }
+
     #[test]
     fn environment_variable_wins_over_everything() {
         let mut inputs = inputs();
@@ -237,7 +343,7 @@ mod tests {
         inputs.euid = 0;
         inputs.sudo_uid = Some(1000);
 
-        let resolved = resolve_with(&inputs, |_| Some(home("/home/alice"))).expect("resolved");
+        let resolved = resolve_one(&inputs, |_| Some(home("/home/alice")));
         assert_eq!(resolved.path, home("/env/config.toml"));
         assert_eq!(resolved.source, ConfigSource::Env);
     }
@@ -249,7 +355,7 @@ mod tests {
         inputs.euid = 0;
         inputs.sudo_uid = Some(1000);
 
-        let resolved = resolve_with(&inputs, |_| Some(home("/home/alice"))).expect("resolved");
+        let resolved = resolve_one(&inputs, |_| Some(home("/home/alice")));
         assert_eq!(resolved.path, home("/explicit/config.toml"));
         assert_eq!(resolved.source, ConfigSource::Explicit);
     }
@@ -262,11 +368,10 @@ mod tests {
         inputs.xdg_config_home = Some(home("/root/xdg"));
         inputs.home = Some(home("/root"));
 
-        let resolved = resolve_with(&inputs, |uid| {
+        let resolved = resolve_one(&inputs, |uid| {
             assert_eq!(uid, 1000);
             Some(home("/home/alice"))
-        })
-        .expect("resolved");
+        });
 
         assert_eq!(
             resolved.path,
@@ -283,7 +388,7 @@ mod tests {
         inputs.sudo_uid = Some(424242);
         inputs.home = Some(home("/root"));
 
-        assert_eq!(resolve_with(&inputs, |_| None), None);
+        assert_eq!(resolve_with(&inputs, |_| None).expect("resolution"), None);
     }
 
     #[test]
@@ -293,7 +398,7 @@ mod tests {
         inputs.sudo_uid = Some(0);
         inputs.home = Some(home("/home/u"));
 
-        let resolved = resolve_with(&inputs, |_| Some(home("/root"))).expect("resolved");
+        let resolved = resolve_one(&inputs, |_| Some(home("/root")));
         assert_eq!(resolved.path, home("/home/u/.config/p2p-net/config.toml"));
         assert_eq!(resolved.source, ConfigSource::CurrentUser);
     }
@@ -302,32 +407,34 @@ mod tests {
     fn current_user_prefers_xdg_then_home() {
         let mut inputs = inputs();
         inputs.xdg_config_home = Some(home("/xdg"));
-        let resolved = resolve_with(&inputs, |_| None).expect("resolved");
+        let resolved = resolve_one(&inputs, |_| None);
         assert_eq!(resolved.path, home("/xdg/p2p-net/config.toml"));
         assert_eq!(resolved.source, ConfigSource::CurrentUser);
 
         inputs.xdg_config_home = None;
-        let resolved = resolve_with(&inputs, |_| None).expect("resolved");
+        let resolved = resolve_one(&inputs, |_| None);
         assert_eq!(resolved.path, home("/home/u/.config/p2p-net/config.toml"));
     }
 
     #[test]
     fn direct_root_login_uses_root_xdg_not_etc() {
+        let root_home = temp_dir("root-home");
         let mut inputs = inputs();
         inputs.euid = 0;
-        inputs.home = Some(home("/root"));
+        inputs.home = Some(root_home.clone());
 
-        let resolved = resolve_with(&inputs, |_| None).expect("resolved");
-        assert_eq!(resolved.path, home("/root/.config/p2p-net/config.toml"));
+        let resolved = resolve_one(&inputs, |_| None);
+        assert_eq!(resolved.path, root_home.join(".config/p2p-net/config.toml"));
         assert_eq!(resolved.source, ConfigSource::CurrentUser);
         assert_ne!(resolved.path, home("/etc/p2p-net/config.toml"));
+        std::fs::remove_dir_all(&root_home).ok();
     }
 
     #[test]
     fn unresolved_when_no_environment_is_available() {
         let mut inputs = inputs();
         inputs.home = None;
-        assert_eq!(resolve_with(&inputs, |_| None), None);
+        assert_eq!(resolve_with(&inputs, |_| None).expect("resolution"), None);
     }
 
     #[test]
@@ -357,5 +464,141 @@ mod tests {
         assert_eq!(owner_from(1000, Some(1000), Some(1000)), None);
         assert_eq!(owner_from(0, None, Some(1000)), None);
         assert_eq!(owner_from(0, Some(1000), None), None);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "p2p-net-config-path-{tag}-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        path
+    }
+
+    fn target(path: PathBuf) -> ResolvedConfigPath {
+        normalize_config_target(path, ConfigSource::Explicit).expect("normalize")
+    }
+
+    #[test]
+    fn an_existing_directory_resolves_to_config_toml() {
+        let dir = temp_dir("existing-dir");
+        let resolved = target(dir.clone());
+
+        assert_eq!(resolved.path, dir.join("config.toml"));
+        assert_eq!(resolved.requested, dir);
+        assert!(resolved.directory);
+        assert_eq!(resolved.source, ConfigSource::Explicit);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_trailing_slash_resolves_even_when_the_directory_does_not_exist() {
+        let parent = temp_dir("trailing");
+        let base = parent.join("new-dir");
+        assert!(!base.exists());
+        let requested = PathBuf::from(format!("{}/", base.display()));
+
+        let resolved = target(requested);
+
+        assert_eq!(resolved.path, base.join("config.toml"));
+        assert!(resolved.directory);
+        std::fs::remove_dir_all(&parent).ok();
+    }
+
+    #[test]
+    fn an_existing_regular_file_stays_a_config_file() {
+        let dir = temp_dir("regular-file");
+        let file = dir.join("custom.toml");
+        std::fs::write(&file, "").expect("write file");
+
+        let resolved = target(file.clone());
+
+        assert_eq!(resolved.path, file);
+        assert_eq!(resolved.requested, file);
+        assert!(!resolved.directory);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_path_without_a_trailing_slash_stays_a_config_file() {
+        let parent = temp_dir("missing-file");
+        let file = parent.join("custom.toml");
+        assert!(!file.exists());
+
+        let resolved = target(file.clone());
+
+        assert_eq!(resolved.path, file);
+        assert!(!resolved.directory);
+        std::fs::remove_dir_all(&parent).ok();
+    }
+
+    #[test]
+    fn a_relative_directory_is_normalized_without_touching_the_cwd() {
+        let resolved = target(PathBuf::from("."));
+
+        assert_eq!(resolved.path, PathBuf::from("./config.toml"));
+        assert!(resolved.directory);
+    }
+
+    #[test]
+    fn an_environment_override_directory_is_normalized() {
+        let dir = temp_dir("env-dir");
+        let mut inputs = inputs();
+        inputs.env_override = Some(dir.clone());
+
+        let resolved = resolve_with(&inputs, |_| None)
+            .expect("resolution")
+            .expect("resolved");
+
+        assert_eq!(resolved.path, dir.join("config.toml"));
+        assert_eq!(resolved.source, ConfigSource::Env);
+        assert!(resolved.directory);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_symlink_is_treated_as_a_file_target_and_keeps_its_path() {
+        let dir = temp_dir("symlink");
+        let target_file = dir.join("target.toml");
+        std::fs::write(&target_file, "").expect("write target");
+        let link = dir.join("config.toml");
+        std::os::unix::fs::symlink(&target_file, &link).expect("create symlink");
+
+        let resolved = target(link.clone());
+
+        assert_eq!(resolved.path, link);
+        assert!(!resolved.directory);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_fifo_is_rejected_with_an_unsupported_path_error() {
+        let dir = temp_dir("fifo");
+        let fifo = dir.join("config.toml");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("path");
+        // SAFETY: `mkfifo` only reads the NUL-terminated path and mode.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let error = normalize_config_target(fifo.clone(), ConfigSource::Explicit)
+            .expect_err("fifo is unsupported");
+
+        assert!(matches!(error, ConfigTargetError::UnsupportedPath(ref path) if *path == fifo));
+        assert!(error.to_string().contains("类型不支持"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_unix_socket_is_rejected_with_an_unsupported_path_error() {
+        let dir = temp_dir("socket");
+        let socket = dir.join("config.toml");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind socket");
+
+        let error = normalize_config_target(socket.clone(), ConfigSource::Explicit)
+            .expect_err("socket is unsupported");
+
+        assert!(matches!(error, ConfigTargetError::UnsupportedPath(ref path) if *path == socket));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

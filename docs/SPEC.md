@@ -418,6 +418,8 @@ ip route add 10.77.0.0/24 dev p2pnet0
 3. `sudo` 调用者的配置：以 `SUDO_UID` 查询 passwd 得到调用者 home，使用其 `~/.config/p2p-net/config.toml`。不读取 root 的 `HOME`。调用者的 `XDG_CONFIG_HOME` 在 `sudo` 下通常不保留、不可靠，v0.1 不承诺读取；需要非默认位置时由调用者设置 `P2P_NET_CONFIG` 或显式 `--config`。
 4. 当前用户的 XDG 配置：`$XDG_CONFIG_HOME/p2p-net/config.toml`（未设置时为 `$HOME/.config/p2p-net/config.toml`）。直接 root 登录时使用 root 自己的 XDG 配置。
 
+- `P2P_NET_CONFIG`/显式 `--config` 的基准路径可指向配置文件或目录：已存在且为目录，或以 `/` 结尾（目录可以尚不存在），解析为 `<路径>/config.toml`；已存在的普通文件（含符号链接，沿用既有符号链接拒绝覆盖规则），或不存在且未以 `/` 结尾的路径，视为配置文件本身。已存在但不是普通文件/目录（FIFO、socket、设备等）明确报“路径类型不支持”。
+- 规范化结果统一用于 `config init/path/show/check`、`run`、`doctor` 与无子命令交互模式。发生“目录 → 配置文件”规范化时打印 `配置目录: … → 配置文件: …`；`config init` 打印最终配置文件绝对路径。待办文件始终与最终配置文件同目录。
 - **不存在 `/etc/p2p-net/config.toml` 默认路径**。root 只用于启动引擎与创建 TUN；提权不会把配置写进 root 或 `/etc`。
 - 配置文件 0600、新建 `p2p-net` 目录 0700、属主为调用者。`sudo` 场景由 root 写入后 `chown` 到 `SUDO_UID:SUDO_GID`；已存在的共享父目录不修改权限。
 - 写入使用同目录临时文件 + `rename` 的原子方式，拒绝跟随符号链接覆盖。
@@ -646,8 +648,8 @@ p2p-net doctor [--config PATH]
 
 #### 11.2 配置命令
 
-- `config init [--config PATH]`：普通用户可运行；按选择生成配置与一次性待办。文件 0600、新建目录 0700、属主为当前用户；`sudo` 场景下写回时归 `SUDO_UID:SUDO_GID`。待办始终与配置同目录。
-- `config path [--config PATH]`：打印当前配置的绝对路径、来源（env / 显式 `--config` / sudo 调用者 / 当前用户），以及待办文件路径（若存在）；迁移时需把 `config.toml` 与同目录 `pending-*` 一起移动。
+- `config init [--config PATH]`：普通用户可运行；按选择生成配置与一次性待办。`--config` 可指向目录，此时写入 `<目录>/config.toml` 并打印最终文件路径；目录规范化时额外打印 `配置目录: … → 配置文件: …`。目录内已有 `config.toml` 仍拒绝静默覆盖。文件 0600、新建目录 0700、属主为当前用户；`sudo` 场景下写回时归 `SUDO_UID:SUDO_GID`。待办始终与最终配置文件同目录。
+- `config path [--config PATH]`：分别打印配置目录、配置文件的绝对路径与来源（env / 显式 `--config` / sudo 调用者 / 当前用户），以及待办文件路径（若存在）；迁移时需把 `config.toml` 与同目录 `pending-*` 一起移动。
 - `config show [--config PATH]`：打印配置内容；**不显示 INVITE/REPLY**，待办不属于配置内容。
 - `config check [--config PATH]`：只做解析与校验，不启动引擎。
 - 交互模式启动时始终打印“配置: <路径>（<来源>）”；存在待办时再打印“待办: <路径>”。

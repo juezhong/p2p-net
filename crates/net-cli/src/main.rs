@@ -20,8 +20,9 @@ use net_core::domain::PairAction;
 #[derive(Debug, Parser)]
 #[command(name = "p2p-net", version, about = "安全的三层 P2P 虚拟网络")]
 struct Cli {
-    /// config.toml 的路径；默认依次取 P2P_NET_CONFIG、sudo 调用者或当前用户的 XDG 路径。
+    /// 配置文件或目录；目录（已存在或以 `/` 结尾）解析为 `<PATH>/config.toml`。
     ///
+    /// 默认依次取 P2P_NET_CONFIG、sudo 调用者或当前用户的 XDG 路径。
     /// 全局选项，可用于 `config init/path/show/check`、`run`、`doctor` 与无子命令交互模式。
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
@@ -115,6 +116,8 @@ enum Commands {
 #[derive(Debug, Subcommand)]
 enum ConfigCommands {
     /// 选择创建/加入并生成配置与一次性待办（无需 root）。
+    ///
+    /// `--config` 可指向目录；目录会写入 `<目录>/config.toml`。
     Init,
     /// 打印当前配置绝对路径、来源与待办路径。
     Path,
