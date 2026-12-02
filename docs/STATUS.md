@@ -2,6 +2,14 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：v0.1.0-rc.5 发布
+
+- `main` @ `5d2756f`；tag `v0.1.0-rc.5`；Release run `46836404850` 成功（gnu/musl build + publish）。
+- Release（prerelease）：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.5>。
+- 资产已下载到 `binarys/net/rc.5/`，`sha256sum -c SHA256SUMS` 全部 OK；musl `--version` 为 `p2p-net 0.1.0`、`--help` 正常。
+- SHA256：musl `e645b22ca58323e07d72d8ed270fdd5e0ca71e1f5eff11172b933f3d3273c01a`，gnu `fbf40fbb55afc2d509f1127b643325908b59a47e30e27a375c5a5a8af65695a5`。
+- 验收边界：本轮发布只证明可构建/可下载/可启动；真实双机/三机、LAN/NAT、NoDirectPath、重连仍由票 015 手工执行，未验证。
+
 ## 2026-12-02：rc.5 审查修复（`fix/rc5-review`，不发布）
 
 - 基线与范围：`fix/rc5-review`，基于 `feat/rc5-config-address` @ `28dfcf8`（票 025–028）。按两轴审查修复实现与文档，不改变票状态、不创建 tag、不发布 Release。
@@ -130,9 +138,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 分支 | `main` @ `782422a`（rc.4 已发布） |
-| 验收基线 tip | tag `v0.1.0-rc.4`（指向 `782422a`）；上一发布 tag `v0.1.0-rc.3`（指向 `d4b52d8`） |
-| 阶段 | **rc.4 预编译产物已发布（prerelease）；真实多机 Gate 未执行。** |
+| 分支 | `main` @ `5d2756f`（rc.5 已发布；发布后文档提交在其后） |
+| 验收基线 tip | tag `v0.1.0-rc.5`（指向 `5d2756f`）；上一发布 tag `v0.1.0-rc.4`（指向 `782422a`） |
+| 阶段 | **rc.5 预编译产物已发布（prerelease）；真实多机 Gate 未执行。** |
 | 验证环境 | Linux 5.4.0-150-generic x86_64；rustc 1.100.0；cargo 1.100.0；GitHub Actions `ubuntu-latest`（CI/Release） |
 | SDK | `p2p-sdk` **0.2.0** @ `e2f5cfb`，GitHub（`https://github.com/juezhong/p2p-sdk`） |
 
@@ -260,7 +268,7 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [012](../issues/012-interactive-cli.md) | UX | 无子命令交互式 CLI | closed |
 | [013](../issues/013-zero-handwritten-config.md) | UX | 零手写配置与自动虚拟 IP | closed |
 | [014](../issues/014-release-rc2.md) | 发布 | rc.2 构建与发布 | closed |
-| [015](../issues/015-real-two-machine-acceptance.md) | Gate | 真实多机手工验收（rc.5） | open（用户执行，blocked_by 028） |
+| [015](../issues/015-real-two-machine-acceptance.md) | Gate | 真实多机手工验收（rc.5） | open（用户执行，blocked_by 029） |
 | 016 | UX | 完全移除服务管理器交付 | closed |
 | [017](../issues/017-spec-v01-introduction.md) | 规格 | 单层交互、XDG、顺序地址、介绍 | closed（`2d1bd69`） |
 | [018](../issues/018-config-path-privilege.md) | UX | 配置路径与免 root | closed（`e4d402a`） |
@@ -274,6 +282,7 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | 026 | 多节点 | 移除 pending、邀请方连续分配、配对成功才持久化 | closed（`7679966`，审查修复 `c3d8f14`） |
 | [027](../issues/027-invite-address-lifetime.md) | 地址生命周期 | 邀请地址临时预留、确认后持久化、介绍配对延迟提交 | closed（`4fe4cf8`，审查修复 `c3d8f14`） |
 | [028](../issues/028-verify-local-no-release.md) | 验证 | 本地构建与单机流程验证（不发布） | closed（`28dfcf8`，审查修复 `c3d8f14`）；真实多机待 015 |
+| [029](../issues/029-release-rc5.md) | 发布 | rc.5 构建与发布 | closed（tag `v0.1.0-rc.5`，run `46836404850`） |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 
