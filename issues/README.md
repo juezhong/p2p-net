@@ -41,6 +41,7 @@
 | [026](026-explicit-pending-and-address-semantics.md) | UX：移除 pending，邀请方分配连续地址 |
 | [027](027-invite-address-lifetime.md) | 地址：邀请失败不占用地址 |
 | [028](028-verify-local-no-release.md) | 本地验证（不发布） |
+| [029](029-release-rc5.md) | 发布 rc.5 |
 
 ## SDK 基线
 

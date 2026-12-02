@@ -2,7 +2,7 @@
 id: 015
 title: 真实多机手工验收（rc.5）
 status: open
-blocked_by: [028]
+blocked_by: [029]
 blocks: []
 assignee: 用户
 ---
