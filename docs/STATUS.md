@@ -2,6 +2,16 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：rc.6 审查修复（`fix/rc6-review`，不发布）
+
+- 基线：`feat/v0.1-rc6` @ `f7a8322`；未推送、未创建 tag、未发布 Release、未关闭票。
+- 配对：删除 net-core 内复制的 SDK v2 REPLY 预检（前缀/摘要校验）与 `sha2` 依赖；信封/对端错误仍保留 `AwaitingReply` 可重试。SDK 拒绝 REPLY 时 `PendingCreator` 已消耗：清空会话并返回 `PairingError::FreshInviteRequired`（退出码 5），要求重新生成 INVITE；不再落到 `pairing is not ready`。`pair --reply` 不再显示 6 位比较码（仅 DEBUG 日志）。
+- 预留：`merge()` 以状态秩为主单调，更高 epoch 不得把 `Acknowledged` 退回 `Offered`；`Released` 终态；同秩仅新 epoch 刷新。`find_remote` 以 `(inviter, assigned, nonce)` 为键，`reserve forget` 删除活动远程项而不被旧墓碑遮蔽。`commit_owner_entry` 在写后回读失败时从磁盘重新加载并采用磁盘状态，避免内存/磁盘分叉与重复分配。新增写盘/回读失败注入测试。
+- 共享/清理：新增 `net-core::address` 统一 `10.77.0/24`、nonce、可加入地址与 roster 校验；`JoinNonce` 用于 `Reservation`/`ControlBody` 内部（控制面 JSON 仍为字节数组、`reservations.toml` 仍为 base64url 字符串）；删除未使用 API；CLI 预留/凭证文案与事件渲染去重。
+- 文档：SPEC §9.1、票 031/033 明确 SDK 拒绝后必须新 INVITE；ARCHITECTURE 控制面不变量改为 roster/配对信令/地址预留，`ttl` 为跳数。
+- 自动化（Linux x86_64，先 `source env.sh`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全部通过；唯一用例 **414**（net-core 单元 299、net-cli 单元 86、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 已知限制：真实双机/三机与 NAT 仍未验证，归票 015；本分支不发布。
+
 ## 2026-12-02：票 033 地址预留回执、持久化与广播（`ticket/033-reservation-persistence`，不发布）
 
 - 基线：`feat/v0.1-rc6` @ `0b27a82`（票 032 已合入）；实现分支 `ticket/033-reservation-persistence`。未推送、未创建 tag、未发布 Release、未关闭票 033；真实多机/三机验收仍归票 015。

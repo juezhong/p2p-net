@@ -34,9 +34,6 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 serde_json = "1"
 base64 = "0.22"
-# Same version as the one `p2p-sdk` uses; used to pre-check an SDK REPLY
-# against the INVITE offer hash before the SDK consumes its one-time state.
-sha2 = "0.10"
 # Same version as the one `p2p-sdk` uses; needed only to classify
 # `Connection::send_datagram` errors inside `net-core` (never in public API).
 quinn = "0.11"

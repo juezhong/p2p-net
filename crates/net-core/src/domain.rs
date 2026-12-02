@@ -171,7 +171,10 @@ pub enum PairingPrompt {
         /// REPLY text.
         text: String,
     },
-    /// Six-digit comparison code both users must match.
+    /// Locally computed comparison code.
+    ///
+    /// Manual pairing auto-confirms it without a human SAS prompt; it is
+    /// carried in the event stream only for diagnostics/compatibility.
     ComparisonCode {
         /// Peer being paired with.
         peer: VirtualIp,

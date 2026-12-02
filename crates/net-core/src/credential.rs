@@ -13,11 +13,12 @@
 //! that the `reserve` command will emit and consume.
 
 use std::io::Read;
-use std::net::Ipv4Addr;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::address;
 use crate::config::VirtualIp;
 use crate::error::CredentialError;
 
@@ -30,25 +31,27 @@ pub const CREDENTIAL_VERSION: u8 = 1;
 /// v0.1 only knows the fixed `10.77.0.0/24` network, identified as `0`.
 pub const CREDENTIAL_NET: u8 = 0;
 /// Length of every nonce in bytes.
-pub const NONCE_LEN: usize = 8;
+///
+/// Re-exported from [`crate::address`] so the credential, reservation store and
+/// control message share one definition.
+pub use crate::address::NONCE_LEN;
 /// Maximum roster size carried by a credential.
 ///
 /// The roster is the inviter's address book *including* the inviter and the
 /// newly assigned joiner, so it can hold one more address than the configured
 /// peer limit (which excludes self): `MAX_PEERS + 1`.
 pub const MAX_ROSTER: usize = crate::config::MAX_PEERS + 1;
-/// First last octet that may be assigned to a joiner (`.1` belongs to the
-/// first inviter).
-pub const FIRST_JOINABLE_OCTET: u8 = 2;
-/// Last last octet that may be assigned to a joiner.
-pub const LAST_JOINABLE_OCTET: u8 = 254;
 
-const VIRTUAL_PREFIX: [u8; 3] = [10, 77, 0];
 const CREDENTIAL_HEADER_LEN: usize = 5; // version, net, inviter, assigned, roster_len
 const RECEIPT_PAYLOAD_LEN: usize = 3 + NONCE_LEN + NONCE_LEN;
 
 /// An 8-byte random nonce.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// Serializes as an unpadded base64url string, which is the
+/// `nonce = "..."` shape in `reservations.toml`. The `AddressReservation`
+/// control message keeps its existing JSON byte-array shape via
+/// [`nonce_array`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct JoinNonce([u8; NONCE_LEN]);
 
 impl JoinNonce {
@@ -79,6 +82,47 @@ impl std::fmt::Debug for JoinNonce {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Keep logs from dumping the raw nonce as if it were a secret.
         formatter.write_str("JoinNonce(<8 bytes>)")
+    }
+}
+
+impl From<[u8; NONCE_LEN]> for JoinNonce {
+    fn from(bytes: [u8; NONCE_LEN]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl Serialize for JoinNonce {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&URL_SAFE_NO_PAD.encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for JoinNonce {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(text)
+            .map_err(serde::de::Error::custom)?;
+        let bytes: [u8; NONCE_LEN] = bytes
+            .try_into()
+            .map_err(|_| serde::de::Error::custom("nonce must be 8 bytes"))?;
+        Ok(Self(bytes))
+    }
+}
+
+/// Serde helper preserving the control message's existing array wire shape
+/// (`[u8; 8]`) while the in-memory field is a [`JoinNonce`].
+pub(crate) mod nonce_array {
+    use super::*;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(nonce: &JoinNonce, serializer: S) -> Result<S::Ok, S::Error> {
+        nonce.as_bytes().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<JoinNonce, D::Error> {
+        let bytes = <[u8; NONCE_LEN]>::deserialize(deserializer)?;
+        Ok(JoinNonce::from_bytes(bytes))
     }
 }
 
@@ -149,7 +193,10 @@ impl JoinCredential {
     }
 
     /// Whether the base64url text starts with the credential prefix.
-    pub fn looks_like_credential(text: &str) -> bool {
+    ///
+    /// Only used by tests: production parses with [`JoinCredential::decode`].
+    #[cfg(test)]
+    fn looks_like_credential(text: &str) -> bool {
         text.trim().starts_with(JOIN_CREDENTIAL_PREFIX)
     }
 
@@ -159,11 +206,11 @@ impl JoinCredential {
         let mut payload = Vec::with_capacity(CREDENTIAL_HEADER_LEN + self.roster.len() + NONCE_LEN);
         payload.push(CREDENTIAL_VERSION);
         payload.push(self.net);
-        payload.push(last_octet(self.inviter).expect("validated inviter"));
-        payload.push(last_octet(self.assigned).expect("validated assigned"));
+        payload.push(address::last_octet(self.inviter).expect("validated inviter"));
+        payload.push(address::last_octet(self.assigned).expect("validated assigned"));
         payload.push(self.roster.len() as u8);
         for member in &self.roster {
-            payload.push(last_octet(*member).expect("validated roster entry"));
+            payload.push(address::last_octet(*member).expect("validated roster entry"));
         }
         payload.extend_from_slice(&self.nonce.as_bytes());
         encode_text(JOIN_CREDENTIAL_PREFIX, &payload)
@@ -183,8 +230,10 @@ impl JoinCredential {
         if net != CREDENTIAL_NET {
             return Err(CredentialError::UnsupportedNet(net));
         }
-        let inviter = ip_from_octet(payload[2])?;
-        let assigned = ip_from_octet(payload[3])?;
+        let inviter =
+            address::from_last_octet(payload[2]).ok_or(CredentialError::InvalidAddress)?;
+        let assigned =
+            address::from_last_octet(payload[3]).ok_or(CredentialError::InvalidAddress)?;
         let roster_len = payload[4] as usize;
         if !(1..=MAX_ROSTER).contains(&roster_len) {
             return Err(CredentialError::InvalidRoster(
@@ -198,7 +247,7 @@ impl JoinCredential {
         let roster_start = CREDENTIAL_HEADER_LEN;
         let mut roster = Vec::with_capacity(roster_len);
         for byte in &payload[roster_start..roster_start + roster_len] {
-            roster.push(ip_from_octet(*byte)?);
+            roster.push(address::from_last_octet(*byte).ok_or(CredentialError::InvalidAddress)?);
         }
         let nonce_start = roster_start + roster_len;
         let mut nonce = [0u8; NONCE_LEN];
@@ -221,37 +270,19 @@ impl JoinCredential {
         if self.net != CREDENTIAL_NET {
             return Err(CredentialError::UnsupportedNet(self.net));
         }
-        check_host_address(self.inviter)?;
-        check_assigned_address(self.assigned)?;
-        if self.assigned == self.inviter {
+        if !address::is_host_address(self.inviter)
+            || !address::is_joinable_address(self.assigned)
+            || self.assigned == self.inviter
+        {
             return Err(CredentialError::InvalidAddress);
         }
-        if self.roster.is_empty() || self.roster.len() > MAX_ROSTER {
+        if self.roster.is_empty() {
             return Err(CredentialError::InvalidRoster(
                 "roster must contain 1..=9 entries",
             ));
         }
-        let mut seen: Vec<VirtualIp> = Vec::with_capacity(self.roster.len());
-        for member in &self.roster {
-            check_host_address(*member)?;
-            if seen.contains(member) {
-                return Err(CredentialError::InvalidRoster(
-                    "roster contains a duplicate address",
-                ));
-            }
-            seen.push(*member);
-        }
-        if !seen.contains(&self.inviter) {
-            return Err(CredentialError::InvalidRoster(
-                "roster does not include the inviter",
-            ));
-        }
-        if !seen.contains(&self.assigned) {
-            return Err(CredentialError::InvalidRoster(
-                "roster does not include the assigned address",
-            ));
-        }
-        Ok(())
+        address::validate_roster(&self.roster, self.inviter, self.assigned, MAX_ROSTER)
+            .map_err(roster_error)
     }
 }
 
@@ -303,7 +334,10 @@ impl JoinReceipt {
     }
 
     /// Whether the base64url text starts with the receipt prefix.
-    pub fn looks_like_receipt(text: &str) -> bool {
+    ///
+    /// Only used by tests: production parses with [`JoinReceipt::decode`].
+    #[cfg(test)]
+    fn looks_like_receipt(text: &str) -> bool {
         text.trim().starts_with(JOIN_RECEIPT_PREFIX)
     }
 
@@ -319,8 +353,8 @@ impl JoinReceipt {
         debug_assert!(self.validate().is_ok(), "receipt must stay valid");
         let mut payload = Vec::with_capacity(RECEIPT_PAYLOAD_LEN);
         payload.push(CREDENTIAL_VERSION);
-        payload.push(last_octet(self.inviter).expect("validated inviter"));
-        payload.push(last_octet(self.assigned).expect("validated assigned"));
+        payload.push(address::last_octet(self.inviter).expect("validated inviter"));
+        payload.push(address::last_octet(self.assigned).expect("validated assigned"));
         payload.extend_from_slice(&self.nonce.as_bytes());
         payload.extend_from_slice(&self.joiner_nonce.as_bytes());
         encode_text(JOIN_RECEIPT_PREFIX, &payload)
@@ -336,8 +370,10 @@ impl JoinReceipt {
         if version != CREDENTIAL_VERSION {
             return Err(CredentialError::UnsupportedVersion(version));
         }
-        let inviter = ip_from_octet(payload[1])?;
-        let assigned = ip_from_octet(payload[2])?;
+        let inviter =
+            address::from_last_octet(payload[1]).ok_or(CredentialError::InvalidAddress)?;
+        let assigned =
+            address::from_last_octet(payload[2]).ok_or(CredentialError::InvalidAddress)?;
         let mut nonce = [0u8; NONCE_LEN];
         nonce.copy_from_slice(&payload[3..3 + NONCE_LEN]);
         let mut joiner_nonce = [0u8; NONCE_LEN];
@@ -352,9 +388,10 @@ impl JoinReceipt {
 
     /// Validate every rule from ticket 030.
     pub fn validate(&self) -> Result<(), CredentialError> {
-        check_host_address(self.inviter)?;
-        check_assigned_address(self.assigned)?;
-        if self.assigned == self.inviter {
+        if !address::is_host_address(self.inviter)
+            || !address::is_joinable_address(self.assigned)
+            || self.assigned == self.inviter
+        {
             return Err(CredentialError::InvalidAddress);
         }
         Ok(())
@@ -376,34 +413,21 @@ fn decode_text(text: &str, prefix: &str) -> Result<Vec<u8>, CredentialError> {
         .map_err(|_| CredentialError::Malformed)
 }
 
-fn last_octet(ip: VirtualIp) -> Result<u8, CredentialError> {
-    let octets = ip.get().octets();
-    if octets[..3] != VIRTUAL_PREFIX {
-        return Err(CredentialError::InvalidAddress);
-    }
-    Ok(octets[3])
-}
-
-fn ip_from_octet(last: u8) -> Result<VirtualIp, CredentialError> {
-    VirtualIp::new(Ipv4Addr::new(
-        VIRTUAL_PREFIX[0],
-        VIRTUAL_PREFIX[1],
-        VIRTUAL_PREFIX[2],
-        last,
-    ))
-    .map_err(|_| CredentialError::InvalidAddress)
-}
-
-fn check_host_address(ip: VirtualIp) -> Result<(), CredentialError> {
-    last_octet(ip).map(|_| ())
-}
-
-fn check_assigned_address(ip: VirtualIp) -> Result<(), CredentialError> {
-    let last = last_octet(ip)?;
-    if (FIRST_JOINABLE_OCTET..=LAST_JOINABLE_OCTET).contains(&last) {
-        Ok(())
-    } else {
-        Err(CredentialError::InvalidAddress)
+fn roster_error(error: address::RosterError) -> CredentialError {
+    match error {
+        address::RosterError::TooMany { .. } => {
+            CredentialError::InvalidRoster("roster must contain 1..=9 entries")
+        }
+        address::RosterError::Duplicate(_) => {
+            CredentialError::InvalidRoster("roster contains a duplicate address")
+        }
+        address::RosterError::OutsideNetwork(_) => CredentialError::InvalidAddress,
+        address::RosterError::MissingInviter => {
+            CredentialError::InvalidRoster("roster does not include the inviter")
+        }
+        address::RosterError::MissingAssigned => {
+            CredentialError::InvalidRoster("roster does not include the assigned address")
+        }
     }
 }
 

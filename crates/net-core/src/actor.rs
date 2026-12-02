@@ -755,12 +755,22 @@ struct Actor {
     reservation_error: Option<String>,
     /// Entries kept in memory after a failed write; they still make the
     /// allocator skip the address but `status` marks them "not persisted".
+    ///
+    /// Naming note: this is the reservation-file counterpart of
+    /// [`Self::unpersisted`] (connected peers). A key here has no durable
+    /// `reservations.toml` entry; a read-back failure after a successful rename
+    /// reconciles memory from disk and removes the marker instead.
     unpersisted_reservations: BTreeSet<ReservationKey>,
     /// Whether a reservation snapshot was exchanged after the roster sync.
     /// New allocation is refused until this is true for a node with peers.
     reservations_synced: bool,
     /// Connected peers whose address-book write failed. Kept in memory so
     /// `status` cannot hide them and a later merge cannot drop them.
+    ///
+    /// Naming note: this set feeds [`StatusSnapshot::unpersisted_peers`]; it is
+    /// distinct from [`Self::unpersisted_reservations`], which tracks
+    /// config-stage reservation entries kept only in memory. `peers` means
+    /// committed members, `reservations` means address half-states.
     unpersisted: BTreeSet<VirtualIp>,
     /// Peers successfully introduced by an authenticated introducer.
     introduced_by: HashMap<VirtualIp, VirtualIp>,
@@ -953,17 +963,28 @@ impl Actor {
     async fn record_invite_reservation(&mut self, assigned: VirtualIp) -> Result<(), NetError> {
         let nonce =
             JoinNonce::generate().map_err(|error| ConfigError::Reservation(error.to_string()))?;
-        let entry = self.next_owner_entry(assigned, nonce.as_bytes(), ReservationState::Offered);
+        let entry = self.next_owner_entry(assigned, nonce, ReservationState::Offered);
         match self.commit_owner_entry(entry.clone()) {
             Ok(stored) => {
                 self.broadcast_reservation(&stored).await;
                 Ok(())
             }
             Err(error) => {
-                // Keep the address occupied in memory even if the file could
-                // not be written, so two concurrent invitations cannot collide.
-                self.reservations.merge(entry.clone());
-                self.unpersisted_reservations.insert(entry.key());
+                // If the rename already landed and only the read-back failed,
+                // `commit_owner_entry` reconciled memory from disk; do not mark
+                // that entry unpersisted again. Otherwise keep the address
+                // occupied in memory even though it is not on disk, so two
+                // concurrent invitations cannot collide.
+                let persisted_on_disk =
+                    self.reservations.find(&entry.key()).is_some_and(|stored| {
+                        stored.state == entry.state && stored.epoch >= entry.epoch
+                    });
+                if persisted_on_disk {
+                    self.unpersisted_reservations.remove(&entry.key());
+                } else {
+                    self.reservations.merge(entry.clone());
+                    self.unpersisted_reservations.insert(entry.key());
+                }
                 warn!(
                     assigned = %assigned,
                     event = "reservation_persist_failed",
@@ -981,7 +1002,7 @@ impl Actor {
     fn next_owner_entry(
         &self,
         assigned: VirtualIp,
-        nonce: [u8; crate::reservation::NONCE_LEN],
+        nonce: JoinNonce,
         state: ReservationState,
     ) -> Reservation {
         Reservation::new(
@@ -996,15 +1017,22 @@ impl Actor {
     }
 
     /// Write one owner change to disk **before** exposing it to the actor or
-    /// broadcasting it. A failure leaves the in-memory book untouched.
+    /// broadcasting it. A failure leaves the in-memory book untouched, unless
+    /// the write already renamed a new file into place (for example a
+    /// post-rename read-back failure); in that case memory is reconciled from
+    /// disk so the allocator cannot hand the same address out twice.
     fn commit_owner_entry(&mut self, entry: Reservation) -> Result<Reservation, NetError> {
         let key = entry.key();
         let mut next = self.reservations.clone();
         next.merge(entry.clone());
-        if let Some(path) = &self.reservation_path {
-            next.save(path, self.owner).map_err(|error| {
-                ConfigError::ReservationStore(format!("{}: {error}", path.display()))
-            })?;
+        let reservation_path = self.reservation_path.clone();
+        if let Some(path) = &reservation_path {
+            if let Err(error) = next.save(path, self.owner) {
+                self.reconcile_reservations_from_disk(path, &entry);
+                return Err(
+                    ConfigError::ReservationStore(format!("{}: {error}", path.display())).into(),
+                );
+            }
         }
         let stored = next.find(&key).cloned().unwrap_or_else(|| entry.clone());
         if stored.state != entry.state || stored.epoch < entry.epoch {
@@ -1021,6 +1049,34 @@ impl Actor {
         self.unpersisted_reservations.remove(&key);
         self.reservation_error = None;
         Ok(stored)
+    }
+
+    /// Re-read the reservation file after a failed save.
+    ///
+    /// The rename may already have replaced the file even when the writer
+    /// reported an error (post-rename read-back failure). Adopting the on-disk
+    /// book keeps the allocator consistent with what is durable; a read failure
+    /// is logged and memory is left unchanged.
+    fn reconcile_reservations_from_disk(&mut self, path: &std::path::Path, intended: &Reservation) {
+        match ReservationBook::load(path) {
+            Ok(on_disk) => {
+                let landed = on_disk.find(&intended.key()).is_some_and(|stored| {
+                    stored.state == intended.state && stored.epoch >= intended.epoch
+                });
+                if landed {
+                    self.unpersisted_reservations.remove(&intended.key());
+                }
+                self.reservations = on_disk;
+                self.reservation_error = None;
+            }
+            Err(error) => warn!(
+                event = "reservation_reconcile_failed",
+                category = "config",
+                path = %path.display(),
+                error = %error,
+                "could not re-read the reservation file after a failed write"
+            ),
+        }
     }
 
     /// Persist the current book (used after merging a remote entry).
@@ -1063,7 +1119,7 @@ impl Actor {
         }
         let credential = JoinCredential::new(self.config.virtual_ip, assigned, roster, nonce)
             .map_err(|error| ConfigError::Reservation(error.to_string()))?;
-        let entry = self.next_owner_entry(assigned, nonce.as_bytes(), ReservationState::Offered);
+        let entry = self.next_owner_entry(assigned, nonce, ReservationState::Offered);
         // `commit_owner_entry` writes before the book or network sees it.
         let stored = self.commit_owner_entry(entry)?;
         self.broadcast_reservation(&stored).await;
@@ -1106,7 +1162,7 @@ impl Actor {
                 reply,
             );
         };
-        if entry.nonce != receipt.nonce().as_bytes() {
+        if entry.nonce != receipt.nonce() {
             return fail_command(
                 &self.events,
                 ConfigError::Reservation(format!(
@@ -1183,28 +1239,30 @@ impl Actor {
         peer: VirtualIp,
         reply: oneshot::Sender<CommandOutcome>,
     ) {
-        let Some(entry) = self.reservations.find_remote(inviter, peer).cloned() else {
+        let Some(entry) = self.reservations.find_active_remote(inviter, peer).cloned() else {
+            let tombstone =
+                self.reservations.entries().iter().any(|entry| {
+                    !entry.owner && entry.inviter == inviter && entry.assigned == peer
+                });
+            let message = if tombstone {
+                format!("{inviter} 对地址 {peer} 的预留已经释放，无需 forget")
+            } else {
+                format!("没有找到 {inviter} 对地址 {peer} 的远程预留")
+            };
             return fail_command(
                 &self.events,
-                ConfigError::Reservation(format!("没有找到 {inviter} 对地址 {peer} 的远程预留"))
-                    .into(),
+                ConfigError::Reservation(message).into(),
                 reply,
             );
         };
-        if !entry.is_active() {
-            return fail_command(
-                &self.events,
-                ConfigError::Reservation(format!(
-                    "{inviter} 对地址 {peer} 的预留已经释放，无需 forget"
-                ))
-                .into(),
-                reply,
-            );
-        }
         let mut next = self.reservations.clone();
         next.forget_remote(inviter, peer);
-        if let Some(path) = &self.reservation_path {
+        let reservation_path = self.reservation_path.clone();
+        if let Some(path) = &reservation_path {
             if let Err(error) = next.save(path, self.owner) {
+                // The rename may already have removed the entry; adopt disk so
+                // memory and the file do not diverge.
+                self.reconcile_reservations_from_disk(path, &entry);
                 return fail_command(
                     &self.events,
                     ConfigError::ReservationStore(format!("{}: {error}", path.display())).into(),
@@ -1213,10 +1271,14 @@ impl Actor {
             }
         }
         self.reservations = next;
+        let known: HashSet<ReservationKey> = self
+            .reservations
+            .entries()
+            .iter()
+            .map(Reservation::key)
+            .collect();
         self.unpersisted_reservations
-            .retain(|(known_inviter, assigned, _)| {
-                !(*known_inviter == inviter && *assigned == peer)
-            });
+            .retain(|key| known.contains(key));
         let event = Event::ReservationState {
             inviter,
             assigned: peer,
@@ -3864,7 +3926,7 @@ level = "debug"
         actor.reservations.merge(Reservation::new(
             ip("10.77.0.1"),
             ip("10.77.0.2"),
-            [1; crate::reservation::NONCE_LEN],
+            [1; crate::reservation::NONCE_LEN].into(),
             ReservationState::Offered,
             true,
             1,
@@ -4999,7 +5061,7 @@ level = "debug"
                 state,
                 inviter,
                 assigned,
-                nonce: [nonce_byte; crate::reservation::NONCE_LEN],
+                nonce: [nonce_byte; crate::reservation::NONCE_LEN].into(),
                 roster: Vec::new(),
                 epoch,
                 origin: inviter,
@@ -5150,7 +5212,11 @@ level = "debug"
         assert!(
             actor
                 .reservations
-                .find_remote(ip("10.77.0.1"), ip("10.77.0.3"))
+                .find_remote(
+                    ip("10.77.0.1"),
+                    ip("10.77.0.3"),
+                    [7; crate::reservation::NONCE_LEN].into(),
+                )
                 .is_some(),
             "the remote reservation is in memory"
         );
@@ -5161,7 +5227,11 @@ level = "debug"
         assert_eq!(
             restarted
                 .reservations
-                .find_remote(ip("10.77.0.1"), ip("10.77.0.3"))
+                .find_remote(
+                    ip("10.77.0.1"),
+                    ip("10.77.0.3"),
+                    [7; crate::reservation::NONCE_LEN].into(),
+                )
                 .expect("remote reservation reloaded")
                 .state,
             ReservationState::Offered
@@ -5301,7 +5371,11 @@ level = "debug"
         assert_eq!(
             actor
                 .reservations
-                .find_remote(ip("10.77.0.1"), ip("10.77.0.3"))
+                .find_remote(
+                    ip("10.77.0.1"),
+                    ip("10.77.0.3"),
+                    [7; crate::reservation::NONCE_LEN].into(),
+                )
                 .expect("tombstone")
                 .state,
             ReservationState::Released
@@ -5341,7 +5415,7 @@ level = "debug"
             .commit_owner_entry(Reservation::new(
                 ip("10.77.0.2"),
                 ip("10.77.0.3"),
-                [2; crate::reservation::NONCE_LEN],
+                [2; crate::reservation::NONCE_LEN].into(),
                 ReservationState::Offered,
                 true,
                 1,
@@ -5374,7 +5448,11 @@ level = "debug"
         assert!(
             actor
                 .reservations
-                .find_remote(ip("10.77.0.1"), ip("10.77.0.3"))
+                .find_remote(
+                    ip("10.77.0.1"),
+                    ip("10.77.0.3"),
+                    [1; crate::reservation::NONCE_LEN].into(),
+                )
                 .is_some(),
             "the winner stays active"
         );
@@ -5459,15 +5537,35 @@ level = "debug"
 
         assert!(actor
             .reservations
-            .find_remote(ip("10.77.0.1"), ip("10.77.0.3"))
+            .find_remote(
+                ip("10.77.0.1"),
+                ip("10.77.0.3"),
+                [1; crate::reservation::NONCE_LEN].into(),
+            )
             .is_none());
         assert!(actor
             .reservations
-            .find_remote(ip("10.77.0.1"), ip("10.77.0.4"))
+            .find_remote(
+                ip("10.77.0.1"),
+                ip("10.77.0.4"),
+                [2; crate::reservation::NONCE_LEN].into(),
+            )
             .is_some());
         let book = load_book(&path);
-        assert!(book.find_remote(ip("10.77.0.1"), ip("10.77.0.3")).is_none());
-        assert!(book.find_remote(ip("10.77.0.1"), ip("10.77.0.4")).is_some());
+        assert!(book
+            .find_remote(
+                ip("10.77.0.1"),
+                ip("10.77.0.3"),
+                [1; crate::reservation::NONCE_LEN].into(),
+            )
+            .is_none());
+        assert!(book
+            .find_remote(
+                ip("10.77.0.1"),
+                ip("10.77.0.4"),
+                [2; crate::reservation::NONCE_LEN].into(),
+            )
+            .is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5520,7 +5618,7 @@ level = "debug"
             .commit_owner_entry(Reservation::new(
                 ip("10.77.0.1"),
                 ip("10.77.0.3"),
-                [5; crate::reservation::NONCE_LEN],
+                [5; crate::reservation::NONCE_LEN].into(),
                 ReservationState::Offered,
                 true,
                 1,
@@ -5557,6 +5655,135 @@ level = "debug"
         assert_eq!(
             seen,
             vec![(ip("10.77.0.1"), ip("10.77.0.3"), ReservationState::Offered)]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_reservation_readback_failure_reconciles_memory_from_disk() {
+        let dir = unique_dir("reservation-readback-reconcile");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let (mut actor, _events) = bare_actor_with_path(creator_config(), &path);
+
+        crate::config_store::inject_readback_failure();
+        let error = actor
+            .reserve_inner()
+            .await
+            .expect_err("injected read-back failure is reported");
+        assert!(
+            matches!(error, NetError::Config(ConfigError::ReservationStore(_))),
+            "{error:?}"
+        );
+
+        // The rename already happened: memory must match the file so the
+        // allocator cannot hand `.2` out a second time.
+        let on_disk = load_book(&path);
+        assert_eq!(actor.reservations, on_disk);
+        assert_eq!(
+            on_disk
+                .find_local(ip("10.77.0.2"))
+                .expect("offered entry landed on disk")
+                .state,
+            ReservationState::Offered
+        );
+        assert_eq!(
+            actor.resolve_invite_address(None).expect("allocate").0,
+            ip("10.77.0.3"),
+            "the reconciled `.2` must be skipped"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_reservation_write_failure_keeps_the_address_in_memory_but_unpersisted() {
+        let dir = unique_dir("reservation-write-fail");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let (mut actor, _events) = bare_actor_with_path(creator_config(), &path);
+
+        crate::reservation::inject_write_failure();
+        actor
+            .record_invite_reservation(ip("10.77.0.2"))
+            .await
+            .expect("a bare invite keeps the address in memory");
+
+        assert!(
+            actor.reservations.find_local(ip("10.77.0.2")).is_some(),
+            "the address stays occupied in memory"
+        );
+        assert!(
+            actor
+                .unpersisted_reservations
+                .iter()
+                .any(|(_, assigned, _)| *assigned == ip("10.77.0.2")),
+            "the entry must be marked unpersisted"
+        );
+        assert!(
+            !reservation_path_for(&path).exists(),
+            "the failed write must not create a file"
+        );
+        assert_eq!(
+            actor.resolve_invite_address(None).expect("allocate").0,
+            ip("10.77.0.3"),
+            "two concurrent invitations still cannot collide in memory"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn forget_removes_the_active_remote_entry_not_an_old_tombstone() {
+        let dir = unique_dir("forget-new-nonce");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.2", &["10.77.0.1"]);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+
+        for (nonce_byte, state, epoch) in [
+            (1u8, ReservationState::Released, 1u64),
+            (2, ReservationState::Offered, 2),
+        ] {
+            let message = remote_reservation_message(
+                ip("10.77.0.2"),
+                ip("10.77.0.1"),
+                ip("10.77.0.3"),
+                nonce_byte,
+                state,
+                epoch,
+                0,
+            );
+            actor
+                .handle_address_reservation(ip("10.77.0.1"), message)
+                .await;
+        }
+        assert_eq!(
+            actor
+                .reservations
+                .find_active_remote(ip("10.77.0.1"), ip("10.77.0.3"))
+                .expect("active entry")
+                .nonce,
+            [2; crate::reservation::NONCE_LEN].into()
+        );
+
+        let (reply, response) = oneshot::channel();
+        actor.handle_reserve_forget(ip("10.77.0.1"), ip("10.77.0.3"), reply);
+        let outcome = response.await.expect("forget reply");
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        assert!(actor
+            .reservations
+            .find_active_remote(ip("10.77.0.1"), ip("10.77.0.3"))
+            .is_none());
+        assert_eq!(
+            actor
+                .reservations
+                .find_remote(
+                    ip("10.77.0.1"),
+                    ip("10.77.0.3"),
+                    [1; crate::reservation::NONCE_LEN].into(),
+                )
+                .expect("the old tombstone survives")
+                .state,
+            ReservationState::Released
         );
         std::fs::remove_dir_all(&dir).ok();
     }

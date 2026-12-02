@@ -79,7 +79,7 @@ updated_at = 1760000000
 规则：
 
 - **先写盘，再广播/使用。** owner 在 `Offered`/`Acknowledged`/`Released` 变更时先原子写文件；接收方先写自己的文件，再让分配器使用。
-- **单调状态。** 状态只前进：`Offered < Acknowledged < Released/Deleted`；`Committed` 由 roster 提交替代。收到旧 `epoch`/旧状态时忽略；同一 epoch 以更高状态为准。`Released` 是终态；保留 tombstone 直到配置/预留文件被删除或显式清理，防止旧广播把它“复活”。
+- **单调状态。** 状态只前进：`Offered < Acknowledged < Released/Deleted`；`Committed` 由 roster 提交替代。更高状态必须来自不更旧的 `epoch`；同一状态只在 `epoch` 更新时刷新；更高 `epoch` **不得**把 `Acknowledged` 退回 `Offered`；旧 `epoch`/旧状态一律忽略。`Released` 是终态；保留 tombstone 直到配置/预留文件被删除或显式清理，防止旧广播把它“复活”。
 - **owner 权威。** 只有 owner 能推进自己的预留；成员只存储/合并。owner 重连后重新广播当前快照；成员用 owner 的状态覆盖过期本地副本。
 - **成员持久化远程预留。** B 必须把 A 的预留写入自己的文件，并在启动时加载；这样 A 下线/重启、B 在线或重启都不会忘记 `.3`。
 - **同步。** 控制流建立/roster 同步时交换预留快照（或发送全量 `AddressReservation` 列表）；接收方按 `(inviter, assigned, nonce, epoch)` 合并。未完成同步前不要分配新地址（沿用“已连接控制流 + 至少一次 roster”的门槛，再加预留同步）。

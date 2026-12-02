@@ -23,32 +23,27 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+use crate::address;
 use crate::config::VirtualIp;
 use crate::config_store::{write_secret_file, Owner};
+use crate::credential::JoinNonce;
 
 /// File name kept next to the configuration file.
 pub const RESERVATION_FILE_NAME: &str = "reservations.toml";
-/// Length of a reservation nonce (matches `credential::NONCE_LEN`).
-pub const NONCE_LEN: usize = 8;
+/// Length of a reservation nonce (shared with the config-stage credential).
+pub use crate::address::NONCE_LEN;
 /// Default control-message hop limit. `ttl` is a hop count, never a time.
 pub const DEFAULT_TTL: u8 = 1;
 /// Highest accepted hop limit, to bound forwarding.
 pub const MAX_TTL: u8 = 8;
-/// First joinable last octet (`.1` belongs to the first inviter).
-const FIRST_JOINABLE_OCTET: u8 = 2;
-/// Last joinable last octet.
-const LAST_JOINABLE_OCTET: u8 = 254;
-const VIRTUAL_PREFIX: [u8; 3] = [10, 77, 0];
 
 /// Identity of one reservation: `(inviter, assigned, nonce)`.
 ///
 /// The epoch is deliberately not part of the key: a newer epoch updates the
 /// same reservation; it does not create a second one.
-pub type ReservationKey = (VirtualIp, VirtualIp, [u8; NONCE_LEN]);
+pub type ReservationKey = (VirtualIp, VirtualIp, JoinNonce);
 
 /// Lifecycle of a reservation. The order is monotonic:
 /// `Offered < Acknowledged < Released`.
@@ -101,8 +96,10 @@ pub struct Reservation {
     /// Address handed to the joiner.
     pub assigned: VirtualIp,
     /// 8-byte nonce shared with the short credential/receipt.
-    #[serde(with = "nonce_base64")]
-    pub nonce: [u8; NONCE_LEN],
+    ///
+    /// Serializes as an unpadded base64url string, preserving the on-disk
+    /// `nonce = "..."` shape while keeping the typed value internally.
+    pub nonce: JoinNonce,
     /// Current lifecycle state.
     pub state: ReservationState,
     /// Whether this node created the reservation.
@@ -118,7 +115,7 @@ impl Reservation {
     pub fn new(
         inviter: VirtualIp,
         assigned: VirtualIp,
-        nonce: [u8; NONCE_LEN],
+        nonce: JoinNonce,
         state: ReservationState,
         owner: bool,
         epoch: u64,
@@ -147,14 +144,7 @@ impl Reservation {
 
     /// Validate the address fields and roster-independent invariants.
     pub fn validate(&self) -> Result<(), ReservationError> {
-        check_host_address(self.inviter)?;
-        check_assigned_address(self.assigned)?;
-        if self.assigned == self.inviter {
-            return Err(ReservationError::Corrupt(
-                "reservation assigns the inviter's own address".to_string(),
-            ));
-        }
-        Ok(())
+        validate_addresses(self.inviter, self.assigned)
     }
 
     /// Deterministic conflict order: lower `(inviter, nonce, epoch)` wins.
@@ -162,13 +152,8 @@ impl Reservation {
     /// Two reservations with the same assigned address but different keys are
     /// resolved by this tuple on every node, so no node silently keeps the
     /// loser.
-    pub fn conflict_order(&self) -> (u32, [u8; NONCE_LEN], u64) {
+    pub fn conflict_order(&self) -> (u32, JoinNonce, u64) {
         (u32::from(self.inviter.get()), self.nonce, self.epoch)
-    }
-
-    /// Whether `self` wins a deterministic conflict against `other`.
-    pub fn wins_conflict(&self, other: &Reservation) -> bool {
-        self.conflict_order() < other.conflict_order()
     }
 }
 
@@ -255,6 +240,12 @@ impl ReservationBook {
 
     /// Atomically replace the file (0600, parent 0700, `owner` restored).
     pub fn save(&self, path: &Path, owner: Option<Owner>) -> Result<(), ReservationError> {
+        if write_failure_injected() {
+            return Err(ReservationError::Io(format!(
+                "injected reservation write failure for {}",
+                path.display()
+            )));
+        }
         let file = ReservationFile {
             reservation: self.entries.clone(),
         };
@@ -264,7 +255,14 @@ impl ReservationBook {
         write_secret_file(path, text.as_bytes(), owner)
             .map_err(|error| ReservationError::Io(error.to_string()))?;
         // Read back so a serializer/IO fault cannot silently replace a good
-        // file with one this build cannot load.
+        // file with one this build cannot load. A test-injected read-back
+        // failure simulates the rename succeeding while verification fails.
+        if crate::config_store::readback_failure_injected() {
+            return Err(ReservationError::Io(format!(
+                "read-back {} failed",
+                path.display()
+            )));
+        }
         let reloaded = Self::load(path)?;
         if &reloaded != self {
             return Err(ReservationError::Corrupt(format!(
@@ -317,11 +315,40 @@ impl ReservationBook {
             .find(|entry| entry.owner && entry.assigned == assigned)
     }
 
-    /// Find a remote entry for `(inviter, assigned)`.
-    pub fn find_remote(&self, inviter: VirtualIp, assigned: VirtualIp) -> Option<&Reservation> {
-        self.entries
-            .iter()
-            .find(|entry| !entry.owner && entry.inviter == inviter && entry.assigned == assigned)
+    /// Find a remote entry by its full `(inviter, assigned, nonce)` key.
+    ///
+    /// Keying on the nonce is deliberate: an old `Released` tombstone for an
+    /// address must not shadow a newer active reservation that reuses the same
+    /// address with a fresh nonce.
+    pub fn find_remote(
+        &self,
+        inviter: VirtualIp,
+        assigned: VirtualIp,
+        nonce: JoinNonce,
+    ) -> Option<&Reservation> {
+        self.entries.iter().find(|entry| {
+            !entry.owner
+                && entry.inviter == inviter
+                && entry.assigned == assigned
+                && entry.nonce == nonce
+        })
+    }
+
+    /// Find the active remote entry for `(inviter, assigned)`, if any.
+    ///
+    /// `Released` tombstones are skipped, so `reserve forget` cannot be
+    /// shadowed by an old tombstone with another nonce.
+    pub fn find_active_remote(
+        &self,
+        inviter: VirtualIp,
+        assigned: VirtualIp,
+    ) -> Option<&Reservation> {
+        self.entries.iter().find(|entry| {
+            !entry.owner
+                && entry.inviter == inviter
+                && entry.assigned == assigned
+                && entry.is_active()
+        })
     }
 
     /// Next owner epoch: max known owner epoch for `inviter` plus one.
@@ -338,10 +365,16 @@ impl ReservationBook {
     /// Insert or advance one reservation with monotonic, tombstone-preserving
     /// merge rules, returning whether anything changed.
     ///
+    /// State rank is the primary monotonic axis:
+    /// `Offered < Acknowledged < Released`.
+    ///
     /// Same key:
     /// - an existing `Released` tombstone ignores every later message;
-    /// - a stale epoch is ignored;
-    /// - at the same epoch a higher state wins;
+    /// - a higher incoming state wins only when its epoch is not older;
+    /// - the same state advances only with a newer epoch (audit/ownership
+    ///   refresh); a higher epoch can never turn `Acknowledged` back into
+    ///   `Offered`;
+    /// - any stale or regressing message is ignored;
     /// - `owner` is preserved (local ownership cannot be granted by the wire).
     ///
     /// Different key but the same assigned address: the deterministic
@@ -356,17 +389,20 @@ impl ReservationBook {
             if current.state == ReservationState::Released {
                 return MergeOutcome::default();
             }
-            let advances = merged.epoch > current.epoch
-                || (merged.epoch == current.epoch && merged.state.rank() > current.state.rank());
+            let advances = if merged.state.rank() > current.state.rank() {
+                // A higher state must not arrive from an older epoch.
+                merged.epoch >= current.epoch
+            } else if merged.state.rank() == current.state.rank() {
+                // Same rank: only a newer epoch may refresh the entry.
+                merged.epoch > current.epoch
+            } else {
+                false
+            };
             if !advances {
                 return MergeOutcome::default();
             }
             // The wire never changes local ownership of an existing key.
             merged.owner = current.owner;
-            // `offered < acknowledged < released`, never backwards.
-            if merged.state.rank() < current.state.rank() && merged.epoch == current.epoch {
-                return MergeOutcome::default();
-            }
             self.entries[index] = merged.clone();
         } else {
             self.entries.push(merged.clone());
@@ -418,22 +454,19 @@ impl ReservationBook {
         })
     }
 
-    /// Remove one exact entry (used by explicit local deletion).
-    pub fn remove(&mut self, key: &ReservationKey) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|entry| &entry.key() != key);
-        self.entries.len() != before
-    }
-
-    /// Remove a remote reservation for `(inviter, assigned)`.
+    /// Remove the active remote reservation for `(inviter, assigned)`.
     ///
     /// Local (`owner = true`) entries are never removed here: a member must not
-    /// silently forget the owner's reservation. Returns how many entries were
-    /// removed (normally one, ignoring Released tombstones).
+    /// silently forget the owner's reservation. `Released` tombstones are left
+    /// in place so an old broadcast still cannot resurrect the address. Returns
+    /// how many active entries were removed (normally one).
     pub fn forget_remote(&mut self, inviter: VirtualIp, assigned: VirtualIp) -> usize {
         let before = self.entries.len();
         self.entries.retain(|entry| {
-            !(!entry.owner && entry.inviter == inviter && entry.assigned == assigned)
+            !(!entry.owner
+                && entry.inviter == inviter
+                && entry.assigned == assigned
+                && entry.is_active())
         });
         before - self.entries.len()
     }
@@ -448,19 +481,6 @@ impl ReservationBook {
         self.entries
             .retain(|entry| !persisted.contains(&entry.assigned));
         self.entries.len() != before
-    }
-
-    /// Drop one exact key (bookkeeping after an explicit state change).
-    pub fn replace(&mut self, entry: Reservation) {
-        if let Some(position) = self
-            .entries
-            .iter()
-            .position(|candidate| candidate.key() == entry.key())
-        {
-            self.entries[position] = entry;
-        } else {
-            self.entries.push(entry);
-        }
     }
 }
 
@@ -484,15 +504,60 @@ pub fn reservation_path_for(config_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(RESERVATION_FILE_NAME))
 }
 
+// Tracks a write failure injected by a test (see `inject_write_failure`).
+#[cfg(test)]
+thread_local! {
+    static WRITE_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Make the next reservation-file save fail before writing anything.
+///
+/// Tests use this to exercise ticket 033 item 7 ("write-to-disk failure") and
+/// the actor's "keep the address in memory but mark it unpersisted" path
+/// without a real I/O fault.
+#[cfg(test)]
+pub(crate) fn inject_write_failure() {
+    WRITE_FAILURES.with(|failures| failures.set(failures.get().saturating_add(1)));
+}
+
+fn write_failure_injected() -> bool {
+    #[cfg(test)]
+    {
+        WRITE_FAILURES.with(|failures| {
+            let remaining = failures.get();
+            if remaining == 0 {
+                false
+            } else {
+                failures.set(remaining - 1);
+                true
+            }
+        })
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// Validate that `ip` is a host address in the fixed `10.77.0.0/24` network.
 pub fn validate_host_address(ip: VirtualIp) -> Result<(), ReservationError> {
-    check_host_address(ip)
+    if address::is_host_address(ip) {
+        Ok(())
+    } else {
+        Err(ReservationError::Corrupt(format!(
+            "{ip} is outside 10.77.0.0/24"
+        )))
+    }
 }
 
 /// Validate the address fields of a control-message reservation.
 pub fn validate_addresses(inviter: VirtualIp, assigned: VirtualIp) -> Result<(), ReservationError> {
-    check_host_address(inviter)?;
-    check_assigned_address(assigned)?;
+    validate_host_address(inviter)?;
+    if !address::is_joinable_address(assigned) {
+        return Err(ReservationError::Corrupt(format!(
+            "{assigned} is not a joinable address (.2-.254)"
+        )));
+    }
     if inviter == assigned {
         return Err(ReservationError::Corrupt(
             "reservation assigns the inviter's own address".to_string(),
@@ -514,81 +579,24 @@ pub fn validate_roster(
     if roster.is_empty() {
         return Ok(());
     }
-    if roster.len() > crate::config::MAX_PEERS + 1 {
-        return Err(ReservationError::Corrupt(format!(
-            "roster has {} entries, above the limit of {}",
-            roster.len(),
-            crate::config::MAX_PEERS + 1
-        )));
-    }
-    let mut seen: Vec<VirtualIp> = Vec::with_capacity(roster.len());
-    for member in roster {
-        check_host_address(*member)?;
-        if seen.contains(member) {
-            return Err(ReservationError::Corrupt(
-                "roster contains a duplicate address".to_string(),
-            ));
+    let max = crate::config::MAX_PEERS + 1;
+    address::validate_roster(roster, inviter, assigned, max).map_err(|error| match error {
+        address::RosterError::TooMany { len, max } => ReservationError::Corrupt(format!(
+            "roster has {len} entries, above the limit of {max}"
+        )),
+        address::RosterError::Duplicate(_) => {
+            ReservationError::Corrupt("roster contains a duplicate address".to_string())
         }
-        seen.push(*member);
-    }
-    if !seen.contains(&inviter) {
-        return Err(ReservationError::Corrupt(
-            "roster does not include the inviter".to_string(),
-        ));
-    }
-    if !seen.contains(&assigned) {
-        return Err(ReservationError::Corrupt(
-            "roster does not include the assigned address".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn check_host_address(ip: VirtualIp) -> Result<(), ReservationError> {
-    let octets = ip.get().octets();
-    if octets[..3] == VIRTUAL_PREFIX {
-        Ok(())
-    } else {
-        Err(ReservationError::Corrupt(format!(
-            "{ip} is outside 10.77.0.0/24"
-        )))
-    }
-}
-
-fn check_assigned_address(ip: VirtualIp) -> Result<(), ReservationError> {
-    check_host_address(ip)?;
-    let last = ip.get().octets()[3];
-    if (FIRST_JOINABLE_OCTET..=LAST_JOINABLE_OCTET).contains(&last) {
-        Ok(())
-    } else {
-        Err(ReservationError::Corrupt(format!(
-            "{ip} is not a joinable address (.2-.254)"
-        )))
-    }
-}
-
-mod nonce_base64 {
-    use super::*;
-    use serde::de::Error as _;
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(
-        bytes: &[u8; NONCE_LEN],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&URL_SAFE_NO_PAD.encode(bytes))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<[u8; NONCE_LEN], D::Error> {
-        let text = String::deserialize(deserializer)?;
-        let bytes = URL_SAFE_NO_PAD.decode(text).map_err(D::Error::custom)?;
-        let bytes: [u8; NONCE_LEN] = bytes
-            .try_into()
-            .map_err(|_| D::Error::custom("reservation nonce must be 8 bytes"))?;
-        Ok(bytes)
-    }
+        address::RosterError::OutsideNetwork(ip) => {
+            ReservationError::Corrupt(format!("{ip} is outside 10.77.0.0/24"))
+        }
+        address::RosterError::MissingInviter => {
+            ReservationError::Corrupt("roster does not include the inviter".to_string())
+        }
+        address::RosterError::MissingAssigned => {
+            ReservationError::Corrupt("roster does not include the assigned address".to_string())
+        }
+    })
 }
 
 #[cfg(test)]
@@ -601,8 +609,8 @@ mod tests {
         text.parse().expect("valid test ip")
     }
 
-    fn nonce(byte: u8) -> [u8; NONCE_LEN] {
-        [byte; NONCE_LEN]
+    fn nonce(byte: u8) -> JoinNonce {
+        JoinNonce::from_bytes([byte; NONCE_LEN])
     }
 
     fn entry(
@@ -670,6 +678,11 @@ mod tests {
         ));
 
         book.save(&path, None).expect("save");
+        let file_text = std::fs::read_to_string(&path).expect("read reservation file");
+        assert!(
+            file_text.contains("nonce = \""),
+            "the on-disk nonce shape must stay a base64url string: {file_text}"
+        );
         assert_eq!(
             std::fs::metadata(&path)
                 .expect("metadata")
@@ -812,6 +825,184 @@ updated_at = 1
     }
 
     #[test]
+    fn a_higher_epoch_cannot_regress_acknowledged_to_offered() {
+        let mut book = ReservationBook::new();
+        book.merge(entry(
+            "10.77.0.1",
+            "10.77.0.3",
+            7,
+            ReservationState::Acknowledged,
+            false,
+            5,
+        ));
+
+        let regressing = book.merge(entry(
+            "10.77.0.1",
+            "10.77.0.3",
+            7,
+            ReservationState::Offered,
+            false,
+            6,
+        ));
+
+        assert!(!regressing.changed, "a higher epoch must not regress state");
+        assert_eq!(book.entries()[0].state, ReservationState::Acknowledged);
+        assert_eq!(book.entries()[0].epoch, 5);
+    }
+
+    #[test]
+    fn a_released_tombstone_ignores_even_a_newer_epoch() {
+        let mut book = ReservationBook::new();
+        book.merge(entry(
+            "10.77.0.1",
+            "10.77.0.3",
+            7,
+            ReservationState::Released,
+            true,
+            5,
+        ));
+
+        for (state, epoch) in [
+            (ReservationState::Acknowledged, 6),
+            (ReservationState::Offered, 99),
+            (ReservationState::Released, 100),
+        ] {
+            let outcome = book.merge(entry("10.77.0.1", "10.77.0.3", 7, state, false, epoch));
+            assert!(!outcome.changed, "{state:?} must not resurrect a tombstone");
+            assert_eq!(book.entries()[0].state, ReservationState::Released);
+            assert_eq!(book.entries()[0].epoch, 5);
+        }
+    }
+
+    #[test]
+    fn an_old_tombstone_does_not_shadow_a_new_nonce_for_the_same_address() {
+        let mut book = ReservationBook::new();
+        book.merge(entry(
+            "10.77.0.1",
+            "10.77.0.3",
+            1,
+            ReservationState::Released,
+            false,
+            1,
+        ));
+        book.merge(entry(
+            "10.77.0.1",
+            "10.77.0.3",
+            2,
+            ReservationState::Offered,
+            false,
+            2,
+        ));
+
+        assert_eq!(
+            book.find_active_remote(ip("10.77.0.1"), ip("10.77.0.3"))
+                .expect("active remote reservation")
+                .nonce,
+            nonce(2),
+            "the active entry must win over the old tombstone"
+        );
+        assert!(book
+            .find_remote(ip("10.77.0.1"), ip("10.77.0.3"), nonce(2))
+            .is_some());
+        assert_eq!(
+            book.find_remote(ip("10.77.0.1"), ip("10.77.0.3"), nonce(1))
+                .expect("tombstone")
+                .state,
+            ReservationState::Released
+        );
+
+        // `reserve forget` removes the active orphan, not the old tombstone.
+        assert_eq!(book.forget_remote(ip("10.77.0.1"), ip("10.77.0.3")), 1);
+        assert!(book
+            .find_remote(ip("10.77.0.1"), ip("10.77.0.3"), nonce(2))
+            .is_none());
+        assert_eq!(
+            book.find_remote(ip("10.77.0.1"), ip("10.77.0.3"), nonce(1))
+                .expect("tombstone stays")
+                .state,
+            ReservationState::Released
+        );
+        assert!(book
+            .find_active_remote(ip("10.77.0.1"), ip("10.77.0.3"))
+            .is_none());
+    }
+
+    #[test]
+    fn injected_write_failure_leaves_the_previous_file_intact() {
+        let dir = unique_dir("write-fail");
+        let path = dir.join(RESERVATION_FILE_NAME);
+        let mut good = ReservationBook::new();
+        good.merge(entry(
+            "10.77.0.1",
+            "10.77.0.3",
+            1,
+            ReservationState::Offered,
+            true,
+            1,
+        ));
+        good.save(&path, None).expect("seed save");
+
+        let mut next = good.clone();
+        next.merge(entry(
+            "10.77.0.1",
+            "10.77.0.4",
+            2,
+            ReservationState::Offered,
+            true,
+            2,
+        ));
+        inject_write_failure();
+        let error = next.save(&path, None).expect_err("injected write failure");
+
+        assert!(matches!(error, ReservationError::Io(_)), "{error:?}");
+        assert_eq!(
+            ReservationBook::load(&path).expect("old file still loads"),
+            good,
+            "a failed write must not touch the previous file"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn injected_readback_failure_reports_error_but_the_new_file_is_on_disk() {
+        let dir = unique_dir("readback-fail");
+        let path = dir.join(RESERVATION_FILE_NAME);
+        let mut good = ReservationBook::new();
+        good.merge(entry(
+            "10.77.0.1",
+            "10.77.0.3",
+            1,
+            ReservationState::Offered,
+            true,
+            1,
+        ));
+        good.save(&path, None).expect("seed save");
+
+        let mut next = good.clone();
+        next.merge(entry(
+            "10.77.0.1",
+            "10.77.0.4",
+            2,
+            ReservationState::Offered,
+            true,
+            2,
+        ));
+        crate::config_store::inject_readback_failure();
+        let error = next
+            .save(&path, None)
+            .expect_err("injected read-back failure");
+
+        assert!(matches!(error, ReservationError::Io(_)), "{error:?}");
+        // The rename already happened: disk is authoritative, so the caller
+        // (the actor) must reconcile memory from this file.
+        assert_eq!(
+            ReservationBook::load(&path).expect("new file is on disk"),
+            next
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_snapshot_merges_idempotently_and_absence_never_deletes() {
         let mut book = ReservationBook::new();
         let remote = entry(
@@ -839,7 +1030,9 @@ updated_at = 1
         for candidate in owner_snapshot.entries() {
             book.merge(candidate.clone());
         }
-        assert!(book.find_remote(ip("10.77.0.2"), ip("10.77.0.5")).is_some());
+        assert!(book
+            .find_remote(ip("10.77.0.2"), ip("10.77.0.5"), nonce(9))
+            .is_some());
     }
 
     #[test]
@@ -904,8 +1097,12 @@ updated_at = 1
         ));
 
         assert_eq!(book.forget_remote(ip("10.77.0.2"), ip("10.77.0.3")), 1);
-        assert!(book.find_remote(ip("10.77.0.2"), ip("10.77.0.3")).is_none());
-        assert!(book.find_remote(ip("10.77.0.2"), ip("10.77.0.4")).is_some());
+        assert!(book
+            .find_remote(ip("10.77.0.2"), ip("10.77.0.3"), nonce(1))
+            .is_none());
+        assert!(book
+            .find_remote(ip("10.77.0.2"), ip("10.77.0.4"), nonce(2))
+            .is_some());
         assert!(book.find_local(ip("10.77.0.5")).is_some());
     }
 
@@ -933,7 +1130,9 @@ updated_at = 1
         persisted.insert(ip("10.77.0.3"));
         assert!(book.retain_unpersisted(&persisted));
         assert!(book.find_local(ip("10.77.0.3")).is_none());
-        assert!(book.find_remote(ip("10.77.0.2"), ip("10.77.0.4")).is_some());
+        assert!(book
+            .find_remote(ip("10.77.0.2"), ip("10.77.0.4"), nonce(2))
+            .is_some());
     }
 
     #[test]

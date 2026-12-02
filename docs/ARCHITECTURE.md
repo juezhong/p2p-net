@@ -6,7 +6,7 @@
 
 - **纯 L3（TUN）**：只承诺虚拟 IPv4 可达；不提供 L2/TAP、以太网广播/组播、ARP 或 LAN 自动发现。
 - **直连优先且只直连**：业务数据经 `p2p-sdk` 已认证的 QUIC 直连；无直连路径时明确失败，绝不回退到中继/TURN/HTTP 代理。
-- **无中心节点**：没有中心数据节点，也没有信令/协调服务器。首次成员关系由用户手工两两建立；已认证节点可通过各自连接上的控制流介绍其他成员，介绍人只单跳转发配对信令，不转发数据，拓扑仍为 full mesh。
+- **无中心节点**：没有中心数据节点，也没有信令/协调服务器。首次成员关系由用户手工两两建立；已认证节点可通过各自连接上的控制流交换 roster、转发配对信令和地址预留消息，介绍人/接收方按 `origin/ttl` 单跳或多跳转发，`ttl` 是跳数而非时间；控制流不转发业务数据，拓扑仍为 full mesh。
 - **配置先行**：普通用户先用 `p2p-net config init` 选择创建/加入并写 XDG 配置，再用 `sudo p2p-net` 启动引擎；root 不代写 `/etc` 或 root 配置，只负责引擎与 TUN。
 - **SDK 负责穿透与身份**：ICE/STUN/NAT、QUIC、mTLS 与会话认证、诊断全部由 `p2p-sdk` 提供；本仓库不复制这些实现。
 - **core 与界面解耦**：CLI/TUI/GUI 只通过 `net-core` 的 Command/Event 交互，不接触 quinn/SDK 类型。
@@ -19,8 +19,9 @@ TUN (net-core::tun) ⇄ 包路由/泵 (net-core::engine) ⇄ PacketLink (net-cor
                                                           │
                                                           └─ QuicDatagramLink ⇄ p2p-sdk ⇄ QUIC DATAGRAM
 
-控制面：(net-core::pairing / introduction) ⇄ 已认证 QUIC 双向流（Roster/PairOffer/PairAnswer）
-        —— 仅配对信令，单跳转发，不承载业务数据
+控制面：(net-core::pairing / introduction / reservation) ⇄ 已认证 QUIC 双向流
+        （Roster / PairOffer / PairAnswer / AddressReservation）
+        —— 承载 roster、配对信令与地址预留；`ttl` 为跳数，不是时间；不承载业务数据
 ```
 
 - `net-core`：配置、TUN 生命周期、虚拟 IP/路由、peer 会话、数据面包路径、诊断。

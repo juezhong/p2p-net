@@ -11,7 +11,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use p2p_sdk::peer_pin::ManualConfirmation;
 use p2p_sdk::transport_session::ConnectedTransportPeer;
@@ -20,7 +20,6 @@ use p2p_sdk::{
     TransportTuning,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::config::VirtualIp;
@@ -36,54 +35,8 @@ pub const PAIRING_ENVELOPE_PREFIX: &str = "p2pnet1:";
 /// cancels it, the engine stops, or the connection succeeds/fails.
 const INVITE_VALIDITY_SECS: u64 = 1200;
 
-/// Prefix/magic of the v2 SDK INVITE and REPLY wire formats.
-///
-/// Used only to pre-check a pasted REPLY before the SDK consumes its
-/// one-time creator state; the SDK remains the authority on the payload.
-const INVITE_V2_PREFIX: &str = "P2PR-INV2-";
-const REPLY_V2_PREFIX: &str = "P2PR-REP2-";
-const REPLY_MAGIC_V2: &[u8; 4] = b"P2R2";
-const HASH_LENGTH: usize = 32;
-const PROOF_LENGTH: usize = 32;
-
 /// Fixed `10.77.0` prefix of the v0.1 virtual network (SPEC §8.1).
 const VIRTUAL_PREFIX: [u8; 3] = [10, 77, 0];
-
-/// SHA-256 of a raw v2 SDK INVITE packet, used to bind a REPLY to this INVITE.
-fn offer_hash_from_invite(sdk_invite: &str) -> Option<[u8; 32]> {
-    let raw = sdk_invite.strip_prefix(INVITE_V2_PREFIX)?;
-    let packet = URL_SAFE_NO_PAD.decode(raw).ok()?;
-    Some(Sha256::digest(packet).into())
-}
-
-/// Check a raw SDK REPLY before it is handed to the SDK.
-///
-/// `PendingCreator::receive_reply_now` consumes the one-time creator state
-/// even when it returns an error, so a malformed, truncated or foreign REPLY
-/// must be rejected here while the session can still be retried. The v2 wire
-/// format ends with `offer_hash ‖ proof`; comparing the hash proves the reply
-/// was produced for this INVITE.
-fn validate_sdk_reply(sdk_reply: &str, offer_hash: Option<[u8; 32]>) -> Result<(), PairingError> {
-    let raw = sdk_reply.strip_prefix(REPLY_V2_PREFIX).ok_or_else(|| {
-        PairingError::InvalidText("REPLY 不是有效的 SDK 回复文本（前缀不匹配）".into())
-    })?;
-    let packet = URL_SAFE_NO_PAD
-        .decode(raw)
-        .map_err(|_| PairingError::InvalidText("REPLY base64 无效或已截断".into()))?;
-    if packet.len() < 4 + 2 + 2 + HASH_LENGTH + PROOF_LENGTH || !packet.starts_with(REPLY_MAGIC_V2)
-    {
-        return Err(PairingError::InvalidText("REPLY 结构无效或已截断".into()));
-    }
-    if let Some(expected) = offer_hash {
-        let start = packet.len() - HASH_LENGTH - PROOF_LENGTH;
-        if packet[start..start + HASH_LENGTH] != expected[..] {
-            return Err(PairingError::InvalidText(
-                "REPLY 与本次 INVITE 不匹配（可能来自另一份 INVITE）；请重新粘贴".into(),
-            ));
-        }
-    }
-    Ok(())
-}
 
 /// Format a virtual IP as its last octet (`.3`).
 ///
@@ -443,9 +396,6 @@ pub struct Pairing {
     state: Option<State>,
     confirmation: Option<ManualConfirmation>,
     comparison_code: Option<String>,
-    /// SHA-256 of this side's v2 INVITE packet (creator only). Used to reject
-    /// a REPLY for another INVITE before the SDK consumes its one-time state.
-    offer_hash: Option<[u8; 32]>,
 }
 
 enum State {
@@ -505,7 +455,6 @@ impl Pairing {
             state: Some(State::AwaitingReply(pending)),
             confirmation: None,
             comparison_code: None,
-            offer_hash: offer_hash_from_invite(&invite),
         };
         Ok((pairing, text))
     }
@@ -551,7 +500,6 @@ impl Pairing {
             state: Some(State::AwaitingReply(pending)),
             confirmation: None,
             comparison_code: None,
-            offer_hash: offer_hash_from_invite(&invite),
         };
         Ok((pairing, text))
     }
@@ -583,15 +531,22 @@ impl Pairing {
             state: Some(State::ReadyJoiner(ready)),
             confirmation: None,
             comparison_code: None,
-            offer_hash: None,
         };
         pairing.finish_ready()?;
         Ok((pairing, text))
     }
 
     /// Consume the peer's REPLY on the creating side.
+    ///
+    /// Envelope/peer-mismatch errors leave the pending creator intact and the
+    /// text can be pasted again. The SDK's `receive_reply_now` consumes its
+    /// one-time creator state even when it fails, so a REPLY the SDK rejects
+    /// cannot be retried against the same INVITE: the caller must generate a
+    /// fresh INVITE.
     pub fn submit_reply(&mut self, reply: &str) -> Result<(), NetError> {
-        let state = self.state.take().ok_or_else(not_ready)?;
+        let Some(state) = self.state.take() else {
+            return Err(fresh_invite_required());
+        };
         match state {
             State::AwaitingReply(pending) => {
                 let sdk_reply = match decode_for_peer(reply, self.self_ip, self.peer) {
@@ -603,16 +558,23 @@ impl Pairing {
                         return Err(err.into());
                     }
                 };
-                // The SDK consumes `pending` even on failure, so every check
-                // that can be made without it runs first. A malformed,
-                // truncated or foreign REPLY leaves the session retryable.
-                if let Err(err) = validate_sdk_reply(&sdk_reply.sdk, self.offer_hash) {
-                    self.state = Some(State::AwaitingReply(pending));
-                    return Err(err.into());
-                }
-                let ready = pending
-                    .receive_reply_now(&sdk_reply.sdk)
-                    .map_err(map_direct_peer_error)?;
+                let ready = match pending.receive_reply_now(&sdk_reply.sdk) {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        // The SDK consumed `pending`; there is no state left to
+                        // retry. Report the truth instead of leaving the user
+                        // with a misleading "pairing is not ready" on the next
+                        // paste.
+                        self.state = None;
+                        warn!(
+                            event = "sdk_reply_rejected",
+                            category = "pairing",
+                            error = %map_direct_peer_error(error),
+                            "SDK rejected the REPLY; a fresh INVITE is required"
+                        );
+                        return Err(fresh_invite_required());
+                    }
+                };
                 self.state = Some(State::ReadyCreator(ready));
                 self.finish_ready()
             }
@@ -690,6 +652,11 @@ fn map_direct_peer_error(error: DirectPeerError) -> NetError {
 
 fn not_ready() -> NetError {
     PairingError::InvalidText("pairing is not ready".into()).into()
+}
+
+/// The SDK consumed this INVITE's one-time creator state.
+fn fresh_invite_required() -> NetError {
+    PairingError::FreshInviteRequired.into()
 }
 
 fn unix_now() -> Result<u64, NetError> {
@@ -1017,65 +984,18 @@ mod tests {
         assert!(message.contains("重新启动"), "{message}");
     }
 
-    fn synthetic_invite(packet: &[u8]) -> String {
-        format!("{INVITE_V2_PREFIX}{}", URL_SAFE_NO_PAD.encode(packet))
-    }
-
-    /// Build a v2 REPLY-shaped packet whose final `offer_hash ‖ proof` tail is
-    /// `offer_hash`. Internal sections are opaque to the pre-check.
-    fn synthetic_reply(offer_hash: [u8; HASH_LENGTH]) -> String {
-        let mut packet = REPLY_MAGIC_V2.to_vec();
-        packet.extend_from_slice(&1u16.to_be_bytes());
-        packet.push(b'x');
-        packet.extend_from_slice(&1u16.to_be_bytes());
-        packet.push(b'y');
-        packet.extend_from_slice(&[0u8; 8]); // opaque certificate block
-        packet.extend_from_slice(&offer_hash);
-        packet.extend_from_slice(&[0u8; PROOF_LENGTH]);
-        format!("{REPLY_V2_PREFIX}{}", URL_SAFE_NO_PAD.encode(packet))
-    }
-
     #[test]
-    fn offer_hash_is_derived_from_the_raw_sdk_invite_packet() {
-        let packet = b"P2I2some-invite-bytes";
-        let invite = synthetic_invite(packet);
-        let expected: [u8; 32] = Sha256::digest(packet).into();
-        assert_eq!(offer_hash_from_invite(&invite), Some(expected));
-        assert_eq!(offer_hash_from_invite("not-an-invite"), None);
-    }
-
-    #[test]
-    fn sdk_reply_precheck_accepts_a_matching_reply() {
-        let invite = synthetic_invite(b"P2I2offer");
-        let hash = offer_hash_from_invite(&invite).expect("offer hash");
-        validate_sdk_reply(&synthetic_reply(hash), Some(hash)).expect("matching reply");
-    }
-
-    #[test]
-    fn sdk_reply_precheck_rejects_truncated_or_foreign_text() {
-        let invite = synthetic_invite(b"P2I2offer");
-        let hash = offer_hash_from_invite(&invite).expect("offer hash");
-
-        // A REPLY for another INVITE carries a different offer hash.
-        let foreign = synthetic_reply([7u8; HASH_LENGTH]);
-        let err = validate_sdk_reply(&foreign, Some(hash)).unwrap_err();
-        assert!(matches!(err, PairingError::InvalidText(_)), "{err:?}");
-        assert!(err.to_string().contains("不匹配"), "{err}");
-
-        // Garbage, truncation and a wrong wire version are rejected before
-        // the SDK consumes the one-time creator state.
-        for text in [
-            "not-a-reply".to_string(),
-            format!("{REPLY_V2_PREFIX}!!!not-base64!!!"),
-            format!("{REPLY_V2_PREFIX}{}", URL_SAFE_NO_PAD.encode(b"P2R2")),
-            format!("P2PR-REP1-{}", URL_SAFE_NO_PAD.encode(b"P2PAxxxx")),
-            synthetic_reply(hash)[..REPLY_V2_PREFIX.len() + 4].to_string(),
-        ] {
-            assert!(
-                validate_sdk_reply(&text, Some(hash)).is_err(),
-                "must reject {text:?}"
-            );
-        }
+    fn a_consumed_sdk_invite_requires_a_fresh_invite() {
+        let error = fresh_invite_required();
+        assert_eq!(error.exit_code(), 5);
+        assert!(
+            error.to_string().contains("新的 INVITE"),
+            "the user must be told to generate a fresh INVITE: {error}"
+        );
+        assert!(
+            !error.to_string().contains("pairing is not ready"),
+            "a consumed SDK state must not look like an unready session: {error}"
+        );
     }
 
     #[test]

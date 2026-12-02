@@ -284,30 +284,10 @@ fn print_event(event: &Event, redaction: &Redaction) {
         // The short credential is printed once by `reserve`; it is never
         // logged by the foreground engine.
         Event::JoinCredential { .. } => {}
-        Event::ReservationState {
-            inviter,
-            assigned,
-            state,
-            owner,
-            ..
-        } => {
-            println!(
-                "预留 地址 {assigned}: {}（{}，邀请方 {inviter}）",
-                state.as_str(),
-                if *owner { "本机" } else { "远程" }
-            );
-        }
-        Event::ReservationConflict {
-            assigned,
-            winner,
-            local_lost,
-            ..
-        } => {
-            if *local_lost {
-                eprintln!("地址 {assigned} 预留冲突：本机预留已释放，胜方为 {winner}；请让加入方重新配置。");
-            } else {
-                eprintln!("地址 {assigned} 预留冲突：已按确定性规则释放败方，胜方为 {winner}。");
-            }
+        // Reservation events share one renderer with the `reserve` subcommands
+        // so their wording and persistence markers cannot drift.
+        Event::ReservationState { .. } | Event::ReservationConflict { .. } => {
+            crate::client::print_reservation_event(event);
         }
     }
 }

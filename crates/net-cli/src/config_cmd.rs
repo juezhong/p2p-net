@@ -291,7 +291,7 @@ fn finish_config_init(
 fn print_next_step(resolved: &ResolvedConfigPath, role: InitRole) {
     match role {
         InitRole::Creator => println!(
-            "下一步：运行 `{}` 启动引擎，在菜单用 `invite` 生成邀请并分配地址。",
+            "下一步：运行 `{}` 启动引擎，在菜单用 `reserve` 生成短入网凭证并发给加入方；加入方完成 config init 后，再用连接阶段的 `invite` 配对。",
             start_command(resolved)
         ),
         InitRole::Joiner => println!(
