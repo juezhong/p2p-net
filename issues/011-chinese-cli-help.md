@@ -1,7 +1,7 @@
 ---
 id: 011
 title: CLI 帮助与人类可读输出中文化
-status: open
+status: closed
 blocked_by: []
 blocks: [014]
 assignee: Claude Code
@@ -27,3 +27,27 @@ assignee: Claude Code
 - `p2p-net --help`、`p2p-net run --help`、`p2p-net pair --help` 等均为中文说明。
 - `status --json` 的字段和值不发生兼容性变化。
 - fmt/clippy/test 通过。
+
+## Resolution
+
+- 分支：`ticket/011-chinese-help`（基于 `feat/v0.1-ux-interactive` @ bba2536）
+- 实现提交：`6b208b720e215956441f6bbc2dea5208d4edb293` feat(cli): CLI 帮助与人类可读输出中文化
+- 变更文件：
+  - `crates/net-cli/src/main.rs`：clap `about`、全部子命令说明、参数帮助改为中文；`config check` 与 stdin 读取错误中文化；新增 `help_text_is_chinese` 测试（顶层 `--help`、`run --help`、`pair` help 含中文关键字）。
+  - `crates/net-cli/src/run.rs`：运行时/启动错误（Tokio 运行时、配置路径、信号处理器、控制 socket 绑定）中文化。
+  - `crates/net-cli/src/client.rs`：状态序列化、disconnect 参数、状态快照缺失、控制协议与连接错误中文化。
+  - `crates/net-cli/src/doctor.rs`：剩余 `engine returned no status snapshot` 中文化。
+- 测试命令与结果：
+  - `cargo fmt --all`：通过
+  - `cargo fmt --all -- --check`：通过
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通过（0 warning）
+  - `cargo test --workspace`：全部通过（net-cli 26 passed；net-core 121 passed；e2e/quic/tun 集成测试均通过）
+- 兼容性：`status --json` 的 serde 字段名与 `idle`/`connected` 等枚举值未改动，`status_snapshot_json_fields_are_stable` 快照测试通过。
+- 有意保留的英文（协议/技术术语）：
+  - 命令名、参数名、value name（`run`/`pair`/`--json`/`PATH`/`INVITE` 等）保持英文稳定。
+  - 错误前缀 `run:`/`config:`/`status:`/`disconnect:`/`doctor:`/`pair:` 为命令标识，保留英文。
+  - 来自 `net-core` 的错误 `Display` 文本（配置/网络/TUN 等）与 `category()` 类别名属技术输出，保留英文。
+  - 标识符与协议术语：`TUN`、`MTU`、`INVITE`、`REPLY`、`DATAGRAM`、`CAP_NET_ADMIN`、`CapEff`、`socket`、`peer`、`XDG_*` 等。
+  - clap 内置文案（`Usage:`、`Commands:`、`Options:`、`Print help`、`Print version`）为 clap 默认标签，非本仓库字符串。
+  - `doctor` 检查项标签（`/dev/net/tun`、`CAP_NET_ADMIN`、`DATAGRAM`）为稳定标识，保留英文。
+
