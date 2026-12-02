@@ -295,23 +295,16 @@ pub fn load_config(path: &Path) -> Result<NetworkConfig, ConfigError> {
 }
 
 /// Resolve the default config path from explicit `XDG_CONFIG_HOME` and `HOME`
-/// values. Empty values are treated as unset by [`default_config_path`].
+/// values. Empty values are treated as unset by the callers.
+///
+/// All entry points use [`crate::config_path::resolve_config_path`], which adds
+/// `P2P_NET_CONFIG`, explicit `--config` and the `sudo` caller; this function is
+/// only the current-user XDG helper it reuses.
 pub fn config_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     match xdg_config_home {
         Some(dir) => Some(dir.join("p2p-net").join("config.toml")),
         None => home.map(|dir| dir.join(".config").join("p2p-net").join("config.toml")),
     }
-}
-
-/// Resolve the default config path from the process environment.
-pub fn default_config_path() -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let home = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    config_path_from(xdg.as_deref(), home.as_deref())
 }
 
 #[cfg(test)]

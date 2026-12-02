@@ -4,6 +4,8 @@
 pub mod actor;
 pub mod config;
 pub mod config_init;
+pub mod config_path;
+pub mod config_store;
 pub mod control;
 pub mod domain;
 pub mod engine;
@@ -15,6 +17,7 @@ pub mod link;
 pub mod mock_link;
 pub mod packet;
 pub mod pairing;
+pub mod pending;
 pub mod redact;
 pub mod sdk_link;
 pub mod sys;
