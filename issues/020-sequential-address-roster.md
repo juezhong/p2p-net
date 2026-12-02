@@ -46,4 +46,20 @@ assignee: Claude Code
 
 ## Resolution
 
-（实现后填写：分支、提交 SHA、测试命令与结果。）
+- 分支：`feat/020-roster`（基于集成分支 `feat/v0.1-rc3-intro` tip `e4d402a`）。
+- 提交：
+  - `7981cac` feat(net-core): 新增顺序地址分配与地址簿合并
+  - `70b0287` feat(net-core): 支持 INVITE v2 信封与分配地址
+  - `f3ef727` feat(net-core): 运行时注册 peer 并原子写回配置
+  - `bcd1d4a` feat(net-cli): 对接顺序地址与 v2 加入流程
+  - 本票文档为独立 `docs(issues)` 提交。
+- 关键接口：
+  - `net_core::roster::{address_book, next_address, merge_peers}`；`ConfigError::AddressExhausted`（文案含 253 可用）。
+  - `net_core::pairing::{encode_invite_v2, decode_envelope, PairingEnvelope, Pairing::create_assigning, Pairing::create_assigning_with}`；`encode_pairing_text`/`decode_pairing_text` 保持旧信封兼容。
+  - `ActorHandle::spawn_persistent(config, data_plane, events, config_path, owner)`；`ActorHandle::spawn` 仍用于无持久化测试。
+- 测试命令与结果（Linux x86_64，先 `source env.sh`）：
+  - `cargo fmt --all -- --check`：通过。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通过。
+  - `cargo test --workspace`：通过。net-core 单元 187；net-cli 单元 57；`config_check` 4；`cleanup`、`run_dry_run`、`netns_e2e`、`tun_kernel` 各 1；`quic_loopback` 2（含 v2 信封往返）。
+  - `netns_e2e` 的超大包子断言仍为 SKIP（内核不可稳定复现，由 003 组件测试覆盖），不计为通过。
+- 未纳入本票：019 的启动待办消费与最终命令菜单、021 介绍控制流、真实三机验收（015）。
