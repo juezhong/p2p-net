@@ -1,7 +1,7 @@
 ---
 id: 016
 title: 完全不提供 systemd 交付与文档
-status: open
+status: closed
 blocked_by: []
 blocks: [014]
 assignee: Claude Code
@@ -43,3 +43,30 @@ TUN；退出时自动清理。不做常驻服务，不提供 unit，文档也不
 - 不提供任何 unit/服务安装步骤；默认流程是按需启动、退出清理。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
   `cargo test --workspace` 通过。
+
+## Resolution
+
+- 分支：`ticket/016-no-systemd`；实现提交 `830cd9a`，并入集成分支
+  `feat/v0.1-ux-interactive` @ `09f2dbc` 的合并提交 `6daabbf`。
+- 删除 `packaging/p2p-net.service` 及因此为空的 `packaging/` 目录。
+- README 移除 systemd/`systemctl`/`journalctl`/`sudo -u p2pnet` 内容，改为按需运行：
+  交互式 `sudo p2p-net` 或前台 `sudo p2p-net run --config ...`；明确 TUN、路由与
+  控制 socket 只在运行期间存在，并在 `q`/`SIGINT`/`SIGTERM` 后清理。
+- `docs/SPEC.md`：§7.2 改为 root 或 `CAP_NET_ADMIN`、无 unit、不 setuid；§7.5 改为
+  运行生命周期、不设 `TUNSETPERSIST`；§13 M4 与 §16 风险表同步删除 systemd。
+- `docs/STATUS.md`、`docs/ARTIFACTS.md` 清理 systemd 描述；STATUS 记录票 008 的
+  unit 已由本票按用户决定移除。
+- `crates/net-cli/src/doctor.rs`：`CAP_NET_ADMIN` 提示改为“以 root（sudo）运行，
+  或授予 CAP_NET_ADMIN”。
+- `issues/008-cli-complete-packaging.md` 追加 `## Post-close note`，不重开、不改
+  历史 Resolution。
+- 验证（合并后工作树）：
+  - `cargo fmt --all -- --check`：通过（无输出）。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通过。
+  - `cargo test --workspace`：通过，179 passed / 0 failed / 0 ignored（`netns_e2e`
+    与 `tun_kernel` 的内外重入各计两次；唯一 skip 仍为 `netns_e2e` 超大包子断言）。
+  - 验收命令 `rg -i systemd README.md docs/ crates/ packaging/ 2>/dev/null`：无输出
+    （`packaging/` 不存在，`rg` 对缺失路径以 2 退出；去掉该路径后退出码 1，无匹配）。
+- 残留/历史：`issues/` 下的历史票（007/008/013/016 及 `issues/README.md`）保留
+  systemd 字样，属于历史记录；`README.md`、`docs/`、`crates/` 无 systemd。
+  `TUNSETPERSIST` 只在“不设置”的说明中出现。
