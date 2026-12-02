@@ -22,7 +22,7 @@ use tokio::time::{sleep_until, Instant};
 use tracing::{debug, info, warn};
 
 use crate::config::{NetworkConfig, VirtualIp};
-use crate::config_store::{write_config_atomic, Owner};
+use crate::config_store::{write_peers_atomic, Owner};
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
 use crate::domain::{
     Command, EngineState, Event, PairAction, PairingOrigin, PairingPrompt, SessionState,
@@ -188,15 +188,15 @@ pub struct IntroductionStatus {
     /// PairOffer/PairAnswer/PairCommit/PairReject messages forwarded one hop.
     #[serde(default)]
     pub forwarded: u64,
-    /// Incoming control messages rejected by target validation or dedup.
+    /// Incoming control messages rejected by target validation or routing.
     #[serde(default)]
     pub rejected: u64,
+    /// Replayed `(from, msg_id)` control messages dropped.
+    #[serde(default)]
+    pub replays: u64,
     /// Control frames rejected for size/framing/JSON errors.
     #[serde(default)]
     pub malformed: u64,
-    /// Business data forwarded by the introduction path; always zero.
-    #[serde(default)]
-    pub data_relayed: u64,
 }
 
 impl IntroductionStatus {
@@ -674,6 +674,14 @@ impl IntroSession {
             }
         }
     }
+
+    fn session_id(&self) -> &str {
+        match self {
+            IntroSession::Creator { session_id, .. } | IntroSession::Target { session_id, .. } => {
+                session_id
+            }
+        }
+    }
 }
 
 struct Actor {
@@ -890,7 +898,9 @@ impl Actor {
             return Ok(());
         }
         if let Some(path) = self.config_path.as_deref() {
-            write_config_atomic(path, &next, self.owner)?;
+            // Only the peer table changes; handwritten `[log]` and runtime
+            // `--virtual-ip/--tun-name/--mtu` overrides are preserved.
+            write_peers_atomic(path, &next.peers, self.owner)?;
         }
         self.config = next;
         Ok(())
@@ -1381,7 +1391,11 @@ impl Actor {
                                 state: SessionState::Connected,
                             }]));
                         }
-                        self.introductions.remove(&peer);
+                        let session_id = self
+                            .introductions
+                            .remove(&peer)
+                            .map(|session| session.session_id().to_string())
+                            .unwrap_or_default();
                         self.intro_attempts.remove(&peer);
                         self.intro_next_at.remove(&peer);
                         if origin == PairingOrigin::Introduced {
@@ -1394,13 +1408,16 @@ impl Actor {
                                 info!(
                                     peer = %peer,
                                     introducer = %introducer,
+                                    session = %session_id,
                                     event = "introduction_succeeded",
                                     category = "introduction",
                                     "introduced peer connected; comparison code auto-accepted (trust the introducer)"
                                 );
-                                let _ = self
-                                    .events
-                                    .send(Event::IntroductionSucceeded { peer, introducer });
+                                let _ = self.events.send(Event::IntroductionSucceeded {
+                                    peer,
+                                    introducer,
+                                    session_id,
+                                });
                             }
                         }
                         self.broadcast_roster().await;
@@ -1454,6 +1471,19 @@ impl Actor {
             .unwrap_or(peer)
     }
 
+    /// Roster carried by an already generated INVITE.
+    ///
+    /// The `PairOffer` roster must equal the roster the target decodes from the
+    /// INVITE; reading the live address book here can race with a roster merge
+    /// after the INVITE was created. Legacy INVITEs without a roster fall back
+    /// to the current address book.
+    fn offer_roster(invite: &str, address_book: Vec<VirtualIp>) -> Vec<VirtualIp> {
+        decode_envelope(invite)
+            .ok()
+            .and_then(|envelope| envelope.roster)
+            .unwrap_or(address_book)
+    }
+
     /// Send the appropriate control message after pairing text is ready.
     async fn dispatch_introduced_text(&mut self, peer: VirtualIp, kind: PromptKind, text: String) {
         let Some(session) = self.introductions.get(&peer).cloned() else {
@@ -1468,12 +1498,13 @@ impl Actor {
                     session_id,
                 },
             ) if target == peer => {
+                let roster = Self::offer_roster(&text, roster::address_book(&self.config));
                 let message = self.next_message(
                     target,
                     ControlBody::PairOffer {
                         session_id,
                         invite: text,
-                        roster: roster::address_book(&self.config),
+                        roster,
                     },
                 );
                 if self.send_control(introducer, &message).await.is_err() {
@@ -1509,7 +1540,7 @@ impl Actor {
 
     async fn handle_control(&mut self, channel_from: VirtualIp, message: ControlMessage) {
         if !self.dedup.record(message.from, &message.msg_id) {
-            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            self.intro_stats.replays = self.intro_stats.replays.saturating_add(1);
             return;
         }
         let self_ip = self.config.virtual_ip;
@@ -1517,14 +1548,21 @@ impl Actor {
             self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
             return;
         }
-        if ensure_configured(&self.config, message.from).is_err() {
-            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+
+        // Introducer role: forward exactly once to the final recipient. The
+        // author may be unknown locally; the target validates the offer.
+        if message.to != self_ip {
+            self.forward_control(channel_from, message).await;
             return;
         }
 
-        // Introducer role: forward exactly once to the final recipient.
-        if message.to != self_ip {
-            self.forward_control(channel_from, message).await;
+        // A PairOffer addressed to this node may name a creator that is not in
+        // the local address book yet; `handle_pair_offer` validates it and
+        // merges the offered roster. Every other addressed message must come
+        // from a peer we already know.
+        let is_offer = matches!(&message.body, ControlBody::PairOffer { .. });
+        if !is_offer && ensure_configured(&self.config, message.from).is_err() {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
             return;
         }
 
@@ -1598,27 +1636,25 @@ impl Actor {
     }
 
     async fn handle_pair_offer(&mut self, introducer: VirtualIp, message: ControlMessage) {
-        let book = roster::address_book(&self.config);
-        let validated =
-            match validate_pair_offer(&message, introducer, self.config.virtual_ip, &book) {
-                Ok(validated) => validated,
-                Err(error) => {
-                    self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
-                    warn!(
-                        peer = %message.from,
-                        introducer = %introducer,
-                        event = "introduction_rejected",
-                        category = "introduction",
-                        reason = %error,
-                        "rejected an introduced pair offer"
-                    );
-                    let session_id = message.session_id().unwrap_or_default().to_owned();
-                    let reason = error.to_string();
-                    self.send_reject(message.from, introducer, session_id, reason)
-                        .await;
-                    return;
-                }
-            };
+        let validated = match validate_pair_offer(&message, introducer, self.config.virtual_ip) {
+            Ok(validated) => validated,
+            Err(error) => {
+                self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+                warn!(
+                    peer = %message.from,
+                    introducer = %introducer,
+                    event = "introduction_rejected",
+                    category = "introduction",
+                    reason = %error,
+                    "rejected an introduced pair offer"
+                );
+                let session_id = message.session_id().unwrap_or_default().to_owned();
+                let reason = error.to_string();
+                self.send_reject(message.from, introducer, session_id, reason)
+                    .await;
+                return;
+            }
+        };
 
         let state = self.sessions.state(validated.creator);
         let retryable = matches!(state, SessionState::Idle | SessionState::Failed);
@@ -1630,6 +1666,30 @@ impl Actor {
                 introducer,
                 validated.session_id.clone(),
                 reason,
+            )
+            .await;
+            return;
+        }
+
+        // Accept the creator's address book first: the target may not know
+        // every member yet, so merge and persist the roster before starting
+        // the JoinInvite (SPEC §9.6.2/§9.6.3). A rejected merge sends a pair
+        // reject and leaves the state untouched.
+        if let Err(error) = self.merge_peers_and_persist(&validated.roster) {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            warn!(
+                peer = %validated.creator,
+                introducer = %introducer,
+                event = "introduction_rejected",
+                category = "introduction",
+                error = %error,
+                "could not merge the offered roster"
+            );
+            self.send_reject(
+                validated.creator,
+                introducer,
+                validated.session_id.clone(),
+                error.to_string(),
             )
             .await;
             return;
@@ -1657,6 +1717,7 @@ impl Actor {
         let _ = self.events.send(Event::IntroductionStarted {
             peer: validated.creator,
             introducer,
+            session_id: validated.session_id.clone(),
         });
         let started = self.start_pairing(PairingStart {
             peer: validated.creator,
@@ -1744,28 +1805,34 @@ impl Actor {
         message: ControlMessage,
         reason: String,
     ) {
-        let Some(introducer) = self
-            .introductions
-            .get(&message.from)
-            .map(IntroSession::introducer)
-        else {
+        let session_id = match &message.body {
+            ControlBody::PairReject { session_id, .. } => session_id.clone(),
+            _ => {
+                self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+                return;
+            }
+        };
+        // A no-path reject is authored by the introducer (not the target), so
+        // correlate on the authenticated channel and the session id instead of
+        // `message.from` (SPEC §9.6.2).
+        let Some((peer, introducer)) = self.introductions.iter().find_map(|(peer, session)| {
+            (session.introducer() == channel_from && session.session_id() == session_id)
+                .then_some((*peer, channel_from))
+        }) else {
             self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
             return;
         };
-        if channel_from != introducer {
-            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
-            return;
-        }
         let error = NetError::Pairing(PairingError::Rejected);
         warn!(
-            peer = %message.from,
+            peer = %peer,
             introducer = %introducer,
+            session = %session_id,
             event = "introduction_rejected",
             category = "introduction",
             reason,
             "introduced pairing was rejected"
         );
-        self.fail_introduction(message.from, introducer, error);
+        self.fail_introduction(peer, introducer, error);
     }
 
     async fn send_reject(
@@ -1781,7 +1848,11 @@ impl Actor {
 
     /// Mark an introduction failed, clean its pairing state and emit the event.
     fn fail_introduction(&mut self, peer: VirtualIp, introducer: VirtualIp, error: NetError) {
-        self.introductions.remove(&peer);
+        let session_id = self
+            .introductions
+            .remove(&peer)
+            .map(|session| session.session_id().to_string())
+            .unwrap_or_default();
         if let Some(record) = self.sessions.get_mut(peer) {
             if record.origin == PairingOrigin::Introduced {
                 record.abort_job();
@@ -1795,13 +1866,16 @@ impl Actor {
             }
         }
         self.intro_stats.failed = self.intro_stats.failed.saturating_add(1);
-        let attempts = self.intro_attempts.entry(peer).or_insert(0);
-        *attempts = attempts.saturating_add(1);
-        let delay = INTRODUCTION_BACKOFF.saturating_mul((*attempts).min(4));
+        // `start_introduction` is the only place attempts are counted. Reading
+        // the start count here derives the backoff without double counting, so
+        // MAX_INTRODUCTIONS keeps meaning "automatic attempts started".
+        let attempts = self.intro_attempts.get(&peer).copied().unwrap_or(1);
+        let delay = INTRODUCTION_BACKOFF.saturating_mul(attempts.min(4));
         self.intro_next_at.insert(peer, Instant::now() + delay);
         warn!(
             peer = %peer,
             introducer = %introducer,
+            session = %session_id,
             event = "introduction_failed",
             category = error.category(),
             error = %error,
@@ -1810,6 +1884,7 @@ impl Actor {
         let _ = self.events.send(Event::IntroductionFailed {
             peer,
             introducer,
+            session_id,
             error,
         });
     }
@@ -1917,6 +1992,7 @@ impl Actor {
         let _ = self.events.send(Event::IntroductionStarted {
             peer: target,
             introducer,
+            session_id: session_id.clone(),
         });
         let book = roster::address_book(&self.config);
         let started = self.start_pairing(PairingStart {
@@ -2052,14 +2128,44 @@ impl Actor {
             .collect();
 
         for peer in expired {
+            let Some((previous_state, origin, duration_ms)) =
+                self.sessions.records.get(&peer).map(|record| {
+                    (
+                        record.state,
+                        record.origin,
+                        record
+                            .started_at
+                            .map(|started| started.elapsed().as_millis() as u64)
+                            .unwrap_or(0),
+                    )
+                })
+            else {
+                continue;
+            };
+            // An introduced pairing step must fail the introduction cleanly:
+            // clear the session, emit IntroductionFailed, schedule backoff and
+            // stay retryable on the next roster/connection event (SPEC §9.6.3).
+            if previous_state == SessionState::Pairing && origin == PairingOrigin::Introduced {
+                let error = NetError::Pairing(PairingError::Timeout);
+                let introducer = self.control_introducer(peer);
+                warn!(
+                    peer = %peer,
+                    introducer = %introducer,
+                    event = "pairing_timeout",
+                    category = "pairing",
+                    duration_ms,
+                    error = %error,
+                    "introduced pairing step timed out"
+                );
+                self.fail_introduction(peer, introducer, error);
+                let state = self.sessions.state(peer);
+                let _ = self.events.send(Event::PeerState { peer, state });
+                continue;
+            }
+
             let Some(record) = self.sessions.records.get_mut(&peer) else {
                 continue;
             };
-            let previous_state = record.state;
-            let duration_ms = record
-                .started_at
-                .map(|started| started.elapsed().as_millis() as u64)
-                .unwrap_or(0);
             record.abort_job();
             record.pairing = None;
             record.deadline = None;
@@ -2136,8 +2242,6 @@ impl Actor {
             .map(|control| control.stats().malformed)
             .sum();
         introduction.malformed = malformed;
-        // Business data is never relayed by the introduction path.
-        introduction.data_relayed = 0;
         StatusSnapshot {
             engine: self.engine,
             peers,
@@ -2247,6 +2351,10 @@ mod tests {
         path
     }
 
+    fn seed_config_file(path: &std::path::Path, config: &NetworkConfig) {
+        crate::config_store::write_config_atomic(path, config, None).expect("seed config file");
+    }
+
     fn persistent_fixture(config: NetworkConfig, path: &std::path::Path) -> ActorHandle {
         let io = MockIo::new();
         let (events, _events_rx) = broadcast::channel(64);
@@ -2275,6 +2383,7 @@ mod tests {
     async fn create_invite_registers_an_unknown_peer_and_persists_it() {
         let dir = unique_dir("create-persist");
         let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
         let handle = persistent_fixture(creator_config(), &path);
 
         let command_handle = handle.clone();
@@ -2297,6 +2406,71 @@ mod tests {
             .peers
             .iter()
             .any(|peer| peer.peer == ip("10.77.0.2")));
+
+        handle.shutdown().await;
+        let _ = invite_task.await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn runtime_overrides_are_not_written_back_and_the_log_section_is_kept() {
+        let dir = unique_dir("create-preserve");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[network]
+name = "handwritten"
+virtual_ip = "10.77.0.1"
+prefix_len = 24
+mtu = 1000
+
+[tun]
+name = "handtun0"
+
+[log]
+level = "debug"
+"#,
+        )
+        .expect("seed config");
+
+        // `run --virtual-ip/--tun-name/--mtu` overrides only the runtime
+        // config; registering a peer must not persist them.
+        let runtime = NetworkConfig {
+            virtual_ip: ip("10.77.0.9"),
+            tun_name: "overridetun".to_string(),
+            mtu: 1000,
+            peers: Vec::new(),
+            ..creator_config()
+        };
+        let handle = persistent_fixture(runtime, &path);
+
+        let command_handle = handle.clone();
+        let invite_task = tokio::spawn(async move {
+            command_handle
+                .execute(Command::Pair {
+                    peer: ip("10.77.0.2"),
+                    action: PairAction::CreateInvite,
+                })
+                .await
+        });
+        wait_for_persisted_peers(&path, 1).await;
+
+        let file = crate::config::read_config_file(&path).expect("raw config");
+        assert_eq!(
+            file.network.virtual_ip,
+            ip("10.77.0.1"),
+            "a runtime --virtual-ip override must not be persisted"
+        );
+        assert_eq!(file.tun.name, "handtun0");
+        assert_eq!(file.network.mtu, 1000);
+        assert_eq!(
+            file.log.as_ref().map(|log| log.level.as_str()),
+            Some("debug"),
+            "the handwritten [log] section must be preserved"
+        );
+        assert_eq!(file.peers.len(), 1);
+        assert_eq!(file.peers[0].ip, ip("10.77.0.2"));
 
         handle.shutdown().await;
         let _ = invite_task.await;
@@ -2356,6 +2530,7 @@ mod tests {
             peers: Vec::new(),
             ..creator_config()
         };
+        seed_config_file(&path, &config);
         let handle = persistent_fixture(config, &path);
         let invite = encode_invite_v2(
             "sdk-invite",
@@ -2398,6 +2573,8 @@ mod tests {
             peers: Vec::new(),
             ..creator_config()
         };
+        seed_config_file(&path, &config);
+        let before = std::fs::read(&path).expect("read seed");
         let handle = persistent_fixture(config, &path);
         let roster: Vec<VirtualIp> = (1..=10)
             .map(|last| ip(&format!("10.77.0.{last}")))
@@ -2421,7 +2598,11 @@ mod tests {
             "unexpected outcome: {:?}",
             outcome.error
         );
-        assert!(!path.exists(), "a rejected merge must not write");
+        assert_eq!(
+            std::fs::read(&path).expect("read after rejection"),
+            before,
+            "a rejected merge must not write"
+        );
         let status = handle.execute(Command::QueryStatus).await;
         assert!(status.status.expect("status").peers.is_empty());
 
@@ -2612,9 +2793,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockNet {
-        mailboxes: std::sync::Mutex<
-            HashMap<(VirtualIp, VirtualIp), mpsc::UnboundedSender<ControlMessage>>,
-        >,
+        mailboxes: std::sync::Mutex<HashMap<(VirtualIp, VirtualIp), mpsc::Sender<ControlMessage>>>,
         halves: std::sync::Mutex<HashMap<(VirtualIp, VirtualIp), MockControlLink>>,
     }
 
@@ -2622,14 +2801,14 @@ mod tests {
         net: Arc<MockNet>,
         owner: VirtualIp,
         remote: VirtualIp,
-        incoming: std::sync::Mutex<Option<mpsc::UnboundedReceiver<ControlMessage>>>,
+        incoming: std::sync::Mutex<Option<mpsc::Receiver<ControlMessage>>>,
         sent: AtomicU64,
         received: AtomicU64,
     }
 
     impl MockControlTransport {
         fn new(net: Arc<MockNet>, owner: VirtualIp, remote: VirtualIp) -> Arc<Self> {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(64);
             net.mailboxes
                 .lock()
                 .expect("mock mailbox lock")
@@ -2648,21 +2827,28 @@ mod tests {
     #[async_trait]
     impl ControlTransport for MockControlTransport {
         async fn send_control(&self, message: &ControlMessage) -> Result<(), ControlSendError> {
-            let mailboxes = self.net.mailboxes.lock().expect("mock mailbox lock");
             // Route over this authenticated channel (owner -> remote); the
             // body's `to`/`from` describe the signalling endpoints and may be
             // a forwarded pair, not this channel's owner.
-            let Some(target) = mailboxes.get(&(self.remote, self.owner)) else {
+            let target = self
+                .net
+                .mailboxes
+                .lock()
+                .expect("mock mailbox lock")
+                .get(&(self.remote, self.owner))
+                .cloned();
+            let Some(target) = target else {
                 return Err(ControlSendError::Closed);
             };
             target
                 .send(message.clone())
+                .await
                 .map_err(|_| ControlSendError::Closed)?;
             self.sent.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
-        fn take_incoming(&self) -> Option<mpsc::UnboundedReceiver<ControlMessage>> {
+        fn take_incoming(&self) -> Option<mpsc::Receiver<ControlMessage>> {
             self.incoming.lock().expect("mock incoming lock").take()
         }
 
@@ -2892,6 +3078,40 @@ mod tests {
         }
     }
 
+    /// Spawn a simulated node whose actor persists peers to `path`.
+    fn spawn_node_persistent(
+        net: &Arc<MockNet>,
+        config: NetworkConfig,
+        path: &std::path::Path,
+    ) -> TestNode {
+        let self_ip = config.virtual_ip;
+        let io = MockIo::new();
+        let (events, _events_rx) = broadcast::channel(256);
+        let plane = spawn_data_plane(
+            &config,
+            Box::new(io.clone()),
+            Arc::new(io.clone()),
+            events.clone(),
+        );
+        let backend = Arc::new(MockPairingBackend {
+            net: Arc::clone(net),
+        });
+        let handle = ActorHandle::spawn_inner(
+            config,
+            plane,
+            events,
+            PAIRING_TIMEOUT,
+            Some(path.to_path_buf()),
+            None,
+            backend,
+        );
+        TestNode {
+            handle,
+            io,
+            ip: self_ip,
+        }
+    }
+
     fn extract_prompt(outcome: &CommandOutcome, want: &str) -> String {
         for event in &outcome.events {
             if let Event::PairingPrompt(prompt) = event {
@@ -3075,7 +3295,6 @@ mod tests {
         assert_eq!(c_peer.introduced_by, Some(a.ip));
         assert!(c_peer.control_available);
         assert_eq!(b_status.introduction.succeeded, 1);
-        assert_eq!(b_status.introduction.data_relayed, 0);
         assert_eq!(
             b_status.introduction.forwarded, 0,
             "B is an endpoint, not an introducer"
@@ -3096,8 +3315,8 @@ mod tests {
 
         let a_status = status_of(&a).await;
         assert!(a_status.introduction.forwarded >= 3, "{a_status:?}");
-        assert_eq!(a_status.introduction.data_relayed, 0);
-        // Control frames are not data-plane packets.
+        // Control frames are not data-plane packets: the introducer's data
+        // plane counters stay at zero while it forwards signalling.
         for peer in &a_status.peers {
             assert_eq!(peer.stats.sent_packets, 0, "A must not relay data");
             assert_eq!(peer.stats.received_packets, 0, "A must not relay data");
@@ -3114,7 +3333,6 @@ mod tests {
         })
         .await;
         let a_after = status_of(&a).await;
-        assert_eq!(a_after.introduction.data_relayed, 0);
         for peer in &a_after.peers {
             assert_eq!(peer.stats.received_packets, 0, "A saw relayed data");
         }
@@ -3172,7 +3390,7 @@ mod tests {
             .get(&(b.ip, a.ip))
             .cloned()
             .expect("B has a control mailbox for A");
-        sender.send(message).expect("inject forged offer");
+        sender.send(message).await.expect("inject forged offer");
 
         wait_until("B rejects the forged offer", {
             let handle = b.handle.clone();
@@ -3192,6 +3410,345 @@ mod tests {
         assert_eq!(c_peer.state, SessionState::Idle);
         assert_eq!(status.introduction.started, 0);
         assert_eq!(status.introduction.succeeded, 0);
+
+        for node in [&a, &b] {
+            node.handle.shutdown().await;
+        }
+    }
+
+    /// A minimal actor for driving synchronous decision paths without the run
+    /// loop or a data plane.
+    fn bare_actor(config: NetworkConfig) -> (Actor, broadcast::Receiver<Event>) {
+        let (events, events_rx) = broadcast::channel(256);
+        let (_commands_tx, commands) = mpsc::channel(1);
+        let (feedback_tx, feedback_rx) = mpsc::unbounded_channel();
+        let (_engine_tx, engine_events) = broadcast::channel(4);
+        let actor = Actor {
+            config,
+            config_path: None,
+            owner: None,
+            data_plane: None,
+            events,
+            commands,
+            feedback_rx,
+            feedback_tx,
+            engine_events,
+            engine: EngineState::Running,
+            sessions: SessionTable::new(),
+            pairing_timeout: PAIRING_TIMEOUT,
+            backend: Arc::new(MockPairingBackend {
+                net: Arc::new(MockNet::default()),
+            }),
+            controls: HashMap::new(),
+            rosters: HashMap::new(),
+            introduced_by: HashMap::new(),
+            introductions: HashMap::new(),
+            dedup: ControlDedup::default(),
+            intro_stats: IntroductionStatus::default(),
+            intro_attempts: HashMap::new(),
+            intro_next_at: HashMap::new(),
+            message_counter: 1,
+        };
+        (actor, events_rx)
+    }
+
+    #[test]
+    fn pair_offer_uses_the_invite_roster_even_if_the_address_book_changed() {
+        let creator = ip("10.77.0.1");
+        let target = ip("10.77.0.3");
+        let invite_roster = vec![creator, ip("10.77.0.2"), target];
+        let invite = encode_invite_v2("raw-invite", creator, target, &invite_roster);
+        // After the INVITE was generated, a roster merge added `.4` locally.
+        let changed_book = vec![creator, ip("10.77.0.2"), target, ip("10.77.0.4")];
+
+        assert_eq!(
+            Actor::offer_roster(&invite, changed_book.clone()),
+            invite_roster,
+            "the offer roster must equal the roster the target decodes from the INVITE"
+        );
+
+        // Legacy INVITEs have no roster, so the current book is the fallback.
+        let legacy = crate::pairing::encode_pairing_text("sdk-invite", creator);
+        assert_eq!(
+            Actor::offer_roster(&legacy, changed_book.clone()),
+            changed_book
+        );
+    }
+
+    #[tokio::test]
+    async fn replayed_control_messages_are_counted_as_replays_not_rejected() {
+        let self_ip = ip("10.77.0.1");
+        let peer = ip("10.77.0.2");
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let roster = ControlMessage::new(
+            "replay-me",
+            peer,
+            self_ip,
+            ControlBody::Roster {
+                members: vec![peer, self_ip],
+                epoch: 1,
+            },
+        );
+
+        actor.handle_control(peer, roster.clone()).await;
+        assert_eq!(actor.intro_stats.replays, 0);
+        actor.handle_control(peer, roster).await;
+
+        assert_eq!(
+            actor.intro_stats.replays, 1,
+            "a duplicate (from, msg_id) is a replay, not a rejection"
+        );
+        assert_eq!(actor.intro_stats.rejected, 0);
+    }
+
+    #[tokio::test]
+    async fn no_path_reject_from_the_introducer_fails_the_matching_introduction() {
+        let self_ip = ip("10.77.0.1");
+        let target = ip("10.77.0.2");
+        let introducer = ip("10.77.0.3");
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        actor.introductions.insert(
+            target,
+            IntroSession::Creator {
+                target,
+                introducer,
+                session_id: "s-nopath".to_string(),
+            },
+        );
+        actor.introduced_by.insert(target, introducer);
+        {
+            let record = actor
+                .sessions
+                .records
+                .entry(target)
+                .or_insert_with(PeerRecord::idle);
+            record.state = SessionState::Pairing;
+            record.origin = PairingOrigin::Introduced;
+            record.introduced_by = Some(introducer);
+            record.deadline = Some(Instant::now() + Duration::from_secs(60));
+        }
+
+        // `forward_control` has no path to the target, so the reject's author
+        // is the introducer, not the target. Correlation must use the channel
+        // and session id, not `message.from`.
+        let reject = ControlMessage::new(
+            "reject-nopath",
+            introducer,
+            self_ip,
+            ControlBody::PairReject {
+                session_id: "s-nopath".to_string(),
+                reason: "introducer has no path to the target".to_string(),
+            },
+        );
+        actor.handle_pair_reject(introducer, reject, "no path".to_string());
+
+        assert!(!actor.introductions.contains_key(&target));
+        assert_eq!(actor.intro_stats.failed, 1);
+        assert_eq!(
+            actor.sessions.state(target),
+            SessionState::Failed,
+            "the creator must not stay stuck in Pairing"
+        );
+
+        // A reject for a different session on the same channel is ignored.
+        actor.introductions.insert(
+            target,
+            IntroSession::Creator {
+                target,
+                introducer,
+                session_id: "s-current".to_string(),
+            },
+        );
+        actor.intro_stats.rejected = 0;
+        let stale = ControlMessage::new(
+            "reject-stale",
+            introducer,
+            self_ip,
+            ControlBody::PairReject {
+                session_id: "s-old".to_string(),
+                reason: "stale".to_string(),
+            },
+        );
+        actor.handle_pair_reject(introducer, stale, "stale".to_string());
+        assert!(actor.introductions.contains_key(&target));
+        assert_eq!(actor.intro_stats.rejected, 1);
+    }
+
+    #[tokio::test]
+    async fn introduced_pairing_timeout_fails_the_introduction_and_allows_retry() {
+        let target = ip("10.77.0.2");
+        let introducer = ip("10.77.0.3");
+        let (mut actor, mut events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        actor.introductions.insert(
+            target,
+            IntroSession::Creator {
+                target,
+                introducer,
+                session_id: "session-timeout".to_string(),
+            },
+        );
+        actor.introduced_by.insert(target, introducer);
+        actor.intro_attempts.insert(target, 1);
+        {
+            let record = actor
+                .sessions
+                .records
+                .entry(target)
+                .or_insert_with(PeerRecord::idle);
+            record.state = SessionState::Pairing;
+            record.origin = PairingOrigin::Introduced;
+            record.introduced_by = Some(introducer);
+            record.pairing_id = 1;
+            record.deadline = Some(Instant::now() - Duration::from_millis(1));
+        }
+
+        actor.expire_deadlines();
+
+        let mut failed = None;
+        let mut peer_state = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                Event::IntroductionFailed {
+                    peer,
+                    introducer,
+                    session_id,
+                    ..
+                } => failed = Some((peer, introducer, session_id)),
+                Event::PeerState { peer, state } => peer_state = Some((peer, state)),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            failed,
+            Some((target, introducer, "session-timeout".to_string())),
+            "the timeout must surface an IntroductionFailed with its session id"
+        );
+        assert_eq!(
+            peer_state,
+            Some((target, SessionState::Failed)),
+            "the peer state must be published as Failed to the UI"
+        );
+
+        let record = actor.sessions.records.get(&target).expect("record");
+        assert_eq!(record.state, SessionState::Failed);
+        assert_eq!(record.origin, PairingOrigin::Introduced);
+        assert_eq!(record.introduced_by, Some(introducer));
+        assert!(record.deadline.is_none());
+        assert!(!actor.introductions.contains_key(&target));
+        assert_eq!(
+            actor.intro_attempts.get(&target),
+            Some(&1),
+            "fail_introduction must not count the attempt a second time"
+        );
+        assert_eq!(actor.intro_stats.failed, 1);
+        assert!(
+            actor.intro_next_at.contains_key(&target),
+            "a backoff must be scheduled"
+        );
+        assert!(actor.intro_attempts[&target] < MAX_INTRODUCTIONS);
+
+        // The deterministic creator may retry after the backoff, and the failed
+        // introduced session is a retryable state.
+        assert!(is_deterministic_creator(actor.config.virtual_ip, target));
+        assert!(matches!(record.state, SessionState::Failed));
+    }
+
+    #[tokio::test]
+    async fn target_accepts_and_merges_an_offer_with_unknown_roster_members() {
+        let net = Arc::new(MockNet::default());
+        let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.5"]));
+        let dir = unique_dir("offer-merge");
+        let path = dir.join("config.toml");
+        let b_config = test_config("10.77.0.5", &["10.77.0.1"]);
+        seed_config_file(&path, &b_config);
+        let b = spawn_node_persistent(&net, b_config, &path);
+        manual_pair(&a, &b).await;
+
+        // A roster whose creator `.3` and member `.4` are not in B's local
+        // address book must still be accepted, merged and persisted.
+        let creator = ip("10.77.0.3");
+        let extra = ip("10.77.0.4");
+        let roster = vec![creator, extra, a.ip, b.ip];
+        let invite = encode_invite_v2("offered-invite", creator, b.ip, &roster);
+        let message = ControlMessage::new(
+            "offer-merge-1",
+            creator,
+            b.ip,
+            ControlBody::PairOffer {
+                session_id: "s-merge".to_string(),
+                invite,
+                roster,
+            },
+        );
+        let sender = net
+            .mailboxes
+            .lock()
+            .expect("mock mailbox lock")
+            .get(&(b.ip, a.ip))
+            .cloned()
+            .expect("B has a control mailbox for A");
+        sender.send(message).await.expect("inject offer");
+
+        wait_until("B accepts the offer", {
+            let handle = b.handle.clone();
+            move || {
+                let handle = handle.clone();
+                Box::pin(async move { status_of_handle(&handle).await.introduction.started >= 1 })
+            }
+        })
+        .await;
+
+        let saved = wait_for_persisted_peers(&path, 3).await;
+        let mut peers: Vec<VirtualIp> = saved.peers.iter().map(|peer| peer.virtual_ip).collect();
+        peers.sort();
+        assert_eq!(peers, vec![a.ip, creator, extra]);
+
+        let status = status_of(&b).await;
+        assert!(
+            status.peers.iter().any(|peer| peer.peer == extra),
+            "the previously unknown roster member is now registered"
+        );
+
+        for node in [&a, &b] {
+            node.handle.shutdown().await;
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn introducer_without_a_path_rejects_and_the_creator_recovers() {
+        let net = Arc::new(MockNet::default());
+        let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.2"]));
+        let b = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1", "10.77.0.3"]));
+        manual_pair(&a, &b).await;
+
+        // B asks A to introduce C, but A has no authenticated link to C. The
+        // no-path PairReject is authored by A, so B must correlate it by
+        // channel + session id and fail the introduction instead of hanging.
+        wait_until("B records the failed introduction", {
+            let handle = b.handle.clone();
+            move || {
+                let handle = handle.clone();
+                Box::pin(async move {
+                    let status = status_of_handle(&handle).await;
+                    status.introduction.failed >= 1
+                        && !status.peers.iter().any(|peer| {
+                            peer.peer == ip("10.77.0.3") && peer.state == SessionState::Pairing
+                        })
+                })
+            }
+        })
+        .await;
+
+        let status = status_of(&b).await;
+        let c_peer = status
+            .peers
+            .iter()
+            .find(|peer| peer.peer == ip("10.77.0.3"))
+            .expect("C stays configured");
+        assert_eq!(c_peer.state, SessionState::Failed);
 
         for node in [&a, &b] {
             node.handle.shutdown().await;

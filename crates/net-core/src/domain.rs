@@ -180,6 +180,9 @@ pub enum Event {
         peer: VirtualIp,
         /// Authenticated peer relaying the pairing signalling.
         introducer: VirtualIp,
+        /// Session correlation id (SPEC §6.2/§10.2).
+        #[serde(default)]
+        session_id: String,
     },
     /// An introduced pairing established a direct link.
     IntroductionSucceeded {
@@ -187,6 +190,9 @@ pub enum Event {
         peer: VirtualIp,
         /// Authenticated peer that relayed the pairing signalling.
         introducer: VirtualIp,
+        /// Session correlation id (SPEC §6.2/§10.2).
+        #[serde(default)]
+        session_id: String,
     },
     /// An introduced pairing failed; a later roster/connection event may retry.
     IntroductionFailed {
@@ -194,6 +200,9 @@ pub enum Event {
         peer: VirtualIp,
         /// Authenticated peer that was asked to relay the signalling.
         introducer: VirtualIp,
+        /// Session correlation id (SPEC §6.2/§10.2).
+        #[serde(default)]
+        session_id: String,
         /// Failure reason.
         error: NetError,
     },
@@ -296,15 +305,21 @@ mod tests {
         let event = Event::IntroductionSucceeded {
             peer: ip("10.77.0.3"),
             introducer: ip("10.77.0.2"),
+            session_id: "s-1".to_string(),
         };
         assert_eq!(
             serde_json::to_value(event).unwrap(),
-            json!({"IntroductionSucceeded": {"peer": "10.77.0.3", "introducer": "10.77.0.2"}})
+            json!({"IntroductionSucceeded": {
+                "peer": "10.77.0.3",
+                "introducer": "10.77.0.2",
+                "session_id": "s-1"
+            }})
         );
 
         let event = Event::IntroductionFailed {
             peer: ip("10.77.0.3"),
             introducer: ip("10.77.0.2"),
+            session_id: "s-1".to_string(),
             error: NetError::Transport(TransportError::NoDirectPath),
         };
         assert_eq!(
@@ -312,6 +327,7 @@ mod tests {
             json!({"IntroductionFailed": {
                 "peer": "10.77.0.3",
                 "introducer": "10.77.0.2",
+                "session_id": "s-1",
                 "error": {"transport": "no_direct_path"}
             }})
         );
@@ -320,6 +336,43 @@ mod tests {
             Event::IntroductionFailed {
                 peer: ip("10.77.0.3"),
                 introducer: ip("10.77.0.2"),
+                session_id: "s-1".to_string(),
+                error: NetError::Transport(TransportError::NoDirectPath),
+            }
+        );
+    }
+
+    #[test]
+    fn old_introduction_events_without_session_id_still_deserialize() {
+        // Events written before ticket 021 rc.3 review added `session_id` must
+        // keep decoding (JSON/CLI compatibility).
+        let started: Event = serde_json::from_value(json!({
+            "IntroductionStarted": {"peer": "10.77.0.3", "introducer": "10.77.0.2"}
+        }))
+        .expect("old started event decodes");
+        assert_eq!(
+            started,
+            Event::IntroductionStarted {
+                peer: ip("10.77.0.3"),
+                introducer: ip("10.77.0.2"),
+                session_id: String::new(),
+            }
+        );
+
+        let failed: Event = serde_json::from_value(json!({
+            "IntroductionFailed": {
+                "peer": "10.77.0.3",
+                "introducer": "10.77.0.2",
+                "error": {"transport": "no_direct_path"}
+            }
+        }))
+        .expect("old failed event decodes");
+        assert_eq!(
+            failed,
+            Event::IntroductionFailed {
+                peer: ip("10.77.0.3"),
+                introducer: ip("10.77.0.2"),
+                session_id: String::new(),
                 error: NetError::Transport(TransportError::NoDirectPath),
             }
         );

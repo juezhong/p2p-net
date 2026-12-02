@@ -34,6 +34,12 @@ use crate::util::lock;
 const FIRST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound on opening and finishing one control stream.
 const CONTROL_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on reading one incoming control frame.
+const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded queue between the accept loop and the actor's pump task.
+const CONTROL_INCOMING_CAPACITY: usize = 64;
+/// Maximum control frames read concurrently from one connection.
+const CONTROL_MAX_CONCURRENT_STREAMS: usize = 16;
 
 /// Control-channel counters shared by the accept loop and senders.
 #[derive(Debug, Default)]
@@ -42,6 +48,7 @@ struct ControlCounters {
     send_failures: AtomicU64,
     received: AtomicU64,
     malformed: AtomicU64,
+    dropped: AtomicU64,
 }
 
 impl ControlCounters {
@@ -51,8 +58,24 @@ impl ControlCounters {
             send_failures: self.send_failures.load(Ordering::Relaxed),
             received: self.received.load(Ordering::Relaxed),
             malformed: self.malformed.load(Ordering::Relaxed),
-            replays: 0,
+            dropped: self.dropped.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// Hand one decoded message to the actor, dropping and counting it when the
+/// bounded queue is full.
+fn deliver_incoming(
+    incoming: &mpsc::Sender<ControlMessage>,
+    counters: &ControlCounters,
+    message: ControlMessage,
+) {
+    match incoming.try_send(message) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            counters.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
     }
 }
 
@@ -64,10 +87,12 @@ impl ControlCounters {
 /// `Connection` can never outlive a reconnect (SPEC §9.6.1).
 pub struct PeerControl {
     link: Arc<Mutex<Option<ManagedAuthenticatedLink>>>,
-    incoming_tx: mpsc::UnboundedSender<ControlMessage>,
-    incoming_rx: Mutex<Option<mpsc::UnboundedReceiver<ControlMessage>>>,
+    /// Kept alive so the queue only closes when `PeerControl` is dropped.
+    _incoming_tx: mpsc::Sender<ControlMessage>,
+    incoming_rx: Mutex<Option<mpsc::Receiver<ControlMessage>>>,
     counters: Arc<ControlCounters>,
-    runner: Mutex<Option<JoinHandle<()>>>,
+    /// Tells the runner to abort the accept loop (and its in-flight streams).
+    stop: Mutex<Option<watch::Sender<bool>>>,
 }
 
 impl PeerControl {
@@ -75,19 +100,21 @@ impl PeerControl {
         link: Arc<Mutex<Option<ManagedAuthenticatedLink>>>,
         status: watch::Receiver<ManagedLinkStatus>,
     ) -> Self {
-        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let (incoming_tx, incoming_rx) = mpsc::channel(CONTROL_INCOMING_CAPACITY);
         let counters = Arc::new(ControlCounters::default());
-        let runner = tokio::spawn(control_runner(
+        let (stop_tx, stop_rx) = watch::channel(false);
+        tokio::spawn(control_runner(
+            stop_rx,
             status.clone(),
             incoming_tx.clone(),
             Arc::clone(&counters),
         ));
         Self {
             link,
-            incoming_tx,
+            _incoming_tx: incoming_tx,
             incoming_rx: Mutex::new(Some(incoming_rx)),
             counters,
-            runner: Mutex::new(Some(runner)),
+            stop: Mutex::new(Some(stop_tx)),
         }
     }
 
@@ -97,8 +124,8 @@ impl PeerControl {
     }
 
     fn stop(&self) {
-        if let Some(handle) = lock(&self.runner).take() {
-            handle.abort();
+        if let Some(stop) = lock(&self.stop).take() {
+            let _ = stop.send(true);
         }
     }
 }
@@ -106,12 +133,8 @@ impl PeerControl {
 impl Drop for PeerControl {
     fn drop(&mut self) {
         self.stop();
-        if let Ok(mut runner) = self.runner.lock() {
-            runner.take();
-        }
-        // Dropping the sender closes the incoming channel, which lets the
-        // actor's pump task exit.
-        let _ = &self.incoming_tx;
+        // Dropping `incoming_tx` closes the bounded queue, so the actor's pump
+        // task and any in-flight read tasks exit instead of waiting forever.
     }
 }
 
@@ -148,7 +171,7 @@ impl ControlTransport for PeerControl {
         }
     }
 
-    fn take_incoming(&self) -> Option<mpsc::UnboundedReceiver<ControlMessage>> {
+    fn take_incoming(&self) -> Option<mpsc::Receiver<ControlMessage>> {
         lock(&self.incoming_rx).take()
     }
 
@@ -158,9 +181,14 @@ impl ControlTransport for PeerControl {
 }
 
 /// Watch link generations and rebuild the accept loop for each connection.
+///
+/// On generation change, but also on runner exit (link shutdown or drop), the
+/// previous accept loop is aborted; its [`tokio::task::JoinSet`] aborts every
+/// in-flight stream task, so old generations never keep reading.
 async fn control_runner(
+    mut stop: watch::Receiver<bool>,
     mut status: watch::Receiver<ManagedLinkStatus>,
-    incoming: mpsc::UnboundedSender<ControlMessage>,
+    incoming: mpsc::Sender<ControlMessage>,
     counters: Arc<ControlCounters>,
 ) {
     let mut generation = None;
@@ -193,8 +221,13 @@ async fn control_runner(
             }
             _ => {}
         }
-        if status.changed().await.is_err() {
-            break;
+        tokio::select! {
+            _ = stop.changed() => break,
+            changed = status.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
         }
     }
     if let Some(accept) = accept.take() {
@@ -203,26 +236,42 @@ async fn control_runner(
 }
 
 /// Accept one bidirectional stream per control message on `connection`.
+///
+/// At most [`CONTROL_MAX_CONCURRENT_STREAMS`] frames are read at once; each
+/// read has a [`CONTROL_READ_TIMEOUT`] and decoded messages go through the
+/// bounded queue (full queues drop and count). The [`tokio::task::JoinSet`]
+/// owns the stream tasks so aborting this loop aborts all of them.
 async fn accept_loop(
     connection: Connection,
-    incoming: mpsc::UnboundedSender<ControlMessage>,
+    incoming: mpsc::Sender<ControlMessage>,
     counters: Arc<ControlCounters>,
 ) {
-    while let Ok((_send, recv)) = connection.accept_bi().await {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(CONTROL_MAX_CONCURRENT_STREAMS));
+    let mut streams = tokio::task::JoinSet::new();
+    loop {
+        let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+            break;
+        };
+        let Ok((_send, recv)) = connection.accept_bi().await else {
+            break;
+        };
         let incoming = incoming.clone();
         let counters = Arc::clone(&counters);
-        tokio::spawn(async move {
-            match read_control_frame(recv).await {
-                Ok(message) => {
+        streams.spawn(async move {
+            let _permit = permit;
+            match tokio::time::timeout(CONTROL_READ_TIMEOUT, read_control_frame(recv)).await {
+                Ok(Ok(message)) => {
                     counters.received.fetch_add(1, Ordering::Relaxed);
-                    let _ = incoming.send(message);
+                    deliver_incoming(&incoming, &counters, message);
                 }
-                Err(_) => {
+                Ok(Err(_)) | Err(_) => {
                     counters.malformed.fetch_add(1, Ordering::Relaxed);
                 }
             }
         });
+        while streams.try_join_next().is_some() {}
     }
+    // Dropping the JoinSet aborts every in-flight read task.
 }
 
 async fn read_control_frame(
@@ -594,6 +643,37 @@ mod tests {
             map_state(&status(ManagedLinkPhase::Stopped, 3)),
             LinkState::Failed { generation: 3 }
         );
+    }
+
+    #[test]
+    fn full_incoming_queue_drops_and_counts_instead_of_growing() {
+        let counters = ControlCounters::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let message = ControlMessage::new(
+            "m-1",
+            "10.77.0.2".parse().unwrap(),
+            "10.77.0.1".parse().unwrap(),
+            crate::introduction::ControlBody::PairCommit {
+                session_id: "s-1".to_string(),
+            },
+        );
+
+        deliver_incoming(&tx, &counters, message.clone());
+        deliver_incoming(&tx, &counters, message.clone());
+
+        assert_eq!(counters.snapshot().dropped, 1);
+        assert_eq!(
+            counters.snapshot().received,
+            0,
+            "received is timed elsewhere"
+        );
+        assert_eq!(rx.try_recv().expect("one queued message"), message);
+        assert!(rx.try_recv().is_err());
+
+        drop(rx);
+        // A closed queue is ignored, not counted as a drop.
+        deliver_incoming(&tx, &counters, message);
+        assert_eq!(counters.snapshot().dropped, 1);
     }
 
     #[test]

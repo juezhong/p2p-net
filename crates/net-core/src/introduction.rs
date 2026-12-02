@@ -109,13 +109,7 @@ impl ControlMessage {
 
     /// Stable kind name carried on the wire.
     pub fn kind(&self) -> &'static str {
-        match self.body {
-            ControlBody::Roster { .. } => "roster",
-            ControlBody::PairOffer { .. } => "pair_offer",
-            ControlBody::PairAnswer { .. } => "pair_answer",
-            ControlBody::PairCommit { .. } => "pair_commit",
-            ControlBody::PairReject { .. } => "pair_reject",
-        }
+        self.body.kind_name()
     }
 
     /// Session id when the body carries one.
@@ -308,13 +302,16 @@ pub struct ValidatedPairOffer {
 /// Validate a `PairOffer` at the target (SPEC §9.6.3).
 ///
 /// The channel sender is the introducer (`channel_from`), while `message.from`
-/// is the original creator. Every field must agree with this node's address
-/// book; a mismatch is a protocol error the caller turns into `PairReject`.
+/// is the original creator. The offer, the INVITE envelope and the roster must
+/// agree with each other; the roster must contain the creator and this node and
+/// be mergeable (de-duplicated, same /24, within the peer cap). The target does
+/// **not** need a symmetric pre-existing address book: members it does not yet
+/// know are merged after acceptance. A mismatch is a protocol error the caller
+/// turns into `PairReject`.
 pub fn validate_pair_offer(
     message: &ControlMessage,
     channel_from: VirtualIp,
     self_ip: VirtualIp,
-    address_book: &[VirtualIp],
 ) -> Result<ValidatedPairOffer, ControlError> {
     if message.to != self_ip {
         return Err(ControlError::NotForUs);
@@ -338,12 +335,6 @@ pub fn validate_pair_offer(
         return Err(ControlError::InvalidOffer(
             "pair offer must arrive through an introducer".to_string(),
         ));
-    }
-    if !address_book.contains(&message.from) {
-        return Err(ControlError::InvalidOffer(format!(
-            "creator {} is not in the local address book",
-            message.from
-        )));
     }
     if session_id.is_empty() || session_id.len() > 128 {
         return Err(ControlError::InvalidOffer(
@@ -379,12 +370,15 @@ pub fn validate_pair_offer(
             "roster must contain both the creator and this node".to_string(),
         ));
     }
-    for member in roster {
-        if !address_book.contains(member) {
-            return Err(ControlError::InvalidOffer(format!(
-                "roster member {member} is not in the local address book"
-            )));
-        }
+    // `envelope.validate()` already rejected duplicates and out-of-subnet
+    // members. Keep only what `merge_peers` can accept: the roster's own node
+    // is ignored, so at most MAX_PEERS other members may remain.
+    let peer_count = roster.iter().filter(|member| **member != self_ip).count();
+    if peer_count > crate::config::MAX_PEERS {
+        return Err(ControlError::InvalidOffer(format!(
+            "roster has {peer_count} peers, above the limit of {}",
+            crate::config::MAX_PEERS
+        )));
     }
 
     Ok(ValidatedPairOffer {
@@ -426,7 +420,8 @@ impl fmt::Display for ControlBody {
 }
 
 impl ControlBody {
-    fn kind_name(&self) -> &'static str {
+    /// Stable kind name shared by the wire form, logs and [`ControlMessage::kind`].
+    pub fn kind_name(&self) -> &'static str {
         match self {
             ControlBody::Roster { .. } => "roster",
             ControlBody::PairOffer { .. } => "pair_offer",
@@ -448,8 +443,9 @@ pub struct ControlStats {
     pub received: u64,
     /// Frames rejected for size, framing or JSON errors.
     pub malformed: u64,
-    /// Replayed `(from, msg_id)` messages dropped.
-    pub replays: u64,
+    /// Incoming messages dropped because the bounded queue was full.
+    #[serde(default)]
+    pub dropped: u64,
 }
 
 /// One authenticated control transport to a single peer.
@@ -458,8 +454,11 @@ pub trait ControlTransport: Send + Sync {
     /// Send one control frame; every call opens its own bidirectional stream.
     async fn send_control(&self, message: &ControlMessage) -> Result<(), ControlSendError>;
 
-    /// Take the incoming message receiver exactly once.
-    fn take_incoming(&self) -> Option<mpsc::UnboundedReceiver<ControlMessage>>;
+    /// Take the bounded incoming message receiver exactly once.
+    ///
+    /// The channel is bounded so a peer cannot make the process grow memory
+    /// without limit; full queues drop and count messages.
+    fn take_incoming(&self) -> Option<mpsc::Receiver<ControlMessage>>;
 
     /// Snapshot this channel's counters.
     fn stats(&self) -> ControlStats;
@@ -535,6 +534,11 @@ mod tests {
             ),
         ];
         for message in messages {
+            assert_eq!(
+                message.kind(),
+                message.body.kind_name(),
+                "the wire kind and the logging kind must agree"
+            );
             let frame = encode_frame(&message).expect("encode");
             assert_eq!(
                 u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize,
@@ -676,45 +680,79 @@ mod tests {
         assert_eq!(select_introducer(target, &[target], None), None);
     }
 
-    #[test]
-    fn pair_offer_is_validated_against_the_local_address_book() {
+    fn offer_with_roster(roster: &[VirtualIp], assigned: VirtualIp) -> ControlMessage {
+        let creator = ip("10.77.0.1");
         let target = ip("10.77.0.3");
-        let book = vec![ip("10.77.0.1"), ip("10.77.0.2"), target];
+        let invite = crate::pairing::encode_invite_v2("raw-invite", creator, assigned, roster);
+        ControlMessage::new(
+            "m-offer",
+            creator,
+            target,
+            ControlBody::PairOffer {
+                session_id: "s-1".to_string(),
+                invite,
+                roster: roster.to_vec(),
+            },
+        )
+    }
+
+    #[test]
+    fn pair_offer_validation_does_not_require_a_symmetric_local_address_book() {
+        let target = ip("10.77.0.3");
         let validated =
-            validate_pair_offer(&offer(), ip("10.77.0.2"), target, &book).expect("valid offer");
+            validate_pair_offer(&offer(), ip("10.77.0.2"), target).expect("valid offer");
         assert_eq!(validated.creator, ip("10.77.0.1"));
         assert_eq!(validated.introducer, ip("10.77.0.2"));
         assert_eq!(validated.session_id, "s-1");
         assert_eq!(validated.invite, offer().body_invite());
 
+        // The roster names the introducer `.2`, which this target does not yet
+        // know locally; a target accepts and merges it (SPEC §9.6.2/§9.6.3).
+        let roster = vec![ip("10.77.0.1"), ip("10.77.0.2"), target, ip("10.77.0.4")];
+        assert!(
+            validate_pair_offer(&offer_with_roster(&roster, target), ip("10.77.0.2"), target)
+                .is_ok()
+        );
+
         // Wrong recipient.
         assert_eq!(
-            validate_pair_offer(&offer(), ip("10.77.0.2"), ip("10.77.0.9"), &book),
+            validate_pair_offer(&offer(), ip("10.77.0.2"), ip("10.77.0.9")),
             Err(ControlError::NotForUs)
         );
         // Direct delivery without an introducer.
         assert!(matches!(
-            validate_pair_offer(&offer(), ip("10.77.0.1"), target, &book),
+            validate_pair_offer(&offer(), ip("10.77.0.1"), target),
             Err(ControlError::InvalidOffer(_))
         ));
-        // Creator missing from the address book.
+    }
+
+    #[test]
+    fn pair_offer_rejects_duplicate_out_of_subnet_or_oversized_rosters() {
+        let creator = ip("10.77.0.1");
+        let target = ip("10.77.0.3");
+        let introducer = ip("10.77.0.2");
+
+        // Duplicate member.
+        let duplicate = vec![creator, introducer, target, introducer];
         assert!(matches!(
-            validate_pair_offer(
-                &offer(),
-                ip("10.77.0.2"),
-                target,
-                &[ip("10.77.0.2"), target]
-            ),
+            validate_pair_offer(&offer_with_roster(&duplicate, target), introducer, target),
             Err(ControlError::InvalidOffer(_))
         ));
-        // Roster member missing from the address book.
+
+        // Member outside the creator's /24.
+        let outside = vec![creator, introducer, target, ip("10.88.0.4")];
         assert!(matches!(
-            validate_pair_offer(
-                &offer(),
-                ip("10.77.0.2"),
-                target,
-                &[ip("10.77.0.1"), target]
-            ),
+            validate_pair_offer(&offer_with_roster(&outside, target), introducer, target),
+            Err(ControlError::InvalidOffer(_))
+        ));
+
+        // More peers than merge_peers accepts: self plus nine others.
+        let mut oversized = vec![creator, introducer, target];
+        for last in 4..=11 {
+            oversized.push(ip(&format!("10.77.0.{last}")));
+        }
+        assert!(matches!(
+            validate_pair_offer(&offer_with_roster(&oversized, target), introducer, target),
             Err(ControlError::InvalidOffer(_))
         ));
     }
@@ -737,12 +775,7 @@ mod tests {
             },
         );
         assert!(matches!(
-            validate_pair_offer(
-                &message,
-                ip("10.77.0.2"),
-                target,
-                &[creator, ip("10.77.0.2"), target]
-            ),
+            validate_pair_offer(&message, ip("10.77.0.2"), target),
             Err(ControlError::InvalidOffer(_))
         ));
     }
