@@ -131,13 +131,17 @@ fn run_inner() -> Result<ExitCode, Fatal> {
             "无法确定配置路径：请设置 P2P_NET_CONFIG，或设置 XDG_CONFIG_HOME/HOME。".to_string(),
         )
     })?;
+    let decision = decide_startup(action, resolved.path.exists());
+    if decision == StartupDecision::GuideNoCallerConfig {
+        // SPEC §11.1(5): with no caller config, print only the guidance; do
+        // not create root/`/etc` config and do not ask for a role.
+        println!("{GUIDE_NO_CALLER_CONFIG}");
+        return Ok(ExitCode::SUCCESS);
+    }
     print_config_header(&resolved);
 
-    match decide_startup(action, resolved.path.exists()) {
-        StartupDecision::GuideNoCallerConfig => {
-            println!("{GUIDE_NO_CALLER_CONFIG}");
-            Ok(ExitCode::SUCCESS)
-        }
+    match decision {
+        StartupDecision::GuideNoCallerConfig => unreachable!("handled above"),
         StartupDecision::ConfigManagement => config_mode(),
         StartupDecision::AttachEngine => {
             let config = load_optional_config(&resolved.path)?;
