@@ -111,6 +111,52 @@ async fn loopback_pairing_establishes_bidirectional_datagrams() {
     .expect("loopback pairing must finish within 60 s");
 }
 
+/// A malformed, foreign or non-SDK REPLY must not destroy the creator's
+/// one-time state: the corrected REPLY is still accepted (ticket 031).
+#[tokio::test]
+async fn malformed_reply_keeps_the_creator_retryable() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let bind: SocketAddr = "127.0.0.1:0".parse().expect("loopback bind");
+        let creator_ip = ip("10.77.0.1");
+        let joiner_ip = ip("10.77.0.2");
+
+        let (mut creator, invite) = Pairing::create_with(joiner_ip, creator_ip, &[bind], &[])
+            .await
+            .expect("creator generates INVITE");
+        let (joiner, reply) = Pairing::join_with(&invite, creator_ip, joiner_ip, &[bind], &[])
+            .await
+            .expect("joiner accepts INVITE and generates REPLY");
+
+        // No envelope prefix.
+        assert!(creator.submit_reply("p2pnet1:garbage").is_err());
+        // A well-formed envelope naming another peer.
+        let foreign = net_core::pairing::encode_pairing_text("whatever", ip("10.77.0.9"));
+        assert!(creator.submit_reply(&foreign).is_err());
+        // A well-formed envelope whose SDK payload is not a REPLY.
+        let invalid_sdk = net_core::pairing::encode_pairing_text("not an sdk reply", joiner_ip);
+        assert!(creator.submit_reply(&invalid_sdk).is_err());
+        // A truncated SDK payload inside an otherwise valid envelope must be
+        // rejected without consuming the pending creator.
+        let (sdk_reply, _) =
+            net_core::pairing::decode_pairing_text(&reply).expect("REPLY envelope");
+        let truncated =
+            net_core::pairing::encode_pairing_text(&sdk_reply[..sdk_reply.len() / 2], joiner_ip);
+        assert!(creator.submit_reply(&truncated).is_err());
+
+        // The corrected REPLY still completes the creator side.
+        creator
+            .submit_reply(&reply)
+            .expect("corrected REPLY accepted");
+        assert_eq!(
+            creator.comparison_code(),
+            joiner.comparison_code(),
+            "comparison codes must match after a retry"
+        );
+    })
+    .await
+    .expect("REPLY retry loopback must finish within 60 s");
+}
+
 /// Establish a manual loopback pairing and wrap both sides as managed links.
 async fn pair_loopback(
     creator_ip: VirtualIp,

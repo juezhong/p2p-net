@@ -6,8 +6,9 @@
 //! creation run in child tasks and report back through an internal channel.
 //!
 //! The actor enforces the v0.1 pairing rules: one pairing per peer at a time
-//! (a new request supersedes the previous one), a 120 s step timeout and a
-//! `Connected` session only after the link reports a usable DATAGRAM size.
+//! (a new request supersedes the previous one), no application-level pairing
+//! or connection timeout, and a `Connected` session only after the link
+//! reports a usable DATAGRAM size.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -18,7 +19,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::{sleep_until, Instant};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::config::{NetworkConfig, VirtualIp, MAX_PEERS};
@@ -40,8 +41,6 @@ use crate::roster;
 use crate::sdk_link::transport_tuning;
 use crate::util::catch_panic;
 
-/// Default pairing step timeout (SPEC §9.1).
-pub const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 /// Capacity of the actor command channel.
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
 /// Maximum automatic introduction attempts per target between success/failure.
@@ -226,9 +225,11 @@ pub struct StatusSnapshot {
     pub engine: EngineState,
     /// One entry per configured peer, in configuration order.
     pub peers: Vec<PeerStatus>,
-    /// Temporary addresses reserved by in-flight invitations, sorted by
-    /// address (ticket 027). Never persisted and released on cancel, reject,
-    /// timeout, connection failure or process exit.
+    /// Temporary addresses reserved by invitations, sorted by address
+    /// (ticket 027). Never confused with persisted peers. Pairing cancel,
+    /// rejection, connection failure or engine exit does not release them;
+    /// only an explicit reservation cancel/delete or deleting the
+    /// reservation/config file does (ticket 031/033).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reservations: Vec<ReservationStatus>,
     /// Data-plane-wide count of packets with no known destination.
@@ -279,27 +280,16 @@ pub struct ActorHandle {
 }
 
 impl ActorHandle {
-    /// Spawn the actor with the production pairing timeout.
+    /// Spawn the actor. Manual pairing has no application-level timeout.
     pub fn spawn(
         config: NetworkConfig,
         data_plane: DataPlaneHandle,
         events: broadcast::Sender<Event>,
     ) -> Self {
-        Self::spawn_with_timeout(config, data_plane, events, PAIRING_TIMEOUT)
-    }
-
-    /// Spawn the actor with an explicit pairing timeout (tests use this).
-    pub fn spawn_with_timeout(
-        config: NetworkConfig,
-        data_plane: DataPlaneHandle,
-        events: broadcast::Sender<Event>,
-        pairing_timeout: Duration,
-    ) -> Self {
         Self::spawn_inner(
             config,
             data_plane,
             events,
-            pairing_timeout,
             None,
             None,
             Arc::new(SdkPairingBackend),
@@ -314,15 +304,7 @@ impl ActorHandle {
         events: broadcast::Sender<Event>,
         backend: Arc<dyn PairingBackend>,
     ) -> Self {
-        Self::spawn_inner(
-            config,
-            data_plane,
-            events,
-            PAIRING_TIMEOUT,
-            None,
-            None,
-            backend,
-        )
+        Self::spawn_inner(config, data_plane, events, None, None, backend)
     }
 
     /// Spawn the actor with a writable configuration path (ticket 020).
@@ -342,7 +324,6 @@ impl ActorHandle {
             config,
             data_plane,
             events,
-            PAIRING_TIMEOUT,
             Some(config_path),
             owner,
             Arc::new(SdkPairingBackend),
@@ -353,7 +334,6 @@ impl ActorHandle {
         config: NetworkConfig,
         data_plane: DataPlaneHandle,
         events: broadcast::Sender<Event>,
-        pairing_timeout: Duration,
         config_path: Option<PathBuf>,
         owner: Option<Owner>,
         backend: Arc<dyn PairingBackend>,
@@ -375,7 +355,6 @@ impl ActorHandle {
             engine_events,
             engine: EngineState::Starting,
             sessions: SessionTable::new(),
-            pairing_timeout,
             backend,
             controls: HashMap::new(),
             rosters: HashMap::new(),
@@ -511,7 +490,6 @@ struct PeerRecord {
     pairing_id: u64,
     pairing: Option<Box<dyn PairingFlow>>,
     job: Option<JoinHandle<()>>,
-    deadline: Option<Instant>,
     /// When this peer's pairing flow started, for `duration_ms` audit logs.
     started_at: Option<Instant>,
     pending: Option<oneshot::Sender<CommandOutcome>>,
@@ -530,7 +508,6 @@ impl PeerRecord {
             pairing_id: 0,
             pairing: None,
             job: None,
-            deadline: None,
             started_at: None,
             pending: None,
             commit: None,
@@ -584,19 +561,11 @@ impl SessionTable {
         self.records.get_mut(&peer)
     }
 
-    fn earliest_deadline(&self) -> Option<Instant> {
-        self.records
-            .values()
-            .filter_map(|record| record.deadline)
-            .min()
-    }
-
     /// Start a pairing session, replacing any previous one for `peer`.
-    fn start_pairing(
-        &mut self,
-        peer: VirtualIp,
-        deadline: Instant,
-    ) -> Result<(u64, Option<PeerRecord>), NetError> {
+    ///
+    /// The session has no deadline: it ends only on an explicit cancel, an
+    /// engine stop, process exit, a successful commit or a connection failure.
+    fn start_pairing(&mut self, peer: VirtualIp) -> Result<(u64, Option<PeerRecord>), NetError> {
         ensure_pairing_allowed(self.state(peer))?;
         let pairing_id = self.next_pairing_id;
         self.next_pairing_id += 1;
@@ -607,7 +576,6 @@ impl SessionTable {
                 pairing_id,
                 pairing: None,
                 job: None,
-                deadline: Some(deadline),
                 started_at: Some(Instant::now()),
                 pending: None,
                 commit: None,
@@ -627,9 +595,9 @@ fn ensure_pairing_allowed(state: SessionState) -> Result<(), NetError> {
         | SessionState::Pairing
         | SessionState::Failed
         | SessionState::Closed => Ok(()),
-        SessionState::Connecting | SessionState::Connected | SessionState::Reconnecting => Err(
-            NetError::Internal("peer already has an active session; disconnect first".to_string()),
-        ),
+        SessionState::Connecting | SessionState::Connected | SessionState::Reconnecting => {
+            Err(PairingError::AlreadyConnected.into())
+        }
     }
 }
 
@@ -642,18 +610,7 @@ fn ensure_disconnectable(state: SessionState) -> Result<(), NetError> {
         | SessionState::Connected
         | SessionState::Reconnecting
         | SessionState::Failed => Ok(()),
-        _ => Err(NetError::Internal("peer is not connected".to_string())),
-    }
-}
-
-/// Outcome of a deadline that expired while in `state`.
-///
-/// Pairing steps return to `Idle` (SPEC §9.1); only the connect phase is a
-/// terminal failure (SPEC §6.4).
-fn timed_out_state(state: SessionState) -> SessionState {
-    match state {
-        SessionState::Pairing => SessionState::Idle,
-        _ => SessionState::Failed,
+        _ => Err(PairingError::NotConnected.into()),
     }
 }
 
@@ -716,7 +673,6 @@ struct Actor {
     engine_events: broadcast::Receiver<Event>,
     engine: EngineState,
     sessions: SessionTable,
-    pairing_timeout: Duration,
     backend: Arc<dyn PairingBackend>,
     /// Authenticated control stream per connected peer.
     controls: HashMap<VirtualIp, Arc<dyn ControlTransport>>,
@@ -751,17 +707,8 @@ impl Actor {
         let _ = self.events.send(Event::EngineState(EngineState::Running));
 
         loop {
-            let deadline = self.sessions.earliest_deadline();
-            let timer = async {
-                match deadline {
-                    Some(deadline) => sleep_until(deadline).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-
             tokio::select! {
                 biased;
-                _ = timer => self.expire_deadlines(),
                 message = self.commands.recv() => match message {
                     Some(ActorMessage::Execute { command, reply }) => {
                         self.handle_command(command, reply).await;
@@ -859,27 +806,15 @@ impl Actor {
         }
     }
 
-    /// Drop a temporary address reservation so a later invite may reuse it
-    /// (ticket 027). Process exit drops the whole table automatically.
-    fn release_reservation(&mut self, peer: VirtualIp) {
-        if self.reservations.remove(&peer) {
-            debug!(
-                peer = %peer,
-                event = "invite_reservation_released",
-                category = "pairing",
-                "temporary invite address returned to the available pool"
-            );
-        }
-    }
-
     /// Start an invitation, allocating a temporary address when `requested`
     /// is `None` (bare `invite`) and reserving a lease for a peer that is not
     /// yet persisted (ticket 027).
     ///
     /// This runs inside the actor's serial command loop, so a second bare
     /// invite sees the first reservation and receives a distinct address even
-    /// before either pairing is confirmed. The reservation is in-memory only
-    /// and is removed when the session ends without a successful commit.
+    /// before either pairing is confirmed. A cancellation, failure or engine
+    /// exit does not release the address; only an explicit reservation cancel
+    /// or deleting the reservation/config file does (ticket 031/033).
     fn create_invite(
         &mut self,
         requested: Option<VirtualIp>,
@@ -980,10 +915,11 @@ impl Actor {
         if self.config.peers.is_empty() && self.config.virtual_ip.to_string() == "10.77.0.1" {
             return Ok(());
         }
-        Err(NetError::Internal(
+        Err(PairingError::NotReady(
             "本机已有 peer（或不是初始 .1），但地址簿尚未合并（还没有收到已连接 peer 的 roster）；请先连接并完成地址簿同步后再分配新地址"
                 .to_string(),
-        ))
+        )
+        .into())
     }
 
     /// Decode and validate a joining INVITE, returning the peers to register
@@ -1065,8 +1001,7 @@ impl Actor {
             introduced_by,
             reply,
         } = start;
-        let deadline = Instant::now() + self.pairing_timeout;
-        let (pairing_id, previous) = match self.sessions.start_pairing(peer, deadline) {
+        let (pairing_id, previous) = match self.sessions.start_pairing(peer) {
             Ok(started) => started,
             Err(error) => {
                 if let Some(reply) = reply {
@@ -1085,9 +1020,9 @@ impl Actor {
         }
         if let Some(mut previous) = previous {
             previous.abort_job();
-            previous.resolve(CommandOutcome::failure(NetError::Internal(
-                "pairing superseded by a new request".to_string(),
-            )));
+            previous.resolve(CommandOutcome::failure(
+                PairingError::NoActiveSession.into(),
+            ));
         }
         info!(
             peer = %peer,
@@ -1156,18 +1091,15 @@ impl Actor {
         text: &str,
     ) -> Result<Option<String>, NetError> {
         let Some(record) = self.sessions.get_mut(peer) else {
-            return Err(NetError::Internal("no pairing in progress".to_string()));
+            return Err(PairingError::NoActiveSession.into());
         };
         if record.state != SessionState::Pairing {
-            return Err(NetError::Internal("no pairing in progress".to_string()));
+            return Err(PairingError::NoActiveSession.into());
         }
         let Some(pairing) = record.pairing.as_mut() else {
-            return Err(NetError::Internal(
-                "pairing text is not ready yet".to_string(),
-            ));
+            return Err(PairingError::NotReady("配对文本尚未生成".to_string()).into());
         };
         let code = pairing.submit_reply(text)?;
-        record.deadline = Some(Instant::now() + self.pairing_timeout);
         Ok(code)
     }
 
@@ -1201,10 +1133,10 @@ impl Actor {
             state: SessionState::Idle,
         };
         let Some(record) = self.sessions.get_mut(peer) else {
-            return Err(NetError::Internal("no pairing in progress".to_string()));
+            return Err(PairingError::NoActiveSession.into());
         };
         if record.state != SessionState::Pairing {
-            return Err(NetError::Internal("no pairing in progress".to_string()));
+            return Err(PairingError::NoActiveSession.into());
         }
         if !accept {
             info!(
@@ -1214,14 +1146,10 @@ impl Actor {
                 "operator rejected the comparison code"
             );
             record.abort_job();
-            record.resolve(CommandOutcome::failure(NetError::Internal(
-                "pairing rejected".to_string(),
-            )));
+            record.resolve(CommandOutcome::failure(PairingError::Rejected.into()));
             record.pairing = None;
-            record.deadline = None;
             record.commit = None;
             record.state = SessionState::Idle;
-            self.release_reservation(peer);
             let _ = self.events.send(idle_event.clone());
             if let Some(reply) = reply.take() {
                 let _ = reply.send(CommandOutcome::success(vec![idle_event]));
@@ -1229,21 +1157,15 @@ impl Actor {
             return Ok(());
         }
         let Some(mut pairing) = record.pairing.take() else {
-            return Err(NetError::Internal(
-                "pairing text is not ready yet".to_string(),
-            ));
+            return Err(PairingError::NotReady("配对文本尚未生成".to_string()).into());
         };
         if pairing.comparison_code().is_none() {
             record.pairing = Some(pairing);
-            return Err(NetError::Internal(
-                "comparison code is not ready yet".to_string(),
-            ));
+            return Err(PairingError::NotReady("比较码尚未就绪".to_string()).into());
         }
         if let Err(error) = pairing.confirm() {
             record.state = SessionState::Failed;
-            record.deadline = None;
             record.commit = None;
-            self.release_reservation(peer);
             let _ = self.events.send(Event::PeerState {
                 peer,
                 state: SessionState::Failed,
@@ -1259,7 +1181,6 @@ impl Actor {
         );
         record.abort_job();
         record.state = SessionState::Connecting;
-        record.deadline = Some(Instant::now() + self.pairing_timeout);
         if let Some(reply) = reply.take() {
             record.pending = Some(reply);
         }
@@ -1296,18 +1217,15 @@ impl Actor {
             return;
         };
         if record.state != SessionState::Pairing {
-            let error = NetError::Internal("no pairing in progress".to_string());
-            return fail_command(&self.events, error, reply);
+            return fail_command(&self.events, PairingError::NoActiveSession.into(), reply);
         }
         record.abort_job();
-        record.resolve(CommandOutcome::failure(NetError::Internal(
-            "pairing cancelled".to_string(),
-        )));
+        record.resolve(CommandOutcome::failure(
+            PairingError::NoActiveSession.into(),
+        ));
         record.pairing = None;
-        record.deadline = None;
         record.commit = None;
         record.state = SessionState::Idle;
-        self.release_reservation(peer);
         let _ = self.events.send(idle_event.clone());
         let _ = reply.send(CommandOutcome::success(vec![idle_event]));
     }
@@ -1389,7 +1307,6 @@ impl Actor {
         }
         self.controls.remove(&peer);
         self.introductions.remove(&peer);
-        self.release_reservation(peer);
         if let Some(plane) = self.data_plane.as_ref() {
             plane.remove_peer(peer);
         }
@@ -1447,14 +1364,12 @@ impl Actor {
                             if let Some(record) = self.sessions.get_mut(peer) {
                                 record.pairing = Some(pairing);
                                 record.job = None;
-                                record.deadline = Some(Instant::now() + self.pairing_timeout);
                                 record.resolve(CommandOutcome::success(events));
                             }
                         } else {
                             if let Some(record) = self.sessions.get_mut(peer) {
                                 record.pairing = Some(pairing);
                                 record.job = None;
-                                record.deadline = Some(Instant::now() + self.pairing_timeout);
                             }
                             self.dispatch_introduced_text(peer, kind, text).await;
                         }
@@ -1473,12 +1388,10 @@ impl Actor {
                             record.abort_job();
                             record.pairing = None;
                             record.job = None;
-                            record.deadline = None;
                             record.commit = None;
                             record.state = SessionState::Failed;
                             record.resolve(CommandOutcome::failure(error.clone()));
                         }
-                        self.release_reservation(peer);
                         if origin == PairingOrigin::Introduced {
                             let introducer = self.control_introducer(peer);
                             self.fail_introduction(peer, introducer, error);
@@ -1541,7 +1454,6 @@ impl Actor {
                         let commit = if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Connected;
                             record.job = None;
-                            record.deadline = None;
                             // The engine independently broadcasts `Connected`;
                             // include it here so the requesting CLI can report
                             // the completed transition.
@@ -1558,21 +1470,20 @@ impl Actor {
                         // temporary reservation. A write failure is surfaced
                         // but keeps the reservation so the still-connected
                         // address cannot be handed out again.
-                        match commit {
-                            Some(peers) => match self.merge_peers_and_persist(&peers) {
-                                Ok(()) => self.release_reservation(peer),
-                                Err(error) => {
-                                    warn!(
-                                        peer = %peer,
-                                        event = "roster_commit_failed",
-                                        category = "pairing",
-                                        error = %error,
-                                        "connected but could not persist the address book"
-                                    );
-                                    let _ = self.events.send(Event::Error(error));
-                                }
-                            },
-                            None => self.release_reservation(peer),
+                        if let Some(peers) = commit {
+                            // A successful commit promotes the reserved
+                            // address to a persisted peer; the merge above
+                            // already removed it from the reservation table.
+                            if let Err(error) = self.merge_peers_and_persist(&peers) {
+                                warn!(
+                                    peer = %peer,
+                                    event = "roster_commit_failed",
+                                    category = "pairing",
+                                    error = %error,
+                                    "connected but could not persist the address book"
+                                );
+                                let _ = self.events.send(Event::Error(error));
+                            }
                         }
                         let session_id = self
                             .introductions
@@ -1619,11 +1530,9 @@ impl Actor {
                         if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Failed;
                             record.job = None;
-                            record.deadline = None;
                             record.commit = None;
                             record.resolve(CommandOutcome::failure(error.clone()));
                         }
-                        self.release_reservation(peer);
                         if origin == PairingOrigin::Introduced {
                             let introducer =
                                 introduced_by.unwrap_or_else(|| self.control_introducer(peer));
@@ -2049,19 +1958,22 @@ impl Actor {
             .remove(&peer)
             .map(|session| session.session_id().to_string())
             .unwrap_or_default();
-        self.release_reservation(peer);
+        let mut failed_state = None;
         if let Some(record) = self.sessions.get_mut(peer) {
             if record.origin == PairingOrigin::Introduced {
                 record.abort_job();
                 record.pairing = None;
                 record.job = None;
-                record.deadline = None;
                 record.commit = None;
                 if record.state == SessionState::Pairing {
                     record.state = SessionState::Failed;
+                    failed_state = Some(SessionState::Failed);
                 }
                 record.resolve(CommandOutcome::failure(error.clone()));
             }
+        }
+        if let Some(state) = failed_state {
+            let _ = self.events.send(Event::PeerState { peer, state });
         }
         self.intro_stats.failed = self.intro_stats.failed.saturating_add(1);
         // `start_introduction` is the only place attempts are counted. Reading
@@ -2305,108 +2217,11 @@ impl Actor {
             _ => {}
         }
         record.state = state;
-        if matches!(state, SessionState::Closed | SessionState::Failed) {
-            record.deadline = None;
-        }
         if state == SessionState::Closed {
             self.controls.remove(&peer);
             if let Some(plane) = self.data_plane.as_ref() {
                 plane.remove_peer(peer);
             }
-        }
-        if matches!(state, SessionState::Closed | SessionState::Failed) {
-            self.release_reservation(peer);
-        }
-    }
-
-    fn expire_deadlines(&mut self) {
-        let now = Instant::now();
-        let expired: Vec<VirtualIp> = self
-            .sessions
-            .records
-            .iter()
-            .filter(|(_, record)| record.deadline.is_some_and(|deadline| deadline <= now))
-            .map(|(peer, _)| *peer)
-            .collect();
-
-        for peer in expired {
-            let Some((previous_state, origin, duration_ms)) =
-                self.sessions.records.get(&peer).map(|record| {
-                    (
-                        record.state,
-                        record.origin,
-                        record
-                            .started_at
-                            .map(|started| started.elapsed().as_millis() as u64)
-                            .unwrap_or(0),
-                    )
-                })
-            else {
-                continue;
-            };
-            // An introduced pairing step must fail the introduction cleanly:
-            // clear the session, emit IntroductionFailed, schedule backoff and
-            // stay retryable on the next roster/connection event (SPEC §9.6.3).
-            if previous_state == SessionState::Pairing && origin == PairingOrigin::Introduced {
-                let error = NetError::Pairing(PairingError::Timeout);
-                let introducer = self.control_introducer(peer);
-                warn!(
-                    peer = %peer,
-                    introducer = %introducer,
-                    event = "pairing_timeout",
-                    category = "pairing",
-                    duration_ms,
-                    error = %error,
-                    "introduced pairing step timed out"
-                );
-                self.fail_introduction(peer, introducer, error);
-                let state = self.sessions.state(peer);
-                let _ = self.events.send(Event::PeerState { peer, state });
-                continue;
-            }
-
-            let Some(record) = self.sessions.records.get_mut(&peer) else {
-                continue;
-            };
-            record.abort_job();
-            record.pairing = None;
-            record.deadline = None;
-            // A timed-out invitation never commits an address (ticket 026).
-            record.commit = None;
-            // A pairing step (INVITE/REPLY/confirm wait) returns to `Idle`
-            // (SPEC §9.1); a hung connect phase is a terminal failure (§6.4).
-            record.state = timed_out_state(previous_state);
-            let error = NetError::Pairing(PairingError::Timeout);
-            record.resolve(CommandOutcome::failure(error.clone()));
-            let state = record.state;
-            if state == SessionState::Idle {
-                if let Some(plane) = self.data_plane.as_ref() {
-                    plane.remove_peer(peer);
-                }
-            }
-            // A timeout never commits the temporary address (ticket 027).
-            self.release_reservation(peer);
-            if previous_state == SessionState::Pairing {
-                warn!(
-                    peer = %peer,
-                    event = "pairing_timeout",
-                    category = "pairing",
-                    duration_ms,
-                    error = %error,
-                    "pairing step timed out"
-                );
-            } else {
-                warn!(
-                    peer = %peer,
-                    event = "connection_timeout",
-                    category = "session",
-                    duration_ms,
-                    error = %error,
-                    "transport establishment timed out"
-                );
-            }
-            let _ = self.events.send(Event::Error(error));
-            let _ = self.events.send(Event::PeerState { peer, state });
         }
     }
 
@@ -2843,7 +2658,7 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn cancelling_an_invite_does_not_write_and_the_peer_can_be_invited_again() {
+    async fn cancelling_an_invite_does_not_write_and_keeps_the_address_reserved() {
         let net = Arc::new(MockNet::default());
         let dir = unique_dir("cancel-invite");
         let path = dir.join("config.toml");
@@ -2866,13 +2681,20 @@ level = "debug"
                 .expect("load after cancel")
                 .peers
                 .is_empty(),
-            "a cancelled invitation must not consume an address"
+            "a cancelled invitation must not persist a peer"
         );
+        let status = status_of(&node).await;
+        assert_eq!(
+            status.reservations.len(),
+            1,
+            "cancelling the pairing session must not release the reserved address (ticket 031/033)"
+        );
+        assert_eq!(status.reservations[0].peer, peer);
 
-        // The same address is allocated again after the cancellation.
+        // The address stays occupied, so a new invitation gets the next slot.
         let again = node.handle.execute(Command::CreateNewInvite).await;
         assert!(again.error.is_none());
-        assert_eq!(invite_peer(&again), peer);
+        assert_eq!(invite_peer(&again), ip("10.77.0.3"));
 
         node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
@@ -2929,7 +2751,7 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn cancelling_a_reserved_invite_returns_its_address_to_the_pool() {
+    async fn cancelling_a_reserved_invite_keeps_the_address_reserved() {
         let net = Arc::new(MockNet::default());
         let dir = unique_dir("cancel-reservation");
         let path = dir.join("config.toml");
@@ -2943,13 +2765,14 @@ level = "debug"
 
         let cancel = node.handle.execute(Command::CancelPairing { peer }).await;
         assert!(cancel.error.is_none());
-        assert!(
-            status_of(&node).await.reservations.is_empty(),
-            "cancelling must release the temporary address"
+        assert_eq!(
+            status_of(&node).await.reservations.len(),
+            1,
+            "only an explicit reservation cancel/delete releases the address, not ending the pairing session"
         );
 
         let again = node.handle.execute(Command::CreateNewInvite).await;
-        assert_eq!(invite_peer(&again), ip("10.77.0.2"));
+        assert_eq!(invite_peer(&again), ip("10.77.0.3"));
 
         node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
@@ -3068,61 +2891,43 @@ level = "debug"
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[tokio::test]
-    async fn timed_out_invites_are_not_persisted_and_can_be_reused() {
+    /// Ticket 031: manual pairing has no application-level timeout. A REPLY
+    /// arriving ten "minutes" later must still complete the same session, and
+    /// the reserved address must not be released in the meantime.
+    #[tokio::test(start_paused = true)]
+    async fn manual_pairing_has_no_application_timeout() {
         let net = Arc::new(MockNet::default());
-        let dir = unique_dir("timeout-reservation");
-        let path = dir.join("config.toml");
-        seed_config_file(&path, &creator_config());
-        let node =
-            spawn_node_persistent_timeout(&net, creator_config(), &path, Duration::from_millis(50));
+        let node = spawn_node(&net, creator_config());
 
         let first = node.handle.execute(Command::CreateNewInvite).await;
-        assert_eq!(invite_peer(&first), ip("10.77.0.2"));
-        let handle = node.handle.clone();
-        wait_until("the invitation reservation to expire", move || {
-            let handle = handle.clone();
-            Box::pin(async move { status_of_handle(&handle).await.reservations.is_empty() })
-        })
-        .await;
-        assert!(
-            crate::config::load_config(&path)
-                .expect("load after timeout")
-                .peers
-                .is_empty(),
-            "a timed-out invitation must not persist a peer"
-        );
+        assert!(first.error.is_none(), "{:?}", first.error);
+        let peer = invite_peer(&first);
+        assert_eq!(peer, ip("10.77.0.2"));
 
-        let again = node.handle.execute(Command::CreateNewInvite).await;
-        assert_eq!(invite_peer(&again), ip("10.77.0.2"));
+        // Advancing well past the old 120 s step limit must not expire the
+        // session or return the address to the pool.
+        tokio::time::advance(Duration::from_secs(600)).await;
+        tokio::task::yield_now().await;
+        let status = status_of(&node).await;
+        assert_eq!(
+            status.reservations.len(),
+            1,
+            "no timeout may release the invitation reservation"
+        );
+        assert_eq!(status.reservations[0].peer, peer);
+
+        // The late REPLY is accepted by the same pairing session.
+        let reply = encode_pairing_text("reply", peer);
+        let submitted = node
+            .handle
+            .execute(Command::Pair {
+                peer,
+                action: PairAction::SubmitReply { reply },
+            })
+            .await;
+        assert!(submitted.error.is_none(), "{:?}", submitted.error);
 
         node.handle.shutdown().await;
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn process_restart_discards_temporary_reservations() {
-        let net = Arc::new(MockNet::default());
-        let dir = unique_dir("restart-reservation");
-        let path = dir.join("config.toml");
-        seed_config_file(&path, &creator_config());
-
-        let first_node = spawn_node_persistent(&net, creator_config(), &path);
-        let first = first_node.handle.execute(Command::CreateNewInvite).await;
-        assert_eq!(invite_peer(&first), ip("10.77.0.2"));
-        first_node.handle.shutdown().await;
-        assert!(crate::config::load_config(&path)
-            .expect("load after shutdown")
-            .peers
-            .is_empty());
-
-        // A new actor only knows the persisted configuration, so `.2` is free.
-        let second_node = spawn_node_persistent(&net, creator_config(), &path);
-        let again = second_node.handle.execute(Command::CreateNewInvite).await;
-        assert_eq!(invite_peer(&again), ip("10.77.0.2"));
-
-        second_node.handle.shutdown().await;
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
@@ -3289,8 +3094,17 @@ level = "debug"
             .resolve_invite_address(None)
             .expect_err("a control stream without a roster is not a fresh book");
         assert!(
-            matches!(&error, NetError::Internal(message) if message.contains("地址簿尚未合并")),
+            matches!(
+                &error,
+                NetError::Pairing(PairingError::NotReady(message))
+                    if message.contains("地址簿尚未合并")
+            ),
             "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            error.exit_code(),
+            5,
+            "an unmerged roster is a user-correctable pairing condition"
         );
 
         actor
@@ -3445,11 +3259,13 @@ level = "debug"
             })
             .await;
         match outcome.error {
-            Some(NetError::Internal(message)) => {
-                assert!(
-                    message.contains("no pairing in progress"),
-                    "unexpected message: {message}"
+            Some(error @ NetError::Pairing(PairingError::NoActiveSession)) => {
+                assert_eq!(
+                    error.exit_code(),
+                    5,
+                    "no session must not be internal (exit 7)"
                 );
+                assert!(error.to_string().contains("重新执行 invite"), "{error}");
             }
             other => panic!("expected a no-session rejection, got {other:?}"),
         }
@@ -3464,11 +3280,13 @@ level = "debug"
         let (handle, peer) = fixture();
         let outcome = handle.execute(Command::Disconnect { peer }).await;
         match outcome.error {
-            Some(NetError::Internal(message)) => {
-                assert!(
-                    message.contains("not connected"),
-                    "unexpected message: {message}"
+            Some(error @ NetError::Pairing(PairingError::NotConnected)) => {
+                assert_eq!(
+                    error.exit_code(),
+                    5,
+                    "an idle peer must not be reported as an internal error"
                 );
+                assert!(error.to_string().contains("peer 未连接"), "{error}");
             }
             other => panic!("expected a not-connected rejection, got {other:?}"),
         }
@@ -3502,10 +3320,9 @@ level = "debug"
     fn duplicate_pairing_replaces_the_previous_session() {
         let mut table = SessionTable::new();
         let peer = ip("10.77.0.2");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let (first, previous) = table.start_pairing(peer, deadline).unwrap();
+        let (first, previous) = table.start_pairing(peer).unwrap();
         assert!(previous.is_none());
-        let (second, previous) = table.start_pairing(peer, deadline).unwrap();
+        let (second, previous) = table.start_pairing(peer).unwrap();
         assert!(previous.is_some());
         assert_ne!(first, second);
         assert_eq!(table.records.len(), 1);
@@ -3548,15 +3365,6 @@ level = "debug"
         ] {
             assert!(ensure_disconnectable(state).is_ok(), "state {state:?}");
         }
-    }
-
-    #[test]
-    fn pairing_steps_time_out_to_idle_and_connect_to_failed() {
-        assert_eq!(timed_out_state(SessionState::Pairing), SessionState::Idle);
-        assert_eq!(
-            timed_out_state(SessionState::Connecting),
-            SessionState::Failed
-        );
     }
 
     #[tokio::test]
@@ -3884,17 +3692,6 @@ level = "debug"
         config: NetworkConfig,
         path: &std::path::Path,
     ) -> TestNode {
-        spawn_node_persistent_timeout(net, config, path, PAIRING_TIMEOUT)
-    }
-
-    /// Like [`spawn_node_persistent`] with an explicit pairing step timeout, so
-    /// tests can exercise reservation expiry without waiting 120 seconds.
-    fn spawn_node_persistent_timeout(
-        net: &Arc<MockNet>,
-        config: NetworkConfig,
-        path: &std::path::Path,
-        pairing_timeout: Duration,
-    ) -> TestNode {
         let self_ip = config.virtual_ip;
         let io = MockIo::new();
         let (events, _events_rx) = broadcast::channel(256);
@@ -3911,7 +3708,6 @@ level = "debug"
             config,
             plane,
             events,
-            pairing_timeout,
             Some(path.to_path_buf()),
             None,
             backend,
@@ -4246,7 +4042,6 @@ level = "debug"
             engine_events,
             engine: EngineState::Running,
             sessions: SessionTable::new(),
-            pairing_timeout: PAIRING_TIMEOUT,
             backend: Arc::new(MockPairingBackend {
                 net: Arc::new(MockNet::default()),
             }),
@@ -4338,7 +4133,6 @@ level = "debug"
             record.state = SessionState::Pairing;
             record.origin = PairingOrigin::Introduced;
             record.introduced_by = Some(introducer);
-            record.deadline = Some(Instant::now() + Duration::from_secs(60));
         }
 
         // `forward_control` has no path to the target, so the reject's author
@@ -4388,7 +4182,7 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn introduced_pairing_timeout_fails_the_introduction_and_allows_retry() {
+    async fn introduced_pairing_failure_fails_the_introduction_and_allows_retry() {
         let target = ip("10.77.0.2");
         let introducer = ip("10.77.0.3");
         let (mut actor, mut events) =
@@ -4398,7 +4192,7 @@ level = "debug"
             IntroSession::Creator {
                 target,
                 introducer,
-                session_id: "session-timeout".to_string(),
+                session_id: "session-failure".to_string(),
             },
         );
         actor.introduced_by.insert(target, introducer);
@@ -4413,10 +4207,20 @@ level = "debug"
             record.origin = PairingOrigin::Introduced;
             record.introduced_by = Some(introducer);
             record.pairing_id = 1;
-            record.deadline = Some(Instant::now() - Duration::from_millis(1));
         }
 
-        actor.expire_deadlines();
+        // Failure is driven by a control message, not by an application-level
+        // 120 s pairing step timeout.
+        let reject = ControlMessage::new(
+            "reject-failure",
+            introducer,
+            target,
+            ControlBody::PairReject {
+                session_id: "session-failure".to_string(),
+                reason: "test rejection".to_string(),
+            },
+        );
+        actor.handle_pair_reject(introducer, reject, "test rejection".to_string());
 
         let mut failed = None;
         let mut peer_state = None;
@@ -4434,8 +4238,8 @@ level = "debug"
         }
         assert_eq!(
             failed,
-            Some((target, introducer, "session-timeout".to_string())),
-            "the timeout must surface an IntroductionFailed with its session id"
+            Some((target, introducer, "session-failure".to_string())),
+            "the failure must surface an IntroductionFailed with its session id"
         );
         assert_eq!(
             peer_state,
@@ -4447,7 +4251,6 @@ level = "debug"
         assert_eq!(record.state, SessionState::Failed);
         assert_eq!(record.origin, PairingOrigin::Introduced);
         assert_eq!(record.introduced_by, Some(introducer));
-        assert!(record.deadline.is_none());
         assert!(!actor.introductions.contains_key(&target));
         assert_eq!(
             actor.intro_attempts.get(&target),
@@ -4475,8 +4278,7 @@ level = "debug"
         let path = dir.join("config.toml");
         let b_config = test_config("10.77.0.5", &["10.77.0.1"]);
         seed_config_file(&path, &b_config);
-        // A short timeout proves the failure path without waiting 120 s.
-        let b = spawn_node_persistent_timeout(&net, b_config, &path, Duration::from_millis(500));
+        let b = spawn_node_persistent(&net, b_config, &path);
         manual_pair(&a, &b).await;
 
         let creator = ip("10.77.0.3");
@@ -4501,6 +4303,27 @@ level = "debug"
             .cloned()
             .expect("B has a control mailbox for A");
         sender.send(message).await.expect("inject offer");
+        wait_until("the introduced offer to start", {
+            let handle = b.handle.clone();
+            move || {
+                let handle = handle.clone();
+                Box::pin(async move { status_of_handle(&handle).await.introduction.started >= 1 })
+            }
+        })
+        .await;
+
+        // Explicitly fail the introduced session with a control rejection;
+        // ticket 031 has no application-level pairing timeout to rely on.
+        let reject = ControlMessage::new(
+            "reject-no-orphan-1",
+            a.ip,
+            b.ip,
+            ControlBody::PairReject {
+                session_id: "s-no-orphan".to_string(),
+                reason: "test rejection".to_string(),
+            },
+        );
+        sender.send(reject).await.expect("inject reject");
 
         wait_until("the introduced offer to fail", {
             let handle = b.handle.clone();
