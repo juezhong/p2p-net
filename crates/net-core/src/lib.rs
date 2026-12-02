@@ -19,6 +19,7 @@ pub mod packet;
 pub mod pairing;
 pub mod pending;
 pub mod redact;
+pub mod roster;
 pub mod sdk_link;
 pub mod sys;
 #[cfg(target_os = "linux")]
