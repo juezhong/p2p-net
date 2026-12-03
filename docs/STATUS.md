@@ -2,6 +2,15 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
 
+## 2026-12-03：rc.11 票 049 崩溃检测加速（`feat/049-crash-detection`，未发布）
+
+- 基线：集成分支 `feat/v0.1-rc11` @ `4f1ac5d`；实现分支 `feat/049-crash-detection`，提交 `14fc22b`（core）及本分支后续提交。未推送、未合并、未发布；票 049 由编排方在合并后关闭。
+- 变更：`transport_tuning()` 在既有 DATAGRAM 缓冲之外设置 `keep_alive_interval = 10 s`、`max_idle_timeout = 30 s`（SDK 校验要求 idle ≥ 30 s 且 ≥ 3×keepalive）。该函数由 `Pairing::connect` 用于 bootstrap QUIC 与 managed link，因此两侧共享同一传输判定。未修改/复制 `p2p-sdk`，未新增应用层心跳或配对/连接超时。优雅退出仍由 `GoingAway` 或应用关闭码 0 在秒级处理，不等 idle timeout。
+- 测试：`sdk_link` 单测断言精确值 10 s/30 s 并调用 SDK `validate()` 验证边界；`netns_actor` 第 3 个会话扩展为在 `SIGKILL` 后于 40 s 预算内实际观察到 `Reconnecting`（本次 32.0 s），期间及之后未出现 `PeerLeft`/`Closed`/`remote_left`，保留“前 3 s 不误判”的保证；两次优雅 `SIGTERM` 仍在约 2.1 s 自动离线且不进入 `Reconnecting`。
+- 自动化（Linux x86_64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **569**（net-core 单元 402、net-cli 单元 136、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`netns_actor` 1（实际运行约 41 s）、`quic_loopback` 6），0 failed / 0 ignored。两个 netns 测试均真实执行，未跳过。
+- 文档：SPEC §9.4 记录检测上限（QUIC idle timeout 30 s + 10 s keepalive，非应用层超时；优雅退出不受影响）与 §12.2 第 4 项；README 同步该边界。
+- 未验证/残余：本轮只有自动化与 netns 证据，**没有新的真实双机测量**；真机时延与跨网络抖动取舍仍归票 015。更短的 idle 会让“链路很卡但仍在传输”的连接更早进入 `Reconnecting`（本地判定策略，不改变数据面语义）。对端引擎重启后的自动恢复仍属票 050。
+
 ## 2026-12-03：v0.1.0-rc.10 发布（已合并 `main`）
 
 - tag `v0.1.0-rc.10` → `778b9ed`（merge `feat/v0.1-rc10`，父提交 `ef06fb9`）；`main`、`feat/v0.1-rc10` 与 tag 均已推送。Release run `47060255293` 成功（gnu/musl build + publish）。
