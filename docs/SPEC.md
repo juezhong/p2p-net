@@ -1010,7 +1010,7 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
   - `--protocol-version 1`：GUI↔引擎管道协议版本。
   - `--config <绝对 config.toml>`、`--data-dir <绝对目录>`、`--log-dir <绝对目录>`。
   - 可选 `--display-name <名字>`：GUI 保存在 HKCU 的本机显示名；提权引擎运行在另一管理员账户时无法可靠读取 GUI 的 HKCU，因此由 GUI 显式传入。引擎经 `sanitize_display_name` 后作为 `EngineOptions.hostname`，缺省使用系统 hostname。该参数只影响显示名，不进入配置 schema。
-- `net-engine.exe --version` 不要求提权，输出 `net-engine <version> (protocol <n>)`，供 GUI 的 UAC 前 preflight 与 CI 使用。`--cleanup --tun-name <name>` 只供卸载彻底清理（§18.8.5），不建管道、不启动数据面。
+- `net-engine.exe --version` 不要求提权，输出 `net-engine <version> (protocol <n>)`，供 GUI 的 UAC 前 preflight 与 CI 使用。`--cleanup`（配合 `--config`/`--data-dir`/`--tun-name` 与可选 `--result-file`）只供卸载彻底清理（§18.8.5），不建管道、不启动数据面。
 - **UAC 前 preflight（GUI）**：配置解析/`validate()`、引擎文件存在、`engine_version` 与管道 `protocol_version` 精确匹配、WebView2 可用、数据/日志目录可写；失败显示明确错误并留在“已配置”，**不弹 UAC**。
 - 引擎拒绝 UNC 路径、reparse point、符号链接、相对路径与非普通文件/目录；失败退出码 2。
 
@@ -1185,7 +1185,8 @@ pub struct UiError {
 ```
 
 - `NetError::ui()` 覆盖 core 错误；UAC 取消、IPC 握手/协议不匹配、preflight 失败、数据目录错误等由引擎/GUI 适配层构造同一形状。
-- 稳定码示例：`config.invalid`、`config.io`、`config.persist`、`config.reservation_store`、`tun.permission`、`tun.device_busy`、`tun.wintun_load`、`tun.address_not_ready`、`tun.mtu_mismatch`、`tun.io`、`route.conflict`、`pairing.rejected`、`pairing.no_active_session`、`pairing.already_connected`、`transport.no_direct_path`、`transport.reconnect_exhausted`、`engine.not_running`、`engine.not_elevated`、`engine.preflight_failed`、`engine.already_running`、`engine.runtime_fatal`、`engine.cleanup_incomplete`、`engine.lifecycle_command`、`ipc.pipe`、`ipc.handshake`、`ipc.protocol_mismatch`、`ipc.line_too_long`、`uac.cancelled`、`data_dir.invalid`、`data_dir.not_writable`。
+- 稳定码示例：`config.invalid`、`config.io`、`config.persist`、`config.reservation_store`、`tun.permission`、`tun.device_busy`、`tun.wintun_load`、`tun.address_not_ready`、`tun.mtu_mismatch`、`tun.io`、`route.conflict`、`pairing.rejected`、`pairing.no_active_session`、`pairing.already_connected`、`transport.no_direct_path`、`transport.reconnect_exhausted`、`engine.not_running`、`engine.stop_required`、`engine.busy`、`engine.not_elevated`、`engine.preflight_failed`、`engine.already_running`、`engine.runtime_fatal`、`engine.cleanup_incomplete`、`engine.lifecycle_command`、`ipc.pipe`、`ipc.handshake`、`ipc.protocol_mismatch`、`ipc.line_too_long`、`ipc.busy`、`uac.cancelled`、`data_dir.invalid`、`data_dir.not_writable`。
+- `engine.not_running` 只表示“引擎当前未运行”；配置写入要求先停止引擎时返回 `engine.stop_required`，启动/停止过渡中拒绝操作时返回 `engine.busy`（两者均为 GUI 侧稳定码，不经过管道，因此不触发管道协议版本升级）。
 - `code` 是 API 契约，新增/改名要升管道协议版本；`message_zh` 可改文案不改 code；`detail` 必须沿用 `Redaction`，不泄露 INVITE/REPLY/凭证/nonce/密钥/公网地址。
 
 #### 18.4.5 平台裁剪与 Linux 不变
@@ -1210,7 +1211,7 @@ pub struct UiError {
 - tunnel type 固定 `"P2PNet"`；**确定性 GUID** 由 `tun_name` 经固定 namespace 的 UUIDv5 派生，保证同一配置每次启动 NLA 稳定；不使用 `network.name`（它只是展示名）。
 - 启动先 `Adapter::open(tun_name)`，不直接 create，避免 Wintun 在重名时把别人的适配器改名为 “name 1/2…”：
   1. 不存在 → `Adapter::create(name, "P2PNet", guid)`。
-  2. 存在且名称 + 确定性 GUID/tunnel type 匹配，且无活会话/无本进程互斥量持有者 → 视为上次崩溃残留，关闭/删除后重新创建。
+  2. 存在且名称 + 确定性 GUID/tunnel type 匹配，且无活会话/无本进程互斥量持有者 → 视为上次崩溃残留：关闭句柄后必须**显式删除该设备实例**（与 `--cleanup` 相同的 `DIF_REMOVE` 路径），再重新创建。仅关闭 `Adapter::open` 的句柄不会删除设备，名称仍被占用，不能据此直接 `create`。
   3. 存在但无法确认属于本产品，或会话被占用 → `tun.device_busy`，不删除、不重命名他人适配器。
   4. create 后校验实际名称/GUID；若 Wintun 仍发生重命名，删除刚创建的适配器并失败，不留下 “name 1”。
 - **绝不枚举并删除所有 Wintun 适配器**；WireGuard、Tailscale 等也在使用 Wintun。残留清理只按“名称 + 确定性 GUID + tunnel type”限定范围；无法确认时保守失败并给出人工清理指引。
@@ -1269,7 +1270,7 @@ pub struct UiError {
 - 离线 `reserve`/`reserve ack` 仅允许**本机为初始 `.1` 且 peers 为空**（§18.6.5）；其余节点/已有 peer 必须引擎运行。
 - 原子写：同目录临时文件 → 解析/校验 → rename；拒绝跟随 reparse point/symlink；校验父目录属主。
 - Windows 文件权限等价 Linux 0600：仅当前用户 + `SYSTEM` 可读写；提权引擎创建/改写后的文件必须仍可被中完整性 GUI 读写。具体用显式 DACL/完整性标签还是验证继承，属【未验证】，由 §18.11 真机覆盖。
-- 引擎写用户文件时以 **GUI 调用者身份**写盘（`ImpersonateNamedPipeClient` + `RevertToSelf`），覆盖 over-the-shoulder 场景；impersonation 失败即失败，不回退到管理员身份。具体校验/失败语义归实现票。
+- 引擎写用户文件时以 **GUI 调用者身份**写盘（SPEC §18.6.3，覆盖 over-the-shoulder 场景）：握手期间对已连接的管道调用 `ImpersonateNamedPipeClient`，用 `OpenThreadToken` + `DuplicateTokenEx` 复制一个 impersonation token，然后 `RevertToSelf`；此后每次运行时的 `config.toml`/`reservations.toml` 原子写都在同一线程上执行 `SetThreadToken(token)` → 写入 → `RevertToSelf`，期间不得 `.await`。获取/复制 token、`SetThreadToken` 或 `RevertToSelf` 失败时，该次写入直接失败（`config.persist`），**绝不回退到管理员身份**；Linux CLI 不启用该层。`ConfigStore`（`FileConfigStore` + `CallerIdentity` seam）是平台无关的写入边界，Linux 既有原子写与 `owner` 恢复语义不变。真实 Windows 令牌/ACL/跨用户写盘行为仍归 §18.11 真机验证。
 
 #### 18.6.4 互操作与持久化边界
 
@@ -1364,7 +1365,7 @@ pub struct UiError {
 
 #### 18.7.6 修改/删除配置与诊断
 
-- `已配置 · 未启动` 提供“修改配置”：v1 只改本机显示名（不是身份），其他字段只读；保存写 `config.toml`。运行中不允许改配置，需先停止网络。
+- `已配置 · 未启动` 提供“修改配置”：v1 只改本机显示名（不是身份），其他字段只读；保存写 `config.toml`。运行中不允许改配置，需先停止网络。成员 `label` 在 v1 UI 中只读；嵌入/引擎 API 仍保留 `RenamePeer`（协议命令），但**不得**作为 v1 配置编辑入口暴露。
 - “删除配置”二次确认后删除 `config.toml`，回到未配置；`reservations.toml` **不自动删除**，对话框明确说明，清理入口放在诊断覆盖层（二次确认）。删除不触碰日志。
 - 诊断覆盖层：引擎状态、peer 状态/统计/丢弃计数、有效 MTU、`event_seq`、`instance_id`、版本、数据/日志路径、导出诊断包、清理遗留预留文件。错误详情与敏感文本沿用 CLI 脱敏；不显示 INVITE/REPLY/凭证/nonce。
 
@@ -1419,12 +1420,14 @@ pub struct UiError {
 #### 18.8.5 卸载与彻底清理
 
 - 默认保留用户配置/数据目录；应用目录与 `logs` 删除。
-- 卸载提供**默认勾选的“彻底清理（需要管理员）”**，触发一次 UAC。清理由安装器调用 `net-engine.exe --cleanup --tun-name <name>` 执行（`--cleanup` 不建管道、不启动数据面，只做适配器/驱动清理）：
-  1. 确认引擎未运行；运行中则中止并提示。
-  2. 只删除 p2p-net 自己的适配器（按 `tun_name` + 确定性 GUID/tunnel type 限定）。
-  3. 若系统没有其他 Wintun 适配器，调用 Wintun 驱动卸载 API（如 `WintunDeleteDriver`）移除驱动包。
-  4. 有其他 Wintun 用户（WireGuard/Tailscale 等）或删除失败 → 只删自己的适配器、保留共享驱动并明确提示；绝不 force 删除别人的驱动。
-  5. 删除应用目录与日志；配置/数据目录保留。
+- 卸载提供**默认勾选的“彻底清理（需要管理员）”**，触发一次 UAC。清理由安装器调用 `net-engine.exe --cleanup` 执行（`--cleanup` 不建管道、不启动数据面，只做适配器/驱动清理）：
+  1. 确定 TUN 名：按优先级接收且只接受 **`--config <绝对 config.toml>`**、`--data-dir <绝对目录>`（读 `<dir>\config.toml`）或 `--tun-name <name>` 之一；前两者从用户真实配置的 `[tun] name` 派生。安装器在 HKCU 无配置时才退回默认 `p2pnet0`；有配置时不得猜测默认名。
+  2. 确认引擎未运行；运行中则中止并提示。
+  3. 只删除 p2p-net 自己的适配器（按 `tun_name` + 确定性 GUID/tunnel type 限定）。
+  4. 若系统没有其他 Wintun 适配器，调用 Wintun 驱动卸载 API（如 `WintunDeleteDriver`）移除驱动包。
+  5. 有其他 Wintun 用户（WireGuard/Tailscale 等）或删除失败 → 只删自己的适配器、保留共享驱动并明确提示；绝不 force 删除别人的驱动。
+  6. 删除应用目录与日志；配置/数据目录保留。
+- 结果回报：`ExecShellWait` 不返回提权子进程的退出码，因此 `--cleanup` 必须支持 **`--result-file <绝对路径>`**，在退出前（包括退出码 12/16）写入首行 `ok` 或 `failed` 及详情。安装器先删除旧结果文件，再运行清理，读取该文件：只有首行 `ok` 才显示成功；文件缺失、不可读或首行为 `failed` 一律显示“清理未完成”并给出手动清理指引，绝不把 UAC 取消或退出码 12/16 当作成功。
 - 用户取消 UAC：仍删除应用文件，驱动/适配器保留，卸载器说明如何手动清理（设备管理器 / `pnputil`）；不假装已清干净。
 - 残留适配器：正常停止时引擎已删除；崩溃残留按 §18.5.2 在下次引擎启动时限定清理；彻底清理覆盖卸载场景。
 - 不删除 `HKCU\Software\p2p-net\DataDir` 与数据目录；若数据目录位于安装目录内（默认 `<install>\data`），卸载器必须跳过该子目录，不随应用目录删除。彻底删除数据需用户手动删目录（卸载器说明路径）。

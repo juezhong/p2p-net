@@ -2,6 +2,18 @@
 
 > 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片、票 058 的启动/停止、UAC 与运行面板、票 059 的添加成员/配对与 peer 行、票 060 的边界状态/恢复/诊断导出/离线预留、票 061 的 NSIS 安装包配置/hook/CI，以及票 062 的卸载彻底清理与共享 Wintun 驱动保护（均未真机验证；未构建 setup.exe）；跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
 
+## 2026-12-03：v0.2 双轴评审修复（源码/测试；真机未验证）
+
+- SPEC §18.6.3 impersonation：引擎在握手时 `ImpersonateNamedPipeClient` → `OpenThreadToken` + `DuplicateTokenEx` → `RevertToSelf` 复制 GUI 调用者 token；运行时 peer/reservation 写统一经 `net-core::embedded::ConfigStore`（新增 `CallerIdentity` seam，`FileConfigStore::with_caller_identity`），每次同步原子写前 `SetThreadToken`、写后 `RevertToSelf`，期间不 `.await`。impersonation 失败/无法恢复身份时写失败（`config.persist`），绝不回退管理员身份。Linux CLI 路径（直接 `write_peers_atomic`/`ReservationBook::save` + `owner`）逐项不变。平台无关 seam 有 Linux 单测（失败不落盘）；真实令牌、ACL 与 over-the-shoulder 写盘仍必须在 Win10/11 真机验证（§18.11）。
+- SPEC §18.8.5 卸载 TUN 名：`--cleanup` 现在接受且只接受 `--config <绝对 config.toml>`、`--data-dir <目录>`（读 `<dir>\config.toml`）或 `--tun-name` 之一；前两者从用户真实配置派生 `[tun] name`。NSIS hook 读取 `HKCU\Software\p2p-net\DataDir` 并传 `--config`，仅在 `config.toml` 不存在时退回 `p2pnet0`。
+- SPEC §18.8.5 结果回报：`ExecShellWait` 不返回提权子进程退出码；`--cleanup --result-file <绝对路径>` 在退出前（含 12/16）写入首行 `ok` 或 `failed`，hook 读取该文件并只在 `ok` 时显示成功，否则显示“清理未完成”与设备管理器/`pnputil` 手动指引。语言文件新增 `p2pnetCleanupIncomplete`。
+- SPEC §18.7.6 收敛：移除 v1 GUI 的成员 label 编辑（`rename_peer` Tauri command/前端输入）；成员 label 在 UI 只读，`RenamePeer` 仅保留在嵌入/引擎 API。
+- SPEC §18.5.2 残留适配器：确认属于本机（名称 + 确定性 GUID + `P2PNet Tunnel` 描述、无活会话）的残留不再只关闭句柄，而是经与 `--cleanup` 相同的 `DIF_REMOVE` 删除设备实例后再 create；身份不明或会话占用仍保守返回 `tun.device_busy`，绝不触碰其他产品适配器。真实删除路径为真机-only。
+- SPEC §18.3.2/§18.4.3：`CommandResult.event_seq` 只在命令实际产生 `outcome.events` 时返回；错误且无事件返回 `null`，不再借用全局最后序号。
+- 错误/常量整理：`engine.not_running` 仅表示引擎未运行；新增 `engine.stop_required`（先停止网络）与 `engine.busy`（启动/停止过渡）并写入 §18.4.4。`NetError::EngineNotRunning` 替代 `"not running"` 字符串匹配；GUI 退出码改用 `exit_code` 常量；重复的 `QueryStatus + ipc.busy` 重试抽成单一 helper；`PIPE_NAME_PREFIX`、`wide`、`hex_lower` 去重；删除空的 `focus_requested()`。
+- 文档：`docs/STATUS.md` 两处把 Wintun **ZIP** 哈希误写为运行时 **DLL** 哈希的问题已改为 `e5da8447…afce`，并明确 ZIP `07c25618…4ef51` 只用于下载校验。
+- 门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、GUI `npm ci && npm run build && npm test`、GUI core cargo 测试、Windows-GNU `clippy -p net-core`（lib）、`clippy -p net-engine --all-targets --features test-tun`、`clippy gui --workspace --all-targets` 均通过（Windows-GNU 仅编译）。真实 UAC/令牌/ACL/Wintun/NSIS 运行仍为真机-only（063）。
+
 ## 2026-12-03：票 062 卸载彻底清理与共享 Wintun 驱动保护（仅有源码；真机未验证）
 
 - 有源码（`net-core::tun::wintun_policy`）：纯策略新增 `DriverCleanup`/`driver_cleanup_decision`（仅“其他 Wintun 适配器数量为 0”才允许卸载共享驱动）、“其他设备计数排除自己的确定性 GUID”、Wintun SWD/ROOT 实例 ID 的 GUID 解析，以及“确定性 GUID + `P2PNet Tunnel` 描述”双重身份判定；全部在 Linux 单测覆盖。
@@ -68,7 +80,7 @@
 - Windows build（`winver` / `Get-ComputerInfo | Select WindowsProductName,WindowsVersion,OsBuildNumber`）：
 - 硬件/网络类型：LAN 直连 / 家庭 NAT（至少各一次）；对端 Linux 主机与 v0.1.0 资产名/SHA256：
 - 角色方向：Windows 创建 → Linux 加入；Linux 创建 → Windows 加入（各一次）
-- 前提：Windows **管理员终端**（harness 继承提权令牌再拉起引擎；否则引擎按设计退出 10）；官方 AMD64 `wintun.dll` 0.14.1（SHA256 `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`）必须与 `--engine` 指定的 `net-engine.exe` 同目录，否则 UAC 后 preflight 以 `tun.*` 失败。
+- 前提：Windows **管理员终端**（harness 继承提权令牌再拉起引擎；否则引擎按设计退出 10）；官方 AMD64 `wintun.dll` 0.14.1（运行时校验 SHA256 `e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce`；ZIP 包哈希是另一个值）必须与 `--engine` 指定的 `net-engine.exe` 同目录，否则 UAC 后 preflight 以 `tun.*` 失败。
 - 命令（Windows 管理员终端，源码构建）：
   ```powershell
   cargo build -p net-engine --features test-tun
@@ -150,7 +162,7 @@
 
 - 有源码：`net-core` 的 Windows 占位已替换为真实 `WintunProvider`（实现 `embedded::TunProvider`）；新增平台无关 `tun::wintun_policy`（UUIDv5 GUID、路由冲突判定、DLL SHA256 解码、适配器归属判定），因此纯策略可在 Linux/CI 单测。
 - 依赖决策：`wintun-bindings` 精确锁定 `=0.7.40`，启用 `async`（`AsyncSession`）与 `verify_binary_signature`（Authenticode 签名者 WireGuard LLC）；`windows-sys` 增加 `Win32_NetworkManagement_IpHelper`、`Win32_NetworkManagement_Ndis`、`Win32_Networking_WinSock`、`Win32_System_LibraryLoader`。IP Helper 调用全部在 `cfg(windows)` 内。
-- DLL：安装目录绝对路径加载 `<exe>\wintun.dll`；每次打开前校验 SHA256 `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`，`SetDefaultDllDirectories` 仅作加载失败兜底。Authenticode 状态：委托 `wintun-bindings` 在加载时验证签名者；本机（Linux）无法执行，未验证。
+- DLL：安装目录绝对路径加载 `<exe>\wintun.dll`；每次打开前校验 SHA256 `e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce`（运行时 DLL 哈希；`07c25618…4ef51` 只用于下载 ZIP 包校验，两者不可混用），`SetDefaultDllDirectories` 仅作加载失败兜底。Authenticode 状态：委托 `wintun-bindings` 在加载时验证签名者；本机（Linux）无法执行，未验证。
 - 适配器：`open`-first；确定性 UUIDv5（固定 namespace，`tun_name` 派生，不依赖 `network.name`）+ tunnel type `P2PNet`；仅名称+GUID 均匹配才视为本产品残留，活跃会话/无法确认/创建后重命名一律 `tun.device_busy`；不枚举、不删除他人适配器。`wintun-bindings` 未暴露 tunnel type getter，归属判定实际为名称+GUID（已在代码注释说明）。
 - 地址/MTU/路由：先置接口 `DadTransmits=0` 再 `CreateUnicastIpAddressEntry`，5 s 内轮询 `DadState=Preferred`；`SetIpInterfaceEntry(NlMtu)` 后 `GetIpInterfaceEntry` 精确读回（不等即 `tun.mtu_mismatch`）；只对固定 `10.77.0.0/24` 调 `CreateIpForwardEntry2`，NextHop `0.0.0.0`，`ERROR_OBJECT_ALREADY_EXISTS` 只在指向本适配器时为成功，否则 `route.conflict`。不建默认路由、不改 DNS、不调用 `netsh`。
 - 数据面：`AsyncSession`（ring `0x400000`）适配 `PacketSource`/`PacketSink`；写失败返回错误，由既有数据面按致命错误停机。清理顺序：停数据面（最后一个句柄克隆）→ 删路由 → `WintunEndSession` → 关闭/删除适配器；不使用 `ForceCloseSessions`。
