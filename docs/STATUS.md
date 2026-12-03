@@ -7,7 +7,7 @@
 - 预留快照过滤：`send_reservation_snapshot(peer)` 跳过 `assigned == peer` 的条目（该地址即将/已经成为对端持久化 peer，对端必然拒绝）；其余条目照常发送。预留状态机、文件内容与生命周期语义不变，不新增释放/过期/租约。首次连接不再出现 `reservation_rejected ... reservation assigns this node's own address`。
 - UDP demux 降噪：CLI 日志层（`RedactingFormat`）只过滤 `ERROR I/O error: UDP demultiplexer shut down` 这一条已知正常拆除消息；同一文本出现在其他级别，或任何真实 TUN/传输错误，仍按原级别输出。未修改、未复制 `p2p-sdk`。
 - 测试：core 新增“快照排除收件人自身地址、其余条目完整、预留文件不变”；CLI 新增“目标消息被过滤、真实 TUN/传输错误与其他级别不被误吞”。
-- 自动化（Linux x86_64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **543**（net-core 单元 385、net-cli 单元 129、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 自动化（Linux x86_64，已合并 `feat/v0.1-rc10` @ `ca84b3a`，含票 044）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **551**（net-core 单元 391、net-cli 单元 131、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
 - 未验证：真实双机首次连接与正常停止路径的日志效果归票 015。
 
 ## 2026-12-03：v0.1.0-rc.9 发布（`feat/v0.1-rc9`）
