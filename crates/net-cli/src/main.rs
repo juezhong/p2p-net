@@ -7,6 +7,7 @@ mod doctor;
 mod interactive;
 mod labels;
 mod logging;
+mod names;
 mod run;
 
 use std::io::Read;
@@ -60,8 +61,8 @@ enum Commands {
     /// 通过运行中的引擎驱动手动配对流程。
     #[command(group(ArgGroup::new("pair_action").required(true)))]
     Pair {
-        /// 对端虚拟 IP。
-        peer: VirtualIp,
+        /// 对端虚拟 IP 或本机显示名（如“老王”）；名称由引擎实时快照解析。
+        peer: String,
         /// 生成本端的 INVITE。
         #[arg(long, group = "pair_action")]
         create: bool,
@@ -98,10 +99,14 @@ enum Commands {
         #[command(subcommand)]
         action: Option<ReserveCommands>,
     },
-    /// 列出已配置的 peer 及其实时会话状态。
+    /// 列出已配置的 peer 及其实时会话状态，或修改本机显示名。
     ///
     /// 没有实时会话的 peer 标记为“已配置、当前未连接（可 invite 重新配对）”；列出 peer 从不表示它已被信任。
-    Peers,
+    /// `peers rename` 只写本机 `[[peers]] label`，名称不参与身份、信任、路由、地址分配或成员判定，允许重名。
+    Peers {
+        #[command(subcommand)]
+        action: Option<PeersCommands>,
+    },
     /// 显示来自运行中引擎的人类可读状态快照。
     Status {
         /// 改为打印稳定的 `StatusSnapshot` JSON 字段。
@@ -113,15 +118,33 @@ enum Commands {
     /// TUN 设备和 `run` 进程保持运行，因此之后可以再次配对 peer。
     #[command(group(ArgGroup::new("disconnect_target").required(true)))]
     Disconnect {
-        /// 要断开的 peer 虚拟 IP。
+        /// 要断开的 peer 虚拟 IP 或本机显示名。
         #[arg(group = "disconnect_target")]
-        peer: Option<VirtualIp>,
+        peer: Option<String>,
         /// 关闭全部 peer 会话，而非单个 peer。
         #[arg(long, group = "disconnect_target")]
         all: bool,
     },
     /// 诊断 TUN、能力、配置、控制 socket 与 DATAGRAM。
     Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+enum PeersCommands {
+    /// 设置或清除某个已配置 peer 的本机显示名（仅本机、可重名、不是身份）。
+    ///
+    /// `<目标>` 可以是虚拟 IP 或本机唯一的显示名；目标按引擎实时状态解析。
+    #[command(group(ArgGroup::new("rename_value").required(true)))]
+    Rename {
+        /// 已配置 peer 的虚拟 IP 或本机显示名。
+        target: String,
+        /// 新的本机显示名（去首尾空白、拒绝空/控制字符/IP 形名称、截断 64 字符）。
+        #[arg(group = "rename_value")]
+        label: Option<String>,
+        /// 清除本机显示名；之后对端下一次 roster 可能重新填入 hostname。
+        #[arg(long, group = "rename_value")]
+        clear: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -215,13 +238,20 @@ fn main() -> ExitCode {
             confirm,
             reject,
         }) => match pair_action(create, join, reply, confirm, reject) {
-            Ok(action) => client::pair(peer, action),
+            Ok(action) => client::pair(&peer, action),
             Err(message) => {
                 eprintln!("pair: {message}");
                 ExitCode::from(2)
             }
         },
-        Some(Commands::Peers) => client::peers(),
+        Some(Commands::Peers { action }) => match action {
+            None => client::peers(),
+            Some(PeersCommands::Rename {
+                target,
+                label,
+                clear,
+            }) => client::rename_peer(&target, if clear { None } else { label }),
+        },
         Some(Commands::Status { json }) => client::status(json),
         Some(Commands::Reserve { action }) => match action {
             None => client::reserve(ReserveMode::Bare),
@@ -424,8 +454,12 @@ mod tests {
     }
 
     #[test]
-    fn invalid_peer_ip_is_a_parse_error() {
-        assert!(parse(&["p2p-net", "pair", "not-an-ip", "--create"]).is_err());
+    fn peer_targets_are_free_text_resolved_at_runtime() {
+        // Ticket 041: a target may be an IP or a local name, so clap no longer
+        // rejects non-IP text. Resolution happens against the live snapshot
+        // when the command reaches the engine.
+        assert!(parse(&["p2p-net", "pair", "not-an-ip", "--create"]).is_ok());
+        assert!(parse(&["p2p-net", "disconnect", "老王"]).is_ok());
     }
 
     #[test]
@@ -441,11 +475,59 @@ mod tests {
     }
 
     #[test]
-    fn peers_subcommand_parses() {
+    fn peers_subcommand_parses_list_and_rename() {
         assert!(matches!(
             parse(&["p2p-net", "peers"]).unwrap().command,
-            Some(Commands::Peers)
+            Some(Commands::Peers { action: None })
         ));
+        match parse(&["p2p-net", "peers", "rename", "10.77.0.2", "老王"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Peers {
+                action:
+                    Some(PeersCommands::Rename {
+                        target,
+                        label,
+                        clear,
+                    }),
+            }) => {
+                assert_eq!(target, "10.77.0.2");
+                assert_eq!(label.as_deref(), Some("老王"));
+                assert!(!clear);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse(&["p2p-net", "peers", "rename", "老王", "--clear"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Peers {
+                action:
+                    Some(PeersCommands::Rename {
+                        target,
+                        label,
+                        clear,
+                    }),
+            }) => {
+                assert_eq!(target, "老王");
+                assert_eq!(label, None);
+                assert!(clear);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // A rename needs exactly one of a new name or --clear.
+        assert!(parse(&["p2p-net", "peers", "rename", "老王"]).is_err());
+        assert!(parse(&["p2p-net", "peers", "rename", "老王", "老李", "--clear"]).is_err());
+
+        let mut command = Cli::command();
+        let peers_help = command
+            .find_subcommand_mut("peers")
+            .expect("peers subcommand")
+            .render_help()
+            .to_string();
+        assert!(peers_help.contains("rename"), "{peers_help}");
+        assert!(peers_help.contains("仅本机"), "{peers_help}");
     }
 
     #[test]
@@ -458,7 +540,7 @@ mod tests {
             .command
         {
             Some(Commands::Disconnect { peer, all }) => {
-                assert_eq!(peer, Some("10.77.0.2".parse().unwrap()));
+                assert_eq!(peer.as_deref(), Some("10.77.0.2"));
                 assert!(!all);
             }
             other => panic!("unexpected command: {other:?}"),

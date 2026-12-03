@@ -270,7 +270,7 @@ fn config_mode(resolved: &ResolvedConfigPath, explicit: Option<&Path>) -> Result
         "配置阶段预留：reserve | reserve new | reserve ack [<回执>] | reserve list；\
          离线预留仅限初始 10.77.0.1 且尚无 peer。"
     );
-    println!("需要引擎的命令（status/peers/disconnect 以及 reserve cancel/forget）请先启动引擎。");
+    println!("需要引擎的命令（status/peers/peers rename/disconnect 以及 reserve cancel/forget）请先启动引擎。");
     loop {
         let input = prompt("p2p-net> ")?;
         match parse_config_mode(&input) {
@@ -399,7 +399,18 @@ fn parse_config_mode(input: &str) -> ConfigModeCommand {
         "help" | "h" | "?" | "帮助" if rest.is_empty() => ConfigModeCommand::Help,
         "quit" | "q" | "exit" | "退出" if rest.is_empty() => ConfigModeCommand::Quit,
         "status" | "s" | "状态" if rest.is_empty() => ConfigModeCommand::NeedsEngine("status"),
-        "peers" | "peer" | "p" if rest.is_empty() => ConfigModeCommand::NeedsEngine("peers"),
+        "peers" | "peer" | "p" => {
+            if rest.is_empty() {
+                ConfigModeCommand::NeedsEngine("peers")
+            } else if rest
+                .first()
+                .is_some_and(|token| token.eq_ignore_ascii_case("rename"))
+            {
+                ConfigModeCommand::NeedsEngine("peers rename")
+            } else {
+                ConfigModeCommand::Unknown
+            }
+        }
         // These take arguments (`invite <IP>`, `disconnect <IP>|--all`), so any
         // remaining tokens are accepted and handled by the engine.
         "invite" | "create" | "c" | "创建" | "创建邀请" => {
@@ -576,18 +587,19 @@ fn handle_menu_action(
     match action {
         menu::MenuAction::Status => pairing::show_status()?,
         menu::MenuAction::Peers => pairing::show_peers()?,
-        menu::MenuAction::Invite { peer } => {
+        menu::MenuAction::PeersRename { target, label } => pairing::rename_peer(&target, label)?,
+        menu::MenuAction::Invite { target } => {
             if let Some(mismatch) = mismatch {
                 return Err(mismatch.refusal());
             }
             // The engine owns allocation; the CLI still requires a caller
             // config so the menu gives the same guidance as other actions.
             require_config(config, resolved)?;
-            match peer {
-                // `invite <IP>` reuses a configured peer or active local
+            match target {
+                // `invite <IP|名称>` reuses a configured peer or active local
                 // reservation; bare `invite` reuses the sole acknowledged
                 // reservation. Neither allocates a new address (ticket 034).
-                Some(peer) => pairing::pair_create_for(peer)?,
+                Some(target) => pairing::pair_create_for_target(&target)?,
                 None => pairing::pair_create()?,
             }
         }
@@ -625,10 +637,8 @@ fn handle_menu_action(
         }
         menu::MenuAction::Disconnect { target } => match target {
             menu::DisconnectTarget::All => pairing::disconnect_all()?,
-            menu::DisconnectTarget::Select => {
-                pairing::disconnect(require_config(config, resolved)?)?
-            }
-            menu::DisconnectTarget::Peer(peer) => pairing::disconnect_peer(peer)?,
+            menu::DisconnectTarget::Select => pairing::disconnect()?,
+            menu::DisconnectTarget::Peer(target) => pairing::disconnect_target(&target)?,
         },
         menu::MenuAction::Doctor => {
             let _ = doctor::run(explicit);
@@ -962,7 +972,7 @@ mod tests {
         let mut daemon = None;
 
         for action in [
-            menu::MenuAction::Invite { peer: None },
+            menu::MenuAction::Invite { target: None },
             menu::MenuAction::Join,
             menu::MenuAction::Reserve {
                 action: menu::ReserveAction::Create,
@@ -1024,12 +1034,12 @@ mod tests {
             "/home/alice/.config/p2p-net/config.toml",
         );
 
+        // Ticket 041: bare `disconnect` reads the engine's live snapshot and
+        // no longer depends on the CLI startup config, so it is not in this
+        // config-requiring list.
         for action in [
-            menu::MenuAction::Invite { peer: None },
+            menu::MenuAction::Invite { target: None },
             menu::MenuAction::Join,
-            menu::MenuAction::Disconnect {
-                target: menu::DisconnectTarget::Select,
-            },
         ] {
             let error =
                 handle_menu_action(action.clone(), None, &mut daemon, &resolved, None, None)
