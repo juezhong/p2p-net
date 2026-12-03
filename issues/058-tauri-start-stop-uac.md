@@ -1,7 +1,7 @@
 ---
 id: 058
 title: Tauri GUI：启动/停止、UAC 与运行面板
-status: open
+status: in-progress
 blocked_by: [056, 057]
 blocks: [059, 061]
 assignee: Claude Code

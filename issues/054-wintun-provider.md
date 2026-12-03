@@ -1,7 +1,7 @@
 ---
 id: 054
 title: Wintun provider 与 Windows TUN 自检
-status: open
+status: in-progress
 blocked_by: [053]
 blocks: [056, 061]
 assignee: Claude Code

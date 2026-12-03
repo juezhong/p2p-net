@@ -1,7 +1,7 @@
 ---
 id: 062
 title: 卸载彻底清理与共享 Wintun 驱动保护
-status: open
+status: in-progress
 blocked_by: [061]
 blocks: [063]
 assignee: Claude Code

@@ -1,7 +1,7 @@
 ---
 id: 059
 title: Tauri GUI：添加成员、配对与 peer 行
-status: open
+status: in-progress
 blocked_by: [058]
 blocks: [060, 063]
 assignee: Claude Code

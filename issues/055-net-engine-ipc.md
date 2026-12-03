@@ -1,7 +1,7 @@
 ---
 id: 055
 title: net-engine 进程与命名管道（mock TUN）
-status: open
+status: in-progress
 blocked_by: [053]
 blocks: [056]
 assignee: Claude Code

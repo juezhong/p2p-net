@@ -1,7 +1,7 @@
 ---
 id: 057
 title: Tauri GUI：数据目录 + 配置向导 + 已配置状态
-status: open
+status: in-progress
 blocked_by: [052, 053]
 blocks: [058]
 assignee: Claude Code

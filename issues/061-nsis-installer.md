@@ -1,7 +1,7 @@
 ---
 id: 061
 title: NSIS 安装包：路径页、WebView2、sidecar 与运行阻断
-status: open
+status: in-progress
 blocked_by: [054, 058]
 blocks: [062]
 assignee: Claude Code

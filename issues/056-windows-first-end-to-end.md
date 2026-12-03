@@ -1,7 +1,7 @@
 ---
 id: 056
 title: 首个 Windows 真实端到端：引擎 + Wintun + Linux 配对
-status: open
+status: in-progress
 blocked_by: [054, 055]
 blocks: [058]
 assignee: Claude Code

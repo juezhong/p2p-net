@@ -1,7 +1,7 @@
 ---
 id: 060
 title: Tauri GUI：边界状态、恢复、诊断与离线预留
-status: open
+status: in-progress
 blocked_by: [059]
 blocks: [063]
 assignee: Claude Code
