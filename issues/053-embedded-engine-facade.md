@@ -1,7 +1,7 @@
 ---
 id: 053
 title: 可嵌入 Engine facade、事件序号与快照
-status: open
+status: closed
 blocked_by: [052]
 blocks: [054, 055, 057]
 assignee: Claude Code
@@ -27,11 +27,11 @@ assignee: Claude Code
 
 ## 验收
 
-- [ ] `Engine::start` 失败无残留；`shutdown` 幂等且清理顺序符合规范。
-- [ ] `Seq` 连续、`checked_add` 边界、`snapshot + event_seq` 原子性、`Lagged` 后重订阅、`instance_id` 重置均有测试。
-- [ ] `send(Start/Stop)` 返回 `engine.lifecycle_command`；`CommandResult` 不含 events。
-- [ ] 配置原子写/坏路径/离线 reserve 前置条件有测试；Linux CLI 全部现有测试不回归。
-- [ ] GUI 所需类型不暴露 `quinn`/`p2p_sdk`。
+- [x] `Engine::start` 失败无残留；`shutdown` 幂等且清理顺序符合规范。
+- [x] `Seq` 连续、`checked_add` 边界、`snapshot + event_seq` 原子性、`Lagged` 后重订阅、`instance_id` 重置均有测试。
+- [x] `send(Start/Stop)` 返回 `engine.lifecycle_command`；`CommandResult` 不含 events。
+- [x] 配置原子写/坏路径/离线 reserve 前置条件有测试；Linux CLI 全部现有测试不回归。
+- [x] GUI 所需类型不暴露 `quinn`/`p2p_sdk`。
 
 ## 验收命令
 
@@ -51,3 +51,11 @@ cargo check -p net-core --target x86_64-pc-windows-msvc
 ## 备注
 
 - 本票只固定 API 与语义，不实现 Wintun/管道/GUI。
+
+## Resolution
+
+- 分支 `worktree-agent-a60746e4a2228ec1f`，提交 `cfe3979`、`e12b793`、`ed6f1d0`、`2795743`；合并提交 `58d04c1`。
+- Linux：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通过（net-core 447、net-cli 137、集成全绿，0 failed）。首次 `netns_actor` 偶发 flake，单独重跑与第二次全量均通过。
+- Windows 代理：`cargo check -p net-core --target x86_64-pc-windows-gnu` 通过；MSVC 由 windows-latest CI 执行，本环境未运行。
+- 交付：`net_core::embedded`（Engine/EngineHandle/EngineOptions/EngineSnapshot/SequencedEvent/Seq/CommandResult/TunProvider/TunHandle/ConfigStore/FileConfigStore/UiError/ConfigApi/FileConfigApi；`test-util` 下 `MockTunProvider`）。
+- 未验证：Windows MSVC 与真机行为；本票不产生真机证据。
