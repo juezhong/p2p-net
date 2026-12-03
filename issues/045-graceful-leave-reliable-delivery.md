@@ -75,10 +75,10 @@ B 已成功写出通知（票 044 解释了 A 为何没接收），但 A 也没�
 
 ## Resolution
 
-- 分支：`feat/045-graceful-flush`；提交 `37bb9f3`（主实现）、`1a02140`（忽略重置会话后的过期 PeerLeft）、`073776b`（quinn 依赖注释）；合并 `feat/v0.1-rc10` 为 `022cb57`。
+- 分支：`feat/045-graceful-flush`；提交 `37bb9f3`（主实现）、`3f2d49a`（忽略重置会话后的过期 PeerLeft）、`b74fe1c`（quinn 依赖注释）；合并 `feat/v0.1-rc10` 为 `342f9d9`。
 - 发送端：`announce_going_away` 在所有通知写完后保留最多 150 ms 有界 flush；`QuicDatagramLink::shutdown` 在关闭后用最多 100 ms 让 quinn 发出控制帧/CONNECTION_CLOSE。总停止时间仍受既有单条 500 ms / 整体约 2 s 预算约束，不是应用层超时。
 - 接收端：监听 bootstrap QUIC 的 `closed()`（managed link 的 close reason 被 SDK 在发布 `Reconnecting` 前覆盖为 `LocallyClosed`，不可用）。`ApplicationClosed(code 0)` → `LinkState::RemoteLeft`，engine 发 `PeerLeft`/`PeerState::Closed`，actor 记录 `remote_left`，不进入重连；超时、传输错误、重置仍为 `Reconnecting`。评审后新增仅本地产生的 `GoingAwayReason::RemoteClosed`（序列化 `remote_closed`，从不写入控制线），CLI 显示“对端已关闭本连接（未收到原因）”，避免把 disconnect 误报成 shutdown。
 - 测试：close code 0 / 非 0 / TimedOut / LocallyClosed / None 分类；engine `RemoteLeft → PeerLeft(RemoteClosed) + Closed` 且不重连；actor 两种事件顺序与重置会话后忽略过期 `PeerLeft`；`quic_loopback` 真实 SDK 链路 shutdown 后对端 5 s 内判定 `RemoteLeft`。
-- 验证：两轴评审修复后最终集成分支 `feat/v0.1-rc10` @ `9b135f2`；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿，唯一用例 **567**，0 failed / 0 ignored。
+- 验证：两轴评审修复后最终集成分支 `feat/v0.1-rc10` @ `59080d1`；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿，唯一用例 **567**，0 failed / 0 ignored。
 - 偏差：现有 `netns_e2e` 是 SDK 级 harness（直接 `Pairing` + `QuicDatagramLink` + `spawn_data_plane`），不含 actor/CLI/控制 socket，无法低成本加入 actor 级退出用例；未新增该用例，也不伪造自动化证据。该场景保留为票 015 第 8 步的真实双机必测（重连后第二次退出仍须秒级离线）。
 - 残余：quinn 在最后一个 `ConnectionRef` 释放时用 code 0 + 空 reason 隐式关闭，因此干净 drop/panic unwind 也可能被判为离线；SIGKILL/拔网无关闭帧仍为 `Reconnecting`。该取舍已在 SPEC/代码注释记录；真实长时双机验收归票 015。
