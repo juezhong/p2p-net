@@ -705,6 +705,19 @@ fn apply_state(
         return true;
     }
 
+    // Ticket 050: the bootstrap was lost and the local terminal window expired
+    // while still reconnecting. This is terminal, but it is NOT a graceful
+    // leave: report the specific reason so the CLI can ask for a manual
+    // re-pair instead of claiming the peer left (SPEC §9.4).
+    if matches!(new_state, LinkState::ReconnectExhausted { .. }) {
+        fail_peer(
+            context,
+            NetError::Transport(TransportError::ReconnectExhausted),
+            last_session,
+        );
+        return true;
+    }
+
     // A deliberate remote application close (`GoingAway` lost or not yet
     // processed) is a graceful leave, not a path failure: close the session
     // and stop, never enter `Reconnecting` (ticket 045, SPEC §9.4).
@@ -841,6 +854,15 @@ fn fail_peer(context: &PeerContext, error: NetError, last_session: &mut SessionS
             state: SessionState::Failed,
         },
     );
+    // Carry the specific terminal reason so the actor's `status` can explain
+    // it; `Event::Error` remains the generic log/stream event (ticket 050).
+    send_event(
+        &context.events,
+        Event::PeerFailure {
+            peer: context.peer,
+            error: error.clone(),
+        },
+    );
     send_event(&context.events, Event::Error(error));
 }
 
@@ -897,7 +919,7 @@ fn session_state(state: LinkState) -> SessionState {
         LinkState::Connecting => SessionState::Connecting,
         LinkState::Connected { .. } => SessionState::Connected,
         LinkState::Reconnecting { .. } => SessionState::Reconnecting,
-        LinkState::Failed { .. } => SessionState::Failed,
+        LinkState::Failed { .. } | LinkState::ReconnectExhausted { .. } => SessionState::Failed,
         LinkState::RemoteLeft { .. } => SessionState::Closed,
         LinkState::Closed => SessionState::Closed,
     }
@@ -908,6 +930,7 @@ fn generation_of(state: LinkState) -> u64 {
         LinkState::Connected { generation }
         | LinkState::Reconnecting { generation }
         | LinkState::Failed { generation }
+        | LinkState::ReconnectExhausted { generation }
         | LinkState::RemoteLeft { generation } => generation,
         LinkState::Connecting | LinkState::Closed => 0,
     }
@@ -1059,9 +1082,18 @@ mod tests {
             session_state(LinkState::Failed { generation: 7 }),
             SessionState::Failed
         );
+        // Ticket 050: window exhaustion is terminal like `Failed`.
+        assert_eq!(
+            session_state(LinkState::ReconnectExhausted { generation: 7 }),
+            SessionState::Failed
+        );
         assert_eq!(session_state(LinkState::Closed), SessionState::Closed);
         assert_eq!(generation_of(LinkState::Connected { generation: 7 }), 7);
         assert_eq!(generation_of(LinkState::Failed { generation: 7 }), 7);
+        assert_eq!(
+            generation_of(LinkState::ReconnectExhausted { generation: 7 }),
+            7
+        );
         assert_eq!(generation_of(LinkState::Closed), 0);
     }
 
@@ -1755,6 +1787,70 @@ mod tests {
             }
         }
         assert_eq!(errors, 0, "a duplicate fatal error was broadcast");
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_exhaustion_maps_to_failed_with_specific_error() {
+        let peer = vip(PEER);
+        let config_1 = config(LOCAL, 1160, &[PEER]);
+        let io = MockIo::new();
+        let (plane, mut events) = plane(&config_1, &io);
+        let (link, _peer_link, controls, _peer_controls) = MockLink::pair(1160);
+        plane.add_peer(peer, Box::new(link));
+
+        controls.exhaust();
+        let error = wait_for_failure(&mut events).await;
+        assert_eq!(
+            error,
+            NetError::Transport(TransportError::ReconnectExhausted)
+        );
+        assert!(
+            error.to_string().contains("重新配对"),
+            "the actionable text must tell the user to pair again: {error}"
+        );
+        wait_for_task_exit(&plane, peer).await;
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_exhaustion_broadcasts_peer_failure_not_peer_left() {
+        let peer = vip(PEER);
+        let config_1 = config(LOCAL, 1160, &[PEER]);
+        let io = MockIo::new();
+        let (plane, mut events) = plane(&config_1, &io);
+        let (link, _peer_link, controls, _peer_controls) = MockLink::pair(1160);
+        plane.add_peer(peer, Box::new(link));
+
+        controls.exhaust();
+        let mut saw_failure = None;
+        let mut saw_peer_left = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match events.recv().await.expect("event stream stays open") {
+                    Event::PeerFailure {
+                        peer: failed,
+                        error,
+                    } => {
+                        assert_eq!(failed, peer);
+                        saw_failure = Some(error);
+                    }
+                    Event::PeerLeft { .. } => saw_peer_left = true,
+                    Event::Error(_) if saw_failure.is_some() => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("terminal failure events were not broadcast");
+        assert_eq!(
+            saw_failure,
+            Some(NetError::Transport(TransportError::ReconnectExhausted))
+        );
+        assert!(
+            !saw_peer_left,
+            "window exhaustion must not fabricate a PeerLeft"
+        );
         plane.shutdown().await;
     }
 
