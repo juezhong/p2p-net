@@ -707,6 +707,32 @@ impl SessionTable {
     }
 }
 
+/// Whether an invite may start a fresh session for this address (ticket 042).
+///
+/// Only `Idle`, `Closed` and `Failed` are re-invitable. Pairing is already in
+/// progress and the remaining states own an established/active session that
+/// must be disconnected explicitly first.
+fn invite_available(state: SessionState) -> bool {
+    matches!(
+        state,
+        SessionState::Idle | SessionState::Closed | SessionState::Failed
+    )
+}
+
+/// States the legacy `Command::CreateNewInvite` may still resolve.
+///
+/// The compatibility command predates the read-only candidate query and keeps
+/// its "regenerate an in-progress INVITE" semantics: `Pairing` may be
+/// superseded by a fresh `Pair` (SPEC §6.4). The interactive CLI never uses
+/// this path; its bare `invite` goes through `QueryInviteCandidates`, which
+/// excludes `Pairing` as well (ticket 042).
+fn legacy_invite_available(state: SessionState) -> bool {
+    matches!(
+        state,
+        SessionState::Idle | SessionState::Pairing | SessionState::Closed | SessionState::Failed
+    )
+}
+
 /// A configured peer may always start a new pairing; an active session must be
 /// disconnected first.
 fn ensure_pairing_allowed(state: SessionState) -> Result<(), NetError> {
@@ -1752,17 +1778,37 @@ impl Actor {
         }
     }
 
-    /// Read-only candidate set for a bare `invite` (ticket 038).
+    /// Read-only candidate set for a bare `invite` (ticket 038, revised by 042).
     ///
-    /// Tier 1: active local `Acknowledged` reservations. When any exists they
-    /// are the only candidates and configured peers are never mixed in. An
-    /// `Offered` reservation is not a candidate until `reserve ack` confirms
-    /// it. Tier 2: with no such reservation, every configured peer (including
-    /// connected ones). Nothing here allocates or writes a file.
+    /// Tier 1: active local `Acknowledged` reservations whose address has no
+    /// active session. When any exists they are the only candidates and
+    /// configured peers are never mixed in. An `Offered` reservation is not a
+    /// candidate until `reserve ack` confirms it. Tier 2: with no such
+    /// reservation, every configured peer without an active session.
+    ///
+    /// `Pairing`/`Connecting`/`Connected`/`Reconnecting` are never candidates:
+    /// an active session must be disconnected explicitly, not re-invited.
+    /// Nothing here allocates or writes a file.
     ///
     /// A corrupt reservation store still fails closed: treating it as "no
     /// reservations" could reuse the wrong address.
     fn invite_candidates(&self) -> Result<Vec<InviteCandidate>, NetError> {
+        self.invite_candidates_where(invite_available)
+    }
+
+    /// Legacy candidate set for `Command::CreateNewInvite` (ticket 038 compat).
+    ///
+    /// Same reservation-first tiers, but an in-progress `Pairing` target may
+    /// still be superseded so an old client can regenerate its INVITE. The
+    /// interactive CLI never sees this set (ticket 042).
+    fn legacy_bare_invite_candidates(&self) -> Result<Vec<InviteCandidate>, NetError> {
+        self.invite_candidates_where(legacy_invite_available)
+    }
+
+    fn invite_candidates_where(
+        &self,
+        available: fn(SessionState) -> bool,
+    ) -> Result<Vec<InviteCandidate>, NetError> {
         if let Some(error) = &self.reservation_error {
             return Err(ConfigError::ReservationStore(error.clone()).into());
         }
@@ -1770,7 +1816,11 @@ impl Actor {
             .reservations
             .entries()
             .iter()
-            .filter(|entry| entry.owner && entry.state == ReservationState::Acknowledged)
+            .filter(|entry| {
+                entry.owner
+                    && entry.state == ReservationState::Acknowledged
+                    && available(self.sessions.state(entry.assigned))
+            })
             .collect();
         if !acknowledged.is_empty() {
             acknowledged.sort_by_key(|entry| entry.assigned);
@@ -1783,6 +1833,7 @@ impl Actor {
             .config
             .peers
             .iter()
+            .filter(|peer| available(self.sessions.state(peer.virtual_ip)))
             .map(|peer| self.configured_candidate(peer))
             .collect())
     }
@@ -1792,17 +1843,62 @@ impl Actor {
     fn queryable_invite_candidates(&self) -> Result<Vec<InviteCandidate>, NetError> {
         let candidates = self.invite_candidates()?;
         if candidates.is_empty() {
-            return Err(ConfigError::Reservation(self.no_invite_candidates_message()).into());
+            return Err(self.no_invite_candidates_error());
         }
         Ok(candidates)
     }
 
-    /// Resolve a bare `invite` to exactly one address, never choosing silently
-    /// when several candidates exist.
+    /// Actionable error for an empty candidate set.
+    ///
+    /// All targets already in an active session need an explicit `disconnect`
+    /// first; an actually empty configuration keeps the ticket-038 guidance to
+    /// reserve/ack or add a configured peer.
+    fn no_invite_candidates_error(&self) -> NetError {
+        if self.has_only_active_invite_targets() {
+            return ConfigError::Reservation(self.all_invite_targets_active_message()).into();
+        }
+        ConfigError::Reservation(self.no_invite_candidates_message()).into()
+    }
+
+    /// Whether there are invite targets but every one of them owns an active
+    /// session, so the only way forward is an explicit disconnect (ticket 042).
+    fn has_only_active_invite_targets(&self) -> bool {
+        let configured_blocked = !self.config.peers.is_empty()
+            && self
+                .config
+                .peers
+                .iter()
+                .all(|peer| !invite_available(self.sessions.state(peer.virtual_ip)));
+        let acknowledged: Vec<&Reservation> = self
+            .reservations
+            .entries()
+            .iter()
+            .filter(|entry| entry.owner && entry.state == ReservationState::Acknowledged)
+            .collect();
+        let reservations_blocked = !acknowledged.is_empty()
+            && acknowledged
+                .iter()
+                .all(|entry| !invite_available(self.sessions.state(entry.assigned)));
+        configured_blocked || reservations_blocked
+    }
+
+    /// Error shown when every available target is already active.
+    fn all_invite_targets_active_message(&self) -> String {
+        format!(
+            "{}\
+             所有可邀请目标都处于活动会话（配对中/连接中/已连接/重连中）；\
+             请先执行裸 `disconnect`，在活动会话列表中选择要断开的 peer，再重新 `invite`；\
+             不会自动断开或复用活动会话。",
+            self.offered_reservation_hint()
+        )
+    }
+
+    /// Resolve the legacy `Command::CreateNewInvite` to exactly one address,
+    /// never choosing silently when several candidates exist.
     fn resolve_bare_invite(&self) -> Result<VirtualIp, NetError> {
-        let candidates = self.invite_candidates()?;
+        let candidates = self.legacy_bare_invite_candidates()?;
         match candidates.as_slice() {
-            [] => Err(ConfigError::Reservation(self.no_invite_candidates_message()).into()),
+            [] => Err(self.no_invite_candidates_error()),
             [only] => Ok(only.peer),
             many => {
                 let all_reservations = many
@@ -1870,8 +1966,8 @@ impl Actor {
             })
     }
 
-    /// Zero-candidate error that names both supported paths (ticket 038).
-    fn no_invite_candidates_message(&self) -> String {
+    /// Hint naming local `Offered` reservations that are not candidates yet.
+    fn offered_reservation_hint(&self) -> String {
         let mut offered: Vec<VirtualIp> = self
             .reservations
             .entries()
@@ -1881,18 +1977,22 @@ impl Actor {
             .collect();
         offered.sort();
         offered.dedup();
-        let offered_hint = if offered.is_empty() {
-            String::new()
-        } else {
-            let list = offered
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "本机预留 {list} 尚未确认（offered），不作为候选；请先在 config 阶段执行 reserve ack 确认回执。"
-            )
-        };
+        if offered.is_empty() {
+            return String::new();
+        }
+        let list = offered
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "本机预留 {list} 尚未确认（offered），不作为候选；请先在 config 阶段执行 reserve ack 确认回执。"
+        )
+    }
+
+    /// Zero-candidate error that names both supported paths (ticket 038).
+    fn no_invite_candidates_message(&self) -> String {
+        let offered_hint = self.offered_reservation_hint();
         format!(
             "{offered_hint}本机没有可复用的已确认预留，也没有已配置成员可重新邀请；\
              新成员请先在 config 阶段执行 reserve 生成短入网凭证，并用 reserve ack 确认回执；\
@@ -4816,9 +4916,65 @@ level = "debug"
     }
 
     #[test]
-    fn candidate_query_marks_connected_configured_peers() {
-        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+    fn candidate_query_excludes_active_sessions_and_keeps_non_active_peers() {
+        let addresses = [
+            "10.77.0.2",
+            "10.77.0.3",
+            "10.77.0.4",
+            "10.77.0.5",
+            "10.77.0.6",
+            "10.77.0.7",
+            "10.77.0.8",
+        ];
+        let config = test_config("10.77.0.1", &addresses);
         let (mut actor, _events) = bare_actor(config);
+        let states = [
+            SessionState::Pairing,
+            SessionState::Connecting,
+            SessionState::Connected,
+            SessionState::Reconnecting,
+            SessionState::Idle,
+            SessionState::Closed,
+            SessionState::Failed,
+        ];
+        for (address, state) in addresses.iter().zip(states) {
+            actor.sessions.records.insert(
+                ip(address),
+                PeerRecord {
+                    state,
+                    ..PeerRecord::idle()
+                },
+            );
+        }
+
+        let candidates = actor.invite_candidates().unwrap();
+        assert_eq!(candidates.len(), 3, "{candidates:?}");
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.peer)
+                .collect::<Vec<_>>(),
+            vec![ip("10.77.0.6"), ip("10.77.0.7"), ip("10.77.0.8")],
+            "Pairing/Connecting/Connected/Reconnecting must never be candidates"
+        );
+        assert_eq!(candidates[0].session, SessionState::Idle);
+        assert_eq!(candidates[1].session, SessionState::Closed);
+        assert_eq!(candidates[2].session, SessionState::Failed);
+    }
+
+    #[test]
+    fn active_acknowledged_reservations_are_not_candidates_and_configured_peers_fill_in() {
+        let config = test_config("10.77.0.1", &["10.77.0.3"]);
+        let (mut actor, _events) = bare_actor(config);
+        actor.reservations.merge(Reservation::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            JoinNonce::from_bytes([5; 8]),
+            ReservationState::Acknowledged,
+            true,
+            1,
+            0,
+        ));
         actor.sessions.records.insert(
             ip("10.77.0.2"),
             PeerRecord {
@@ -4828,9 +4984,63 @@ level = "debug"
         );
 
         let candidates = actor.invite_candidates().unwrap();
-        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].peer, ip("10.77.0.3"));
         assert_eq!(candidates[0].kind, InviteCandidateKind::ConfiguredPeer);
-        assert_eq!(candidates[0].session, SessionState::Connected);
+    }
+
+    #[test]
+    fn acknowledged_reservation_still_outranks_non_active_configured_peers() {
+        let config = test_config("10.77.0.1", &["10.77.0.3"]);
+        let (mut actor, _events) = bare_actor(config);
+        actor.reservations.merge(Reservation::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            JoinNonce::from_bytes([6; 8]),
+            ReservationState::Acknowledged,
+            true,
+            1,
+            0,
+        ));
+
+        let candidates = actor.invite_candidates().unwrap();
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].peer, ip("10.77.0.2"));
+        assert_eq!(candidates[0].kind, InviteCandidateKind::Reservation);
+    }
+
+    #[test]
+    fn all_configured_peers_active_is_an_actionable_disconnect_error() {
+        let config = test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]);
+        let (mut actor, _events) = bare_actor(config);
+        for (address, state) in [
+            ("10.77.0.2", SessionState::Connected),
+            ("10.77.0.3", SessionState::Reconnecting),
+        ] {
+            actor.sessions.records.insert(
+                ip(address),
+                PeerRecord {
+                    state,
+                    ..PeerRecord::idle()
+                },
+            );
+        }
+
+        assert!(actor.invite_candidates().unwrap().is_empty());
+        let error = actor
+            .reuse_invite_address(None)
+            .expect_err("all active targets need an explicit disconnect first");
+        let message = error.to_string();
+        assert!(message.contains("disconnect"), "{message}");
+        assert!(message.contains("活动会话"), "{message}");
+        assert!(message.contains("invite"), "{message}");
+        assert!(!message.contains("reserve ack"), "{message}");
+        assert_eq!(error.exit_code(), 2);
+
+        let query_error = actor
+            .queryable_invite_candidates()
+            .expect_err("the read-only query uses the same actionable error");
+        assert_eq!(query_error.to_string(), message);
     }
 
     #[test]
@@ -5617,6 +5827,40 @@ level = "debug"
         ] {
             assert!(ensure_pairing_allowed(state).is_ok(), "state {state:?}");
         }
+    }
+
+    /// Ticket 042: explicit `invite <IP>` toward an active session still
+    /// returns `AlreadyConnected` and must not auto-disconnect it.
+    #[tokio::test]
+    async fn explicit_invite_to_an_active_session_returns_already_connected() {
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let peer = ip("10.77.0.2");
+        actor.sessions.records.insert(
+            peer,
+            PeerRecord {
+                state: SessionState::Connected,
+                ..PeerRecord::idle()
+            },
+        );
+
+        let (reply, response) = oneshot::channel();
+        actor
+            .handle_pair(peer, PairAction::CreateInvite, reply)
+            .await;
+        let outcome = response.await.expect("command reply");
+        assert!(
+            matches!(
+                outcome.error,
+                Some(NetError::Pairing(PairingError::AlreadyConnected))
+            ),
+            "{:?}",
+            outcome.error
+        );
+        assert_eq!(
+            actor.sessions.state(peer),
+            SessionState::Connected,
+            "the actor must never disconnect automatically"
+        );
     }
 
     #[test]
