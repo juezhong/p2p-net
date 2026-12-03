@@ -13,13 +13,21 @@ use std::net::Ipv4Addr;
 /// File name of the official AMD64 Wintun DLL shipped next to the engine.
 pub const WINTUN_DLL_FILENAME: &str = "wintun.dll";
 
-/// SHA256 of wintun.net's official AMD64 `wintun.dll` 0.14.1 (SPEC §18.5.1).
+/// SHA256 of the official `wintun-0.14.1.zip` release archive
+/// (<https://www.wintun.net/builds/wintun-0.14.1.zip>, SPEC §18.5.1).
+///
+/// The packaging step verifies this archive before extracting the AMD64 DLL;
+/// it is intentionally separate from [`WINTUN_DLL_SHA256_HEX`].
+pub const WINTUN_ZIP_SHA256_HEX: &str =
+    "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51";
+
+/// SHA256 of the AMD64 `wintun.dll` extracted from the official 0.14.1 ZIP.
 ///
 /// The runtime check compares the installed file against this value; the same
 /// value is the build/packaging contract. Do not change it without updating
 /// the packaging verification.
 pub const WINTUN_DLL_SHA256_HEX: &str =
-    "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51";
+    "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
 
 /// Fixed tunnel type written into every adapter we create (SPEC §18.5.2).
 pub const WINTUN_TUNNEL_TYPE: &str = "P2PNet";
@@ -199,12 +207,24 @@ mod tests {
     fn expected_hash_decodes_and_rejects_bad_input() {
         let bytes = decode_sha256_hex(WINTUN_DLL_SHA256_HEX).expect("known hash decodes");
         assert_eq!(bytes.len(), 32);
-        assert_eq!(&bytes[..4], &[0x07, 0xc2, 0x56, 0x18]);
-        assert_eq!(&bytes[28..], &[0x2f, 0x24, 0xef, 0x51]);
+        // Official wintun-0.14.1.zip -> wintun/bin/amd64/wintun.dll
+        assert_eq!(&bytes[..4], &[0xe5, 0xda, 0x84, 0x47]);
+        assert_eq!(&bytes[28..], &[0x22, 0x0d, 0xaf, 0xce]);
         assert!(decode_sha256_hex("").is_none());
         assert!(decode_sha256_hex("00").is_none());
         assert!(decode_sha256_hex(&"g".repeat(64)).is_none());
         assert!(decode_sha256_hex(&"0".repeat(63)).is_none());
         assert!(decode_sha256_hex(&"0".repeat(65)).is_none());
+    }
+
+    #[test]
+    fn packaging_zip_hash_is_not_the_dll_hash() {
+        // The packaging step verifies the official release ZIP; the runtime
+        // verifies the extracted DLL. They are different files, so the
+        // constants must never be confused (ticket 054 regression).
+        let zip = decode_sha256_hex(WINTUN_ZIP_SHA256_HEX).expect("zip hash decodes");
+        let dll = decode_sha256_hex(WINTUN_DLL_SHA256_HEX).expect("dll hash decodes");
+        assert_ne!(zip, dll);
+        assert_eq!(&zip[..4], &[0x07, 0xc2, 0x56, 0x18]);
     }
 }
