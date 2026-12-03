@@ -1,47 +1,566 @@
-//! Windows TUN placeholder (ticket 052).
+//! Windows Wintun L3 TUN backend (ticket 054, SPEC §18.5).
 //!
-//! The v0.2 Windows backend is Wintun and lands in ticket 054 together with
-//! address/MTU/route management (SPEC §18.5). Until then this module exists so
-//! `net-core` compiles for `x86_64-pc-windows-msvc` and fails loudly if a
-//! caller actually tries to open a device. It intentionally does not pretend
-//! to be a working TUN device, and it does not link the Unix-only `tun` crate.
+//! The backend loads the official AMD64 `wintun.dll` from an absolute install
+//! path, verifies its SHA256 (and, through `wintun-bindings`'
+//! `verify_binary_signature` feature, its Authenticode signer), then owns one
+//! adapter whose lifetime is scoped to the returned [`TunHandle`].
+//!
+//! This module is only compiled for `cfg(windows)`. All pure policy (GUID
+//! derivation, route decisions, hash parsing, ownership scoping) lives in
+//! [`super::wintun_policy`] and is unit-tested on Linux.
+//!
+//! Cleanup order (SPEC §18.5.4): the last packet-handle clone drops, then the
+//! route is removed, the Wintun session ends and finally the adapter handle
+//! closes (`WintunCloseAdapter`, which removes adapters this process created).
+//! Sessions are never force-closed; a busy/ambiguous adapter fails with
+//! [`TunError::DeviceBusy`] instead.
+//!
+//! Authenticode status: signature verification is delegated to
+//! `wintun-bindings`' `verify_binary_signature` feature, which checks the
+//! signer is WireGuard LLC. The SHA256 pin is always enforced by this module.
+//! Neither check can be exercised on the Linux development host.
+
+use std::io;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use tracing::warn;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS,
+    NO_ERROR,
+};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, GetIpForwardEntry2,
+    GetIpInterfaceEntry, GetUnicastIpAddressEntry, InitializeIpForwardEntry,
+    InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry, SetIpInterfaceEntry,
+    MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
+};
+use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows_sys::Win32::Networking::WinSock::{
+    IpDadStatePreferred, IpPrefixOriginManual, IpSuffixOriginManual, AF_INET, IN_ADDR, IN_ADDR_0,
+    MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_INET,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+};
+use wintun_bindings::{Adapter, AsyncSession, Wintun};
 
 use crate::config::NetworkConfig;
-use crate::error::{NetError, TunError};
+use crate::embedded::{TunHandle, TunProvider};
+use crate::error::{NetError, RouteError, TunError};
+use crate::io::{PacketSink, PacketSource};
+use crate::tun::wintun_policy::{
+    decode_sha256_hex, derive_adapter_guid, existing_route_disposition, is_in_virtual_subnet,
+    is_our_adapter, ExistingRoute, VIRTUAL_SUBNET_NETWORK, VIRTUAL_SUBNET_PREFIX_LEN,
+    WINTUN_DLL_FILENAME, WINTUN_DLL_SHA256_HEX, WINTUN_RING_CAPACITY, WINTUN_TUNNEL_TYPE,
+};
 
-/// Error text shared by the placeholder entry points.
-const NOT_IMPLEMENTED: &str = "Windows TUN backend is not implemented yet; ticket 054 adds Wintun";
+/// How long the address may take to reach `Preferred` (SPEC §18.5.3).
+const ADDRESS_READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Poll interval while waiting for DAD.
+const ADDRESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Validate the configuration, then report that the Windows TUN backend has
-/// not landed. This mirrors the Linux `preflight`'s config check so callers
-/// still get ordinary configuration errors first.
-pub fn preflight(config: &NetworkConfig) -> Result<(), NetError> {
-    config.validate()?;
-    Err(NetError::Tun(TunError::Io(NOT_IMPLEMENTED.to_string())))
-}
+/// Error text used when the configured virtual network is not the one this
+/// backend installs a route for.
+const UNSUPPORTED_SUBNET: &str =
+    "Windows TUN backend only supports the 10.77.0.0/24 virtual network";
 
-/// Compile-only placeholder for the Wintun-backed device.
+/// Validate config, the DLL path and its SHA256 without creating anything.
 ///
-/// It cannot be constructed: [`TunDevice::open`] always fails until ticket 054.
-pub struct TunDevice {
-    name: String,
-    mtu: u16,
+/// This is the free-function form `net-cli`-style callers can use; the engine
+/// goes through [`WintunProvider::preflight`].
+pub fn preflight(config: &NetworkConfig) -> Result<(), NetError> {
+    let dll = default_dll_path()?;
+    preflight_with_dll(config, &dll)
 }
 
-impl TunDevice {
-    /// Always fails: the Windows backend arrives in ticket 054.
-    pub fn open(config: &NetworkConfig) -> Result<Self, NetError> {
-        preflight(config)?;
-        unreachable!("preflight never succeeds on the Windows placeholder")
+fn preflight_with_dll(config: &NetworkConfig, dll_path: &Path) -> Result<(), NetError> {
+    config.validate()?;
+    if !is_in_virtual_subnet(config.virtual_ip.get()) {
+        return Err(NetError::Tun(TunError::Io(UNSUPPORTED_SUBNET.to_string())));
+    }
+    verify_dll_path(dll_path)?;
+    Ok(())
+}
+
+/// Default location: `<engine.exe directory>\wintun.dll`.
+pub fn default_dll_path() -> Result<PathBuf, NetError> {
+    let exe = std::env::current_exe()
+        .map_err(|err| TunError::Io(format!("failed to locate net-engine.exe: {err}")))?;
+    let dir = exe.parent().ok_or_else(|| {
+        TunError::Io("net-engine.exe has no parent directory; cannot locate wintun.dll".into())
+    })?;
+    Ok(dir.join(WINTUN_DLL_FILENAME))
+}
+
+/// Wintun-backed [`TunProvider`] used by the Windows engine (ticket 055).
+///
+/// Construct with the absolute path of the installed `wintun.dll`, normally
+/// [`WintunProvider::from_current_exe`].
+pub struct WintunProvider {
+    dll_path: PathBuf,
+}
+
+impl WintunProvider {
+    /// Provider that loads `dll_path` (must be absolute) at open time.
+    pub fn new(dll_path: impl Into<PathBuf>) -> Self {
+        Self {
+            dll_path: dll_path.into(),
+        }
     }
 
-    /// Interface name (unreachable until ticket 054).
-    pub fn name(&self) -> &str {
-        &self.name
+    /// Provider for `<dir>\wintun.dll`.
+    pub fn from_install_dir(dir: impl AsRef<Path>) -> Self {
+        Self::new(dir.as_ref().join(WINTUN_DLL_FILENAME))
     }
 
-    /// Configured MTU in bytes (unreachable until ticket 054).
-    pub fn mtu(&self) -> u16 {
-        self.mtu
+    /// Provider for the DLL beside the running executable.
+    pub fn from_current_exe() -> Result<Self, NetError> {
+        Ok(Self::new(default_dll_path()?))
     }
+
+    /// The DLL path this provider will load.
+    pub fn dll_path(&self) -> &Path {
+        &self.dll_path
+    }
+
+    /// Whether an adapter with `config.tun_name` currently exists.
+    ///
+    /// Used by `net-engine --self-test-tun` to verify cleanup. It opens the
+    /// adapter read-only and never deletes or renames anything.
+    pub fn adapter_exists(&self, config: &NetworkConfig) -> Result<bool, NetError> {
+        let wintun = load_wintun(&self.dll_path)?;
+        match Adapter::open(&wintun, &config.tun_name) {
+            Ok(adapter) => {
+                drop(adapter);
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+}
+
+impl TunProvider for WintunProvider {
+    fn preflight(&self, config: &NetworkConfig) -> Result<(), NetError> {
+        preflight_with_dll(config, &self.dll_path)
+    }
+
+    fn open(&self, config: &NetworkConfig) -> Result<TunHandle, NetError> {
+        self.preflight(config)?;
+
+        let wintun = load_wintun(&self.dll_path)?;
+        let adapter = open_owned_adapter(&wintun, config)?;
+        let luid = adapter.get_luid();
+
+        // Any failure before the handle is returned drops `adapter`, which
+        // closes (and for created adapters removes) the adapter; the route
+        // guard removes a route that was already installed.
+        configure_address(luid, config.virtual_ip.get())?;
+        configure_mtu(luid, config.mtu)?;
+        let route = RouteGuard::install(luid)?;
+        let session = adapter
+            .start_session(WINTUN_RING_CAPACITY)
+            .map_err(map_session_error)?;
+
+        let shared = Arc::new(WintunShared {
+            route: Some(route),
+            session: AsyncSession::from(session),
+            adapter: Some(adapter),
+        });
+        let source: Box<dyn PacketSource> = Box::new(WintunSource {
+            shared: Arc::clone(&shared),
+            buffer: vec![0; usize::from(config.mtu)],
+        });
+        let sink: Arc<dyn PacketSink> = Arc::new(WintunSink { shared });
+        Ok(TunHandle { source, sink })
+    }
+}
+
+/// Handles shared by the read and write halves; dropping the last clone runs
+/// the SPEC §18.5.4 cleanup order.
+struct WintunShared {
+    route: Option<RouteGuard>,
+    session: AsyncSession,
+    adapter: Option<Arc<Adapter>>,
+}
+
+impl Drop for WintunShared {
+    fn drop(&mut self) {
+        // 1. Data plane is already stopped: the last source/sink clone is the
+        //    one being dropped. 2. Delete the subnet route.
+        if let Some(route) = self.route.take() {
+            drop(route);
+        }
+        // 3. End the session (signals any blocked reader; `Session::drop`
+        //    performs `WintunEndSession`). Never force-close as a normal path.
+        if let Err(err) = self.session.shutdown() {
+            warn!(error = %err, "failed to signal Wintun session shutdown");
+        }
+        // 4. Close the adapter handle. `WintunCloseAdapter` removes adapters
+        //    created through `WintunCreateAdapter`.
+        drop(self.adapter.take());
+    }
+}
+
+struct WintunSource {
+    shared: Arc<WintunShared>,
+    buffer: Vec<u8>,
+}
+
+#[async_trait]
+impl PacketSource for WintunSource {
+    async fn read_packet(&mut self) -> io::Result<Bytes> {
+        let len = self.shared.session.recv(&mut self.buffer).await?;
+        Ok(Bytes::copy_from_slice(&self.buffer[..len]))
+    }
+}
+
+struct WintunSink {
+    shared: Arc<WintunShared>,
+}
+
+#[async_trait]
+impl PacketSink for WintunSink {
+    async fn write_packet(&self, packet: &[u8]) -> io::Result<()> {
+        self.shared
+            .session
+            .send(packet)
+            .await
+            .map(|_written| ())
+            .map_err(|err| io::Error::other(format!("Wintun send failed: {err}")))
+    }
+}
+
+/// Owns the `10.77.0.0/24` route and removes it on drop.
+struct RouteGuard {
+    luid: NET_LUID_LH,
+}
+
+impl RouteGuard {
+    fn install(luid: NET_LUID_LH) -> Result<Self, NetError> {
+        let row = forward_row(luid);
+        let status = unsafe { CreateIpForwardEntry2(&row) };
+        match status {
+            NO_ERROR => Ok(Self { luid }),
+            ERROR_OBJECT_ALREADY_EXISTS => {
+                let mut existing = forward_row(luid);
+                let status = unsafe { GetIpForwardEntry2(&mut existing) };
+                if status != NO_ERROR {
+                    return Err(NetError::Route(RouteError::Conflict(format!(
+                        "10.77.0.0/24 exists but could not be read back (error {status})"
+                    ))));
+                }
+                let same_interface = unsafe { existing.InterfaceLuid.Value == luid.Value };
+                let next_hop =
+                    unsafe { sockaddr_ipv4(&existing.NextHop) }.unwrap_or(Ipv4Addr::UNSPECIFIED);
+                match existing_route_disposition(same_interface, next_hop) {
+                    ExistingRoute::Reuse => Ok(Self { luid }),
+                    ExistingRoute::Conflict => Err(NetError::Route(RouteError::Conflict(
+                        "10.77.0.0/24 already points at another interface or next hop".into(),
+                    ))),
+                }
+            }
+            ERROR_ACCESS_DENIED => Err(NetError::Tun(TunError::Permission)),
+            other => Err(NetError::Route(RouteError::AddFailed(format!(
+                "CreateIpForwardEntry2 failed with error {other}"
+            )))),
+        }
+    }
+}
+
+impl Drop for RouteGuard {
+    fn drop(&mut self) {
+        let row = forward_row(self.luid);
+        let status = unsafe { DeleteIpForwardEntry2(&row) };
+        if status != NO_ERROR && status != ERROR_NOT_FOUND {
+            warn!(
+                error = status,
+                "failed to delete the 10.77.0.0/24 route; it will be retried on next start"
+            );
+        }
+    }
+}
+
+/// Load and verify `wintun.dll`, then open or create our adapter.
+fn load_wintun(dll_path: &Path) -> Result<Wintun, NetError> {
+    verify_dll_path(dll_path)?;
+    // SAFETY: the path is absolute and its SHA256 matches the pinned official
+    // AMD64 build; `verify_binary_signature` additionally checks Authenticode
+    // and the WireGuard LLC signer.
+    match unsafe { wintun_bindings::load_from_path(dll_path) } {
+        Ok(wintun) => Ok(wintun),
+        Err(first) => {
+            // Fallback only: register the application directory for dependency
+            // resolution when the direct absolute load failed. This is
+            // process-wide, so it is never the first choice.
+            let flags = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_APPLICATION_DIR;
+            // SAFETY: plain Win32 call with a bitmask.
+            if unsafe { SetDefaultDllDirectories(flags) } == 0 {
+                return Err(map_wintun_load("load wintun.dll", &first));
+            }
+            // SAFETY: same verified absolute path as above.
+            unsafe { wintun_bindings::load_from_path(dll_path) }
+                .map_err(|second| map_wintun_load("load wintun.dll after loader fallback", &second))
+        }
+    }
+}
+
+fn verify_dll_path(dll_path: &Path) -> Result<(), NetError> {
+    if !dll_path.is_absolute() {
+        return Err(NetError::Tun(TunError::Io(format!(
+            "wintun.dll path must be absolute: {}",
+            dll_path.display()
+        ))));
+    }
+    let bytes = std::fs::read(dll_path)
+        .map_err(|err| TunError::Io(format!("failed to read {}: {err}", dll_path.display())))?;
+    let expected = decode_sha256_hex(WINTUN_DLL_SHA256_HEX)
+        .expect("SPEC §18.5.1 SHA256 constant is valid hex");
+    let actual = Sha256::digest(&bytes);
+    if actual.as_slice() != expected {
+        return Err(NetError::Tun(TunError::Io(format!(
+            "wintun.dll SHA256 mismatch at {}: expected {}, got {}",
+            dll_path.display(),
+            WINTUN_DLL_SHA256_HEX,
+            hex_lower(&actual)
+        ))));
+    }
+    Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Open-first adapter lifecycle (SPEC §18.5.2).
+///
+/// 1. `Adapter::open(name)`: if it exists and name+GUID match ours, treat it as
+///    crash residue, prove no session is active, close it and recreate.
+/// 2. Otherwise fail with `tun.device_busy`; never enumerate, rename or delete
+///    another product's Wintun adapter.
+/// 3. After create, verify the actual name and GUID; if Wintun renamed the
+///    adapter anyway, drop the just-created adapter and fail.
+fn open_owned_adapter(wintun: &Wintun, config: &NetworkConfig) -> Result<Arc<Adapter>, NetError> {
+    let expected_guid = derive_adapter_guid(&config.tun_name);
+    let mut had_residual = false;
+
+    if let Ok(existing) = Adapter::open(wintun, &config.tun_name) {
+        let actual_name = existing.get_name().unwrap_or_default();
+        let actual_guid = existing.get_guid();
+        // `wintun-bindings` 0.7 exposes no tunnel-type getter, so ownership is
+        // scoped by name + deterministic GUID; a same-name/same-GUID adapter
+        // that another product created cannot exist in practice.
+        if !is_our_adapter(&actual_name, &config.tun_name, actual_guid, expected_guid) {
+            return Err(NetError::Tun(TunError::DeviceBusy));
+        }
+        // Our own residual adapter. A live session means another engine is
+        // running; a successful probe proves the adapter is idle before we
+        // close and recreate it.
+        match existing.start_session(WINTUN_RING_CAPACITY) {
+            Ok(probe) => drop(probe),
+            Err(_) => return Err(NetError::Tun(TunError::DeviceBusy)),
+        }
+        drop(existing);
+        had_residual = true;
+    }
+
+    let adapter = match Adapter::create(
+        wintun,
+        &config.tun_name,
+        WINTUN_TUNNEL_TYPE,
+        Some(expected_guid),
+    ) {
+        Ok(adapter) => adapter,
+        // The name is occupied by a residual that close alone could not
+        // remove: ambiguous ownership is the stable busy error, not a
+        // generic I/O failure.
+        Err(_) if had_residual => return Err(NetError::Tun(TunError::DeviceBusy)),
+        Err(err) => return Err(map_adapter_create_error(err)),
+    };
+
+    let actual_name = adapter
+        .get_name()
+        .map_err(|err| TunError::Io(format!("failed to read adapter name: {err}")))?;
+    if !is_our_adapter(
+        &actual_name,
+        &config.tun_name,
+        adapter.get_guid(),
+        expected_guid,
+    ) {
+        // Dropping removes the adapter we just created; never leave "name 1".
+        drop(adapter);
+        return Err(NetError::Tun(TunError::DeviceBusy));
+    }
+    Ok(adapter)
+}
+
+/// Disable duplicate address detection for the interface, then add the address
+/// and wait for `Preferred` (SPEC §18.5.3 step 1).
+fn configure_address(luid: NET_LUID_LH, address: Ipv4Addr) -> Result<(), NetError> {
+    // `MIB_UNICASTIPADDRESS_ROW` has no DadTransmits field; Windows takes it
+    // from the interface row, so set it before creating the address.
+    let mut interface = get_interface_row(luid)?;
+    interface.DadTransmits = 0;
+    interface.SitePrefixLength = 0;
+    let status = unsafe { SetIpInterfaceEntry(&mut interface) };
+    if status != NO_ERROR {
+        return Err(map_tun_status(
+            "SetIpInterfaceEntry(DadTransmits=0)",
+            status,
+        ));
+    }
+
+    let row = unicast_row(luid, address);
+    let status = unsafe { CreateUnicastIpAddressEntry(&row) };
+    if status != NO_ERROR && status != ERROR_OBJECT_ALREADY_EXISTS {
+        return Err(map_tun_status("CreateUnicastIpAddressEntry", status));
+    }
+
+    let deadline = Instant::now() + ADDRESS_READY_TIMEOUT;
+    loop {
+        let mut probe = unicast_row(luid, address);
+        let status = unsafe { GetUnicastIpAddressEntry(&mut probe) };
+        if status == NO_ERROR {
+            if probe.DadState == IpDadStatePreferred {
+                return Ok(());
+            }
+        } else if status != ERROR_NOT_FOUND {
+            return Err(map_tun_status("GetUnicastIpAddressEntry", status));
+        }
+        if Instant::now() >= deadline {
+            return Err(NetError::Tun(TunError::AddressNotReady));
+        }
+        std::thread::sleep(ADDRESS_POLL_INTERVAL);
+    }
+}
+
+/// Write `NlMtu`, then read it back and require an exact match
+/// (SPEC §18.5.3 step 2).
+fn configure_mtu(luid: NET_LUID_LH, mtu: u16) -> Result<(), NetError> {
+    let expected = u32::from(mtu);
+    let mut row = get_interface_row(luid)?;
+    row.NlMtu = expected;
+    row.SitePrefixLength = 0;
+    let status = unsafe { SetIpInterfaceEntry(&mut row) };
+    if status != NO_ERROR {
+        return Err(map_tun_status("SetIpInterfaceEntry(NlMtu)", status));
+    }
+
+    let read_back = get_interface_row(luid)?;
+    if read_back.NlMtu != expected {
+        return Err(NetError::Tun(TunError::MtuMismatch {
+            expected,
+            actual: read_back.NlMtu,
+        }));
+    }
+    Ok(())
+}
+
+fn get_interface_row(luid: NET_LUID_LH) -> Result<MIB_IPINTERFACE_ROW, NetError> {
+    let mut row = MIB_IPINTERFACE_ROW::default();
+    unsafe { InitializeIpInterfaceEntry(&mut row) };
+    row.Family = AF_INET;
+    row.InterfaceLuid = luid;
+    let status = unsafe { GetIpInterfaceEntry(&mut row) };
+    if status != NO_ERROR {
+        return Err(map_tun_status("GetIpInterfaceEntry", status));
+    }
+    Ok(row)
+}
+
+fn unicast_row(luid: NET_LUID_LH, address: Ipv4Addr) -> MIB_UNICASTIPADDRESS_ROW {
+    let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+    unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+    row.InterfaceLuid = luid;
+    row.Address = ipv4_sockaddr(address);
+    row.OnLinkPrefixLength = VIRTUAL_SUBNET_PREFIX_LEN;
+    row.PrefixOrigin = IpPrefixOriginManual;
+    row.SuffixOrigin = IpSuffixOriginManual;
+    row.ValidLifetime = u32::MAX;
+    row.PreferredLifetime = u32::MAX;
+    row
+}
+
+fn forward_row(luid: NET_LUID_LH) -> MIB_IPFORWARD_ROW2 {
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    unsafe { InitializeIpForwardEntry(&mut row) };
+    row.InterfaceLuid = luid;
+    row.DestinationPrefix.Prefix = ipv4_sockaddr(VIRTUAL_SUBNET_NETWORK);
+    row.DestinationPrefix.PrefixLength = VIRTUAL_SUBNET_PREFIX_LEN;
+    row.NextHop = ipv4_sockaddr(Ipv4Addr::UNSPECIFIED);
+    row.Metric = 0;
+    row.Protocol = MIB_IPPROTO_NETMGMT;
+    row
+}
+
+fn ipv4_sockaddr(address: Ipv4Addr) -> SOCKADDR_INET {
+    SOCKADDR_INET {
+        Ipv4: SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: 0,
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    // Network byte order in memory.
+                    S_addr: u32::from_ne_bytes(address.octets()),
+                },
+            },
+            sin_zero: [0; 8],
+        },
+    }
+}
+
+/// Read an IPv4 `SOCKADDR_INET`; `None` when the family is not AF_INET.
+///
+/// # Safety
+/// The caller guarantees `sock` is an initialized `SOCKADDR_INET`.
+unsafe fn sockaddr_ipv4(sock: &SOCKADDR_INET) -> Option<Ipv4Addr> {
+    if unsafe { sock.si_family } != AF_INET {
+        return None;
+    }
+    let raw = unsafe { sock.Ipv4.sin_addr.S_un.S_addr };
+    Some(Ipv4Addr::from(raw.to_ne_bytes()))
+}
+
+fn map_tun_status(operation: &str, status: u32) -> NetError {
+    match status {
+        ERROR_ACCESS_DENIED => NetError::Tun(TunError::Permission),
+        ERROR_OBJECT_ALREADY_EXISTS | ERROR_ALREADY_EXISTS => NetError::Tun(TunError::DeviceBusy),
+        other => NetError::Tun(TunError::Io(format!(
+            "{operation} failed with error {other}"
+        ))),
+    }
+}
+
+fn map_adapter_create_error(err: wintun_bindings::Error) -> NetError {
+    match &err {
+        wintun_bindings::Error::Io(io) => match io.raw_os_error() {
+            Some(code) if code == ERROR_ACCESS_DENIED as i32 => NetError::Tun(TunError::Permission),
+            Some(code)
+                if code == ERROR_OBJECT_ALREADY_EXISTS as i32
+                    || code == ERROR_ALREADY_EXISTS as i32 =>
+            {
+                NetError::Tun(TunError::DeviceBusy)
+            }
+            _ => NetError::Tun(TunError::Io(format!("WintunCreateAdapter failed: {err}"))),
+        },
+        _ => NetError::Tun(TunError::Io(format!("WintunCreateAdapter failed: {err}"))),
+    }
+}
+
+fn map_session_error(err: wintun_bindings::Error) -> NetError {
+    NetError::Tun(TunError::Io(format!("WintunStartSession failed: {err}")))
+}
+
+fn map_wintun_load(operation: &str, err: &wintun_bindings::Error) -> NetError {
+    NetError::Tun(TunError::Io(format!("{operation} failed: {err}")))
 }
