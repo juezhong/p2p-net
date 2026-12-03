@@ -1,6 +1,16 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片与票 058 的启动/停止、UAC 与运行面板源码（均未真机验证）；跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
+> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片、票 058 的启动/停止、UAC 与运行面板源码，以及票 061 的 NSIS 安装包配置/hook/CI（未构建 setup.exe、未真机验证）；跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
+
+## 2026-12-03：票 061 NSIS 安装包（配置/hook/CI；本机未产出 setup.exe）
+
+- 有配置：`gui/src-tauri/tauri.conf.json` 启用 NSIS x64 `currentUser`，`SimpChinese` + `English`，`licenseFile` 指向仓库 GPL-2.0 `LICENSE`，`webviewInstallMode: downloadBootstrapper`，`externalBin: ["binaries/net-engine"]`，`resources` 把 `wintun.dll`/`wintun-LICENSE.txt` 放到安装根目录。
+- 有模板：`gui/src-tauri/nsis/installer.nsi` 基于 Tauri CLI v2.13.0 上游模板（未修改 SHA256 `c9de2fe1…b6a551`）小改，补丁均标 `p2p-net patch`：Wintun 许可证页、目录页 leave 校验（非空/非盘符根/非 UNC/非受保护系统目录/试写临时文件可写）、全新交互安装不预填而升级从 HKCU 预填。`gui/src-tauri/nsis/installer-hooks.nsh` 在 PREINSTALL/PREUNINSTALL 调 `CheckIfAppIsRunning "$INSTDIR\net-engine.exe"`（提权进程只提示中止、不强杀）；基础卸载删应用文件/`logs`、保留数据目录（含 `$INSTDIR\data`）。
+- 有脚本/CI：`scripts/windows/vendor-wintun.ps1` 下载官方 `wintun-0.14.1.zip`，先校验 ZIP SHA256 `07c25618…4ef51` 再校验 AMD64 DLL SHA256 `e5da8447…afce`，输出不入库；`scripts/windows/bundle.ps1` 构建引擎 sidecar + Tauri NSIS 并生成 `p2p-net-v0.2.0-windows-x64-setup.exe`/`SHA256SUMS`；`ci.yml` 新增 `windows-nsis`（bundle、布局、未签名、静默安装/卸载、数据保留、SHA256），**尚未在 CI 运行过**。
+- 顺带修复：票 054 的 `WINTUN_DLL_SHA256_HEX` 误填为官方 ZIP 的哈希；已拆成 `WINTUN_ZIP_SHA256_HEX`（打包校验）与 `WINTUN_DLL_SHA256_HEX`（运行时校验，`e5da…afce`），并同步 SPEC §18.5.1。未修复会导致运行时拒绝官方 DLL。
+- 测试：前端 vitest 新增 `gui/src/installer.test.ts`（12 项）静态断言 bundle 配置与 NSIS 模板/hook 契约；`net-core` 新增 zip/dll 哈希区分单测。Linux 根门禁与 GUI 前端构建/测试通过。
+- 未验证（真机/CI 边界）：**本 Linux 宿主机没有 MSVC/WebView2/makensis，未构建或运行 `setup.exe`**；空目录页、路径校验、WebView2 联网/离线兜底、引擎运行时阻断、SmartScreen 与真实安装/卸载必须按 SPEC §18.11.2 在 Win10/11 真机验收；彻底清理归 062，最终验收归 063。`windows-nsis` CI 任务尚未实际执行，不得声称已通过。
+
 
 ## 2026-12-03：票 058 GUI 启动/停止、UAC 与运行面板（仅有源码；真机未验证）
 

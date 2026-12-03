@@ -29,6 +29,13 @@ Windows v0.2 计划产出 **单个 NSIS `setup.exe`**，不是上面的裸二进
 `p2p-net.exe`、`net-engine.exe`、`wintun.dll` 与第三方许可证。**当前没有 Windows
 构建产物，未发布，不可下载；详细契约见 `docs/SPEC.md` §18。**
 
+构建入口是 Windows 上的 `scripts/windows/bundle.ps1`（先运行
+`scripts/windows/vendor-wintun.ps1` 校验并放置官方 Wintun DLL/许可证），
+CI 任务 `windows-nsis` 只做 bundle、布局、静默安装/卸载与 SHA256 smoke。
+v0.2 **未签名**：发布说明必须写明 SmartScreen 会显示“未知发布者”，并提供
+`SHA256SUMS` 校验命令；不得把未签名产物描述为受信任发布者。tag/Release 仅在
+SPEC §18.11 真机验收通过后创建。
+
 ## 2. 命名格式
 
 ```
