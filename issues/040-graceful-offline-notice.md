@@ -30,10 +30,11 @@ p2p-net> invite
    - `GoingAwayReason` 是序列化为 `snake_case` 的枚举，至少包含 `Shutdown`（引擎正常退出）与 `Disconnect`（用户主动断开该 peer）。
    - 新字段/新变体用 serde 默认值保持新代码可读旧消息；旧代码收到新变体只会按已有 malformed 路径丢弃并计数，不得崩溃。控制协议版本保持 1，不新增重连/超时语义。
    - 该消息只走已认证控制流；`is_forwardable()` 必须为 `false`，`session_id()` 为 `None`，不能经介绍人转发，也不能承载业务数据。
-2. **发送时机（best-effort）**：
-   - 引擎正常停止（`Command::Stop`，以及 SIGINT/SIGTERM 走到的同一停止路径）在关闭 peer 链路前，向每个已连接 peer 发送 `GoingAway { reason: Shutdown }`。
+2. **发送时机（best-effort，全部通知）**：
+   - 引擎正常停止（`Command::Stop`，以及 SIGINT/SIGTERM 走到的同一停止路径）在关闭 peer 链路前，向**每一个已连接 peer**逐一发送 `GoingAway { reason: Shutdown }`。full mesh 下每个已连接 peer 都有直连已认证控制流，因此等价于广播所有人；不依赖介绍人转发，也不遗漏任何活动会话。
    - 显式 `disconnect <peer>` 在 `close_peer` 前向该 peer 发送 `GoingAway { reason: Disconnect }`。
    - `disconnect --all` 向所有活动 peer 各发一条 `GoingAway { reason: Disconnect }`，再关闭。
+   - 每个对端收到后都必须**自动结束该会话 / 停止重连**，而不是继续显示 `Reconnecting` 等用户手动处理。
    - 发送是尽力而为：单条/整体等待必须有很小的固定上限（例如每条 500 ms、整体不超过约 2 s），失败只记日志，绝不阻止退出，也不改变“配对/连接无应用层超时”的既有约定。此上限仅用于退出清理，不是连接或配对超时。
 3. **接收语义**：
    - 仅在 `channel_from == message.from`、`message.to == self`、且发送方是已配置 peer/已知会话时接受；不符合的直接忽略并计入既有 rejected 统计，不改变任何状态。
@@ -63,8 +64,8 @@ p2p-net> invite
 
 ## 验收
 
-- 复现 rc.8 场景：B 正常 `quit` 后，A 的 `peers` 立即显示“对端已离线（可 invite 重新配对）”，裸 `invite` 直接进入配对，无需手动 `disconnect`。
-- 对端主动 `disconnect` 时另一端同样自动关闭并显示相应原因。
+- 复现 rc.8 场景：B 正常 `quit` 后，所有与之连接的 peer 都收到通知并自动关闭该会话；A 的 `peers` 立即显示“对端已离线（可 invite 重新配对）”，无需手动 `disconnect`。
+- 对端主动 `disconnect` 时另一端同样自动关闭并显示相应原因；`disconnect --all` 对每个活动 peer 都生效。
 - 对端崩溃/断网仍然是 `Reconnecting`，没有被误判成离线；没有新增应用层超时。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿。
 

@@ -24,7 +24,7 @@ assignee: Claude Code
 
 - 集成分支与 tag 已推送；CI/Release 工作流成功。
 - 三个资产可下载、校验匹配；musl 可启动。
-- 用户确认 rc.9 双机行为（优雅退出自动离线、名称寻址、重新邀请）后再合并 `main` 并记录 merge SHA。
+- 用户确认 rc.9 双机行为（优雅退出自动离线、名称寻址、断开/邀请的显式候选选择）后再合并 `main` 并记录 merge SHA。
 - 真实双机/三机、NAT、NoDirectPath、重连仍归票 015。
 
 ## Resolution
