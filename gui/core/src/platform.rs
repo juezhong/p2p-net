@@ -513,7 +513,13 @@ struct WindowsPipeConnector;
 impl crate::ipc_client::PipeConnector for WindowsPipeConnector {
     async fn connect(&self, pipe_name: &str) -> io::Result<crate::ipc_client::BoxPipe> {
         use tokio::net::windows::named_pipe::ClientOptions;
-        let client = ClientOptions::new().open(pipe_name)?;
+        use windows_sys::Win32::Storage::FileSystem::SECURITY_IMPERSONATION;
+        // The engine writes user files as this process (SPEC §18.6.3), which
+        // requires the client to allow impersonation; tokio's default is
+        // identification only.
+        let client = ClientOptions::new()
+            .security_qos_flags(SECURITY_IMPERSONATION)
+            .open(pipe_name)?;
         Ok(Box::new(client))
     }
 }

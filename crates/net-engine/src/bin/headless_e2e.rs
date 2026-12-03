@@ -620,9 +620,13 @@ mod windows_impl {
     }
 
     async fn connect_pipe(name: &str, timeout: Duration) -> HResult<NamedPipeClient> {
+        use windows_sys::Win32::Storage::FileSystem::SECURITY_IMPERSONATION;
         let deadline = Instant::now() + timeout;
         loop {
-            match ClientOptions::new().open(name) {
+            match ClientOptions::new()
+                .security_qos_flags(SECURITY_IMPERSONATION)
+                .open(name)
+            {
                 Ok(client) => return Ok(client),
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound
