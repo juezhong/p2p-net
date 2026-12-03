@@ -2,6 +2,17 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
 
+## 2026-12-03：rc.10 修复实现与两轴评审（`feat/v0.1-rc10`，未发布）
+
+- 集成分支 `feat/v0.1-rc10` 最终 tip `9b135f2`：票 044 合并 `ca84b3a`、票 046 合并 `f145b74`、票 048 合并 `3d1a113`、票 045 合并 `022cb57`、两轴评审修复合并 `9b135f2`。未推送、未打 tag；发布归票 047，真实双机验收归票 015。
+- 票 044（控制消息 ID 跨实例唯一）：`msg_id` 改为 `{virtual_ip}/{128bit 实例}-{counter}`；`ControlDedup::clear_peer` 在新已认证通道建立时清理该 peer 旧记录；重放拒绝可观测（`status`/`doctor` 显示 `introduction.replays`）。修复“B 重启后第二次 GoingAway/Roster 被当作重放丢弃”。
+- 票 045（退出可靠投递与快速离线）：发送端在既有退出预算内加有界 flush（最多 150 ms + 100 ms）；接收端用 bootstrap QUIC 的 `ApplicationClosed(code 0)` 兜底为 `LinkState::RemoteLeft`，并新增仅本地使用的 `GoingAwayReason::RemoteClosed`（显示“对端已关闭本连接（未收到原因）”），崩溃/拔网仍 `Reconnecting`。netns actor 级退出用例受现有 SDK 级 harness 限制未新增，场景保留为票 015 第 8 步真机必测。
+- 票 046（丢包计数拆分）：`drop_unknown_address` 与 `drop_peer_offline` 取代单一 `drop_unknown_destination`（serde default，旧 JSON 可解码）；CLI 分开展示并注明累计口径，重连缓冲丢弃不再暗示链路质量，“发送”标注为交给链路而非对端收到。
+- 票 048（日志噪声）：预留快照跳过 `assigned == peer`；UDP demux 正常拆除的 ERROR 被过滤，评审后收紧为“级别 + 可选时间戳 + 精确消息”匹配，真实 TUN/传输错误不被吞。
+- 两轴评审修复：`status_report` 重放计数进入返回字符串（不再 `println!` 绕过缓冲）；`peers_report` 补离线丢包说明；README 标注关闭码兜底仅自动化/loopback 验证、真实双机待 015；`random_instance_id` 与 `JoinNonce` 共享受控的 `/dev/urandom` helper。
+- 自动化（Linux x86_64，先 `source env.sh`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **567**，0 failed / 0 ignored；`netns_e2e` 实际跑通 SDK 配对/TCP/UDP/ICMP。
+- 票 044–046、048 已关闭；票 047（rc.10 发布）仍待推送/tag/Release 与用户真机确认；票 015 继续跟踪真实双机/三机、NAT、NoDirectPath、重连与重复退出。不把本轮自动化写成真机成功。
+
 ## 2026-12-03：票 048 日志噪声清理（`feat/048-log-noise`，未发布）
 
 - 预留快照过滤：`send_reservation_snapshot(peer)` 跳过 `assigned == peer` 的条目（该地址即将/已经成为对端持久化 peer，对端必然拒绝）；其余条目照常发送。预留状态机、文件内容与生命周期语义不变，不新增释放/过期/租约。首次连接不再出现 `reservation_rejected ... reservation assigns this node's own address`。

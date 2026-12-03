@@ -1,7 +1,7 @@
 ---
 id: 046
 title: 区分未知目的/对端离线/重连缓冲丢包并修正展示
-status: open
+status: closed
 blocked_by: []
 blocks: [047]
 assignee: Claude Code
@@ -66,3 +66,14 @@ A: peer 10.77.0.2: 已配置、当前未连接（重连中）
 ## 备注
 
 - 票 045 消除“正常退出后被误判为重连”的假窗口；本票让剩余的真实预期丢弃可被正确理解。
+
+## Resolution
+
+- 分支：`feat/046-drop-counters`；实现提交 `fdfcf87`，测试计数文档 `6f2fb8e`；合并 `feat/v0.1-rc10` 为 `f145b74`。
+- `StatusSnapshot` 新增 `drop_unknown_address`（不在地址簿）与 `drop_peer_offline`（已配置/已知地址但当前无活动会话），均 `serde(default)`，取代单一的 `drop_unknown_destination`；旧状态 JSON/快照仍可解码，旧合并计数无法追溯拆分时新计数为 0。
+- Engine 维护仅用于丢弃归类的已知地址簿（配置 peer、活跃预留、已验证 roster、曾进入数据面的地址）；`LinkStats` 移除从未使用的每 peer `drop_unknown_destination`，保留 `drop_reconnecting`。未改变数据面转发、队列、MTU、重连或发送策略。
+- CLI/SPEC/帮助：三类计数分开展示并注明为引擎启动以来累计；每 peer 的队列满/过大/非法与“重连缓冲丢弃（重连超过 50 ms，本地策略，不代表链路质量）”分行；离线 peer 说明丢包归属；“发送”标注为已交给本地链路、不代表对端已收到。
+- 测试：三类计数、健康双向转发时未知地址/对端离线为 0、重连缓冲不混入、CLI 文案、旧快照解码。
+- 验证：两轴评审修复后最终集成分支 `feat/v0.1-rc10` @ `9b135f2`；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿，唯一用例 **567**，0 failed / 0 ignored。
+- 偏差：未实现“自上次查询以来”的增量——CLI `status` 是一次性进程，没有自然的“上次查询”状态；明确标注为引擎启动以来累计。
+- 残余：真实双机上的计数语义、展示与重连后再退出组合场景仍归票 015；不把本轮自动化写成真机验证。
