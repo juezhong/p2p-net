@@ -75,6 +75,15 @@ pub enum ConfigError {
     /// full credential or pairing text by mistake.
     #[error("invalid IPv4 address")]
     InvalidAddress,
+    /// An explicit local display name was rejected (ticket 041).
+    ///
+    /// The message never echoes control characters or a raw over-long value;
+    /// callers pass a short explanation.
+    #[error("invalid peer name: {0}")]
+    InvalidPeerName(String),
+    /// A local rename named an address that is not a configured peer.
+    #[error("peer {0} is not configured; only configured peers can be renamed")]
+    NotConfiguredPeer(Ipv4Addr),
 }
 
 /// Errors from the config-stage join credential/receipt (ticket 030).

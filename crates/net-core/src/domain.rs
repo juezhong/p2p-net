@@ -123,6 +123,19 @@ pub enum Command {
         /// Assigned address to forget.
         peer: VirtualIp,
     },
+    /// Set or clear the local display name of a configured peer (ticket 041).
+    ///
+    /// The name is a local alias only: it is persisted as `[[peers]] label`,
+    /// never broadcast, and never used for identity, trust, routing, address
+    /// allocation or membership. `label: None` clears it so a later roster may
+    /// learn the peer's hostname again.
+    RenamePeer {
+        /// Configured peer to rename.
+        peer: VirtualIp,
+        /// New sanitized name, or `None` to clear the label.
+        #[serde(default)]
+        label: Option<String>,
+    },
     /// Close one peer session, leaving the TUN and other peers untouched.
     Disconnect {
         /// Peer to disconnect.
@@ -581,12 +594,49 @@ mod tests {
     }
 
     #[test]
+    fn rename_peer_command_is_stable_and_roundtrips() {
+        let command = Command::RenamePeer {
+            peer: ip("10.77.0.2"),
+            label: Some("老王".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_value(&command).unwrap(),
+            json!({
+                "type": "rename_peer",
+                "peer": "10.77.0.2",
+                "label": "老王"
+            })
+        );
+        let json = serde_json::to_string(&command).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), command);
+
+        // `--clear` is an omitted/null label and stays decodable.
+        let clear = Command::RenamePeer {
+            peer: ip("10.77.0.2"),
+            label: None,
+        };
+        let json = serde_json::to_string(&clear).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), clear);
+        let without_label: Command =
+            serde_json::from_value(json!({"type": "rename_peer", "peer": "10.77.0.2"})).unwrap();
+        assert_eq!(without_label, clear);
+    }
+
+    #[test]
     fn commands_roundtrip() {
         let commands = vec![
             Command::Start,
             Command::Stop,
             Command::CancelPairing {
                 peer: ip("10.77.0.2"),
+            },
+            Command::RenamePeer {
+                peer: ip("10.77.0.2"),
+                label: Some("老王".to_string()),
+            },
+            Command::RenamePeer {
+                peer: ip("10.77.0.2"),
+                label: None,
             },
             Command::Disconnect {
                 peer: ip("10.77.0.2"),

@@ -192,6 +192,22 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Whether an explicit display name is really an IP literal (ticket 041).
+///
+/// Names and addresses are different inputs. Rejecting IP-shaped names keeps
+/// `disconnect <target>` unambiguous: the IP branch always wins, so a name
+/// such as `10.77.0.9` could never be typed. Dashed IPv4-ish values that do
+/// not parse are still rejected to avoid near-miss aliases.
+fn looks_like_ip_address(name: &str) -> bool {
+    if name.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    name.contains('.')
+        && name
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.')
+}
+
 /// One config-stage address reservation shown by `status`/`peers`
 /// (ticket 033).
 ///
@@ -879,6 +895,7 @@ impl Actor {
             Command::Pair { peer, action } => self.handle_pair(peer, action, reply).await,
             Command::CreateNewInvite => self.create_invite(None, reply).await,
             Command::CancelPairing { peer } => self.handle_cancel_pairing(peer, reply),
+            Command::RenamePeer { peer, label } => self.handle_rename_peer(peer, label, reply),
             Command::Disconnect { peer } => self.handle_disconnect(peer, reply),
             Command::DisconnectAll => self.handle_disconnect_all(reply),
             Command::Reserve => self.handle_reserve(ReserveMode::Bare, reply).await,
@@ -909,6 +926,80 @@ impl Actor {
                 let _ = reply.send(outcome);
             }
         }
+    }
+
+    /// Persist an explicit local display name for a configured peer
+    /// (ticket 041).
+    ///
+    /// The value is sanitized exactly like a learned hostname. Empty/control
+    /// text and IP-shaped names are rejected. The write is atomic and the
+    /// in-memory config changes only after it succeeds, so a failed rename is
+    /// visible now and cannot silently disappear on restart. No control
+    /// message, credential, INVITE/REPLY, trust, route, address or membership
+    /// state is touched: the name is a local alias.
+    fn handle_rename_peer(
+        &mut self,
+        peer: VirtualIp,
+        label: Option<String>,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
+        let sanitized = match label {
+            None => None,
+            Some(raw) => {
+                let Some(name) = crate::sys::sanitize_display_name(&raw) else {
+                    return fail_command(
+                        &self.events,
+                        ConfigError::InvalidPeerName(
+                            "name must be non-empty and contain no control characters".to_string(),
+                        )
+                        .into(),
+                        reply,
+                    );
+                };
+                if looks_like_ip_address(&name) {
+                    return fail_command(
+                        &self.events,
+                        ConfigError::InvalidPeerName(format!(
+                            "{name:?} looks like an IP address; enter the IP directly instead"
+                        ))
+                        .into(),
+                        reply,
+                    );
+                }
+                Some(name)
+            }
+        };
+        let Some(index) = self
+            .config
+            .peers
+            .iter()
+            .position(|configured| configured.virtual_ip == peer)
+        else {
+            return fail_command(
+                &self.events,
+                ConfigError::NotConfiguredPeer(peer.get()).into(),
+                reply,
+            );
+        };
+        let mut next = self.config.clone();
+        next.peers[index].label = sanitized;
+        let Some(path) = self.config_path.clone() else {
+            return fail_command(
+                &self.events,
+                ConfigError::Persist(
+                    "engine has no config file to persist the peer name".to_string(),
+                )
+                .into(),
+                reply,
+            );
+        };
+        if let Err(error) = write_peers_atomic(&path, &next.peers, self.owner) {
+            // Memory keeps the previous name; the failure is surfaced instead
+            // of pretending the rename succeeded.
+            return fail_command(&self.events, error.into(), reply);
+        }
+        self.config = next;
+        let _ = reply.send(CommandOutcome::default());
     }
 
     async fn handle_pair(
@@ -3327,10 +3418,13 @@ impl Actor {
     }
 
     /// Display names to advertise on the control plane: this host's own
-    /// hostname plus every non-empty local peer label (ticket 039).
+    /// hostname only (ticket 039).
     ///
-    /// The map lets a third member learn a name it never connected to
-    /// directly. All values are sanitized before they reach the wire.
+    /// Ticket 041: local peer aliases (including names set with
+    /// `peers rename`) are **not** re-advertised. A rename changes only this
+    /// machine's display; it must not alter another member's view. Receivers
+    /// still learn each directly connected peer's own hostname, and only fill
+    /// an empty label.
     fn roster_names(&self) -> BTreeMap<VirtualIp, String> {
         let mut names = BTreeMap::new();
         if let Some(name) = self
@@ -3339,15 +3433,6 @@ impl Actor {
             .and_then(crate::sys::sanitize_display_name)
         {
             names.insert(self.config.virtual_ip, name);
-        }
-        for peer in &self.config.peers {
-            if let Some(name) = peer
-                .label
-                .as_deref()
-                .and_then(crate::sys::sanitize_display_name)
-            {
-                names.insert(peer.virtual_ip, name);
-            }
         }
         names
     }
@@ -5885,6 +5970,224 @@ level = "debug"
         (invite, reply)
     }
 
+    // ---- Explicit local peer names (ticket 041) ---------------------------
+
+    async fn run_bare(actor: &mut Actor, command: Command) -> CommandOutcome {
+        let (reply, outcome) = oneshot::channel();
+        actor.handle_command(command, reply).await;
+        outcome.await.expect("actor replies to a bare command")
+    }
+
+    fn stored_label(path: &std::path::Path, peer: VirtualIp) -> Option<String> {
+        crate::config::load_config(path)
+            .expect("config loads")
+            .peers
+            .iter()
+            .find(|configured| configured.virtual_ip == peer)
+            .and_then(|configured| configured.label.clone())
+    }
+
+    #[tokio::test]
+    async fn rename_persists_and_appears_in_status_without_touching_the_address() {
+        let dir = unique_dir("rename-persist");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+
+        let outcome = run_bare(
+            &mut actor,
+            Command::RenamePeer {
+                peer: ip("10.77.0.2"),
+                label: Some("  老王  ".to_string()),
+            },
+        )
+        .await;
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(
+            stored_label(&path, ip("10.77.0.2")).as_deref(),
+            Some("老王"),
+            "the trimmed name is written to config.toml"
+        );
+        let status = actor.status();
+        assert_eq!(
+            peer_name(&status, ip("10.77.0.2")).as_deref(),
+            Some("老王"),
+            "the live snapshot reflects the rename immediately"
+        );
+        assert_eq!(status.peers[0].peer, ip("10.77.0.2"));
+        assert_eq!(actor.config.peers.len(), 1);
+        assert!(
+            !actor.roster_names().contains_key(&ip("10.77.0.2")),
+            "a local rename must never be advertised to the peer"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_and_ip_shaped_names_are_rejected_without_persisting() {
+        let dir = unique_dir("rename-invalid");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+
+        for raw in ["", "   ", "bad\nname", "bad\0name"] {
+            let outcome = run_bare(
+                &mut actor,
+                Command::RenamePeer {
+                    peer: ip("10.77.0.2"),
+                    label: Some(raw.to_string()),
+                },
+            )
+            .await;
+            assert!(
+                matches!(
+                    outcome.error,
+                    Some(NetError::Config(ConfigError::InvalidPeerName(_)))
+                ),
+                "invalid name {raw:?} must be rejected: {:?}",
+                outcome.error
+            );
+        }
+        for raw in ["10.77.0.9", "192.168.0.1", "10.77.0.999"] {
+            let outcome = run_bare(
+                &mut actor,
+                Command::RenamePeer {
+                    peer: ip("10.77.0.2"),
+                    label: Some(raw.to_string()),
+                },
+            )
+            .await;
+            assert!(
+                matches!(
+                    outcome.error,
+                    Some(NetError::Config(ConfigError::InvalidPeerName(_)))
+                ),
+                "IP-shaped name {raw:?} must be rejected: {:?}",
+                outcome.error
+            );
+        }
+        assert_eq!(actor.config.peers[0].label, None);
+        assert_eq!(stored_label(&path, ip("10.77.0.2")), None);
+    }
+
+    #[tokio::test]
+    async fn an_overlong_name_is_truncated_like_a_learned_hostname() {
+        let dir = unique_dir("rename-long");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        let long = "x".repeat(crate::sys::MAX_DISPLAY_NAME_CHARS + 20);
+
+        let outcome = run_bare(
+            &mut actor,
+            Command::RenamePeer {
+                peer: ip("10.77.0.2"),
+                label: Some(long),
+            },
+        )
+        .await;
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let expected = "x".repeat(crate::sys::MAX_DISPLAY_NAME_CHARS);
+        assert_eq!(
+            actor.config.peers[0].label.as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(stored_label(&path, ip("10.77.0.2")), Some(expected));
+    }
+
+    #[tokio::test]
+    async fn rename_rejects_unconfigured_peers() {
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let outcome = run_bare(
+            &mut actor,
+            Command::RenamePeer {
+                peer: ip("10.77.0.9"),
+                label: Some("nobody".to_string()),
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome.error,
+                Some(NetError::Config(ConfigError::NotConfiguredPeer(_)))
+            ),
+            "{:?}",
+            outcome.error
+        );
+        assert_eq!(actor.config.peers[0].label, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_reports_an_error_and_keeps_the_old_name() {
+        let dir = unique_dir("rename-write-fail");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+
+        crate::config_store::inject_readback_failure();
+        let outcome = run_bare(
+            &mut actor,
+            Command::RenamePeer {
+                peer: ip("10.77.0.2"),
+                label: Some("老王".to_string()),
+            },
+        )
+        .await;
+
+        assert!(outcome.error.is_some(), "a failed write must be visible");
+        assert_eq!(
+            actor.config.peers[0].label, None,
+            "memory must not change when persistence fails"
+        );
+        assert_eq!(
+            peer_name(&actor.status(), ip("10.77.0.2")),
+            None,
+            "the snapshot keeps the old (empty) name"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_removes_the_label_and_lets_a_later_roster_refill_it() {
+        let dir = unique_dir("rename-clear");
+        let path = dir.join("config.toml");
+        let mut config = test_config("10.77.0.1", &["10.77.0.2"]);
+        config.peers[0].label = Some("老王".to_string());
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+
+        let outcome = run_bare(
+            &mut actor,
+            Command::RenamePeer {
+                peer: ip("10.77.0.2"),
+                label: None,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(actor.config.peers[0].label, None);
+        assert_eq!(stored_label(&path, ip("10.77.0.2")), None);
+
+        let mut names = BTreeMap::new();
+        names.insert(ip("10.77.0.2"), "beta-host".to_string());
+        actor
+            .handle_roster(
+                ip("10.77.0.2"),
+                vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                names,
+            )
+            .await;
+        assert_eq!(
+            actor.config.peers[0].label.as_deref(),
+            Some("beta-host"),
+            "after --clear, a learned hostname may fill the empty label again"
+        );
+    }
+
     // ---- Peer display hostnames (ticket 039) ------------------------------
 
     fn peer_name(snapshot: &StatusSnapshot, peer: VirtualIp) -> Option<String> {
@@ -6025,11 +6328,10 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn roster_names_reach_a_third_member_and_duplicates_are_allowed() {
+    async fn duplicate_display_names_are_allowed_and_never_re_advertised() {
         let (mut actor, _events) =
             bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
         let mut names = BTreeMap::new();
-        // `.3` never connects to `.2`; it learns the name through the roster.
         names.insert(ip("10.77.0.2"), "same-host".to_string());
         names.insert(ip("10.77.0.3"), "same-host".to_string());
         actor
@@ -6051,9 +6353,9 @@ level = "debug"
             "duplicate display names are fine; they are not identities"
         );
         assert_eq!(
-            actor.roster_names().get(&ip("10.77.0.3")),
-            Some(&"same-host".to_string()),
-            "A re-advertises the name it learned for a third member"
+            actor.roster_names(),
+            BTreeMap::new(),
+            "ticket 041: local aliases are never re-advertised to other members"
         );
     }
 
