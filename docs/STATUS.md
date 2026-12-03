@@ -9,7 +9,7 @@
 - 资产已下载到 `binarys/net/rc.8/`，`sha256sum -c SHA256SUMS` 全部 OK；musl 为 static-pie，`--version` 为 `p2p-net 0.1.0`、`--help` 正常。
 - SHA256：musl `e5d8c99b6de2e32ddfafbe9e3adec4d74ae48989d90aa7e85653ca992ebbb4c0`，gnu `2edae4b0b7f34512c97e22aeaf6cae152cefa1f030f228a918d52d3e54db9f55`。
 - gnu 资产在 Ubuntu latest 构建，要求 GLIBC 2.38/2.39；本机 glibc 2.31 无法运行，需较新发行版；跨机优先用 musl。
-- rc.7 已合并到 `main`（merge `8655d0e`，`main` 已推送）。rc.8 **未**合并 `main`：等用户真机确认 hostname 显示后再转；真实双机/三机验收仍归票 015。
+- rc.7 已合并到 `main`（merge `8655d0e`）。rc.8 经用户真机确认后已合并 `main`（merge `d4843ee`）；真实双机/三机验收仍归票 015。
 
 ## 2026-12-03：票 038–039 完成（裸 invite 候选 + peer hostname，`feat/v0.1-rc6`，未发布）
 
