@@ -4,6 +4,7 @@
 //! pairing, comparison-code confirmation, authenticated transport and two
 //! managed `QuicDatagramLink`s exchanging DATAGRAMs in both directions.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -255,6 +256,7 @@ async fn three_node_control_streams_coexist_with_datagrams() {
             ControlBody::Roster {
                 members: vec![a_ip, b_ip, c_ip],
                 epoch: 1,
+                names: BTreeMap::new(),
             },
         );
         a_control_b
@@ -274,6 +276,7 @@ async fn three_node_control_streams_coexist_with_datagrams() {
             ControlBody::Roster {
                 members: vec![a_ip, b_ip, c_ip],
                 epoch: 1,
+                names: BTreeMap::new(),
             },
         );
         a_control_c

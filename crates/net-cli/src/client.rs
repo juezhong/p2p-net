@@ -476,25 +476,33 @@ fn peer_details(peer: &PeerStatus) -> String {
     line
 }
 
+/// `peer 10.77.0.2` or `peer 10.77.0.2 (fedora-vm)`.
+///
+/// Ticket 039: the name is display-only and may collide; the IP is always
+/// kept so the line is still unambiguous.
+fn peer_headline(peer: &PeerStatus) -> String {
+    match peer.display_name.as_deref() {
+        Some(name) if !name.is_empty() => format!("peer {} ({name})", peer.peer),
+        _ => format!("peer {}", peer.peer),
+    }
+}
+
 fn peer_line(peer: &PeerStatus) -> String {
+    let headline = peer_headline(peer);
     if peer.state == SessionState::Idle {
         // Ticket 038: a configured but idle peer can be re-invited; make that
-        // zero-argument path discoverable without implying trust.
-        return format!(
-            "peer {}: 已配置、当前未连接（可 invite 重新配对）",
-            peer.peer
-        );
+        // zero-argument path discoverable without implying trust. Ticket 039
+        // keeps the display name in front while always retaining the IP.
+        return format!("{headline}: 已配置、当前未连接（可 invite 重新配对）");
     }
     if peer.state != SessionState::Connected {
         return format!(
-            "peer {}: 已配置、当前未连接（{}）",
-            peer.peer,
+            "{headline}: 已配置、当前未连接（{}）",
             session_state_zh(peer.state)
         );
     }
     format!(
-        "peer {}: 已连接{}（{}）",
-        peer.peer,
+        "{headline}: 已连接{}（{}）",
         peer_details(peer),
         origin_zh(peer)
     )
@@ -607,21 +615,17 @@ pub(crate) fn print_status(snapshot: &StatusSnapshot) {
         snapshot.drop_unknown_destination, snapshot.drop_invalid
     );
     for peer in &snapshot.peers {
+        let headline = peer_headline(peer);
         if peer.state == SessionState::Idle {
-            println!(
-                "peer {}: 已配置、当前未连接（可 invite 重新配对）",
-                peer.peer
-            );
+            println!("{headline}: 已配置、当前未连接（可 invite 重新配对）");
         } else if peer.state != SessionState::Connected {
             println!(
-                "peer {}: 已配置、当前未连接（{}）",
-                peer.peer,
+                "{headline}: 已配置、当前未连接（{}）",
                 session_state_zh(peer.state)
             );
         } else {
             println!(
-                "peer {}: {}{}（{}）",
-                peer.peer,
+                "{headline}: {}{}（{}）",
                 session_state_zh(peer.state),
                 peer_details(peer),
                 origin_zh(peer)
@@ -685,6 +689,7 @@ mod tests {
                     origin: net_core::domain::PairingOrigin::Manual,
                     introduced_by: None,
                     control_available: false,
+                    display_name: None,
                 },
                 PeerStatus {
                     peer: vip("10.77.0.3"),
@@ -695,6 +700,7 @@ mod tests {
                     origin: net_core::domain::PairingOrigin::Manual,
                     introduced_by: None,
                     control_available: false,
+                    display_name: None,
                 },
             ],
             unpersisted_peers: Vec::new(),
@@ -705,6 +711,21 @@ mod tests {
             drop_invalid: 9,
             introduction: net_core::actor::IntroductionStatus::default(),
         }
+    }
+
+    #[test]
+    fn peers_report_renders_a_display_name_next_to_the_ip() {
+        let mut snapshot = snapshot();
+        snapshot.peers[0].display_name = Some("fedora-vm".to_string());
+        let report = peers_report(&snapshot);
+        assert!(
+            report.contains("peer 10.77.0.2 (fedora-vm): 已连接"),
+            "a learned name is shown next to the IP: {report}"
+        );
+        assert!(
+            report.contains("peer 10.77.0.3: 已配置、当前未连接"),
+            "a peer without a name keeps the plain IP form and ticket 038 wording: {report}"
+        );
     }
 
     #[test]

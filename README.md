@@ -144,6 +144,8 @@ ip = "10.77.0.2"
 label = "desktop"
 ```
 
+`label` 是可选的手写显示名。连接建立后引擎还会通过已认证控制面交换对端 OS hostname，并仅在 `label` 为空时写入该 peer；用户手写的 `label` 不会被覆盖。显示名只用于 `peers`/`status` 展示（如 `10.77.0.2 (fedora-vm)`），允许重名，**不是身份**，不参与信任、路由、地址分配或成员判定。
+
 ## 运行与配对
 
 p2p-net 默认按需运行，不提供常驻服务，也不提供任何服务管理器 unit。TUN 设备、虚拟子网路由与控制 socket 只在进程运行期间存在；`q`、`SIGINT` 或 `SIGTERM` 退出时自动删除，不设 `TUNSETPERSIST`。
@@ -163,6 +165,7 @@ sudo p2p-net            # 启动引擎，直接进入命令菜单（不生成 IN
 sudo p2p-net run                 # 默认读取调用者（SUDO_UID）的 XDG 配置
 # 或显式指定：sudo p2p-net run --config ~/.config/p2p-net/config.toml
 p2p-net peers                  # 配置地址簿与当前会话；已配置但未连接会标注可用 invite 重新配对
+                               # 已知显示名时显示为 10.77.0.2 (fedora-vm)，IP 始终保留
 p2p-net status                 # 人类可读状态
 p2p-net status --json          # 稳定的 StatusSnapshot 字段，供脚本使用
 p2p-net doctor                 # TUN、CapEff、同名接口、配置、控制 socket、DATAGRAM

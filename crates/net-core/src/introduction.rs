@@ -9,7 +9,7 @@
 //! deduplication and the pure validation/routing rules. [`crate::sdk_link`]
 //! provides the QUIC transport through [`ControlTransport`].
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,13 @@ pub enum ControlBody {
         members: Vec<VirtualIp>,
         /// Monotonic sender-side roster epoch.
         epoch: u64,
+        /// Optional display-only names per member IP (ticket 039).
+        ///
+        /// Never an identity: names may collide and are ignored for trust,
+        /// routing, address allocation and membership. `default` keeps old
+        /// messages decodable; `skip_serializing_if` keeps old JSON stable.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        names: BTreeMap<VirtualIp, String>,
     },
     /// A creator's invitation for `to`, normally forwarded by an introducer.
     PairOffer {
@@ -587,8 +594,61 @@ mod tests {
             ControlBody::Roster {
                 members: members.iter().map(|member| ip(member)).collect(),
                 epoch: 7,
+                names: BTreeMap::new(),
             },
         )
+    }
+
+    #[test]
+    fn old_roster_without_a_names_map_still_decodes() {
+        let json = r#"{
+            "version": 1,
+            "msg_id": "m-roster-old",
+            "from": "10.77.0.1",
+            "to": "10.77.0.2",
+            "kind": "roster",
+            "members": ["10.77.0.1", "10.77.0.2"],
+            "epoch": 7
+        }"#;
+        let message: ControlMessage =
+            serde_json::from_str(json).expect("an old roster without names decodes");
+        match message.body {
+            ControlBody::Roster {
+                members,
+                epoch,
+                names,
+            } => {
+                assert_eq!(members, vec![ip("10.77.0.1"), ip("10.77.0.2")]);
+                assert_eq!(epoch, 7);
+                assert!(names.is_empty(), "absent names map defaults to empty");
+            }
+            other => panic!("expected a roster, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roster_names_roundtrip_and_serialize_as_string_keys() {
+        let mut names = BTreeMap::new();
+        names.insert(ip("10.77.0.1"), "fedora-vm".to_string());
+        let message = ControlMessage::new(
+            "m-roster-names",
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            ControlBody::Roster {
+                members: vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                epoch: 3,
+                names: names.clone(),
+            },
+        );
+
+        let frame = encode_frame(&message).expect("encode");
+        assert_eq!(decode_frame(&frame).expect("decode"), message);
+        let json: serde_json::Value = serde_json::to_value(&message).expect("json");
+        assert_eq!(
+            json.get("names").and_then(|value| value.get("10.77.0.1")),
+            Some(&serde_json::Value::String("fedora-vm".to_string())),
+            "names is a map keyed by virtual IP: {json}"
+        );
     }
 
     fn offer() -> ControlMessage {
