@@ -2,7 +2,7 @@
 
 安全 P2P 虚拟网络（L3 TUN / 游戏）
 
-> **状态：v0.1.0-rc.5 已发布（prerelease）；rc.2 双机通过；三机介绍与真实 NAT 未验证。** rc.5 移除 pending、配置初始化只登记地址、邀请方连续分配地址、配对成功后才持久化；Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.5>。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
+> **状态：v0.1.0-rc.9 已发布（prerelease）；rc.8 双机实测通过；三机介绍、真实 NAT 与 rc.9 双机行为仍待票 015 验收。** rc.9 新增优雅退出自动离线、本机 peer 名称与名称寻址、断开/邀请的显式候选选择；Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.9>。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
 
 ## 产品目标
 
@@ -98,7 +98,7 @@ sudo p2p-net --config /data/p2p-net/config.toml
 从 GitHub Release 下载对应产物。`musl` 为静态链接，不依赖目标机 glibc：
 
 ```bash
-VERSION=v0.1.0-rc.5   # 最新已发布版本（prerelease）
+VERSION=v0.1.0-rc.9   # 最新已发布版本（prerelease）
 # 较新的发行版（glibc ≥ 2.38；旧发行版请用下面的 musl）
 curl -LO "https://github.com/juezhong/p2p-net/releases/download/${VERSION}/p2p-net-${VERSION}-linux-x86_64-gnu"
 # 任意 Linux x86_64（静态，推荐）

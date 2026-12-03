@@ -2,9 +2,18 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
 
-## 2026-12-03：票 040–042 完成（`feat/v0.1-rc9`，rc.9 待发布）
+## 2026-12-03：v0.1.0-rc.9 发布（`feat/v0.1-rc9`）
 
-- 集成分支 `feat/v0.1-rc9` tip `9c0b053`（评审修复合并）：040 合并 `5eaeb5d`、041 合并 `aa00bde`、042 合并 `015c09c`、评审修复合并 `9c0b053`。未推送、未创建 tag/Release；发布归票 043，真实双机/三机验收归票 015。
+- tag `v0.1.0-rc.9` → `f4712e7`；`feat/v0.1-rc9` 已推送。Release run `47032241887` 成功（gnu/musl build + publish）。
+- Release（prerelease）：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.9>。
+- 资产已下载到 `binarys/net/rc.9/`，`sha256sum -c SHA256SUMS` 全部 OK；musl 为 static-pie，`--version` 为 `p2p-net 0.1.0`、`--help` 正常。SHA256：musl `2263fa1563ef5c4d27fbc06c7b9a7db2de5fe4a1fdae8464bd9f8045680f0be4`，gnu `a328f0fc11febbd3080a90edef8860a48a99553304d0714ec6f1b78c16a95eb7`。
+- gnu 资产在 Ubuntu latest 构建，要求 GLIBC 2.38+；本机 glibc 2.31 无法运行（预期），跨机优先 musl。
+- 票 040–042 已关闭；票 043 已关闭。按 rc.8 先例，用户真机确认 rc.9 后再合并 `main`；真实双机/三机验收归票 015。
+- 自动化：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 540，0 failed / 0 ignored。
+
+## 2026-12-03：票 040–042 完成（`feat/v0.1-rc9`，rc.9 已发布）
+
+- 集成分支 `feat/v0.1-rc9` tip `9c0b053`（评审修复合并）：040 合并 `5eaeb5d`、041 合并 `aa00bde`、042 合并 `015c09c`、评审修复合并 `9c0b053`，随后以 `f4712e7` 发布 rc.9（见上）；真实双机/三机验收归票 015。
 - 票 040（优雅退出自动离线）：`ControlBody::GoingAway { reason }`（`shutdown`/`disconnect`，不可转发、协议版本仍为 1）；`Stop`/SIGINT/SIGTERM 与 `disconnect`/`disconnect --all` 向每个已连接 peer 逐一通告；接收端自动关闭 link/控制通道并停止重连，`PeerStatus.remote_left`/`Event::PeerLeft` 接入状态与前台事件流；之后可直接裸 `invite`。best-effort 发送单条 500 ms、整体约 2 s。
 - 票 041（本机名称）：`peers rename <IP|名称> <新名称>`/`--clear`（交互 + 非交互），持久化 `[[peers]] label`；`invite`/`disconnect`/`pair` 接受唯一显示名，重名报歧义并列出 IP，解析使用实时 `QueryStatus` 快照；名称仅为本地显示/输入别名，不广播、不参与信任/路由/地址/成员判定。`Roster.names` 只通告本机 hostname，本地别名不再转发。
 - 票 042（显式候选选择，修订票 038）：裸 `invite` 始终列出候选（序号 + IP + 名称 + 状态/类型），单个也需选择，活动会话不是候选；裸 `disconnect` 只列活动会话（含已连接但未持久化）并要求显式选择；删除单候选自动复用与“已连接候选二次确认”。显式 `invite <IP|名称>` 指向活动会话仍返回 `AlreadyConnected`，只提示精确 `disconnect` 命令，不自动断开；全 `Pairing` 时提示显式 `invite <IP>` 或等待。
@@ -14,7 +23,7 @@
 
 ## 2026-12-03：rc.9 评审修复（已合并 `9c0b053`）
 
-- 基线：集成分支 `feat/v0.1-rc9` @ `015c09c`（票 040/041/042 已合入）；修复分支已合并为 `9c0b053`，未发布；真实双机验收仍归票 015，不把本轮自动化算作双机验证。
+- 基线：集成分支 `feat/v0.1-rc9` @ `015c09c`（票 040/041/042 已合入）；修复分支已合并为 `9c0b053`，随后随 rc.9 发布；真实双机验收仍归票 015，不把本轮自动化算作双机验证。
 - 规格修复：
   - 全部可邀请目标都在 `Pairing` 时，裸 `invite`/`QueryInviteCandidates` 不再提示裸 `disconnect`（该列表不含 `Pairing`）。错误改为提示用显式 `invite <IP>` 重新发起（actor 允许替换进行中的配对）或等待配对结束；混合状态同时保留断开活动会话与配对说明。`Pairing` 仍不是候选、也不进裸 `disconnect` 列表。
   - 裸 `disconnect` 在活动会话之外补入 `StatusSnapshot::unpersisted_peers`（已连接但地址簿写盘失败）。快照只携带其地址、不携带会话状态，故明确标注“已连接但未持久化”；仍要求显式编号选择，不自动断开。
