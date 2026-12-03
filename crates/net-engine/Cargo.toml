@@ -10,10 +10,33 @@ description = "Privileged p2p-net engine process for the Windows v0.2 GUI"
 name = "net-engine"
 path = "src/main.rs"
 
+[features]
+# Test-only seam: exposes the in-memory `MockTunProvider` and the hidden
+# `--mock-tun`/`--mock-unelevated` switches so Windows CI can exercise the
+# real process lifecycle without Wintun or an interactive UAC prompt. Never
+# enable this for a release build.
+test-tun = ["net-core/test-util"]
+
 [dependencies]
+async-trait.workspace = true
 clap.workspace = true
 net-core = { path = "../net-core" }
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Named pipe, token, ACL and process APIs for the privileged engine. Only the
+# Windows target compiles this dependency (SPEC §18.3).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Storage_FileSystem",
+    "Win32_Security_Authorization",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true

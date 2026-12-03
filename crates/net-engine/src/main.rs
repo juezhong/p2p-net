@@ -1,23 +1,35 @@
-//! `net-engine` process entry (ticket 054 skeleton, SPEC §18.2.2/§18.10 W2).
+//! `net-engine` process entry (tickets 054/055, SPEC §18.2/§18.3).
 //!
-//! This ticket supplies only the pieces the Windows TUN ticket needs:
-//!
-//! * `--version` prints `net-engine <version> (protocol <n>)` and never checks
-//!   elevation, so the GUI can run it before the UAC prompt.
-//! * `--self-test-tun --config <absolute>` exercises the Wintun provider on a
-//!   real Windows host. It is hidden from help output and is not a user
-//!   interface.
-//!
-//! Ticket 055 adds the named-pipe IPC, single-instance mutex and full lifecycle
-//! (`--pipe`, `--nonce`, `--gui-pid`, `--protocol-version`, `--data-dir`,
-//! `--log-dir`, `--cleanup`). Those flags are intentionally absent here.
+//! * `--version` prints `net-engine <version> (protocol <n>)` without checking
+//!   elevation, for the GUI's pre-UAC preflight and CI.
+//! * The hidden `--self-test-tun` exercises the Wintun provider on a real
+//!   Windows host (ticket 054).
+//! * The full engine mode parses the GUI's absolute arguments, requires an
+//!   elevated token, takes the global instance mutex, serves one named pipe
+//!   connection and cleans up on `stop`, disconnect or GUI exit (ticket 055).
 
+// The engine consumer (`engine`, `platform::windows`) and the named-pipe
+// session exist only on Windows. On a Linux build the shared modules must
+// still compile so their cross-platform tests can run; they are deliberately
+// unreferenced there.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+mod args;
+#[cfg(windows)]
+mod engine;
+mod logging;
+mod platform;
+mod preflight;
+mod protocol;
 mod self_test;
+mod session;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
+
+use crate::args::Cli;
 
 /// GUI ↔ engine pipe protocol version (SPEC §18.2.2).
 pub const PIPE_PROTOCOL_VERSION: u32 = 1;
@@ -25,32 +37,28 @@ pub const PIPE_PROTOCOL_VERSION: u32 = 1;
 /// `--version` payload; clap prefixes the binary name.
 pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (protocol 1)");
 
-/// Stable exit code for a malformed/relative/UNC config path (SPEC §18.2.2).
+/// Stable exit code for a malformed argument or invalid configuration.
 pub const EXIT_USAGE: u8 = 2;
 /// Stable exit code for a TUN/driver/address/MTU/route failure.
 pub const EXIT_TUN: u8 = 3;
 /// Stable exit code for a failed packet round-trip.
 pub const EXIT_PACKET: u8 = 4;
-/// Stable exit code when the adapter or route survived cleanup.
+/// Stable exit code when the adapter survived cleanup.
 pub const EXIT_CLEANUP: u8 = 5;
-/// Reserved for ticket 055: engine started without an elevated token.
+/// Engine started without an elevated token.
 pub const EXIT_NOT_ELEVATED: u8 = 10;
-
-#[derive(Debug, Parser)]
-#[command(
-    name = "net-engine",
-    version = ENGINE_VERSION,
-    about = "p2p-net privileged engine (Windows v0.2)"
-)]
-struct Cli {
-    /// Hidden Windows TUN self-test; not a user-facing command.
-    #[arg(long, hide = true, requires = "config")]
-    self_test_tun: bool,
-
-    /// Absolute config path for the hidden TUN self-test.
-    #[arg(long, value_name = "PATH", hide = true, requires = "self_test_tun")]
-    config: Option<PathBuf>,
-}
+/// Post-UAC preflight or engine-start failure.
+pub const EXIT_PREFLIGHT: u8 = 11;
+/// The global `p2p-net-<tun_name>` mutex is held by another engine.
+pub const EXIT_ALREADY_RUNNING: u8 = 12;
+/// Pipe creation, handshake or protocol failure.
+pub const EXIT_IPC: u8 = 13;
+/// Fatal runtime error after the engine started.
+pub const EXIT_RUNTIME_FATAL: u8 = 14;
+/// The GUI never connected, exited, or the 30 s accept window elapsed.
+pub const EXIT_GUI_ABSENT: u8 = 15;
+/// Cleanup did not finish.
+pub const EXIT_CLEANUP_INCOMPLETE: u8 = 16;
 
 /// Why a config argument is unusable before touching the filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,56 +86,49 @@ impl ConfigPathError {
 /// The check is deliberately platform-neutral: UNC-looking paths are rejected
 /// even where the host cannot express them, so the rule is testable on Linux.
 pub fn validate_config_argument(path: &Path) -> Result<(), ConfigPathError> {
-    let text = path.to_string_lossy();
-    if text.is_empty() {
-        return Err(ConfigPathError::Empty);
-    }
-    if looks_like_unc(&text) {
-        return Err(ConfigPathError::Unc);
-    }
-    if !is_absolute_like(&text) {
-        return Err(ConfigPathError::Relative);
-    }
-    Ok(())
+    args::validate_path_shape(path).map_err(|error| match error {
+        args::PathError::Empty => ConfigPathError::Empty,
+        args::PathError::Relative => ConfigPathError::Relative,
+        args::PathError::Unc => ConfigPathError::Unc,
+        // A structural shape check cannot report these; keep a stable answer.
+        args::PathError::NotFound | args::PathError::Reparse | args::PathError::NotRegular => {
+            ConfigPathError::Relative
+        }
+    })
 }
 
-/// Absolute-path syntax for both Windows (`C:\...`, `C:/...`) and Unix
-/// (`/...`), independent of the host running the test.
-fn is_absolute_like(text: &str) -> bool {
-    if text.starts_with('/') {
-        return true;
+fn run_self_test(cli: &Cli) -> ExitCode {
+    let Some(path) = cli.config.clone() else {
+        eprintln!("net-engine: --self-test-tun requires --config <absolute path>");
+        return ExitCode::from(EXIT_USAGE);
+    };
+    if let Err(error) = validate_config_argument(&path) {
+        eprintln!("net-engine: {}", error.message());
+        return ExitCode::from(EXIT_USAGE);
     }
-    let bytes = text.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-}
-
-fn looks_like_unc(text: &str) -> bool {
-    text.starts_with(r"\\") || text.starts_with("//")
+    self_test::run(&path)
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
     if cli.self_test_tun {
-        let Some(path) = cli.config else {
-            // `requires` normally makes this unreachable; keep the stable code.
-            return ExitCode::from(EXIT_USAGE);
-        };
-        if let Err(error) = validate_config_argument(&path) {
-            eprintln!("net-engine: {}", error.message());
-            return ExitCode::from(EXIT_USAGE);
-        }
-        return self_test::run(&path);
+        return run_self_test(&cli);
     }
 
-    eprintln!(
-        "net-engine: engine IPC and lifecycle are implemented in ticket 055; \
-         only --version and the hidden --self-test-tun exist today"
-    );
-    ExitCode::from(EXIT_USAGE)
+    #[cfg(windows)]
+    {
+        engine::run(&cli)
+    }
+
+    #[cfg(not(windows))]
+    {
+        eprintln!(
+            "net-engine: the named-pipe engine requires Windows; \
+             Linux hosts use the net-cli frontend"
+        );
+        ExitCode::from(EXIT_USAGE)
+    }
 }
 
 #[cfg(test)]
