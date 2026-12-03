@@ -234,7 +234,7 @@ impl EngineRuntime {
         let webview = Arc::clone(&self.webview);
         let launch_fs = Arc::clone(&self.launch_fs);
         let preflight_context = context.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        let probed = tauri::async_runtime::spawn_blocking(move || {
             engine::preflight(
                 &preflight_context,
                 probe.as_ref(),
@@ -264,7 +264,9 @@ impl EngineRuntime {
         let runtime = Arc::clone(self);
         let app_for_task = app.clone();
         tauri::async_runtime::spawn(async move {
-            runtime.run_start(app_for_task, context, generation).await;
+            runtime
+                .run_start(app_for_task, context, probed, generation)
+                .await;
         });
         Ok(self.view())
     }
@@ -273,6 +275,7 @@ impl EngineRuntime {
         self: Arc<Self>,
         app: AppHandle,
         context: engine::LaunchContext,
+        probed: engine::EngineVersion,
         generation: u64,
     ) {
         let launcher = Arc::clone(&self.launcher);
@@ -381,6 +384,25 @@ impl EngineRuntime {
                     return;
                 }
             };
+
+        // The process that completed the handshake must be the same build the
+        // pre-UAC probe saw, otherwise the sidecar changed between checks.
+        if session.info.engine_version != probed.engine_version {
+            self.fail(
+                generation,
+                &app,
+                UiError::new(
+                    "ipc.protocol_mismatch",
+                    "ipc",
+                    "UAC 前后引擎版本不一致",
+                    Some(format!(
+                        "probe {} vs handshake {}",
+                        probed.engine_version, session.info.engine_version
+                    )),
+                ),
+            );
+            return;
+        }
 
         {
             let mut state = self.lock();
@@ -696,8 +718,14 @@ impl EngineRuntime {
 
     /// Stop for window close.
     pub async fn stop_for_close(self: &Arc<Self>, app: &AppHandle) {
+        let view = self.view();
+        // The previous stop already timed out; do not make the user wait the
+        // same 15 s again just to close the window.
+        if view.phase == EnginePhase::Stopping && view.stop_timeout {
+            return;
+        }
         if matches!(
-            self.phase(),
+            view.phase,
             EnginePhase::Running | EnginePhase::Starting | EnginePhase::Stopping
         ) {
             let _ = self.stop(app).await;

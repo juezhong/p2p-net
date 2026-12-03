@@ -606,12 +606,15 @@ fn preflight_error(message_zh: &'static str, detail: impl Into<String>) -> UiErr
 /// UAC-preflight (SPEC §18.2.2): configuration, engine file, engine
 /// version/protocol, WebView2 and writable data/log directories. A failure
 /// must leave the user in “已配置” without showing UAC.
+///
+/// Returns the probed [`EngineVersion`] so the caller can verify that the
+/// process that finishes the handshake is the same build that was probed.
 pub fn preflight(
     context: &LaunchContext,
     probe: &dyn EngineProbe,
     webview: &dyn WebViewProbe,
     fs: &dyn LaunchFs,
-) -> Result<(), UiError> {
+) -> Result<EngineVersion, UiError> {
     context
         .config
         .validate()
@@ -659,7 +662,7 @@ pub fn preflight(
             Some(context.log_dir.to_string_lossy().into_owned()),
         )
     })?;
-    Ok(())
+    Ok(version)
 }
 
 /// Result of `ShellExecuteExW(verb="runas")`.
@@ -1076,7 +1079,7 @@ mod tests {
             protocol_version: PIPE_PROTOCOL_VERSION,
         };
 
-        preflight(
+        let probed = preflight(
             &context,
             &FakeProbe(Ok(ok_version.clone())),
             &FakeWebView(true),
@@ -1086,6 +1089,7 @@ mod tests {
             },
         )
         .expect("preflight passes");
+        assert_eq!(probed, ok_version);
 
         let missing = preflight(
             &context,
