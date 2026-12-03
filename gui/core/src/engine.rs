@@ -150,6 +150,10 @@ pub struct EngineView {
     pub instance_id: Option<String>,
     /// Highest observed event sequence, as a decimal string.
     pub event_seq: Option<String>,
+    /// Last engine process exit code, shown with the error page and diagnostics.
+    ///
+    /// `None` while no process has exited and after a clean stop/restart.
+    pub exit_code: Option<u32>,
     /// `stop` exceeded [`STOP_TIMEOUT`]; the engine may still be cleaning up.
     pub stop_timeout: bool,
     /// Last `QueryStatus` summary.
@@ -353,13 +357,16 @@ impl EngineStateMachine {
         let already_failed = self.view.phase == EnginePhase::EngineError;
         self.view.engine_pid = None;
         self.view.status = None;
+        self.view.exit_code = Some(code);
         if was_stopping && code == 0 {
             self.view = EngineView::stopped();
             return;
         }
+
         if already_failed {
             // A specific `fatal` frame or launch/handshake error is more useful
-            // than a generic exit-code message; keep it.
+            // than a generic exit-code message; keep it but now also expose the
+            // exit code. A clean exit after a fatal frame is still an error.
             return;
         }
         match code {
@@ -760,6 +767,49 @@ pub fn engine_path_for_executable(executable: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_errors_expose_the_exit_code_and_restart_clears_it() {
+        let mut machine = EngineStateMachine::new();
+        machine.begin_start().unwrap();
+        machine.uac_allowed();
+        machine.engine_launched(9);
+        machine.hello_ack("0.2.0".into(), "b".repeat(32));
+        machine.mark_running(&snapshot(1, 7));
+
+        machine.process_exited(14);
+        assert_eq!(machine.view().phase, EnginePhase::EngineError);
+        assert_eq!(machine.view().exit_code, Some(14));
+
+        // A fatal frame followed by a process exit keeps the specific error but
+        // still records the exit code.
+        let mut framed = EngineStateMachine::new();
+        framed.begin_start().unwrap();
+        framed.fatal(UiError::new("tun.permission", "tun", "缺少权限", None));
+        framed.process_exited(11);
+        assert_eq!(
+            framed.view().message.as_ref().unwrap().code,
+            "tun.permission"
+        );
+        assert_eq!(framed.view().exit_code, Some(11));
+
+        // Restarting starts a fresh view with no stale exit code.
+        machine.begin_start().expect("restart");
+        assert_eq!(machine.view().phase, EnginePhase::WaitingUac);
+        assert_eq!(machine.view().exit_code, None);
+
+        // A clean stop clears it as well.
+        let mut clean = EngineStateMachine::new();
+        clean.begin_start().unwrap();
+        clean.uac_allowed();
+        clean.engine_launched(1);
+        clean.hello_ack("0.2.0".into(), "c".repeat(32));
+        clean.mark_running(&snapshot(0, 1));
+        clean.begin_stop().unwrap();
+        clean.process_exited(0);
+        assert_eq!(clean.view().phase, EnginePhase::Stopped);
+        assert_eq!(clean.view().exit_code, None);
+    }
 
     #[test]
     fn start_goes_through_uac_and_refuses_while_exiting() {

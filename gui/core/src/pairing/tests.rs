@@ -501,6 +501,19 @@ async fn cancel_pairing_and_disconnect_never_touch_the_reservation() {
     );
 }
 
+#[tokio::test]
+async fn explicit_reservation_cancel_is_a_distinct_command() {
+    let (service, backend) = service(vec![Ok(ok_result())]);
+    service.cancel_reservation(ip("10.77.0.2")).await.unwrap();
+    assert_eq!(
+        backend.commands(),
+        vec![Command::ReserveCancel {
+            peer: ip("10.77.0.2")
+        }],
+        "cancel pairing must not release the reservation implicitly"
+    );
+}
+
 #[test]
 fn only_text_errors_are_retryable() {
     for code in [

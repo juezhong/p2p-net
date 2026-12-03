@@ -11,9 +11,11 @@ use net_core::config::VirtualIp;
 use net_core::embedded::CommandResult;
 use net_core::error::UiError;
 use p2p_net_gui_core::app::{AppSnapshot, DataDirCheck, Diagnostics, JoinOutcome};
-use p2p_net_gui_core::engine::EngineView;
+use p2p_net_gui_core::diagnostics::ExportReport;
+use p2p_net_gui_core::engine::{EnginePhase, EngineView};
 use p2p_net_gui_core::pairing::{
-    is_retryable_reply_error, parse_reserve_mode, PairingBackend, PairingService,
+    is_retryable_reply_error, parse_reserve_mode, validate_receipt_for_reservation, PairingBackend,
+    PairingService,
 };
 use serde::Serialize;
 use tauri::{AppHandle, State};
@@ -61,8 +63,9 @@ fn task_error(error: impl std::fmt::Display) -> UiError {
 }
 
 /// Result of one add-member/pairing command: the fresh engine view plus a
-/// business error (if any). One-time texts never appear here; they arrive on
-/// the `engine-event` stream only.
+/// business error (if any). One-time texts never enter snapshots or disk; an
+/// engine event carries them online, and an offline reserve returns its
+/// credential directly in this response.
 #[derive(Debug, Clone, Serialize)]
 pub struct PairingCommandResponse {
     /// Fresh engine view (peer rows, reservations, phase).
@@ -71,6 +74,15 @@ pub struct PairingCommandResponse {
     pub error: Option<UiError>,
     /// Whether pasting the REPLY again may succeed (text errors only).
     pub retryable: bool,
+    /// `true` when the command ran against `config.toml`/`reservations.toml`
+    /// with the engine stopped (SPEC §18.6.5).
+    pub offline: bool,
+    /// One-time `p2pjoin1:` credential from an offline reserve.
+    pub credential: Option<String>,
+    /// Address allocated by an offline reserve.
+    pub assigned: Option<String>,
+    /// Updated application snapshot (offline path; the engine path uses events).
+    pub snapshot: Option<AppSnapshot>,
 }
 
 fn parse_peer(peer: &str) -> Result<VirtualIp, UiError> {
@@ -111,7 +123,45 @@ async fn finish_pairing(
         view,
         error: result.error,
         retryable,
+        offline: false,
+        credential: None,
+        assigned: None,
+        snapshot: None,
     })
+}
+
+fn offline_response(view: EngineView, error: Option<UiError>) -> PairingCommandResponse {
+    PairingCommandResponse {
+        view,
+        error,
+        retryable: false,
+        offline: true,
+        credential: None,
+        assigned: None,
+        snapshot: None,
+    }
+}
+
+/// The engine must be idle before the GUI writes configuration files.
+fn require_stopped(state: &AppState) -> Result<(), UiError> {
+    match state.engine().phase() {
+        EnginePhase::Stopped => Ok(()),
+        phase => Err(UiError::new(
+            "engine.not_running",
+            "engine",
+            "请先停止网络，再执行此配置操作",
+            Some(format!("当前引擎阶段：{}", phase.as_str())),
+        )),
+    }
+}
+
+fn engine_busy() -> UiError {
+    UiError::new(
+        "engine.not_running",
+        "engine",
+        "引擎正在启动或停止，暂不能执行此操作",
+        None,
+    )
 }
 
 async fn run_blocking<T, F>(task: F) -> Result<T, UiError>
@@ -208,6 +258,44 @@ pub async fn get_diagnostics(state: State<'_, AppState>) -> Result<Diagnostics, 
     run_blocking(move || engine.diagnostics()).await
 }
 
+/// Reconcile a rebuilt WebView with the live engine (`snapshot + event_seq`).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn recover_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EngineView, UiError> {
+    state.engine().recover_session(&app).await
+}
+
+/// Export the redacted diagnostics ZIP to an absolute user-selected path.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn export_diagnostics(
+    state: State<'_, AppState>,
+    destination: String,
+) -> Result<ExportReport, UiError> {
+    let path = std::path::PathBuf::from(&destination);
+    if !path.is_absolute() {
+        return Err(UiError::new(
+            "diagnostics.invalid_path",
+            "data_dir",
+            "请选择绝对路径保存诊断包",
+            Some(destination),
+        ));
+    }
+    let engine = state.engine().view();
+    let service = state.engine().service();
+    run_blocking(move || service.export_diagnostics(&path, &engine)).await?
+}
+
+/// Remove a leftover `reservations.toml`; only while the engine is stopped and
+/// after the UI's second confirmation.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn clear_reservations(state: State<'_, AppState>) -> Result<AppSnapshot, UiError> {
+    require_stopped(state.inner())?;
+    let service = state.engine().service();
+    run_blocking(move || service.clear_reservations()).await?
+}
+
 /// Start the engine: pre-UAC preflight → UAC → hello → running.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn start_network(
@@ -251,6 +339,10 @@ pub async fn refresh_engine_status(
 }
 
 /// Config-stage reservation for the inviter (`bare` or explicit `new`).
+///
+/// A running engine owns allocation. With the engine stopped, only the initial
+/// `.1` with no peers may write `reservations.toml` offline (no UAC); every
+/// other node is refused with an actionable reason.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn reserve_member(
     app: AppHandle,
@@ -258,8 +350,29 @@ pub async fn reserve_member(
     mode: String,
 ) -> Result<PairingCommandResponse, UiError> {
     let mode = parse_reserve_mode(&mode)?;
-    let result = pairing(state.inner()).reserve(mode).await;
-    finish_pairing(&app, state.inner(), result).await
+    match state.engine().phase() {
+        EnginePhase::Running => {
+            let result = pairing(state.inner()).reserve(mode).await;
+            finish_pairing(&app, state.inner(), result).await
+        }
+        EnginePhase::Stopped => {
+            let service = state.engine().service();
+            match run_blocking(move || service.offline_reserve(mode)).await {
+                Ok(Ok(outcome)) => Ok(PairingCommandResponse {
+                    view: state.engine().view(),
+                    error: None,
+                    retryable: false,
+                    offline: true,
+                    credential: Some(outcome.credential),
+                    assigned: Some(outcome.assigned),
+                    snapshot: Some(outcome.snapshot),
+                }),
+                Ok(Err(error)) => Ok(offline_response(state.engine().view(), Some(error))),
+                Err(error) => Err(error),
+            }
+        }
+        _ => Err(engine_busy()),
+    }
 }
 
 /// Acknowledge a `p2pack1:` receipt for the explicitly selected reservation.
@@ -272,10 +385,33 @@ pub async fn ack_member_receipt(
 ) -> Result<PairingCommandResponse, UiError> {
     let expected = parse_peer(&reservation)?;
     let local_ip = local_virtual_ip(state.inner()).await?;
-    let result = pairing(state.inner())
-        .acknowledge(&receipt, expected, local_ip)
-        .await;
-    finish_pairing(&app, state.inner(), result).await
+    match state.engine().phase() {
+        EnginePhase::Running => {
+            let result = pairing(state.inner())
+                .acknowledge(&receipt, expected, local_ip)
+                .await;
+            finish_pairing(&app, state.inner(), result).await
+        }
+        EnginePhase::Stopped => {
+            // The local gate verifies ownership before any file write; the
+            // shared offline helper then verifies inviter/nonce and stays
+            // pending_broadcast.
+            if let Err(error) = validate_receipt_for_reservation(&receipt, expected, local_ip) {
+                return Ok(offline_response(state.engine().view(), Some(error)));
+            }
+            let service = state.engine().service();
+            match run_blocking(move || service.offline_acknowledge(&receipt)).await {
+                Ok(Ok(snapshot)) => {
+                    let mut response = offline_response(state.engine().view(), None);
+                    response.snapshot = Some(snapshot);
+                    Ok(response)
+                }
+                Ok(Err(error)) => Ok(offline_response(state.engine().view(), Some(error))),
+                Err(error) => Err(error),
+            }
+        }
+        _ => Err(engine_busy()),
+    }
 }
 
 /// Generate a connection INVITE for an existing address (never allocates).
@@ -325,6 +461,19 @@ pub async fn cancel_member_pairing(
 ) -> Result<PairingCommandResponse, UiError> {
     let peer = parse_peer(&peer)?;
     let result = pairing(state.inner()).cancel_pairing(peer).await;
+    finish_pairing(&app, state.inner(), result).await
+}
+
+/// Explicitly release an owner reservation (lost-credential recovery). This is
+/// never implied by cancelling a pairing.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn cancel_member_reservation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer: String,
+) -> Result<PairingCommandResponse, UiError> {
+    let peer = parse_peer(&peer)?;
+    let result = pairing(state.inner()).cancel_reservation(peer).await;
     finish_pairing(&app, state.inner(), result).await
 }
 
