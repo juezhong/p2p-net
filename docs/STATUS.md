@@ -2,9 +2,47 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
 
-## 2026-12-03：票 040–042 完成（`feat/v0.1-rc9`，rc.9 待发布）
+## 2026-12-03：rc.10 修复实现与两轴评审（`feat/v0.1-rc10`，未发布）
 
-- 集成分支 `feat/v0.1-rc9` tip `9c0b053`（评审修复合并）：040 合并 `5eaeb5d`、041 合并 `aa00bde`、042 合并 `015c09c`、评审修复合并 `9c0b053`。未推送、未创建 tag/Release；发布归票 043，真实双机/三机验收归票 015。
+- 集成分支 `feat/v0.1-rc10`：票 044 合并 `ca84b3a`、票 046 合并 `d309406`、票 048 合并 `7770dc6`、票 045 合并 `342f9d9`、两轴评审修复合并 `59080d1`、actor/CLI 级 netns 用例合并 `f2f69c2`、短临时目录修复合并 `1c3daa3`、关闭提交 `745ba4d`（此后还有文档 SHA 引用修正）。未推送、未打 tag；发布归票 047，真实双机验收归票 015。
+- 票 044（控制消息 ID 跨实例唯一）：`msg_id` 改为 `{virtual_ip}/{128bit 实例}-{counter}`；`ControlDedup::clear_peer` 在新已认证通道建立时清理该 peer 旧记录；重放拒绝可观测（`status`/`doctor` 显示 `introduction.replays`）。修复“B 重启后第二次 GoingAway/Roster 被当作重放丢弃”。
+- 票 045（退出可靠投递与快速离线）：发送端在既有退出预算内加有界 flush（最多 150 ms + 100 ms）；接收端用 bootstrap QUIC 的 `ApplicationClosed(code 0)` 兜底为 `LinkState::RemoteLeft`，并新增仅本地使用的 `GoingAwayReason::RemoteClosed`（显示“对端已关闭本连接（未收到原因）”），崩溃/拔网仍 `Reconnecting`。新增 `crates/net-cli/tests/netns_actor.rs`（userns/netns + veth + 真实 `p2p-net run` + 控制 socket，约 10s）：两次正常退出均在约 2.1s 内自动离线且不 Reconnecting，重连后第二次退出同样生效，SIGKILL 3s 内不误判为 PeerLeft；SIGKILL→Reconnecting 的 120s 转换由 engine 单测覆盖，真实双机归票 015。
+- 票 046（丢包计数拆分）：`drop_unknown_address` 与 `drop_peer_offline` 取代单一 `drop_unknown_destination`（serde default，旧 JSON 可解码）；CLI 分开展示并注明累计口径，重连缓冲丢弃不再暗示链路质量，“发送”标注为交给链路而非对端收到。
+- 票 048（日志噪声）：预留快照跳过 `assigned == peer`；UDP demux 正常拆除的 ERROR 被过滤，评审后收紧为“级别 + 可选时间戳 + 精确消息”匹配，真实 TUN/传输错误不被吞。
+- 两轴评审修复：`status_report` 重放计数进入返回字符串（不再 `println!` 绕过缓冲）；`peers_report` 补离线丢包说明；README 标注关闭码兜底仅自动化/loopback 验证、真实双机待 015；`random_instance_id` 与 `JoinNonce` 共享受控的 `/dev/urandom` helper。
+- 自动化（Linux x86_64，先 `source env.sh`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **568**，0 failed / 0 ignored；`netns_e2e` 实际跑通 SDK 配对/TCP/UDP/ICMP，`netns_actor` 真实执行（两次 SIGTERM 约 2.1s 离线、SIGKILL 不误判，约 10s）。
+- 票 044–046、048 已关闭；票 047（rc.10 发布）仍待推送/tag/Release 与用户真机确认；票 015 继续跟踪真实双机/三机、NAT、NoDirectPath、重连与重复退出。不把本轮自动化写成真机成功。
+
+## 2026-12-03：票 048 日志噪声清理（`feat/048-log-noise`，未发布）
+
+- 预留快照过滤：`send_reservation_snapshot(peer)` 跳过 `assigned == peer` 的条目（该地址即将/已经成为对端持久化 peer，对端必然拒绝）；其余条目照常发送。预留状态机、文件内容与生命周期语义不变，不新增释放/过期/租约。首次连接不再出现 `reservation_rejected ... reservation assigns this node's own address`。
+- UDP demux 降噪：CLI 日志层（`RedactingFormat`）只过滤 `ERROR I/O error: UDP demultiplexer shut down` 这一条已知正常拆除消息；同一文本出现在其他级别，或任何真实 TUN/传输错误，仍按原级别输出。未修改、未复制 `p2p-sdk`。
+- 测试：core 新增“快照排除收件人自身地址、其余条目完整、预留文件不变”；CLI 新增“目标消息被过滤、真实 TUN/传输错误与其他级别不被误吞”。
+- 自动化（Linux x86_64，已合并 `feat/v0.1-rc10` @ `d309406`，含票 044/046）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **557**（net-core 单元 395、net-cli 单元 133、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 未验证：真实双机首次连接与正常停止路径的日志效果归票 015。
+
+## 2026-12-03：票 046 丢包计数拆分与展示（`feat/046-drop-counters`，未发布）
+
+- 基线：`feat/v0.1-rc10` @ `5400baa`；实现分支 `feat/046-drop-counters`。未推送、未发布；真实双机/三机验收仍归票 015。
+- 计数拆分：`StatusSnapshot` 用 `drop_unknown_address`（目的地址不在地址簿）和 `drop_peer_offline`（已配置/已知地址但当前无活动会话）取代原来的单一 `drop_unknown_destination`；两者均 `serde(default)`，旧状态 JSON/快照仍可解码。地址簿 = 配置 peer + 活跃预留 + 已验证 roster + 曾进入数据面的地址；全局计数自引擎启动以来累计，不随会话结束清零。
+- `LinkStats` 移除从未使用的每 peer `drop_unknown_destination`，保留每 peer `drop_reconnecting`（重连超过 50 ms 缓冲后的本地丢弃）。未改变数据面转发、队列容量、MTU、重连或发送策略。
+- CLI/文档：`status` 分开打印“未知地址（不在地址簿）”“对端离线（已配置/已知地址，当前无活动会话）”“非法 IPv4 包”，并注明为引擎启动以来累计；每 peer 的队列满/过大/非法与“重连缓冲丢弃（重连超过 50 ms，本地策略，不代表链路质量）”分行展示；离线 peer 说明发往它的包计入“对端离线”累计；明确“发送”只表示已交给本地链路、不代表对端已收到。SPEC §5.2/§5.3/§6.2/§9.4、`--help` 与交互菜单文案同步。
+- 测试：engine 覆盖未知地址、已配置但无会话、已移除 peer 三类计数；健康双向转发时未知地址/对端离线均为 0；重连缓冲丢弃不混入两者。CLI 渲染测试覆盖三类文案、离线原因与旧快照解码；core 增加旧（合并计数）快照解码回归。
+- 自动化（Linux x86_64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；票 046 单分支唯一用例 546，合入 `feat/v0.1-rc10`（含票 044）后为 **554**（net-core 单元 394、net-cli 单元 131、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 未验证：真实双机上的计数语义与展示、重连后再退出的组合场景仍归票 015；本分支不发布。
+
+## 2026-12-03：v0.1.0-rc.9 发布（`feat/v0.1-rc9`）
+
+- tag `v0.1.0-rc.9` → `f4712e7`；`feat/v0.1-rc9` 已推送。Release run `47032241887` 成功（gnu/musl build + publish）。
+- Release（prerelease）：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.9>。
+- 资产已下载到 `binarys/net/rc.9/`，`sha256sum -c SHA256SUMS` 全部 OK；musl 为 static-pie，`--version` 为 `p2p-net 0.1.0`、`--help` 正常。SHA256：musl `2263fa1563ef5c4d27fbc06c7b9a7db2de5fe4a1fdae8464bd9f8045680f0be4`，gnu `a328f0fc11febbd3080a90edef8860a48a99553304d0714ec6f1b78c16a95eb7`。
+- gnu 资产在 Ubuntu latest 构建，要求 GLIBC 2.38+；本机 glibc 2.31 无法运行（预期），跨机优先 musl。
+- 票 040–042 已关闭；票 043 已关闭。rc.9 经用户真机确认后已合并 `main`（merge `bc6336f`）；真实双机/三机验收归票 015。
+- 自动化：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 540，0 failed / 0 ignored。
+
+## 2026-12-03：票 040–042 完成（`feat/v0.1-rc9`，rc.9 已发布）
+
+- 集成分支 `feat/v0.1-rc9` tip `9c0b053`（评审修复合并）：040 合并 `5eaeb5d`、041 合并 `aa00bde`、042 合并 `015c09c`、评审修复合并 `9c0b053`，随后以 `f4712e7` 发布 rc.9（见上）；真实双机/三机验收归票 015。
 - 票 040（优雅退出自动离线）：`ControlBody::GoingAway { reason }`（`shutdown`/`disconnect`，不可转发、协议版本仍为 1）；`Stop`/SIGINT/SIGTERM 与 `disconnect`/`disconnect --all` 向每个已连接 peer 逐一通告；接收端自动关闭 link/控制通道并停止重连，`PeerStatus.remote_left`/`Event::PeerLeft` 接入状态与前台事件流；之后可直接裸 `invite`。best-effort 发送单条 500 ms、整体约 2 s。
 - 票 041（本机名称）：`peers rename <IP|名称> <新名称>`/`--clear`（交互 + 非交互），持久化 `[[peers]] label`；`invite`/`disconnect`/`pair` 接受唯一显示名，重名报歧义并列出 IP，解析使用实时 `QueryStatus` 快照；名称仅为本地显示/输入别名，不广播、不参与信任/路由/地址/成员判定。`Roster.names` 只通告本机 hostname，本地别名不再转发。
 - 票 042（显式候选选择，修订票 038）：裸 `invite` 始终列出候选（序号 + IP + 名称 + 状态/类型），单个也需选择，活动会话不是候选；裸 `disconnect` 只列活动会话（含已连接但未持久化）并要求显式选择；删除单候选自动复用与“已连接候选二次确认”。显式 `invite <IP|名称>` 指向活动会话仍返回 `AlreadyConnected`，只提示精确 `disconnect` 命令，不自动断开；全 `Pairing` 时提示显式 `invite <IP>` 或等待。
@@ -14,7 +52,7 @@
 
 ## 2026-12-03：rc.9 评审修复（已合并 `9c0b053`）
 
-- 基线：集成分支 `feat/v0.1-rc9` @ `015c09c`（票 040/041/042 已合入）；修复分支已合并为 `9c0b053`，未发布；真实双机验收仍归票 015，不把本轮自动化算作双机验证。
+- 基线：集成分支 `feat/v0.1-rc9` @ `015c09c`（票 040/041/042 已合入）；修复分支已合并为 `9c0b053`，随后随 rc.9 发布；真实双机验收仍归票 015，不把本轮自动化算作双机验证。
 - 规格修复：
   - 全部可邀请目标都在 `Pairing` 时，裸 `invite`/`QueryInviteCandidates` 不再提示裸 `disconnect`（该列表不含 `Pairing`）。错误改为提示用显式 `invite <IP>` 重新发起（actor 允许替换进行中的配对）或等待配对结束；混合状态同时保留断开活动会话与配对说明。`Pairing` 仍不是候选、也不进裸 `disconnect` 列表。
   - 裸 `disconnect` 在活动会话之外补入 `StatusSnapshot::unpersisted_peers`（已连接但地址簿写盘失败）。快照只携带其地址、不携带会话状态，故明确标注“已连接但未持久化”；仍要求显式编号选择，不自动断开。
@@ -275,15 +313,15 @@
 - **TUN 生命周期**（`crates/net-core/src/tun.rs`）：Linux `tun` 0.7，创建/地址/MTU/子网路由校验，`into_split` 读写半边；Drop 与进程退出清理，路由冲突显式报错；`preflight` 与 `CAP_NET_ADMIN` 检测。
 - **QUIC DATAGRAM 链路**（`crates/net-core/src/sdk_link.rs`）：基于 `p2p-sdk` 0.2.0 的已认证连接，`max_datagram_size()` 契约检查，`TransportTuning` 仅覆盖 DATAGRAM 缓冲；SDK 状态映射到 `LinkState`。
 - **手工配对**（`crates/net-core/src/pairing.rs`）：INVITE/REPLY 信封编解码、比较码、虚拟 IP 与 peer 匹配校验、稳定错误分类；v0.1 不持久化身份/信任。
-- **数据面**（`crates/net-core/src/engine.rs`、`packet.rs`）：每 peer 任务、IPv4 解析与目的路由、每 peer 256 包队列（第 257 包丢最旧）、链式 MTU = min(配置 MTU, DATAGRAM 上限) 且不低于 576、DF 包超 MTU 时回送 ICMPv4 frag-needed、未知目的/坏包/超限统计。
-- **失败语义与重连缓冲**：50 ms 重连窗口、截止后丢弃并计入 `drop_reconnecting`、generation 变化重置统计；`MtuTooSmall`/`DatagramUnsupported` 将 peer 置 `Failed`；TUN 读写致命错误退出 `run`。
+- **数据面**（`crates/net-core/src/engine.rs`、`packet.rs`）：每 peer 任务、IPv4 解析与目的路由、每 peer 256 包队列（第 257 包丢最旧）、链式 MTU = min(配置 MTU, DATAGRAM 上限) 且不低于 576、DF 包超 MTU 时回送 ICMPv4 frag-needed、坏包/超限统计；票 046 起未知地址、已知但离线 peer 与入口畸形包分别计数。
+- **失败语义与重连缓冲**：50 ms 重连窗口、截止后丢弃并计入每 peer `drop_reconnecting`、generation 变化重置统计；`drop_reconnecting` 是本地重连策略而非链路质量，`sent_*` 只表示交给链路；`MtuTooSmall`/`DatagramUnsupported` 将 peer 置 `Failed`；TUN 读写致命错误退出 `run`。
 - **CLI 与控制 socket**（`crates/net-cli/src/`、`crates/net-core/src/control.rs`）：子命令 `run/pair/peers/status/disconnect/doctor/config`；无子命令时进入交互模式。前台 `run` 提供本地控制 socket（0600），JSON Lines 协议、64 KiB 上限、坏 JSON 不致命、陈旧 socket 替换。
 - **交互模式（票 012）**：中文菜单驱动同一 `run` + 控制 socket 流程；引擎可达则附着，否则在 root 下启动 `p2p-net run --config` 子进程，并把其 stdout/stderr 追加到 `<runtime>/p2p-net/interactive.log`（0600）；菜单动作失败打印 `错误: …` 后继续，只有启动失败或 stdin 失败才退出；`q`/SIGINT/SIGTERM 只停止本次拉起的引擎。
 - **零手写配置（票 013）**：`net-core::config_init` 提供 `InitRole`、创建方默认配置、从 INVITE 推导加入方地址与创建方/加入方配置生成；`net-cli` 只负责角色映射与落盘。生成文件 0600、新建目录 0700，保存后重新校验；加入方 INVITE 仅驻留内存，不落盘（SPEC §9.1）。
 - **运行时目录回退（票 010/012）**：非空 `$XDG_RUNTIME_DIR` → root 的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（或 `/tmp`）下的 `p2p-net-<uid>`；已存在候选目录须属于当前 euid；socket 0600、目录 0700；`run`/`pair`/`status`/`disconnect`/`doctor` 共用。
 - **中文人类输出（票 011）**：状态中文名集中在 `net-cli/src/labels.rs`；`net-core` 只暴露 `as_str()` 与稳定 serde 字段，JSON 输出未改变。
 - **按需生命周期（票 016）**：服务管理器 unit 已完全移除；TUN、路由与控制 socket 只在进程运行期间存在，退出时走同一清理路径。
-- **doctor 与日志**：`doctor` 检查 TUN、`CapEff`、同名接口、配置、控制 socket 与 DATAGRAM；tracing 结构化日志默认脱敏 IPv4/端口/配对文本。
+- **doctor 与日志**：`doctor` 检查 TUN、`CapEff`、同名接口、配置、控制 socket 与 DATAGRAM；tracing 结构化日志默认脱敏 IPv4/端口/配对文本。正常 UDP demux 拆除产生的已知 `ERROR I/O error: UDP demultiplexer shut down` 在日志层被过滤（票 048）；真实 TUN/传输错误仍按原级别输出。
 
 ## 3. 自动化证据（本次真实执行）
 

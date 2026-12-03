@@ -37,6 +37,20 @@ pub enum LinkState {
         /// Generation of the last connected link.
         generation: u64,
     },
+    /// The remote deliberately closed the authenticated link with the SDK's
+    /// graceful-leave close code (application close code 0).
+    ///
+    /// This is not a path failure: the peer ended the session on purpose, so
+    /// the engine closes the session instead of entering [`Self::Reconnecting`]
+    /// (ticket 045, SPEC §9.4). `generation` is the last connected generation.
+    ///
+    /// The code-0 fallback cannot tell a deliberate leave from an implicit
+    /// close on drop, and cannot tell shutdown from disconnect; the engine
+    /// records the generic `GoingAwayReason::RemoteClosed` for it.
+    RemoteLeft {
+        /// Generation of the last connected link.
+        generation: u64,
+    },
     /// Link is closed and will not produce more packets.
     Closed,
 }
@@ -88,8 +102,6 @@ pub struct LinkStats {
     pub drop_queue_full: u64,
     /// Packets dropped because they exceeded the effective MTU.
     pub drop_too_large: u64,
-    /// Packets dropped because no peer matched the destination.
-    pub drop_unknown_destination: u64,
     /// Packets dropped because they were malformed (<20 bytes or bad IPv4).
     #[serde(default)]
     pub drop_invalid: u64,

@@ -2,7 +2,7 @@
 
 安全 P2P 虚拟网络（L3 TUN / 游戏）
 
-> **状态：v0.1.0-rc.5 已发布（prerelease）；rc.2 双机通过；三机介绍与真实 NAT 未验证。** rc.5 移除 pending、配置初始化只登记地址、邀请方连续分配地址、配对成功后才持久化；Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.5>。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
+> **状态：v0.1.0-rc.9 已发布（prerelease）；rc.8 双机实测通过；三机介绍、真实 NAT 与 rc.9 双机行为仍待票 015 验收。** rc.9 新增优雅退出自动离线、本机 peer 名称与名称寻址、断开/邀请的显式候选选择；Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.9>。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
 
 ## 产品目标
 
@@ -98,7 +98,7 @@ sudo p2p-net --config /data/p2p-net/config.toml
 从 GitHub Release 下载对应产物。`musl` 为静态链接，不依赖目标机 glibc：
 
 ```bash
-VERSION=v0.1.0-rc.5   # 最新已发布版本（prerelease）
+VERSION=v0.1.0-rc.9   # 最新已发布版本（prerelease）
 # 较新的发行版（glibc ≥ 2.38；旧发行版请用下面的 musl）
 curl -LO "https://github.com/juezhong/p2p-net/releases/download/${VERSION}/p2p-net-${VERSION}-linux-x86_64-gnu"
 # 任意 Linux x86_64（静态，推荐）
@@ -159,7 +159,7 @@ sudo p2p-net            # 启动引擎，直接进入命令菜单（不生成 IN
 
 之后在菜单用 `invite` 生成邀请（始终列出可新连接的候选并要求显式选择；活动会话先 `disconnect`，不分配新地址），或 `join` 粘贴一次 INVITE。交互式界面可完成配对、查看 peer 与状态；`quit`/`q` 退出时，若引擎由本次启动，会先让引擎走清理路径再退出。
 
-优雅离开：引擎正常停止（`quit`/`SIGINT`/`SIGTERM`）或显式 `disconnect`/`disconnect --all` 时，会在关闭链路前向每个已连接 peer 的已认证控制流各发一条 `GoingAway`（原因 `shutdown`/`disconnect`）。发送是尽力而为，单条上限 500 ms、整体约 2 s，失败只记日志，绝不阻止退出；这不是配对/连接超时。对端收到后立即关闭该会话并停止重连（核心行为，不依赖 UI）。前台 `run` 的事件流会立即打印 `PeerLeft` 文案；交互菜单不订阅事件流，在下一次 `status`/`peers`/空行刷新时显示“对端已离线，可 invite 重新配对”或“对端已断开本连接，可 invite 重新配对”，可裸 `invite` 并在候选列表中显式选择重新配对，无需先手动 `disconnect`。对端崩溃/断网仍按 `Reconnecting` 处理；rc.8 及更早版本会忽略该消息，自动关闭只在双方均为本版本之后生效。
+优雅离开：引擎正常停止（`quit`/`SIGINT`/`SIGTERM`）或显式 `disconnect`/`disconnect --all` 时，会在关闭链路前向每个已连接 peer 的已认证控制流各发一条 `GoingAway`（原因 `shutdown`/`disconnect`）。发送是尽力而为，单条上限 500 ms、整体约 2 s，失败只记日志，绝不阻止退出；这不是配对/连接超时。写完后会保留最多 150 ms 的有界 flush 窗口，并在关闭 managed link 后再保留最多 100 ms，让 quinn 有机会真正发出通告和 CONNECTION_CLOSE；不会明显延长停止时间。对端收到后立即关闭该会话并停止重连（核心行为，不依赖 UI）。即使通告丢失，只要对端以应用关闭码 0 正常结束会话，本端也会自动关闭该会话并显示“对端已关闭本连接（未收到原因）”（自动化/loopback 已验证，真实双机待票 015）；关闭码无法区分正常退出与显式断开，quinn 的隐式关闭也用码 0。对端崩溃/断网没有关闭帧，仍按 `Reconnecting` 处理。前台 `run` 的事件流会立即打印 `PeerLeft` 文案；交互菜单不订阅事件流，在下一次 `status`/`peers`/空行刷新时显示“对端已离线，可 invite 重新配对”或“对端已断开本连接，可 invite 重新配对”，可裸 `invite` 并在候选列表中显式选择重新配对，无需先手动 `disconnect`。rc.8 及更早版本会忽略该消息，自动关闭只在双方均为票 040 之后版本时生效。
 
 也可以前台运行引擎；其余子命令都通过本地控制 socket 控制这个进程：
 
@@ -218,7 +218,7 @@ p2p-net pair 10.77.0.2 --confirm
 - **“先运行 p2p-net run”**：控制 socket 不可达。确认 `run` 正在运行，且客户端与守护进程使用相同的 `XDG_RUNTIME_DIR`。
 - **`doctor` 提示“需已连接 peer 才能验证 DATAGRAM”**：这是提示而非失败；先完成配对，再运行 `doctor` 查看有效 MTU 与 DATAGRAM 支持。
 - **无直连路径**：本版本明确禁止中继/TURN/HTTP 代理，会返回 `NoDirectPath`（退出码 4），不会静默回退。
-- **对端正常退出后仍显示重连中**：故障/断网仍显示 `Reconnecting` 是预期行为；正常退出或显式断开从 rc.9 起会先发 `GoingAway`，收到的一端自动关闭会话。请确认双方均为 rc.9 或更新版本，旧版本会忽略该消息。
+- **对端正常退出后仍显示重连中**：故障/断网仍显示 `Reconnecting` 是预期行为；正常退出或显式断开会先发 `GoingAway`，并在通告丢失时由应用关闭码 0 兜底，收到的一端自动关闭会话，不会等满 SDK 的 120 秒 idle timeout。请确认双方均为票 040 之后版本（关闭码兜底属票 045；自动化/loopback 已验证，真实双机待票 015）；旧版本会忽略该消息。崩溃、进程被强杀或拔网没有关闭帧，仍会经历 `Reconnecting`，这是有意保留的语义。
 - **路由冲突**：虚拟子网路由已存在但不指向本 TUN。先检查 `ip route show 10.77.0.0/24`，不要删除默认路由或修改 DNS。
 - **日志中看不到地址**：这是默认脱敏；使用 `run --verbose`，但配对文本与密钥仍不会出现。
 

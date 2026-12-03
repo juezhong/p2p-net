@@ -135,7 +135,8 @@ fn default_reservation_ttl() -> u8 {
 pub struct ControlMessage {
     /// Protocol version.
     pub version: u8,
-    /// Sender-unique message id used for `(from, msg_id)` replay rejection.
+    /// Sender-instance-unique message id used for `(from, msg_id)` replay
+    /// rejection. Opaque to receivers; see SPEC §9.6.1.
     pub msg_id: String,
     /// Original author of the message (not the forwarding introducer).
     pub from: VirtualIp,
@@ -302,6 +303,17 @@ impl ControlDedup {
             }
         }
         true
+    }
+
+    /// Forget every remembered id from `peer`.
+    ///
+    /// A new authenticated control channel starts a fresh replay history for
+    /// that sender. This is defensive: [`ControlMessage`] ids are already
+    /// unique per engine instance (ticket 044), so a legitimate restart is not
+    /// a replay even before this cleanup.
+    pub fn clear_peer(&mut self, peer: VirtualIp) {
+        self.seen.retain(|(from, _)| *from != peer);
+        self.order.retain(|(from, _)| *from != peer);
     }
 
     /// Number of remembered ids.
@@ -864,6 +876,35 @@ mod tests {
         assert!(dedup.record(a, "one"));
         // Different senders do not collide.
         assert!(dedup.record(ip("10.77.0.2"), "one"));
+    }
+
+    #[test]
+    fn dedup_accepts_the_same_counter_from_a_new_sender_instance() {
+        let mut dedup = ControlDedup::new(8);
+        let sender = ip("10.77.0.2");
+        // Two engine instances of the same virtual IP both start their counter
+        // at 1. The id embeds the instance, so this is not a replay (ticket 044).
+        assert!(dedup.record(sender, "10.77.0.2/aaaa-1"));
+        assert!(dedup.record(sender, "10.77.0.2/bbbb-1"));
+        // The same instance and id is still rejected.
+        assert!(!dedup.record(sender, "10.77.0.2/aaaa-1"));
+    }
+
+    #[test]
+    fn clear_peer_forgets_only_that_peers_replay_records() {
+        let mut dedup = ControlDedup::new(8);
+        let a = ip("10.77.0.1");
+        let b = ip("10.77.0.2");
+        assert!(dedup.record(a, "a-1"));
+        assert!(dedup.record(b, "b-1"));
+
+        dedup.clear_peer(a);
+
+        assert_eq!(dedup.len(), 1, "only the cleared peer's record is gone");
+        // A new authenticated channel may resend an id the old channel used.
+        assert!(dedup.record(a, "a-1"));
+        // Other peers keep their replay history.
+        assert!(!dedup.record(b, "b-1"));
     }
 
     #[test]

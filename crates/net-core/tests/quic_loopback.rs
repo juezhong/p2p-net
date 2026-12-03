@@ -13,7 +13,7 @@ use bytes::Bytes;
 use net_core::config::VirtualIp;
 use net_core::error::{NetError, PairingError};
 use net_core::introduction::{ControlBody, ControlMessage, ControlTransport};
-use net_core::link::PacketLink;
+use net_core::link::{LinkState, PacketLink};
 use net_core::pairing::Pairing;
 use net_core::sdk_link::{transport_tuning, QuicDatagramLink};
 use p2p_sdk::transport_session::ConnectedTransportPeer;
@@ -111,6 +111,47 @@ async fn loopback_pairing_establishes_bidirectional_datagrams() {
     })
     .await
     .expect("loopback pairing must finish within 60 s");
+}
+
+/// A real managed-link shutdown uses SDK close code 0; the peer must classify
+/// it as a graceful remote leave, not as an SDK reconnect (ticket 045).
+#[tokio::test]
+async fn managed_link_shutdown_is_seen_as_a_graceful_remote_leave() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let creator_ip = ip("10.77.0.1");
+        let joiner_ip = ip("10.77.0.2");
+        let (creator_peer, joiner_peer, creator_link, joiner_link) =
+            pair_loopback(creator_ip, joiner_ip).await;
+        // The production actor drops its transport Arc after creating the
+        // link, leaving the managed worker as the sole owner. Mirror that so
+        // stopping the link also ends the transport session.
+        drop(creator_peer);
+        let mut joiner_states = joiner_link.subscribe_state();
+
+        creator_link.shutdown().await;
+
+        let state = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                joiner_states
+                    .changed()
+                    .await
+                    .expect("joiner state channel stays open");
+                let state = *joiner_states.borrow_and_update();
+                if matches!(state, LinkState::RemoteLeft { .. }) {
+                    break state;
+                }
+            }
+        })
+        .await
+        .expect("joiner did not classify the close code as a remote leave");
+        assert_eq!(state, LinkState::RemoteLeft { generation: 1 });
+
+        joiner_link.shutdown().await;
+        let joiner_owned = Arc::into_inner(joiner_peer).expect("joiner worker released its peer");
+        joiner_owned.shutdown().await;
+    })
+    .await
+    .expect("graceful-close loopback must finish within 60 s");
 }
 
 /// Envelope/base64/peer errors must not destroy the creator's one-time state:

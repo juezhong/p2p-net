@@ -490,6 +490,14 @@ pub(crate) fn peers_report(snapshot: &StatusSnapshot) -> String {
         for peer in &snapshot.peers {
             output.push_str(&peer_state_line(peer));
             output.push('\n');
+            if peer_is_offline(peer) {
+                // Ticket 046: do not let an offline peer look like a lossy
+                // link. Its packets are classified by the data plane as
+                // peer-offline drops, exactly as `status` explains.
+                output.push_str(
+                    "  该 peer 当前无活动会话；发往它的包计入“对端离线”累计，不是本 peer 的链路丢包\n",
+                );
+            }
         }
     }
     if !snapshot.unpersisted_peers.is_empty() {
@@ -713,37 +721,91 @@ fn print_prompt(prompt: &PairingPrompt) {
 }
 
 pub(crate) fn print_status(snapshot: &StatusSnapshot) {
-    println!("引擎: {}", engine_state_zh(snapshot.engine));
-    println!(
-        "未知目的丢包: {}，非法包丢包: {}",
-        snapshot.drop_unknown_destination, snapshot.drop_invalid
+    print!("{}", status_report(snapshot));
+}
+
+/// Human-readable `status` text shared with the tests.
+///
+/// Ticket 046 keeps three drop meanings separate: unknown address, known peer
+/// with no active session, and the local >50 ms reconnect-buffer drop. Global
+/// counters are cumulative since engine start; per-peer counters belong to the
+/// current link statistics window and reset when the generation changes.
+pub(crate) fn status_report(snapshot: &StatusSnapshot) -> String {
+    let mut output = format!("引擎: {}\n", engine_state_zh(snapshot.engine));
+    output.push_str("丢包计数（自引擎启动以来累计）:\n");
+    output.push_str(&format!(
+        "  未知地址（不在地址簿）: {}\n",
+        snapshot.drop_unknown_address
+    ));
+    output.push_str(&format!(
+        "  对端离线（已配置/已知地址，当前无活动会话）: {}\n",
+        snapshot.drop_peer_offline
+    ));
+    output.push_str(&format!("  非法 IPv4 包: {}\n", snapshot.drop_invalid));
+    output.push_str(
+        "说明: “发送”表示包已交给本地链路，不代表对端已收到；\
+         重连缓冲丢弃是本地重连策略，不代表链路质量。\n",
     );
+    if snapshot.introduction.replays > 0 {
+        // Keep this in the returned report: printing directly would bypass the
+        // caller's output buffer and reorder it ahead of the engine line.
+        output.push_str(&format!(
+            "控制消息重放丢弃: {}（introduction.replays）\n",
+            snapshot.introduction.replays
+        ));
+    }
     for peer in &snapshot.peers {
-        println!("{}", peer_state_line(peer));
-        println!(
-            "  发送 {} 包/{} 字节，接收 {} 包/{} 字节",
+        output.push_str(&peer_state_line(peer));
+        output.push('\n');
+        output.push_str(&format!(
+            "  发送 {} 包/{} 字节（已交给链路，不代表对端已收到），接收 {} 包/{} 字节\n",
             peer.stats.sent_packets,
             peer.stats.sent_bytes,
             peer.stats.received_packets,
             peer.stats.received_bytes
-        );
-        println!(
-            "  丢包: 队列满={} 过大={} 非法={} 重连中={}",
-            peer.stats.drop_queue_full,
-            peer.stats.drop_too_large,
-            peer.stats.drop_invalid,
+        ));
+        output.push_str(&format!(
+            "  本统计窗口的本地丢弃: 队列满={} 过大={} 非法={}\n",
+            peer.stats.drop_queue_full, peer.stats.drop_too_large, peer.stats.drop_invalid
+        ));
+        output.push_str(&format!(
+            "  重连缓冲丢弃（重连超过 50 ms，本地策略，不代表链路质量）: {}\n",
             peer.stats.drop_reconnecting
-        );
+        ));
+        if peer_is_offline(peer) {
+            output.push_str(
+                "  该 peer 当前无活动会话；发往它的包计入上面的“对端离线”累计，不是本 peer 的链路丢包\n",
+            );
+        }
     }
     if !snapshot.unpersisted_peers.is_empty() {
-        println!("已连接但未持久化: {}", snapshot.unpersisted_peers.len());
+        output.push_str(&format!(
+            "已连接但未持久化: {}\n",
+            snapshot.unpersisted_peers.len()
+        ));
         for peer in &snapshot.unpersisted_peers {
-            println!("peer {peer}: 已连接（地址簿未保存，后续成功写盘后会持久化）");
+            output.push_str(&format!(
+                "peer {peer}: 已连接（地址簿未保存，后续成功写盘后会持久化）\n"
+            ));
         }
     }
     for line in reservation_report_lines(snapshot) {
-        println!("{line}");
+        output.push_str(&line);
+        output.push('\n');
     }
+    output
+}
+
+/// Whether this peer has no link that could carry packets right now.
+///
+/// `Connecting`/`Connected`/`Reconnecting` own a runtime (or are establishing
+/// one). `Idle`, `Pairing`, `Failed` and `Closed` do not, so their packets are
+/// counted as peer-offline drops by the data plane.
+fn peer_is_offline(peer: &PeerStatus) -> bool {
+    !matches!(
+        peer.state,
+        SessionState::Connecting | SessionState::Connected | SessionState::Reconnecting
+    )
 }
 
 fn exit_code(error: &NetError) -> ExitCode {
@@ -798,7 +860,8 @@ mod tests {
             config_path: None,
             reservations: Vec::new(),
             reservation_error: None,
-            drop_unknown_destination: 7,
+            drop_unknown_address: 7,
+            drop_peer_offline: 4,
             drop_invalid: 9,
             introduction: net_core::actor::IntroductionStatus::default(),
         }
@@ -880,7 +943,6 @@ mod tests {
                             "received_bytes": 0,
                             "drop_queue_full": 0,
                             "drop_too_large": 0,
-                            "drop_unknown_destination": 0,
                             "drop_invalid": 0,
                             "drop_reconnecting": 0,
                             "effective_mtu": 1160,
@@ -900,7 +962,6 @@ mod tests {
                             "received_bytes": 0,
                             "drop_queue_full": 0,
                             "drop_too_large": 0,
-                            "drop_unknown_destination": 0,
                             "drop_invalid": 0,
                             "drop_reconnecting": 0,
                             "effective_mtu": 0,
@@ -908,10 +969,19 @@ mod tests {
                         }
                     }
                 ],
-                "drop_unknown_destination": 7,
+                "drop_unknown_address": 7,
+                "drop_peer_offline": 4,
                 "drop_invalid": 9
             })
         );
+    }
+
+    #[test]
+    fn status_json_exposes_the_introduction_replay_count() {
+        let mut snapshot = snapshot();
+        snapshot.introduction.replays = 4;
+        let value = serde_json::to_value(&snapshot).expect("serialize status");
+        assert_eq!(value["introduction"]["replays"], 4);
     }
 
     #[test]
@@ -1063,7 +1133,109 @@ mod tests {
     }
 
     #[test]
-    fn old_status_json_without_introduction_fields_still_deserializes() {
+    fn status_report_separates_drop_meanings_and_explains_offline_peers() {
+        let mut snapshot = snapshot();
+        snapshot.drop_unknown_address = 2;
+        snapshot.drop_peer_offline = 17;
+        snapshot.drop_invalid = 1;
+        snapshot.peers[0].stats.sent_packets = 67;
+        snapshot.peers[0].stats.drop_reconnecting = 5;
+
+        let report = status_report(&snapshot);
+
+        assert!(
+            report.contains("丢包计数（自引擎启动以来累计）"),
+            "the cumulative scope must be explicit: {report}"
+        );
+        assert!(
+            report.contains("未知地址（不在地址簿）: 2"),
+            "unknown addresses have their own count: {report}"
+        );
+        assert!(
+            report.contains("对端离线（已配置/已知地址，当前无活动会话）: 17"),
+            "offline peers have their own count: {report}"
+        );
+        assert!(
+            report.contains("非法 IPv4 包: 1"),
+            "malformed packets keep their own count: {report}"
+        );
+        assert!(
+            report.contains("发送 67 包/0 字节（已交给链路，不代表对端已收到）"),
+            "sent must not imply delivery: {report}"
+        );
+        assert!(
+            report.contains("重连缓冲丢弃（重连超过 50 ms，本地策略，不代表链路质量）: 5"),
+            "reconnect-buffer drops must not read as link loss: {report}"
+        );
+        assert!(
+            !report.contains("丢包: 队列满="),
+            "the old combined '丢包' line mixed local policy with link quality: {report}"
+        );
+        assert!(
+            report.contains(
+                "该 peer 当前无活动会话；发往它的包计入上面的“对端离线”累计，不是本 peer 的链路丢包"
+            ),
+            "an offline peer explains where its packets are counted: {report}"
+        );
+    }
+
+    #[test]
+    fn status_report_keeps_the_replay_count_in_the_returned_text_after_engine() {
+        let mut snapshot = snapshot();
+        snapshot.introduction.replays = 4;
+
+        let report = status_report(&snapshot);
+
+        let engine_at = report.find("引擎:").expect("engine line");
+        let replay_at = report
+            .find("控制消息重放丢弃: 4（introduction.replays）")
+            .expect("the replay counter must be part of the returned report, not printed directly");
+        assert!(
+            replay_at > engine_at,
+            "the replay counter must follow the engine line: {report}"
+        );
+    }
+
+    #[test]
+    fn peers_report_explains_offline_peer_drops_like_status() {
+        let report = peers_report(&snapshot());
+        let peer_at = report.find("peer 10.77.0.3").expect("idle peer line");
+        let note_at = report
+            .find("该 peer 当前无活动会话；发往它的包计入“对端离线”累计，不是本 peer 的链路丢包")
+            .expect("peers output must explain where offline packets are counted");
+        assert!(
+            note_at > peer_at,
+            "the note must follow the offline peer it explains: {report}"
+        );
+    }
+
+    #[test]
+    fn status_report_keeps_unknown_and_offline_counts_zero_for_healthy_traffic() {
+        let mut snapshot = snapshot();
+        snapshot.peers.truncate(1);
+        snapshot.drop_unknown_address = 0;
+        snapshot.drop_peer_offline = 0;
+        snapshot.drop_invalid = 0;
+        snapshot.peers[0].stats.sent_packets = 3;
+        snapshot.peers[0].stats.received_packets = 3;
+
+        let report = status_report(&snapshot);
+
+        assert!(report.contains("未知地址（不在地址簿）: 0"), "{report}");
+        assert!(
+            report.contains("对端离线（已配置/已知地址，当前无活动会话）: 0"),
+            "{report}"
+        );
+        assert!(
+            !report.contains("该 peer 当前无活动会话"),
+            "a connected peer is not described as offline: {report}"
+        );
+    }
+
+    #[test]
+    fn old_status_json_without_new_fields_still_deserializes() {
+        // Pre-ticket-046 shape: one lumped data-plane counter and a per-peer
+        // `drop_unknown_destination`. New fields must default to zero.
         let value = json!({
             "engine": "running",
             "peers": [{
@@ -1079,17 +1251,20 @@ mod tests {
                     "received_bytes": 0,
                     "drop_queue_full": 0,
                     "drop_too_large": 0,
-                    "drop_unknown_destination": 0,
+                    "drop_unknown_destination": 3,
                     "drop_invalid": 0,
                     "drop_reconnecting": 0,
                     "effective_mtu": 0,
                     "rtt_ms": null
                 }
             }],
-            "drop_unknown_destination": 0,
+            "drop_unknown_destination": 17,
             "drop_invalid": 0
         });
         let snapshot: StatusSnapshot = serde_json::from_value(value).expect("old JSON decodes");
+        assert_eq!(snapshot.drop_unknown_address, 0);
+        assert_eq!(snapshot.drop_peer_offline, 0);
+        assert_eq!(snapshot.drop_invalid, 0);
         assert_eq!(
             snapshot.peers[0].origin,
             net_core::domain::PairingOrigin::Manual
@@ -1125,7 +1300,8 @@ mod tests {
             config_path: None,
             reservations: Vec::new(),
             reservation_error: None,
-            drop_unknown_destination: 0,
+            drop_unknown_address: 0,
+            drop_peer_offline: 0,
             drop_invalid: 0,
             introduction: net_core::actor::IntroductionStatus::default(),
         });
@@ -1149,7 +1325,8 @@ mod tests {
                 pending_broadcast: false,
             }],
             reservation_error: None,
-            drop_unknown_destination: 0,
+            drop_unknown_address: 0,
+            drop_peer_offline: 0,
             drop_invalid: 0,
             introduction: net_core::actor::IntroductionStatus::default(),
         });
