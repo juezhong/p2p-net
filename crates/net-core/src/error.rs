@@ -356,6 +356,12 @@ pub enum NetError {
     /// Internal/unexpected error.
     #[error("internal error: {0}")]
     Internal(String),
+    /// The embedded actor/engine is no longer running (SPEC §18.4.4).
+    ///
+    /// This is a typed variant rather than an `Internal` string match so the
+    /// stable `engine.not_running` mapping cannot drift with the message text.
+    #[error("internal error: {0}")]
+    EngineNotRunning(String),
 }
 
 /// Prefix that marks an internal error raised by the panic guard (SPEC §10.5).
@@ -383,7 +389,7 @@ impl NetError {
             NetError::Transport(TransportError::NoDirectPath) => 4,
             NetError::Pairing(_) => 5,
             NetError::Transport(_) | NetError::Packet(_) => 6,
-            NetError::Internal(_) => 7,
+            NetError::Internal(_) | NetError::EngineNotRunning(_) => 7,
         }
     }
 
@@ -396,7 +402,7 @@ impl NetError {
             NetError::Pairing(_) => "pairing",
             NetError::Transport(_) => "transport",
             NetError::Packet(_) => "packet",
-            NetError::Internal(_) => "internal",
+            NetError::Internal(_) | NetError::EngineNotRunning(_) => "internal",
         }
     }
 
@@ -483,15 +489,14 @@ impl NetError {
                     "目标地址不在地址簿中",
                 ),
             },
-            NetError::Internal(message) => {
+            NetError::Internal(_) => {
                 if self.is_fatal_panic() {
                     ("engine.runtime_fatal", "engine", "引擎发生致命内部错误")
-                } else if message.contains("not running") || message.contains("stopped before") {
-                    ("engine.not_running", "engine", "引擎未运行或已停止")
                 } else {
                     ("engine.internal", "engine", "引擎内部错误")
                 }
             }
+            NetError::EngineNotRunning(_) => ("engine.not_running", "engine", "引擎未运行或已停止"),
         };
         UiError::new(code, category, message_zh, detail)
     }
@@ -535,6 +540,7 @@ mod tests {
             (NetError::Transport(TransportError::ReconnectExhausted), 6),
             (NetError::Packet(PacketError::TooLarge), 6),
             (NetError::Internal("boom".into()), 7),
+            (NetError::EngineNotRunning("stopped".into()), 7),
         ]
     }
 
@@ -558,6 +564,7 @@ mod tests {
             ),
             ("packet", NetError::Packet(PacketError::TooLarge)),
             ("internal", NetError::Internal("boom".into())),
+            ("internal", NetError::EngineNotRunning("stopped".into())),
         ];
         for (category, err) in expected {
             assert_eq!(err.category(), category);
@@ -667,7 +674,7 @@ mod tests {
                 "packet",
             ),
             (
-                NetError::Internal("engine actor is not running".into()),
+                NetError::EngineNotRunning("engine actor is not running".into()),
                 "engine.not_running",
                 "engine",
             ),
