@@ -64,6 +64,7 @@ use crate::config::NetworkConfig;
 use crate::embedded::{TunHandle, TunProvider};
 use crate::error::{NetError, RouteError, TunError};
 use crate::io::{PacketSink, PacketSource};
+use crate::sys::{hex_lower, wide};
 use crate::tun::wintun_policy::{
     count_other_wintun_devices, decode_sha256_hex, derive_adapter_guid, driver_cleanup_decision,
     existing_route_disposition, is_in_virtual_subnet, is_our_adapter, is_our_cleanup_device,
@@ -423,26 +424,18 @@ fn verify_dll_path(dll_path: &Path) -> Result<(), NetError> {
     Ok(())
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 /// Open-first adapter lifecycle (SPEC §18.5.2).
 ///
 /// 1. `Adapter::open(name)`: if it exists and name+GUID match ours, treat it as
-///    crash residue, prove no session is active, close it and recreate.
+///    crash residue, prove no session is active, delete the device instance and
+///    recreate it (`WintunCloseAdapter` alone does not remove an *opened*
+///    adapter, so the name would stay occupied).
 /// 2. Otherwise fail with `tun.device_busy`; never enumerate, rename or delete
 ///    another product's Wintun adapter.
 /// 3. After create, verify the actual name and GUID; if Wintun renamed the
 ///    adapter anyway, drop the just-created adapter and fail.
 fn open_owned_adapter(wintun: &Wintun, config: &NetworkConfig) -> Result<Arc<Adapter>, NetError> {
     let expected_guid = derive_adapter_guid(&config.tun_name);
-    let mut had_residual = false;
 
     if let Ok(existing) = Adapter::open(wintun, &config.tun_name) {
         let actual_name = existing.get_name().unwrap_or_default();
@@ -455,13 +448,15 @@ fn open_owned_adapter(wintun: &Wintun, config: &NetworkConfig) -> Result<Arc<Ada
         }
         // Our own residual adapter. A live session means another engine is
         // running; a successful probe proves the adapter is idle before we
-        // close and recreate it.
+        // delete and recreate it. Deleting the confirmed device instance (not
+        // merely closing the opened handle) is required: otherwise
+        // `WintunCreateAdapter` still sees the name as occupied.
         match existing.start_session(WINTUN_RING_CAPACITY) {
             Ok(probe) => drop(probe),
             Err(_) => return Err(NetError::Tun(TunError::DeviceBusy)),
         }
         drop(existing);
-        had_residual = true;
+        delete_residual_adapter(wintun, &config.tun_name, expected_guid)?;
     }
 
     let adapter = match Adapter::create(
@@ -471,10 +466,6 @@ fn open_owned_adapter(wintun: &Wintun, config: &NetworkConfig) -> Result<Arc<Ada
         Some(expected_guid),
     ) {
         Ok(adapter) => adapter,
-        // The name is occupied by a residual that close alone could not
-        // remove: ambiguous ownership is the stable busy error, not a
-        // generic I/O failure.
-        Err(_) if had_residual => return Err(NetError::Tun(TunError::DeviceBusy)),
         Err(err) => return Err(map_adapter_create_error(err)),
     };
 
@@ -492,6 +483,51 @@ fn open_owned_adapter(wintun: &Wintun, config: &NetworkConfig) -> Result<Arc<Ada
         return Err(NetError::Tun(TunError::DeviceBusy));
     }
     Ok(adapter)
+}
+
+/// Delete one confirmed residual adapter so its name can be reused.
+///
+/// The caller has already proven name + GUID; this re-checks the frozen
+/// `P2PNet Tunnel` description and that no session is active before removing
+/// the device instance through the same SetupAPI path as `--cleanup`. Any
+/// ambiguity (missing device entry, description mismatch, live session) is
+/// `tun.device_busy`; another product's adapter is never touched.
+fn delete_residual_adapter(
+    wintun: &Wintun,
+    tun_name: &str,
+    expected_guid: u128,
+) -> Result<(), NetError> {
+    let devices = WintunDeviceSet::enumerate()?;
+    let Some(device) = devices.find(expected_guid) else {
+        // The opened adapter is ours, but the device enumerator does not list
+        // it; we cannot prove what we would delete. Stay conservative.
+        return Err(NetError::Tun(TunError::DeviceBusy));
+    };
+    if !is_our_cleanup_device(device.guid, expected_guid, &device.description) {
+        return Err(NetError::Tun(TunError::DeviceBusy));
+    }
+    let adapter =
+        Adapter::open(wintun, tun_name).map_err(|_| NetError::Tun(TunError::DeviceBusy))?;
+    let actual_name = adapter.get_name().unwrap_or_default();
+    if !is_our_adapter(&actual_name, tun_name, adapter.get_guid(), expected_guid) {
+        drop(adapter);
+        return Err(NetError::Tun(TunError::DeviceBusy));
+    }
+    match adapter.start_session(WINTUN_RING_CAPACITY) {
+        Ok(probe) => drop(probe),
+        Err(_) => {
+            drop(adapter);
+            return Err(NetError::Tun(TunError::DeviceBusy));
+        }
+    }
+    drop(adapter);
+    devices.remove(expected_guid)?;
+    if WintunDeviceSet::enumerate()?.find(expected_guid).is_some() {
+        return Err(NetError::Tun(TunError::Io(format!(
+            "residual p2p-net adapter {tun_name} survived removal"
+        ))));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -798,10 +834,6 @@ fn utf16_units(units: &[u16]) -> String {
         .position(|unit| *unit == 0)
         .unwrap_or(units.len());
     String::from_utf16_lossy(&units[..len])
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn cleanup_io(operation: &str) -> NetError {

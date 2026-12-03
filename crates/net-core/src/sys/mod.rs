@@ -39,6 +39,24 @@ pub fn sanitize_display_name(raw: &str) -> Option<String> {
     Some(trimmed.chars().take(MAX_DISPLAY_NAME_CHARS).collect())
 }
 
+/// NUL-terminated UTF-16 for Win32 `...W` APIs.
+///
+/// Lives here so the core, the engine and the GUI do not each re-implement the
+/// same `encode_utf16().chain(once(0))` sequence.
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Lowercase hexadecimal encoding (UUIDs, instance ids, hash display).
+pub fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +84,19 @@ mod tests {
             sanitize_display_name(&long),
             Some("a".repeat(MAX_DISPLAY_NAME_CHARS))
         );
+    }
+
+    #[test]
+    fn wide_appends_exactly_one_nul() {
+        assert_eq!(wide("p2p"), vec![b'p' as u16, b'2' as u16, b'p' as u16, 0]);
+        assert_eq!(wide(""), vec![0]);
+        // Non-BMP characters encode as a surrogate pair.
+        assert_eq!(wide("😀"), vec![0xd83d, 0xde00, 0]);
+    }
+
+    #[test]
+    fn hex_lower_is_lowercase_and_padded() {
+        assert_eq!(hex_lower(&[]), "");
+        assert_eq!(hex_lower(&[0x00, 0x0f, 0xe5, 0xda]), "000fe5da");
     }
 }
