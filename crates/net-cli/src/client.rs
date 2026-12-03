@@ -718,6 +718,12 @@ pub(crate) fn print_status(snapshot: &StatusSnapshot) {
         "未知目的丢包: {}，非法包丢包: {}",
         snapshot.drop_unknown_destination, snapshot.drop_invalid
     );
+    if snapshot.introduction.replays > 0 {
+        println!(
+            "控制消息重放丢弃: {}（introduction.replays）",
+            snapshot.introduction.replays
+        );
+    }
     for peer in &snapshot.peers {
         println!("{}", peer_state_line(peer));
         println!(
@@ -912,6 +918,14 @@ mod tests {
                 "drop_invalid": 9
             })
         );
+    }
+
+    #[test]
+    fn status_json_exposes_the_introduction_replay_count() {
+        let mut snapshot = snapshot();
+        snapshot.introduction.replays = 4;
+        let value = serde_json::to_value(&snapshot).expect("serialize status");
+        assert_eq!(value["introduction"]["replays"], 4);
     }
 
     #[test]
