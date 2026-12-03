@@ -1,6 +1,14 @@
 # p2p-net 状态交接
 
-> 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
+> 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
+
+## 2026-12-03：票 039 peer hostname 显示（`feat/039-peer-hostname`，未发布）
+
+- 基线：`feat/v0.1-rc6` @ `f964576`；实现提交 `2b39864`。未推送、未合并、未创建 tag/Release；票 039 待评审（验收仍归票 015 真机）。
+- 实现：启动读取 `/proc/sys/kernel/hostname`（trim、拒绝空/控制字符、截断 64 字符）；`ControlBody::Roster` 新增可选 `names` 映射（serde default，旧消息兼容），广播本机 hostname 与已知 peer 显示名；收到后仅在该 peer `label` 为空时持久化，绝不覆盖手写 label，写盘失败只告警；`PeerStatus.display_name`（serde default，旧快照兼容）；`peers`/`status` 显示 `10.77.0.2 (fedora-vm)` 并始终保留 IP。
+- 边界：名称仅显示，允许重名，不参与信任、路由、地址分配或成员判定；短凭证/回执/INVITE/REPLY 不含名称；不修改 p2p-sdk。
+- 自动化（Linux x86_64，先 `source env.sh`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **472**（net-core 单元 341、net-cli 单元 102、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 未验证：真实双机/三机 hostname 展示、跨平台（Windows 主机名）与分区/重连场景，归票 015；本分支不发布。
 
 ## 2026-12-02：票 034–037 完成（`feat/v0.1-rc6`，未发布）
 
