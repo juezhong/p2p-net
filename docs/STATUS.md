@@ -2,6 +2,14 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
 
+## 2026-12-03：票 048 日志噪声清理（`feat/048-log-noise`，未发布）
+
+- 预留快照过滤：`send_reservation_snapshot(peer)` 跳过 `assigned == peer` 的条目（该地址即将/已经成为对端持久化 peer，对端必然拒绝）；其余条目照常发送。预留状态机、文件内容与生命周期语义不变，不新增释放/过期/租约。首次连接不再出现 `reservation_rejected ... reservation assigns this node's own address`。
+- UDP demux 降噪：CLI 日志层（`RedactingFormat`）只过滤 `ERROR I/O error: UDP demultiplexer shut down` 这一条已知正常拆除消息；同一文本出现在其他级别，或任何真实 TUN/传输错误，仍按原级别输出。未修改、未复制 `p2p-sdk`。
+- 测试：core 新增“快照排除收件人自身地址、其余条目完整、预留文件不变”；CLI 新增“目标消息被过滤、真实 TUN/传输错误与其他级别不被误吞”。
+- 自动化（Linux x86_64，已合并 `feat/v0.1-rc10` @ `f145b74`，含票 044/046）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **557**（net-core 单元 395、net-cli 单元 133、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 未验证：真实双机首次连接与正常停止路径的日志效果归票 015。
+
 ## 2026-12-03：票 046 丢包计数拆分与展示（`feat/046-drop-counters`，未发布）
 
 - 基线：`feat/v0.1-rc10` @ `5400baa`；实现分支 `feat/046-drop-counters`。未推送、未发布；真实双机/三机验收仍归票 015。
@@ -302,7 +310,7 @@
 - **运行时目录回退（票 010/012）**：非空 `$XDG_RUNTIME_DIR` → root 的 `/run` → 已存在且属于当前用户的 `/run/user/<uid>` → `$TMPDIR`（或 `/tmp`）下的 `p2p-net-<uid>`；已存在候选目录须属于当前 euid；socket 0600、目录 0700；`run`/`pair`/`status`/`disconnect`/`doctor` 共用。
 - **中文人类输出（票 011）**：状态中文名集中在 `net-cli/src/labels.rs`；`net-core` 只暴露 `as_str()` 与稳定 serde 字段，JSON 输出未改变。
 - **按需生命周期（票 016）**：服务管理器 unit 已完全移除；TUN、路由与控制 socket 只在进程运行期间存在，退出时走同一清理路径。
-- **doctor 与日志**：`doctor` 检查 TUN、`CapEff`、同名接口、配置、控制 socket 与 DATAGRAM；tracing 结构化日志默认脱敏 IPv4/端口/配对文本。
+- **doctor 与日志**：`doctor` 检查 TUN、`CapEff`、同名接口、配置、控制 socket 与 DATAGRAM；tracing 结构化日志默认脱敏 IPv4/端口/配对文本。正常 UDP demux 拆除产生的已知 `ERROR I/O error: UDP demultiplexer shut down` 在日志层被过滤（票 048）；真实 TUN/传输错误仍按原级别输出。
 
 ## 3. 自动化证据（本次真实执行）
 
