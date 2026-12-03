@@ -2,6 +2,19 @@
 
 > 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows GUI 仅规格、未实现。更新时间：**2026-12-03**。
 
+## 2026-12-03：票 054 Wintun provider 与 Windows TUN 自检（仅有源码，未交付 Windows 功能）
+
+- 有源码：`net-core` 的 Windows 占位已替换为真实 `WintunProvider`（实现 `embedded::TunProvider`）；新增平台无关 `tun::wintun_policy`（UUIDv5 GUID、路由冲突判定、DLL SHA256 解码、适配器归属判定），因此纯策略可在 Linux/CI 单测。
+- 依赖决策：`wintun-bindings` 精确锁定 `=0.7.40`，启用 `async`（`AsyncSession`）与 `verify_binary_signature`（Authenticode 签名者 WireGuard LLC）；`windows-sys` 增加 `Win32_NetworkManagement_IpHelper`、`Win32_NetworkManagement_Ndis`、`Win32_Networking_WinSock`、`Win32_System_LibraryLoader`。IP Helper 调用全部在 `cfg(windows)` 内。
+- DLL：安装目录绝对路径加载 `<exe>\wintun.dll`；每次打开前校验 SHA256 `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`，`SetDefaultDllDirectories` 仅作加载失败兜底。Authenticode 状态：委托 `wintun-bindings` 在加载时验证签名者；本机（Linux）无法执行，未验证。
+- 适配器：`open`-first；确定性 UUIDv5（固定 namespace，`tun_name` 派生，不依赖 `network.name`）+ tunnel type `P2PNet`；仅名称+GUID 均匹配才视为本产品残留，活跃会话/无法确认/创建后重命名一律 `tun.device_busy`；不枚举、不删除他人适配器。`wintun-bindings` 未暴露 tunnel type getter，归属判定实际为名称+GUID（已在代码注释说明）。
+- 地址/MTU/路由：先置接口 `DadTransmits=0` 再 `CreateUnicastIpAddressEntry`，5 s 内轮询 `DadState=Preferred`；`SetIpInterfaceEntry(NlMtu)` 后 `GetIpInterfaceEntry` 精确读回（不等即 `tun.mtu_mismatch`）；只对固定 `10.77.0.0/24` 调 `CreateIpForwardEntry2`，NextHop `0.0.0.0`，`ERROR_OBJECT_ALREADY_EXISTS` 只在指向本适配器时为成功，否则 `route.conflict`。不建默认路由、不改 DNS、不调用 `netsh`。
+- 数据面：`AsyncSession`（ring `0x400000`）适配 `PacketSource`/`PacketSink`；写失败返回错误，由既有数据面按致命错误停机。清理顺序：停数据面（最后一个句柄克隆）→ 删路由 → `WintunEndSession` → 关闭/删除适配器；不使用 `ForceCloseSessions`。
+- `net-engine` 最小骨架：workspace 新成员，`--version` 输出 `net-engine 0.1.0 (protocol 1)` 且不检查提权；隐藏的 `--self-test-tun --config <绝对路径>`（非用户界面）在 Windows 创建设备并注入/接收一个 ICMP echo 完成往返，退出码 2/3/4/5 稳定；非 Windows 返回 3。命名管道、互斥量、UAC、`--pipe/--nonce/--gui-pid/--protocol-version/--data-dir/--log-dir/--cleanup` 留给票 055。
+- 自动化（Linux）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；net-core 单元 454（含 7 个 Wintun 策略用例），net-engine 单元 7 + 进程级 CLI 5。
+- Windows 代理编译：`cargo check -p net-core -p net-engine --target x86_64-pc-windows-gnu` 通过；同目标 `cargo clippy -p net-core -p net-engine -- -D warnings` 通过（`--all-targets` 会被既有未加 `cfg(unix)` 的 Linux 单测阻断，属票 052 遗留，不是本票代码）。MSVC 仍由 windows-latest CI 覆盖，本机未运行。
+- 未验证（必须真机 Win10/11 x64）：驱动首次安装与提权行为、`DadTransmits=0` 到 `Preferred` 的实际耗时、MTU 1160 读回、默认路由/DNS/NLA 不变、崩溃/`taskkill /F` 残留清理、创建重命名冲突、ICMP 自检往返、Authenticode 实际执行。CI 只编译，不装驱动、不触发 UAC。端到端归 056，最终验收归 063。
+
 ## 2026-12-03：Windows v0.2 GUI 规格（仅规格，未实现）
 
 - 新增 `docs/SPEC.md` §18：Windows 10/11 x86_64 GUI 的唯一实现规格；覆盖进程与引擎 IPC、可嵌入 `net-core` API、Wintun/地址/MTU/路由、配置与数据目录、UI 状态机、NSIS 打包/安装/卸载、验收门槛与未验证项。

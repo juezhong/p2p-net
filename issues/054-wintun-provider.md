@@ -58,3 +58,12 @@ Get-DnsClientServerAddress
 
 - 不使用 `tun` 0.7 的 Windows 后端；不使用 WFP 替代 Wintun。
 - 第一次创建适配器会安装官方签名驱动，这是预期系统落点。
+
+## Resolution（源码完成；真机验收未执行）
+
+- 分支 `worktree-agent-a990cca972f66789d`（基于 `feat/windows-v0.2` tip `9b39609`）；提交见分支日志。
+- 源码：`net-core::tun::windows::WintunProvider`（`TunProvider`）替换占位；`net-core::tun::wintun_policy` 提供平台无关策略；`net-engine` 最小骨架与隐藏 `--self-test-tun`。
+- 依赖：`wintun-bindings = "=0.7.40"`（`async` + `verify_binary_signature`）；`windows-sys` 新增 IP Helper/Ndis/WinSock/LibraryLoader features；`sha1`/`sha2` 用于 GUID 与 DLL SHA256。
+- 自动化：Linux `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；Windows 代理 `cargo check -p net-core -p net-engine --target x86_64-pc-windows-gnu` 与同目标 `cargo clippy`（lib/bin）通过。
+- 未勾选的真机项：驱动首装/UAC、DAD 实际耗时、MTU 读回、默认路由/DNS/NLA 不变、`taskkill /F` 残留、重名冲突、ICMP 自检往返、Authenticode 运行结果。本机为 Linux，无法执行；这些归票 063（§18.11），CI 只编译。
+
