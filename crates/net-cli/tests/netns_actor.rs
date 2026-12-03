@@ -14,10 +14,10 @@
 //!   pairing after B restarts must behave identically (ticket 044 dedup).
 //!
 //! Missing tools or a denied user namespace is an explicit SKIP, never a fake
-//! pass. Crash semantics (`Reconnecting`, never `PeerLeft`) are covered at the
-//! engine level (`engine::path_loss_without_a_graceful_close_still_reconnects`);
-//! this test additionally asserts that a `SIGKILL`ed peer is not misclassified
-//! as a graceful leave in the actor.
+//! pass. A `SIGKILL`ed peer sends no close frame, so ticket 049 tunes the QUIC
+//! idle timeout to 30 s: this test asserts that the survivor enters
+//! `Reconnecting` within [`CRASH_DETECTION_BUDGET`], never `PeerLeft`, while
+//! still proving it is not misclassified during the first 3 s.
 
 #![cfg(target_os = "linux")]
 
@@ -61,6 +61,13 @@ const OFFLINE_BUDGET: Duration = Duration::from_secs(5);
 const POST_LEAVE_WINDOW: Duration = Duration::from_secs(2);
 /// How long a crashed peer must not be misclassified as gracefully leaving.
 const CRASH_WINDOW: Duration = Duration::from_secs(3);
+/// Ticket 049: the survivor must reach `Reconnecting` within this budget.
+/// The QUIC idle timeout is 30 s (10 s keepalive); the rest is slack for the
+/// SDK worker to publish the phase change and for status polling.
+const CRASH_DETECTION_BUDGET: Duration = Duration::from_secs(40);
+/// After `Reconnecting` is observed, it must stay a transport failure (never
+/// `PeerLeft`) for at least this long and at least [`CRASH_WINDOW`] overall.
+const POST_RECONNECT_WINDOW: Duration = Duration::from_secs(2);
 /// Budget for an engine process to exit after a signal.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Budget for TUN/route/socket cleanup after a process exits.
@@ -665,32 +672,58 @@ fn crash_stop_b(harness: &mut Harness, dir: &Path, holder_pid: u32) -> Result<()
         return Err("SIGKILL should not be reported as a clean exit".to_string());
     }
     // A crashed peer sends no CONNECTION_CLOSE. The actor must not fabricate a
-    // graceful `PeerLeft`/`Closed`; the SDK eventually reports `Reconnecting`.
-    // (The Reconnecting transition itself is covered by the engine-level test
-    // `path_loss_without_a_graceful_close_still_reconnects`.)
-    let deadline = started + CRASH_WINDOW;
+    // graceful `PeerLeft`/`Closed`; the SDK eventually reports `Reconnecting`
+    // once the QUIC idle timeout expires. Poll for the whole detection budget
+    // so the 3 s "not misclassified" guarantee is preserved and ticket 049's
+    // upper bound is measured, not assumed.
+    let runtime_a = dir.join("runtime-a");
+    let detection_deadline = started + CRASH_DETECTION_BUDGET;
     let mut last: String;
-    loop {
-        match query_peer(&dir.join("runtime-a"), VIRTUAL_IP_B) {
+    let observed = loop {
+        match query_peer(&runtime_a, VIRTUAL_IP_B) {
             Ok(view) => {
                 if view.state == "closed" || view.remote_left.is_some() {
                     return Err(format!(
                         "A misclassified a crashed peer as a graceful leave: {view:?}"
                     ));
                 }
+                if view.state == "reconnecting" {
+                    break started.elapsed();
+                }
                 last = format!("{view:?}");
             }
             Err(err) => last = format!("status error: {err}"),
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= detection_deadline {
+            return Err(format!(
+                "A did not enter `Reconnecting` within {CRASH_DETECTION_BUDGET:?} \
+                 of B's SIGKILL (last: {last})"
+            ));
+        }
+        std::thread::sleep(STATUS_POLL);
+    };
+    eprintln!(
+        "netns actor: after B's SIGKILL, A entered Reconnecting after {observed:?} \
+         (budget={CRASH_DETECTION_BUDGET:?}, no false PeerLeft/Closed)"
+    );
+
+    // Once the crash is detected the peer must remain a transport failure:
+    // reconnection may retry forever, but it must never become a graceful
+    // `PeerLeft`. Also keep the original 3 s window covered even when
+    // detection happens early.
+    let watch_until = (started + CRASH_WINDOW).max(Instant::now() + POST_RECONNECT_WINDOW);
+    loop {
+        let view = query_peer(&runtime_a, VIRTUAL_IP_B)?;
+        if view.state != "reconnecting" || view.remote_left.is_some() {
+            return Err(format!(
+                "A turned a crashed peer into a graceful leave after Reconnecting: {view:?}"
+            ));
+        }
+        if Instant::now() >= watch_until {
             break;
         }
         std::thread::sleep(STATUS_POLL);
     }
-    eprintln!(
-        "netns actor: after B's SIGKILL, A stayed {last} for {CRASH_WINDOW:?} \
-         (no false PeerLeft/Closed)"
-    );
     // The kernel removes a non-persistent TUN when the process dies.
     wait_for_tun_gone(holder_pid)
 }

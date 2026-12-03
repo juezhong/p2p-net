@@ -294,15 +294,22 @@ async fn read_control_frame(
     decode_frame(&frame)
 }
 
-/// v0.1 DATAGRAM buffer tuning (SPEC §5.5).
+/// v0.1 transport tuning (SPEC §5.5, §9.4).
 ///
-/// Only the two DATAGRAM buffers are overridden; every other transport knob
-/// keeps the SDK default. Use this for [`crate::pairing::Pairing::connect`] so
-/// the bootstrap connection and the managed data link share the same tuning.
+/// Overrides the two DATAGRAM buffers and shortens the QUIC idle timeout from
+/// the SDK's 120 s default to 30 s, with a 10 s keepalive. A peer that is
+/// `SIGKILL`ed sends no close frame, so without this the survivor would keep
+/// reporting `Connected` until the default idle timeout expired (ticket 049).
+/// Graceful leaves are unaffected: they arrive as `GoingAway` or an
+/// application close frame and are handled immediately. Use this for
+/// [`crate::pairing::Pairing::connect`] so the bootstrap connection and the
+/// managed data link share the same tuning.
 pub fn transport_tuning() -> TransportTuning {
     TransportTuning {
         datagram_send_buffer_size: Some(64 * 1024),
         datagram_receive_buffer_size: Some(256 * 1024),
+        keep_alive_interval: Some(Duration::from_secs(10)),
+        max_idle_timeout: Some(Duration::from_secs(30)),
         ..TransportTuning::default()
     }
 }
@@ -671,16 +678,40 @@ mod tests {
     }
 
     #[test]
-    fn transport_tuning_only_overrides_datagram_buffers() {
+    fn transport_tuning_overrides_datagram_buffers_and_crash_detection() {
         let tuning = transport_tuning();
         assert_eq!(tuning.datagram_send_buffer_size, Some(64 * 1024));
         assert_eq!(tuning.datagram_receive_buffer_size, Some(256 * 1024));
         assert_eq!(tuning.initial_mtu, None);
         assert_eq!(tuning.min_mtu, None);
         assert_eq!(tuning.mtu_discovery_upper_bound, None);
-        assert_eq!(tuning.keep_alive_interval, None);
-        assert_eq!(tuning.max_idle_timeout, None);
+        assert_eq!(tuning.keep_alive_interval, Some(Duration::from_secs(10)));
+        assert_eq!(tuning.max_idle_timeout, Some(Duration::from_secs(30)));
         tuning.validate().expect("v0.1 tuning must be valid");
+    }
+
+    /// Ticket 049: an ungraceful peer loss is detected by the QUIC idle
+    /// timeout, so the configured values must meet the SDK's crash-detection
+    /// bounds (idle >= 30 s and >= 3x keepalive) exactly.
+    #[test]
+    fn transport_tuning_meets_sdk_crash_detection_bounds() {
+        let tuning = transport_tuning();
+        let keep_alive = tuning
+            .keep_alive_interval
+            .expect("crash detection requires an explicit keepalive");
+        let idle = tuning
+            .max_idle_timeout
+            .expect("crash detection requires an explicit idle timeout");
+        assert_eq!(keep_alive, Duration::from_secs(10));
+        assert_eq!(idle, Duration::from_secs(30));
+        assert!(idle >= Duration::from_secs(30), "SDK minimum idle timeout");
+        assert!(
+            idle >= keep_alive.saturating_mul(3),
+            "SDK requires idle >= 3x keepalive"
+        );
+        tuning
+            .validate()
+            .expect("SDK must accept the crash-detection tuning");
     }
 
     #[test]
