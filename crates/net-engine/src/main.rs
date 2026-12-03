@@ -13,6 +13,12 @@ use net_engine::args::Cli;
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
+    // Uninstall cleanup is a separate mode: no pipe, no data plane, no config.
+    // It rejects engine and self-test switches itself (exit 2).
+    if cli.cleanup {
+        return net_engine::cleanup::run(&cli);
+    }
+
     if cli.self_test_tun {
         return net_engine::run_self_test(&cli);
     }

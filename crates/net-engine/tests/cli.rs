@@ -145,6 +145,47 @@ fn engine_mode_rejects_a_protocol_mismatch() {
 }
 
 #[test]
+fn cleanup_requires_a_tun_name() {
+    let output = run(&["--cleanup"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--tun-name"), "{stderr}");
+}
+
+#[test]
+fn cleanup_rejects_engine_mode_arguments() {
+    let output = run(&[
+        "--cleanup",
+        "--tun-name",
+        "p2pnet0",
+        "--pipe",
+        r"\\.\pipe\p2p-net-0123456789abcdef0123456789abcdef",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--pipe"), "{stderr}");
+}
+
+#[test]
+fn cleanup_rejects_an_invalid_tun_name() {
+    let output = run(&["--cleanup", "--tun-name", "p2p net0"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--tun-name"), "{stderr}");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn cleanup_on_a_non_windows_host_is_explicitly_unsupported() {
+    // Never touches a driver here; the mode is honest about the missing
+    // Wintun backend instead of pretending cleanup succeeded.
+    let output = run(&["--cleanup", "--tun-name", "p2pnet0"]);
+    assert_eq!(output.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Windows"), "{stderr}");
+}
+
+#[test]
 fn engine_mode_rejects_relative_and_unc_paths() {
     for path in ["relative/config.toml", r"\\server\share\config.toml"] {
         let mut args = engine_args();

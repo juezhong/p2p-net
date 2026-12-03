@@ -289,6 +289,14 @@ pub struct InstanceMutex {
 unsafe impl Send for InstanceMutex {}
 unsafe impl Sync for InstanceMutex {}
 
+/// Whether an [`acquire_instance_mutex`] failure means another engine holds it.
+///
+/// `--cleanup` uses this to refuse deletion while a network is running
+/// (SPEC §18.8.5 step 1).
+pub fn is_already_running(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32)
+}
+
 /// Acquire the global single-instance mutex. `ERROR_ALREADY_EXISTS` maps to
 /// exit code 12 in the caller.
 pub fn acquire_instance_mutex(tun_name: &str) -> io::Result<InstanceMutex> {
