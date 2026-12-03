@@ -6,7 +6,12 @@
 
 - `feat/v0.1-rc11` 已合并 `main`（merge `0b122b6`）；`v0.1.0-rc.11`（prerelease）与 `v0.1.0`（正式）指向同一 commit。正式版仅支持 Linux x86_64；Android/Windows/macOS 未发布。
 - 用户决定不再等待崩溃检测/重连终止窗口的真机测试即发布 v0.1.0；该发布不表示票 015 的真实 NAT、三机、崩溃/重连时延等验收已全部通过。
-- 票 049/050 已关闭；586 唯一用例、fmt/clippy 全绿；本地 rc.11 二进制在 `binarys/net/rc.11-local/`。发布资产、run 与 SHA256 见下方发布补记（下载校验后追加）。
+- 票 049/050 已关闭；586 唯一用例、fmt/clippy 全绿；本地 rc.11 二进制在 `binarys/net/rc.11-local/`。
+- tag `v0.1.0-rc.11` 与 `v0.1.0` → `2f4361e`；均已推送。Release run：`v0.1.0` = `47068715110`，`v0.1.0-rc.11` = `47068716454`，均成功。
+- Release：正式 <https://github.com/juezhong/p2p-net/releases/tag/v0.1.0>（`isPrerelease=false`，页面标注仅 Linux x86_64）；prerelease <https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.11>。
+- 资产已下载到 `binarys/net/v0.1.0/` 与 `binarys/net/rc.11/`，两个 tag 的 `sha256sum -c SHA256SUMS` 均 OK；musl 为 static-pie，`--version` 为 `p2p-net 0.1.0`。两个 tag 同一 commit，SHA256 相同：musl `8fab9b2febfa94e6a71543da5dbaa2943f4c48a1a4e7d71d8aa905c2a607d369`，gnu `d7c8daaf18b8d397a94529ea408f94888f5c3f2f531f53e70915d0f4b32c138a`。
+- 正式 Release 页面明确：仅 Linux x86_64；Android/Windows/macOS 未发布；真实 NAT、三机与崩溃/重连真机时延仍由票 015 跟踪。
+- 文档整理：README 改为项目描述；使用说明移至 `docs/USAGE.md`，构建/测试/发布移至 `docs/DEVELOPMENT.md`；清理已合并的本地/远程功能分支与陈旧 worktree，仓库只保留 `main`。
 
 ## 2026-12-03：rc.11 集成分支完成（`feat/v0.1-rc11`，已合并 `main`）
 

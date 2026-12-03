@@ -1,7 +1,7 @@
 ---
 id: 051
 title: v0.1.0 正式发布（仅 Linux x86_64）
-status: open
+status: closed
 blocked_by: [049, 050]
 blocks: []
 assignee: Claude Code
@@ -34,3 +34,11 @@ rc.11 完成票 049/050（30 秒崩溃检测、60 秒重连终止窗口）并通
 ## 备注
 
 - 发布流程与资产命名沿用票 047（rc.10）。同一 commit 同时提供 rc.11 与正式 v0.1.0，便于需要 prerelease 语义的旧脚本继续工作。
+
+## Resolution
+
+- `feat/v0.1-rc11` 合并 `main` 为 `0b122b6`；发布文档提交 `2f4361e`；tag `v0.1.0-rc.11` 与 `v0.1.0` 均指向 `2f4361e` 并已推送。
+- Release run：`v0.1.0` = `47068715110`，`v0.1.0-rc.11` = `47068716454`，均成功；`v0.1.0` 的 `isPrerelease=false`，rc.11 为 prerelease。
+- 资产：`binarys/net/v0.1.0/` 与 `binarys/net/rc.11/`；两个 tag 同一 commit，SHA256 相同——musl `8fab9b2febfa94e6a71543da5dbaa2943f4c48a1a4e7d71d8aa905c2a607d369`，gnu `d7c8daaf18b8d397a94529ea408f94888f5c3f2f531f53e70915d0f4b32c138a`；musl 为 static-pie，`--version` 为 `p2p-net 0.1.0`。
+- 正式 Release 页面已标注“仅 Linux x86_64”，并说明 Android/Windows/macOS 未发布、票 015 仍跟踪真实 NAT/三机/崩溃时延。
+- 用户决定不做崩溃/终止窗口的真机测试即发布；该决定已写入票 015，正式发布不表示全部验收通过。
