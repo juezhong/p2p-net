@@ -20,7 +20,7 @@
 - 删除/清理：删除配置仍只删 `config.toml`，保留 `reservations.toml`；诊断覆盖层新增“清理遗留预留文件…”（二次确认，仅引擎停止时可用），并显示本机预留摘要与损坏预留文件错误（fail-closed）。
 - 诊断：覆盖层显示引擎阶段/退出码/PID/版本、`instance_id`、`event_seq`、peer 状态/收发/丢弃/有效 MTU、配置摘要、数据/日志路径与只读引擎日志尾部；新增“导出诊断包…”（用户选择绝对 zip 路径）。导出内容为 GUI+引擎日志、脱敏 `config.toml`、不含 nonce 的预留摘要、OS/架构与诊断摘要；再次脱敏 IPv4/端口、`p2pjoin1:`/`p2pack1:`/`p2pnet1:` 文本与长 hex（nonce/实例 id），不含 INVITE/REPLY、凭证、nonce、密钥或公网地址。
 - 关闭/单实例边界沿用 017/058：UAC 弹窗中忽略应用内关闭；运行/启动/停止中二次确认后停止再退出；引擎错误二次确认并提示残留；已停止直接退出；单实例仅聚焦；无托盘/后台/开机自启。引擎尚在退出时再次启动继续返回“引擎正在退出，请稍候重试”。
-- 测试：`p2p-net-gui-core` **93** 项（新增引擎退出码、离线预留/回执 gate 与损坏 fail-closed、清理预留、诊断包内容/脱敏/CRC、显式 `ReserveCancel`）；前端 vitest **56** 项（新增恢复状态禁用、离线可用性、丢失文本四类动作、WebView 重建推断、连接阶段引擎门控、退出码/清理确认）。自动化全绿：根 workspace `fmt`/`clippy -D warnings`/`cargo test`（**691** 通过），GUI `core` Linux clippy/test、`npm run build`/`npm test`，Windows-GNU `clippy --workspace --all-targets`（core + src-tauri）通过。
+- 测试：`p2p-net-gui-core` **93** 项（新增引擎退出码、离线预留/回执 gate 与损坏 fail-closed、清理预留、诊断包内容/脱敏/CRC、显式 `ReserveCancel`）；前端 vitest **69**（060 新增 10 项：恢复状态禁用、离线可用性、丢失文本四类动作、WebView 重建推断、连接阶段引擎门控、退出码/清理确认；另含 061 的 installer 13 项）。自动化全绿：根 workspace `fmt`/`clippy -D warnings`/`cargo test`（**692** 通过），GUI `core` Linux clippy/test、`npm run build`/`npm test`，Windows-GNU `clippy --workspace --all-targets`（core + src-tauri）通过。
 - **真机未执行（不得勾选）**：真实 UAC 取消/其它 Win32 失败、引擎崩溃（`taskkill /F`）与 GUI 崩溃后重开、HKCU/文件 ACL、WebView 实际重载与 `recover_session`、诊断 zip 在真实 Windows 上的实际内容/可打开性、真实离线预留后启动补播、单实例/关闭确认均未验证；归 063。Linux 无法构建 Tauri 运行时，`tauri build`/NSIS 仍未执行。
 
 ## 2026-12-03：票 059 GUI 添加成员、配对与 peer 行（仅有源码；真机未验证）
