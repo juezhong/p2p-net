@@ -12,8 +12,6 @@
 //! is ticket 033; this module only builds and parses the credential/receipt
 //! that the `reserve` command will emit and consume.
 
-use std::io::Read;
-
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -66,8 +64,7 @@ impl JoinNonce {
     /// only random value in the config stage.
     pub fn generate() -> Result<Self, CredentialError> {
         let mut bytes = [0u8; NONCE_LEN];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut file| file.read_exact(&mut bytes))
+        crate::util::fill_os_random(&mut bytes)
             .map_err(|error| CredentialError::Random(error.to_string()))?;
         Ok(Self(bytes))
     }

@@ -88,12 +88,10 @@ fn now_secs() -> u64 {
 /// string and the control protocol version stays 1.
 fn random_instance_id() -> String {
     let mut bytes = [0u8; 16];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes))
-        .is_err()
-    {
+    if crate::util::fill_os_random(&mut bytes).is_err() {
         // Defensive fallback only (OS randomness unavailable): mix several
-        // restart-changing sources, never just a pid or a timestamp.
+        // restart-changing sources, never just a pid or a timestamp. Unlike
+        // join nonces this id is not a secret and must not block startup.
         static FALLBACK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
