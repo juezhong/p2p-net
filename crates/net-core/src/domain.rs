@@ -388,10 +388,12 @@ pub enum Event {
         credential: String,
     },
     /// A peer gracefully left and its session was closed automatically
-    /// (ticket 040).
+    /// (tickets 040/045).
     ///
-    /// Emitted only for a valid authenticated `GoingAway`; a crashed or
-    /// unreachable peer still follows the `Reconnecting` path.
+    /// Emitted for a valid authenticated `GoingAway`, or when the engine sees
+    /// the peer's SDK session end with the graceful application close code 0
+    /// (the notification was lost). A crashed or unreachable peer still
+    /// follows the `Reconnecting` path.
     PeerLeft {
         /// Peer that left.
         peer: VirtualIp,

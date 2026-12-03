@@ -37,6 +37,16 @@ pub enum LinkState {
         /// Generation of the last connected link.
         generation: u64,
     },
+    /// The remote deliberately closed the authenticated link with the SDK's
+    /// graceful-leave close code (application close code 0).
+    ///
+    /// This is not a path failure: the peer ended the session on purpose, so
+    /// the engine closes the session instead of entering [`Self::Reconnecting`]
+    /// (ticket 045, SPEC §9.4). `generation` is the last connected generation.
+    RemoteLeft {
+        /// Generation of the last connected link.
+        generation: u64,
+    },
     /// Link is closed and will not produce more packets.
     Closed,
 }

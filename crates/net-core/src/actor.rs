@@ -63,6 +63,11 @@ const INTRODUCTION_BACKOFF: Duration = Duration::from_millis(250);
 const GOING_AWAY_PER_PEER_TIMEOUT: Duration = Duration::from_millis(500);
 /// Overall cap for one best-effort `GoingAway` burst (ticket 040).
 const GOING_AWAY_TOTAL_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Short bounded window after the last `GoingAway` write, inside the overall
+/// budget, so the quinn driver can put the stream data on the wire before the
+/// link is torn down. This is a delivery window, not an application timeout
+/// (ticket 045).
+const GOING_AWAY_FLUSH_WINDOW: Duration = Duration::from_millis(150);
 
 /// Current Unix time in seconds, used only for the reservation audit field.
 fn now_secs() -> u64 {
@@ -221,11 +226,13 @@ pub struct PeerStatus {
     /// absent so old snapshots stay byte-for-byte stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// Most recent graceful-leave notice received from this peer (ticket 040).
+    /// Most recent graceful-leave reason received from this peer (tickets
+    /// 040/045).
     ///
-    /// Set only by a valid authenticated `GoingAway`; cleared by a local
-    /// disconnect, a new pairing or a successful reconnect. Omitted from JSON
-    /// when absent so old snapshots stay byte-for-byte stable.
+    /// Set by a valid authenticated `GoingAway`, or by the engine's graceful
+    /// close-code fallback; cleared by a local disconnect, a new pairing or a
+    /// successful reconnect. Omitted from JSON when absent so old snapshots
+    /// stay byte-for-byte stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_left: Option<GoingAwayReason>,
 }
@@ -3869,6 +3876,7 @@ impl Actor {
     async fn announce_going_away(&mut self, peers: &[VirtualIp], reason: GoingAwayReason) {
         let deadline = tokio::time::Instant::now() + GOING_AWAY_TOTAL_TIMEOUT;
         let total = peers.len();
+        let mut sent_any = false;
         for (index, &peer) in peers.iter().enumerate() {
             let Some(control) = self.controls.get(&peer).cloned() else {
                 continue;
@@ -3888,13 +3896,16 @@ impl Actor {
             let left = total.saturating_sub(index).max(1) as u32;
             let limit = (remaining / left).min(GOING_AWAY_PER_PEER_TIMEOUT);
             match tokio::time::timeout(limit, control.send_control(&message)).await {
-                Ok(Ok(())) => info!(
-                    peer = %peer,
-                    reason = reason.as_str(),
-                    event = "going_away_sent",
-                    category = "session",
-                    "sent graceful leave notice"
-                ),
+                Ok(Ok(())) => {
+                    sent_any = true;
+                    info!(
+                        peer = %peer,
+                        reason = reason.as_str(),
+                        event = "going_away_sent",
+                        category = "session",
+                        "sent graceful leave notice"
+                    );
+                }
                 Ok(Err(error)) => warn!(
                     peer = %peer,
                     reason = reason.as_str(),
@@ -3910,6 +3921,24 @@ impl Actor {
                     category = "session",
                     "graceful leave notice timed out; continuing to close"
                 ),
+            }
+        }
+        // `send_control` only queued the stream data; give quinn one short
+        // bounded window to transmit it before the caller tears the link down.
+        // The window stays inside the existing overall budget, so a hung peer
+        // can never extend shutdown (ticket 045).
+        if sent_any {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let flush = remaining.min(GOING_AWAY_FLUSH_WINDOW);
+            if !flush.is_zero() {
+                tokio::time::sleep(flush).await;
+                info!(
+                    reason = reason.as_str(),
+                    event = "going_away_flushed",
+                    category = "session",
+                    flush_ms = flush.as_millis() as u64,
+                    "graceful leave notices queued; bounded flush window elapsed"
+                );
             }
         }
     }
@@ -3940,6 +3969,21 @@ impl Actor {
     }
 
     fn observe_engine_event(&mut self, event: Event) {
+        // The engine can detect a graceful leave from the SDK close code when
+        // the `GoingAway` stream message was lost (ticket 045). It broadcasts
+        // the same `PeerLeft` event the actor uses; record the reason so
+        // `status`/`peers` explain why the session closed.
+        if let Event::PeerLeft { peer, reason } = event {
+            if let Some(record) = self.sessions.get_mut(peer) {
+                // Ignore a stale broadcast once the peer has been reset to
+                // `Idle`/`Pairing`; only a live or just-closed session can be
+                // explained by a graceful leave.
+                if !matches!(record.state, SessionState::Idle | SessionState::Pairing) {
+                    record.remote_left = Some(reason);
+                }
+            }
+            return;
+        }
         let Event::PeerState { peer, state } = event else {
             return;
         };
@@ -9536,6 +9580,71 @@ updated_at = 1
 
             assert_eq!(actor.engine, EngineState::Stopped);
             assert_eq!(actor.sessions.state(peer), SessionState::Closed);
+        }
+
+        #[tokio::test]
+        async fn engine_detected_graceful_close_marks_remote_left() {
+            for peer_state_first in [true, false] {
+                let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+                let peer = ip("10.77.0.2");
+                add_connected(&mut actor, peer, SendBehavior::Ok);
+
+                // The engine classifies SDK close code 0 as a graceful leave
+                // and broadcasts the same `PeerLeft` event as a received
+                // `GoingAway` (ticket 045). Either event order must converge.
+                let closed = Event::PeerState {
+                    peer,
+                    state: SessionState::Closed,
+                };
+                let left = Event::PeerLeft {
+                    peer,
+                    reason: GoingAwayReason::Shutdown,
+                };
+                if peer_state_first {
+                    actor.observe_engine_event(closed);
+                    actor.observe_engine_event(left);
+                } else {
+                    actor.observe_engine_event(left);
+                    actor.observe_engine_event(closed);
+                }
+
+                assert_eq!(actor.sessions.state(peer), SessionState::Closed);
+                assert_eq!(
+                    actor
+                        .sessions
+                        .records
+                        .get(&peer)
+                        .and_then(|record| record.remote_left),
+                    Some(GoingAwayReason::Shutdown),
+                    "the close-code fallback must set remote_left"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn stale_peer_left_does_not_mark_a_reset_session() {
+            let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+            let peer = ip("10.77.0.2");
+            add_connected(&mut actor, peer, SendBehavior::Ok);
+            if let Some(record) = actor.sessions.get_mut(peer) {
+                record.state = SessionState::Pairing;
+            }
+
+            // A queued broadcast from the previous session must not leak into
+            // the freshly reset pairing record.
+            actor.observe_engine_event(Event::PeerLeft {
+                peer,
+                reason: GoingAwayReason::Shutdown,
+            });
+
+            assert_eq!(
+                actor
+                    .sessions
+                    .records
+                    .get(&peer)
+                    .and_then(|record| record.remote_left),
+                None
+            );
         }
 
         #[tokio::test]

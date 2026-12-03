@@ -20,7 +20,7 @@ use tokio::time::{interval_at, sleep_until, Instant, MissedTickBehavior};
 use tracing::{info, warn};
 
 use crate::config::{NetworkConfig, VirtualIp, MIN_MTU};
-use crate::domain::{Event, SessionState};
+use crate::domain::{Event, GoingAwayReason, SessionState};
 use crate::error::{NetError, TransportError, TunError};
 use crate::io::{PacketSink, PacketSource};
 use crate::link::{effective_mtu, LinkError, LinkState, LinkStats, PacketLink, SendError};
@@ -517,7 +517,7 @@ async fn peer_loop(
     let mut ticker = interval_at(Instant::now() + STATS_INTERVAL, STATS_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    while !failed && !matches!(last_state, LinkState::Closed) {
+    while !failed && !matches!(last_state, LinkState::Closed | LinkState::RemoteLeft { .. }) {
         if *context.stop.borrow() || *context.global_stop.borrow() {
             break;
         }
@@ -705,6 +705,35 @@ fn apply_state(
         return true;
     }
 
+    // A deliberate remote application close (`GoingAway` lost or not yet
+    // processed) is a graceful leave, not a path failure: close the session
+    // and stop, never enter `Reconnecting` (ticket 045, SPEC §9.4).
+    if let LinkState::RemoteLeft { generation } = new_state {
+        info!(
+            peer = %context.peer,
+            session_generation = generation,
+            event = "peer_left",
+            category = "peer",
+            "peer closed the authenticated link gracefully; closing the session"
+        );
+        *last_session = SessionState::Closed;
+        send_event(
+            &context.events,
+            Event::PeerLeft {
+                peer: context.peer,
+                reason: GoingAwayReason::Shutdown,
+            },
+        );
+        send_event(
+            &context.events,
+            Event::PeerState {
+                peer: context.peer,
+                state: SessionState::Closed,
+            },
+        );
+        return false;
+    }
+
     if let Some(error) = mtu_guard_error(new_state, max_packet_size, context.config_mtu) {
         lock(&context.stats).effective_mtu = effective;
         fail_peer(context, error, last_session);
@@ -869,6 +898,7 @@ fn session_state(state: LinkState) -> SessionState {
         LinkState::Connected { .. } => SessionState::Connected,
         LinkState::Reconnecting { .. } => SessionState::Reconnecting,
         LinkState::Failed { .. } => SessionState::Failed,
+        LinkState::RemoteLeft { .. } => SessionState::Closed,
         LinkState::Closed => SessionState::Closed,
     }
 }
@@ -877,7 +907,8 @@ fn generation_of(state: LinkState) -> u64 {
     match state {
         LinkState::Connected { generation }
         | LinkState::Reconnecting { generation }
-        | LinkState::Failed { generation } => generation,
+        | LinkState::Failed { generation }
+        | LinkState::RemoteLeft { generation } => generation,
         LinkState::Connecting | LinkState::Closed => 0,
     }
 }
@@ -1581,6 +1612,76 @@ mod tests {
             NetError::Transport(TransportError::MtuTooSmall)
         );
         wait_for_task_exit(&plane, peer).await;
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_graceful_close_closes_the_session_without_reconnecting() {
+        let peer = vip(PEER);
+        let config_1 = config(LOCAL, 1160, &[PEER]);
+        let io = MockIo::new();
+        let (plane, mut events) = plane(&config_1, &io);
+        let (link, _peer_link, controls, _peer_controls) = MockLink::pair(1160);
+        plane.add_peer(peer, Box::new(link));
+
+        controls.remote_left();
+
+        let (left, closed) = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut left = None;
+            let mut closed = false;
+            while left.is_none() || !closed {
+                match events.recv().await.expect("event stream stays open") {
+                    Event::PeerLeft { peer: seen, reason } if seen == peer => left = Some(reason),
+                    Event::PeerState {
+                        peer: seen,
+                        state: SessionState::Closed,
+                    } if seen == peer => closed = true,
+                    Event::PeerState {
+                        peer: seen,
+                        state: SessionState::Reconnecting,
+                    } if seen == peer => panic!("a graceful leave must not reconnect"),
+                    _ => {}
+                }
+            }
+            (left, closed)
+        })
+        .await
+        .expect("graceful-close events were not broadcast");
+
+        assert_eq!(left, Some(GoingAwayReason::Shutdown));
+        assert!(closed);
+        wait_for_task_exit(&plane, peer).await;
+        assert_eq!(
+            plane.stats(peer).unwrap().drop_reconnecting,
+            0,
+            "a graceful leave must not drop packets on a reconnecting path"
+        );
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn path_loss_without_a_graceful_close_still_reconnects() {
+        let peer = vip(PEER);
+        let config_1 = config(LOCAL, 1160, &[PEER]);
+        let io = MockIo::new();
+        let (plane, mut events) = plane(&config_1, &io);
+        let (link, _peer_link, controls, _peer_controls) = MockLink::pair(1160);
+        plane.add_peer(peer, Box::new(link));
+
+        controls.disconnect();
+        wait_for_state(&mut events, SessionState::Reconnecting).await;
+
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(event, Event::PeerLeft { .. }),
+                "a path failure must keep the reconnecting semantics"
+            );
+        }
+        assert_eq!(
+            plane.stats(peer).unwrap().effective_mtu,
+            1160,
+            "reconnecting keeps the peer attached"
+        );
         plane.shutdown().await;
     }
 

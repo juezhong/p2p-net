@@ -16,7 +16,7 @@ use p2p_sdk::transport_session::{
     ManagedLinkStatus,
 };
 use p2p_sdk::TransportTuning;
-use quinn::{Connection, SendDatagramError};
+use quinn::{Connection, ConnectionError, SendDatagramError};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -40,6 +40,11 @@ const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_INCOMING_CAPACITY: usize = 64;
 /// Maximum control frames read concurrently from one connection.
 const CONTROL_MAX_CONCURRENT_STREAMS: usize = 16;
+/// Bounded window after `AuthenticatedQuicLink::shutdown` queues its
+/// application close frame. The SDK offers no explicit "close frame flushed"
+/// future, so the driver gets a short chance to transmit it before the socket
+/// and runtime go away (ticket 045).
+const LINK_CLOSE_FLUSH_WINDOW: Duration = Duration::from_millis(100);
 
 /// Control-channel counters shared by the accept loop and senders.
 #[derive(Debug, Default)]
@@ -383,19 +388,47 @@ impl QuicDatagramLink {
         let (state_tx, state_rx) = watch::channel(map_state(&initial));
         let mut monitor_status = status.clone();
         let monitor_tx = state_tx.clone();
+        // The SDK's managed-link worker locally shuts the auxiliary connection
+        // down before publishing `Reconnecting`, which overwrites the remote's
+        // application close reason with `LocallyClosed`. The session's
+        // bootstrap QUIC is never closed locally on this side, so its close
+        // reason reliably says whether the remote ended the whole transport
+        // session (ticket 045).
+        let bootstrap = peer.bootstrap.clone();
         let monitor = tokio::spawn(async move {
+            let bootstrap_close = bootstrap.closed();
+            tokio::pin!(bootstrap_close);
+            let mut bootstrap_closed = false;
             loop {
-                if monitor_status.changed().await.is_err() {
-                    break;
-                }
-                let snapshot = monitor_status.borrow().clone();
-                let terminal = matches!(
-                    snapshot.phase,
-                    ManagedLinkPhase::AuthenticationFailed | ManagedLinkPhase::Stopped
-                );
-                let _ = monitor_tx.send_replace(map_state(&snapshot));
-                if terminal {
-                    break;
+                tokio::select! {
+                    biased;
+                    reason = &mut bootstrap_close, if !bootstrap_closed => {
+                        bootstrap_closed = true;
+                        if is_graceful_remote_close(Some(&reason)) {
+                            let generation = monitor_status.borrow().generation;
+                            let _ = monitor_tx.send_replace(
+                                LinkState::RemoteLeft { generation },
+                            );
+                            break;
+                        }
+                        // A timeout/reset on the bootstrap is not a leave by
+                        // itself; the managed-link status still distinguishes
+                        // `Reconnecting` from a terminal failure.
+                    }
+                    changed = monitor_status.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let snapshot = monitor_status.borrow().clone();
+                        let terminal = matches!(
+                            snapshot.phase,
+                            ManagedLinkPhase::AuthenticationFailed | ManagedLinkPhase::Stopped
+                        );
+                        let _ = monitor_tx.send_replace(map_state(&snapshot));
+                        if terminal {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -574,8 +607,28 @@ impl PacketLink for QuicDatagramLink {
         let link = lock(&self.link).take();
         if let Some(link) = link {
             link.shutdown().await;
+            // `AuthenticatedQuicLink::shutdown` only queues the application
+            // close frame; the SDK exposes no explicit flush. Hold the runtime
+            // for one short bounded window so the quinn driver can send it
+            // before the endpoint and process go away (ticket 045). This is a
+            // best-effort delivery window, not a connection timeout.
+            tokio::time::sleep(LINK_CLOSE_FLUSH_WINDOW).await;
         }
     }
+}
+
+/// Whether a close reason is a deliberate application close (code 0).
+///
+/// `ConnectedTransportPeer`'s bootstrap connection is closed with code 0 by
+/// the SDK when the remote owner drops it; `AuthenticatedQuicLink::shutdown`
+/// uses the same code for the auxiliary link. Timeouts, transport errors,
+/// connection resets and local closes are failures, so they keep the
+/// reconnecting semantics.
+fn is_graceful_remote_close(reason: Option<&ConnectionError>) -> bool {
+    matches!(
+        reason,
+        Some(ConnectionError::ApplicationClosed(close)) if close.error_code == 0u32.into()
+    )
 }
 
 fn map_state(status: &ManagedLinkStatus) -> LinkState {
@@ -674,6 +727,34 @@ mod tests {
         // A closed queue is ignored, not counted as a drop.
         deliver_incoming(&tx, &counters, message);
         assert_eq!(counters.snapshot().dropped, 1);
+    }
+
+    #[test]
+    fn graceful_close_code_is_zero_and_everything_else_reconnects() {
+        let application_close = |code: u32| {
+            ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                error_code: code.into(),
+                reason: Bytes::from_static(b"auxiliary connection closed"),
+            })
+        };
+
+        assert!(is_graceful_remote_close(Some(&application_close(0))));
+        assert!(
+            !is_graceful_remote_close(Some(&application_close(1))),
+            "non-zero application codes are failures, not a graceful leave"
+        );
+        assert!(!is_graceful_remote_close(Some(&ConnectionError::TimedOut)));
+        assert!(!is_graceful_remote_close(Some(
+            &ConnectionError::LocallyClosed
+        )));
+        assert!(!is_graceful_remote_close(Some(
+            &ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+                error_code: quinn::TransportErrorCode::crypto(0),
+                frame_type: None,
+                reason: Bytes::new(),
+            })
+        )));
+        assert!(!is_graceful_remote_close(None));
     }
 
     #[test]
