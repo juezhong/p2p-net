@@ -137,7 +137,21 @@ describe("NSIS hooks: engine block and base uninstall", () => {
     expect(hooks).toContain(
       'ExecShellWait "runas" "$INSTDIR\\net-engine.exe"',
     );
-    expect(hooks).toContain("--cleanup --tun-name ${P2PNET_TUN_NAME}");
+    // The TUN name is derived from the preserved DataDir config when present;
+    // p2pnet0 is only the fallback.
+    expect(hooks).toContain(
+      'ReadRegStr $0 HKCU "Software\\p2p-net" "DataDir"',
+    );
+    expect(hooks).toContain('--config "$0\\config.toml"');
+    expect(hooks).toContain("--tun-name $1");
+  });
+
+  it("reads the engine result file instead of assuming success", () => {
+    expect(hooks).toContain("--result-file");
+    expect(hooks).toContain("p2p-net-cleanup-result");
+    expect(hooks).toContain("FileRead $4 $5");
+    expect(hooks).toContain('$5 == "ok"');
+    expect(hooks).toContain("$(p2pnetCleanupIncomplete)");
   });
 
   it("never claims success when the UAC prompt is cancelled", () => {
@@ -188,6 +202,7 @@ describe("NSIS custom language files: thorough cleanup strings", () => {
   const cleanupKeys = [
     "p2pnetThoroughCleanupPrompt",
     "p2pnetCleanupFinished",
+    "p2pnetCleanupIncomplete",
     "p2pnetCleanupNotRun",
     "p2pnetCleanupSkipped",
   ];
