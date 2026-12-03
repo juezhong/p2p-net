@@ -45,6 +45,10 @@ use windows_sys::Win32::Networking::WinSock::{
     IpDadStatePreferred, IpPrefixOriginManual, IpSuffixOriginManual, AF_INET, IN_ADDR, IN_ADDR_0,
     MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_INET,
 };
+use windows_sys::Win32::Security::{
+    CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid, PSID,
+    SECURITY_MAX_SID_SIZE,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
 };
@@ -84,8 +88,86 @@ fn preflight_with_dll(config: &NetworkConfig, dll_path: &Path) -> Result<(), Net
     if !is_in_virtual_subnet(config.virtual_ip.get()) {
         return Err(NetError::Tun(TunError::Io(UNSUPPORTED_SUBNET.to_string())));
     }
+    // SHA256 pins the file; `load_wintun` additionally forces the
+    // `verify_binary_signature` Authenticode check without creating anything.
     verify_dll_path(dll_path)?;
+    let wintun = load_wintun(dll_path)?;
+    // A residual adapter we own is reapable; one that is ambiguous or has a
+    // live session is `tun.device_busy` (SPEC §18.5.2). The actual create or
+    // reap happens in `open`.
+    probe_owned_adapter(&wintun, config)?;
+    require_route_permission()?;
     Ok(())
+}
+
+/// Non-mutating route-permission proxy for the post-UAC preflight.
+///
+/// Creating the `10.77.0.0/24` route requires an elevated administrator token.
+/// Probing by actually adding a route would mutate the machine before the
+/// adapter exists, so this checks the effective token's Administrators
+/// membership instead. The real `CreateIpForwardEntry2` call remains the
+/// authoritative check and is exercised only on a real Windows host.
+fn require_route_permission() -> Result<(), NetError> {
+    let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut sid_len = SECURITY_MAX_SID_SIZE;
+    // SAFETY: `sid` is at least SECURITY_MAX_SID_SIZE bytes and `sid_len` is
+    // its size in bytes; both out pointers are valid for the call.
+    let ok = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            sid.as_mut_ptr() as PSID,
+            &mut sid_len,
+        )
+    };
+    if ok == 0 {
+        return Err(NetError::Tun(TunError::Io(format!(
+            "CreateWellKnownSid(Administrators) failed: {}",
+            io::Error::last_os_error()
+        ))));
+    }
+    let mut is_member = 0;
+    // SAFETY: a null token handle means "the effective token of this process";
+    // `sid` points at the well-known Administrators SID built above.
+    let ok =
+        unsafe { CheckTokenMembership(std::ptr::null_mut(), sid.as_ptr() as PSID, &mut is_member) };
+    if ok == 0 {
+        return Err(NetError::Tun(TunError::Permission));
+    }
+    if is_member == 0 {
+        return Err(NetError::Tun(TunError::Permission));
+    }
+    Ok(())
+}
+
+/// Check for a residual adapter without creating, renaming or deleting one.
+///
+/// An open error is treated as "no adapter" because `wintun-bindings` folds
+/// the not-found case into a generic error; that matches the existing
+/// `adapter_exists` behaviour. A matching name+GUID adapter is probed with a
+/// short session: success means it is idle residue that `open` may reap, while
+/// a busy session fails with `tun.device_busy`.
+fn probe_owned_adapter(wintun: &Wintun, config: &NetworkConfig) -> Result<(), NetError> {
+    let expected_guid = derive_adapter_guid(&config.tun_name);
+    let Ok(existing) = Adapter::open(wintun, &config.tun_name) else {
+        return Ok(());
+    };
+    let actual_name = existing.get_name().unwrap_or_default();
+    if !is_our_adapter(
+        &actual_name,
+        &config.tun_name,
+        existing.get_guid(),
+        expected_guid,
+    ) {
+        return Err(NetError::Tun(TunError::DeviceBusy));
+    }
+    match existing.start_session(WINTUN_RING_CAPACITY) {
+        Ok(probe) => {
+            drop(probe);
+            Ok(())
+        }
+        Err(_) => Err(NetError::Tun(TunError::DeviceBusy)),
+    }
 }
 
 /// Default location: `<engine.exe directory>\wintun.dll`.
