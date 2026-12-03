@@ -67,3 +67,95 @@ fn config_without_self_test_is_rejected() {
     let output = run(&["--config", "/tmp/config.toml"]);
     assert_eq!(output.status.code(), Some(2));
 }
+
+/// Engine-mode arguments with one field replaced by a test value.
+fn engine_args() -> Vec<String> {
+    let mut args = vec![
+        "--pipe",
+        r"\\.\pipe\p2p-net-0123456789abcdef0123456789abcdef",
+        "--nonce",
+        "0123456789abcdef0123456789abcdef",
+        "--gui-pid",
+        "4242",
+        "--protocol-version",
+        "1",
+        "--config",
+        "/tmp/p2p-net-test/config.toml",
+        "--data-dir",
+        "/tmp/p2p-net-test/data",
+        "--log-dir",
+        "/tmp/p2p-net-test/logs",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+    args.insert(0, "net-engine".to_string());
+    args
+}
+
+fn run_owned(args: &[String]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_net-engine"))
+        .args(&args[1..])
+        .output()
+        .expect("net-engine binary must run")
+}
+
+#[test]
+fn engine_mode_requires_every_documented_argument() {
+    for index in [1usize, 3, 5, 7, 9, 11, 13] {
+        // Remove one `--flag value` pair and expect the usage exit code.
+        let mut args = engine_args();
+        args.drain(index..index + 2);
+        let output = run_owned(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "missing argument at {index} must exit 2"
+        );
+    }
+}
+
+#[test]
+fn engine_mode_rejects_bad_pipe_names_and_nonces() {
+    let mut args = engine_args();
+    *args
+        .iter_mut()
+        .find(|value| value.contains("p2p-net-"))
+        .unwrap() = r"\\.\pipe\other".to_string();
+    assert_eq!(run_owned(&args).status.code(), Some(2));
+
+    let mut args = engine_args();
+    *args.iter_mut().find(|value| value.len() == 32).unwrap() = "zz".repeat(16);
+    assert_eq!(run_owned(&args).status.code(), Some(2));
+}
+
+#[test]
+fn engine_mode_rejects_a_protocol_mismatch() {
+    let mut args = engine_args();
+    *args.iter_mut().find(|value| *value == "1").unwrap() = "2".to_string();
+    let output = run_owned(&args);
+    assert_eq!(output.status.code(), Some(2));
+    // On Linux the binary short-circuits before argument validation, so the
+    // specific message is only asserted where engine mode actually runs.
+    #[cfg(windows)]
+    {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--protocol-version"), "{stderr}");
+    }
+}
+
+#[test]
+fn engine_mode_rejects_relative_and_unc_paths() {
+    for path in ["relative/config.toml", r"\\server\share\config.toml"] {
+        let mut args = engine_args();
+        *args
+            .iter_mut()
+            .find(|value| value.ends_with("config.toml"))
+            .unwrap() = path.to_string();
+        assert_eq!(
+            run_owned(&args).status.code(),
+            Some(2),
+            "path {path:?} must exit 2"
+        );
+    }
+}
