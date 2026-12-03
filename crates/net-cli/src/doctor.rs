@@ -595,6 +595,7 @@ mod tests {
                 control_available: false,
                 display_name: None,
                 remote_left: None,
+                last_failure: None,
             }],
             unpersisted_peers: Vec::new(),
             config_path: None,

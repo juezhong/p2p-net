@@ -11,13 +11,17 @@
 //! * `p2p-net pair/status` subprocesses drive pairing over the control socket;
 //! * a graceful `SIGTERM` of B must make A close the session within 5 s with a
 //!   `remote_left` reason and without entering `Reconnecting`; a second
-//!   pairing after B restarts must behave identically (ticket 044 dedup).
+//!   pairing after B restarts must behave identically (ticket 044 dedup);
+//! * a `SIGKILL`ed B must first show `Reconnecting` (after the SDK idle
+//!   detection), then — because a restarted engine cannot be recovered by the
+//!   transport-level reconnect — A must enter the terminal `Failed` state with
+//!   `last_failure = reconnect_exhausted` after the 60 s window, without ever
+//!   fabricating `PeerLeft`, and list B as a bare `invite` candidate again
+//!   (ticket 050).
 //!
 //! Missing tools or a denied user namespace is an explicit SKIP, never a fake
-//! pass. Crash semantics (`Reconnecting`, never `PeerLeft`) are covered at the
-//! engine level (`engine::path_loss_without_a_graceful_close_still_reconnects`);
-//! this test additionally asserts that a `SIGKILL`ed peer is not misclassified
-//! as a graceful leave in the actor.
+//! pass. Crash semantics (`Reconnecting`, never `PeerLeft`) are also covered at
+//! the engine level (`engine::path_loss_without_a_graceful_close_still_reconnects`).
 
 #![cfg(target_os = "linux")]
 
@@ -49,8 +53,10 @@ const VIRTUAL_SUBNET: &str = "10.77.0.0/24";
 const A: usize = 0;
 const B: usize = 1;
 
-/// Overall budget for the parent orchestration, including three sessions.
-const OVERALL_TIMEOUT: Duration = Duration::from_secs(240);
+/// Overall budget for the parent orchestration. The crash session waits for
+/// the SDK idle timeout (120 s on the rc.10 default, reduced by ticket 049) plus
+/// the 60 s terminal window before it can assert the terminal state.
+const OVERALL_TIMEOUT: Duration = Duration::from_secs(420);
 /// Budget for one engine to bind its control socket and TUN.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// Budget for one manual pairing handshake over the veth.
@@ -61,6 +67,13 @@ const OFFLINE_BUDGET: Duration = Duration::from_secs(5);
 const POST_LEAVE_WINDOW: Duration = Duration::from_secs(2);
 /// How long a crashed peer must not be misclassified as gracefully leaving.
 const CRASH_WINDOW: Duration = Duration::from_secs(3);
+/// After `SIGKILL`, wait at most this long for A to enter `Reconnecting`.
+/// The rc.10 default is the SDK's 120 s idle timeout; ticket 049 reduces the
+/// detection latency (30 s), so this budget covers both.
+const CRASH_DETECT_BUDGET: Duration = Duration::from_secs(150);
+/// After `Reconnecting` is observed, the local 60 s terminal window must end
+/// in `Failed` (allow slack for polling and status propagation).
+const TERMINAL_WINDOW_BUDGET: Duration = Duration::from_secs(90);
 /// Budget for an engine process to exit after a signal.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Budget for TUN/route/socket cleanup after a process exits.
@@ -236,7 +249,7 @@ fn orchestrate(harness: &mut Harness, dir: &Path, deadline: Instant) -> Result<(
     pair_nodes(dir, deadline)?;
     wait_for_connected(dir, deadline)?;
     eprintln!("netns actor: session 3 connected");
-    crash_stop_b(harness, dir, pid_b)?;
+    crash_stop_b(harness, dir, pid_b, deadline)?;
 
     // A still stops cleanly after its peer crashed and leaves no residue.
     graceful_stop_a(harness, dir, pid_a)?;
@@ -490,6 +503,8 @@ fn run_client(
 struct PeerView {
     state: String,
     remote_left: Option<String>,
+    /// Transport error variant from `last_failure`, when present (ticket 050).
+    last_failure: Option<String>,
     generation: Option<u64>,
     drop_reconnecting: u64,
 }
@@ -524,6 +539,11 @@ fn peer_view(value: &Value, peer_ip: &str) -> Result<PeerView, String> {
         .get("remote_left")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let last_failure = entry
+        .get("last_failure")
+        .and_then(|error| error.get("transport"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let generation = entry.get("generation").and_then(Value::as_u64);
     let drop_reconnecting = entry
         .get("stats")
@@ -533,6 +553,7 @@ fn peer_view(value: &Value, peer_ip: &str) -> Result<PeerView, String> {
     Ok(PeerView {
         state,
         remote_left,
+        last_failure,
         generation,
         drop_reconnecting,
     })
@@ -657,7 +678,12 @@ fn graceful_stop_b(
     verify_cleanup(dir, holder_pid, "runtime-b")
 }
 
-fn crash_stop_b(harness: &mut Harness, dir: &Path, holder_pid: u32) -> Result<(), String> {
+fn crash_stop_b(
+    harness: &mut Harness,
+    dir: &Path,
+    holder_pid: u32,
+    deadline: Instant,
+) -> Result<(), String> {
     let started = Instant::now();
     harness.engines[B].send_signal(libc::SIGKILL)?;
     let status = harness.engines[B].wait(Instant::now() + STOP_TIMEOUT)?;
@@ -666,9 +692,7 @@ fn crash_stop_b(harness: &mut Harness, dir: &Path, holder_pid: u32) -> Result<()
     }
     // A crashed peer sends no CONNECTION_CLOSE. The actor must not fabricate a
     // graceful `PeerLeft`/`Closed`; the SDK eventually reports `Reconnecting`.
-    // (The Reconnecting transition itself is covered by the engine-level test
-    // `path_loss_without_a_graceful_close_still_reconnects`.)
-    let deadline = started + CRASH_WINDOW;
+    let sanity_deadline = started + CRASH_WINDOW;
     let mut last: String;
     loop {
         match query_peer(&dir.join("runtime-a"), VIRTUAL_IP_B) {
@@ -682,7 +706,7 @@ fn crash_stop_b(harness: &mut Harness, dir: &Path, holder_pid: u32) -> Result<()
             }
             Err(err) => last = format!("status error: {err}"),
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= sanity_deadline {
             break;
         }
         std::thread::sleep(STATUS_POLL);
@@ -691,8 +715,117 @@ fn crash_stop_b(harness: &mut Harness, dir: &Path, holder_pid: u32) -> Result<()
         "netns actor: after B's SIGKILL, A stayed {last} for {CRASH_WINDOW:?} \
          (no false PeerLeft/Closed)"
     );
+
+    // Ticket 050: Reconnecting -> terminal Failed after the local window.
+    let (detect, terminal) = wait_for_reconnect_terminal(dir, deadline)?;
+    eprintln!(
+        "netns actor: SIGKILL -> Reconnecting after {detect:?}, then terminal \
+         Failed after {terminal:?} (no PeerLeft; re-invitable)"
+    );
+
     // The kernel removes a non-persistent TUN when the process dies.
     wait_for_tun_gone(holder_pid)
+}
+
+/// Wait for A to report `Reconnecting` and then the terminal `Failed` state
+/// carrying `ReconnectExhausted`, proving the session stopped retrying instead
+/// of showing "reconnecting" forever.
+///
+/// Returns `(time to Reconnecting, time from Reconnecting to Failed)` measured
+/// from the first status poll. Never accepts a fabricated graceful leave.
+fn wait_for_reconnect_terminal(
+    dir: &Path,
+    deadline: Instant,
+) -> Result<(Duration, Duration), String> {
+    let runtime = dir.join("runtime-a");
+    let started = Instant::now();
+    let reconnecting_at = loop {
+        match query_peer(&runtime, VIRTUAL_IP_B) {
+            Ok(view) => {
+                if view.state == "closed" || view.remote_left.is_some() {
+                    return Err(format!(
+                        "A fabricated a graceful leave for the crashed peer: {view:?}"
+                    ));
+                }
+                if view.state == "reconnecting" {
+                    break Instant::now();
+                }
+            }
+            Err(_) => {}
+        }
+        if Instant::now() >= deadline.min(started + CRASH_DETECT_BUDGET) {
+            return Err(format!(
+                "A did not enter `Reconnecting` within {CRASH_DETECT_BUDGET:?} of the SIGKILL"
+            ));
+        }
+        std::thread::sleep(STATUS_POLL);
+    };
+
+    loop {
+        match query_peer(&runtime, VIRTUAL_IP_B) {
+            Ok(view) => {
+                if view.state == "closed" || view.remote_left.is_some() {
+                    return Err(format!(
+                        "A fabricated a graceful leave after reconnecting: {view:?}"
+                    ));
+                }
+                if view.state == "failed" {
+                    if view.last_failure.as_deref() != Some("reconnect_exhausted") {
+                        return Err(format!(
+                            "A entered a terminal state for the wrong reason: {view:?}"
+                        ));
+                    }
+                    // The failed peer must be offered for manual re-pairing.
+                    let candidates = query_invite_candidates(&runtime)?;
+                    if !candidates
+                        .iter()
+                        .any(|candidate| candidate.peer == VIRTUAL_IP_B.parse().unwrap())
+                    {
+                        return Err(format!(
+                            "failed peer {VIRTUAL_IP_B} is not a bare invite candidate: {candidates:?}"
+                        ));
+                    }
+                    return Ok((reconnecting_at - started, Instant::now() - reconnecting_at));
+                }
+            }
+            Err(_) => {}
+        }
+        if Instant::now() >= deadline.min(reconnecting_at + TERMINAL_WINDOW_BUDGET) {
+            return Err(format!(
+                "A did not leave `Reconnecting` for a terminal state within \
+                 {TERMINAL_WINDOW_BUDGET:?}"
+            ));
+        }
+        std::thread::sleep(STATUS_POLL);
+    }
+}
+
+/// Ask the engine for bare-`invite` candidates over the real control socket.
+fn query_invite_candidates(
+    runtime: &Path,
+) -> Result<Vec<net_core::domain::InviteCandidate>, String> {
+    use std::io::{BufRead, BufReader};
+
+    let socket = control_socket(runtime);
+    let mut stream = std::os::unix::net::UnixStream::connect(&socket)
+        .map_err(|err| format!("cannot connect {}: {err}", socket.display()))?;
+    let request = serde_json::to_string(&net_core::control::ControlRequest::new(
+        net_core::domain::Command::QueryInviteCandidates,
+    ))
+    .map_err(|err| format!("cannot encode candidate request: {err}"))?;
+    writeln!(stream, "{request}").map_err(|err| format!("cannot send candidate request: {err}"))?;
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .map_err(|err| format!("cannot read candidate response: {err}"))?;
+    let response: net_core::control::ControlResponse = serde_json::from_str(line.trim_end())
+        .map_err(|err| format!("invalid candidate response: {err}"))?;
+    response.invite_candidates.ok_or_else(|| {
+        format!(
+            "engine returned no candidate list (error: {:?})",
+            response.error
+        )
+    })
 }
 
 fn graceful_stop_a(harness: &mut Harness, dir: &Path, holder_pid: u32) -> Result<(), String> {
