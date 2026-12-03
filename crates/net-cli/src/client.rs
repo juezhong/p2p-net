@@ -616,7 +616,7 @@ fn peer_state_line(peer: &PeerStatus) -> String {
     {
         return format!(
             "{headline}: 已配置、当前未连接（重连已终止：对端不可达或可能已重启，\
-             请先 disconnect 再 invite 重新配对）"
+             可直接 invite 重新配对（必要时先 disconnect 清理））"
         );
     }
     if peer.state != SessionState::Connected {
@@ -955,8 +955,8 @@ mod tests {
             "it must describe the likely cause: {report}"
         );
         assert!(
-            report.contains("请先 disconnect 再 invite 重新配对"),
-            "it must give the actionable next step: {report}"
+            report.contains("可直接 invite 重新配对（必要时先 disconnect 清理）"),
+            "it must match the real invite-candidate behaviour: {report}"
         );
         assert!(
             !report.contains("对端已离线"),
