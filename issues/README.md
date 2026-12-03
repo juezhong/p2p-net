@@ -27,7 +27,7 @@
 | [012](012-interactive-cli.md) | UX：交互式 CLI |
 | [013](013-zero-handwritten-config.md) | UX：零手写配置 |
 | [014](014-release-rc2.md) | 发布 rc.2 |
-| [015](015-real-two-machine-acceptance.md) | 手工 Gate（rc.9） |
+| [015](015-real-two-machine-acceptance.md) | 手工 Gate（rc.10） |
 | [016](016-no-systemd.md) | UX：完全移除 systemd |
 | [017](017-spec-v01-introduction.md) | 规格：单层交互/XDG/顺序地址/介绍 |
 | [018](018-config-path-privilege.md) | UX：配置路径与免 root |
@@ -56,6 +56,11 @@
 | [041](041-peer-local-names.md) | UX：本机 peer 名称与名称寻址 |
 | [042](042-reinvite-active-session.md) | UX：实时断开选择与重新邀请活动会话 |
 | [043](043-release-rc9.md) | 发布 rc.9 |
+| [044](044-control-message-id-dedup.md) | 修复：控制消息 ID 与重放 |
+| [045](045-graceful-leave-reliable-delivery.md) | 修复：退出通知可靠投递与快速离线 |
+| [046](046-drop-counter-semantics.md) | UX：丢包计数与展示 |
+| [047](047-release-rc10.md) | 发布 rc.10 |
+| [048](048-log-noise-cleanup.md) | 清理：预留快照与拆除日志噪声 |
 
 ## SDK 基线
 

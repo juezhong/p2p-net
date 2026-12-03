@@ -1,0 +1,54 @@
+---
+id: 048
+title: 清理首次连接预留自地址告警与正常拆除的 UDP demux ERROR 噪声
+status: open
+blocked_by: []
+blocks: [047]
+assignee: Claude Code
+---
+
+# 清理首次连接预留自地址告警与正常拆除的 UDP demux ERROR 噪声
+
+## 背景
+
+rc.9 真机日志中有两处噪声，不影响数据转发，但会误导排障：
+
+1. 首次连接时加入方出现：
+   ```text
+   WARN rejected an address reservation peer=<redacted> channel_from=<redacted> \
+        event="reservation_rejected" category="config" \
+        error=invalid control message: reservation assigns this node's own address
+   ```
+   `Feedback::Connected`（`actor.rs:2741` 附近）先调用 `send_reservation_snapshot(peer)`，再执行 `merge_peers_and_persist`/`retain_unpersisted`；此时本地 owner 预留（`assigned == 对端地址`）还没被“已持久化 peer”清理，于是把“给对端自己地址的预留”发给了对端。对端在 `handle_address_reservation` 中按“assigns this node's own address”拒绝并打 WARN。第一次会话可见；第二次会话因为该预留已在 promote 时移除，所以不再出现。
+2. 多个会话在正常连接/停止时输出：
+   ```text
+   ERROR I/O error: UDP demultiplexer shut down
+   ```
+   该消息来自 p2p-sdk 的 UDP demux 拆除路径。p2p-net 不能修改 `p2p-sdk`，但目前把它以 ERROR 级别透传到用户日志，正常的传输拆除看起来像故障。
+
+## 目标
+
+1. **预留快照过滤**：
+   - 发送预留快照给 `peer` 时，跳过 `assigned == peer` 的条目（该地址即将/已经成为持久化 peer，对端必然拒绝）。
+   - 或等价地在快照发送前完成 promote/清理，确保不会把“对端自己的地址”的预留发出去。
+   - 保留远程预留的现有语义；不改变预留状态机，不引入释放/过期/租约。
+   - 测试：首次连接不再出现 `reservation_rejected`；发给其他 peer 的快照仍完整；预留状态与文件不变。
+2. **UDP demux 日志降级**：
+   - 在 p2p-net 的日志层识别并过滤/降级 SDK 的 `I/O error: UDP demultiplexer shut down`，正常连接/停止不再输出 ERROR。
+   - 只处理这一条已知的正常拆除消息，不得吞掉真正的 TUN/传输错误；加针对性测试。
+   - 不修改、不复制 `p2p-sdk`。
+3. **文档**：STATUS/SPEC 日志说明补充“正常传输拆除不产生 ERROR”。
+
+## 交付
+
+- 预留快照过滤、日志降级、测试与文档。
+
+## 验收
+
+- 首次连接日志不再出现 `reservation assigns this node's own address` WARN；其他 peer 的预留快照仍正常发送。
+- 正常连接/停止不再出现 `ERROR I/O error: UDP demultiplexer shut down`；真实传输错误仍以 ERROR 呈现。
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿。
+
+## 备注
+
+- 两处都是噪声/协议冗余，不改变地址预留与传输语义；随 rc.10 一起发布（票 047）。
