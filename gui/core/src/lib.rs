@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod data_dir;
+pub mod diagnostics;
 pub mod engine;
 pub mod gui_log;
 pub mod ipc_client;

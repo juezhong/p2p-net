@@ -531,6 +531,12 @@ impl PairingService {
         self.backend.request(Command::CancelPairing { peer }).await
     }
 
+    /// Explicitly release one owner reservation (used by the lost-credential
+    /// recovery action). The engine is the only online writer.
+    pub async fn cancel_reservation(&self, peer: VirtualIp) -> Result<CommandResult, UiError> {
+        self.backend.request(Command::ReserveCancel { peer }).await
+    }
+
     /// Close one session; other peers and the TUN stay untouched.
     pub async fn disconnect(&self, peer: VirtualIp) -> Result<CommandResult, UiError> {
         self.backend.request(Command::Disconnect { peer }).await
