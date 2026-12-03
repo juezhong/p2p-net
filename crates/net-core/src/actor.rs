@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -35,8 +35,10 @@ use crate::domain::{
     Command, EngineState, Event, GoingAwayReason, InviteCandidate, InviteCandidateKind, PairAction,
     PairingOrigin, PairingPrompt, SessionState,
 };
+use crate::embedded::EngineSnapshot;
 use crate::engine::DataPlaneHandle;
 use crate::error::{ConfigError, NetError, PairingError};
+use crate::event::{EventEmitter, SequencedEvent};
 use crate::introduction::{
     is_deterministic_creator, select_introducer, validate_address_reservation, validate_pair_offer,
     ControlBody, ControlDedup, ControlMessage, ControlTransport,
@@ -418,7 +420,7 @@ impl CommandOutcome {
 #[derive(Clone)]
 pub struct ActorHandle {
     commands: mpsc::Sender<ActorMessage>,
-    events: broadcast::Sender<Event>,
+    events: EventEmitter,
 }
 
 impl ActorHandle {
@@ -463,10 +465,55 @@ impl ActorHandle {
         )
     }
 
+    /// Spawn the actor for the embedded facade.
+    ///
+    /// The emitter may carry a sequenced channel, and every event the actor
+    /// emits is assigned a sequence number at the same serialization point that
+    /// updates its own state (SPEC §18.4.3). The platform hostname is injected
+    /// instead of being read from `/proc`.
+    pub(crate) fn spawn_embedded(
+        config: NetworkConfig,
+        data_plane: DataPlaneHandle,
+        events: EventEmitter,
+        config_path: Option<PathBuf>,
+        owner: Option<Owner>,
+        hostname: Option<String>,
+    ) -> Self {
+        Self::spawn_inner_with_emitter(
+            config,
+            data_plane,
+            events,
+            config_path,
+            owner,
+            Arc::new(SdkPairingBackend),
+            hostname,
+        )
+    }
+
     fn spawn_inner(
         config: NetworkConfig,
         data_plane: DataPlaneHandle,
         events: broadcast::Sender<Event>,
+        config_path: Option<PathBuf>,
+        owner: Option<Owner>,
+        backend: Arc<dyn PairingBackend>,
+        hostname: Option<String>,
+    ) -> Self {
+        Self::spawn_inner_with_emitter(
+            config,
+            data_plane,
+            EventEmitter::raw(events),
+            config_path,
+            owner,
+            backend,
+            hostname,
+        )
+    }
+
+    fn spawn_inner_with_emitter(
+        config: NetworkConfig,
+        data_plane: DataPlaneHandle,
+        events: EventEmitter,
         config_path: Option<PathBuf>,
         owner: Option<Owner>,
         backend: Arc<dyn PairingBackend>,
@@ -515,6 +562,7 @@ impl ActorHandle {
             feedback_rx,
             feedback_tx,
             engine_events,
+            fatal: events.fatal_receiver(),
             engine: EngineState::Starting,
             sessions: SessionTable::new(),
             backend,
@@ -587,6 +635,64 @@ impl ActorHandle {
             let _ = done.await;
         }
     }
+
+    /// Ask the actor to shut down without waiting for completion.
+    ///
+    /// Safe to call more than once: once the actor has exited, the command
+    /// channel is closed and later requests are dropped.
+    pub async fn request_shutdown(&self) {
+        let (reply, _done) = oneshot::channel();
+        let _ = self.commands.send(ActorMessage::Shutdown { reply }).await;
+    }
+
+    /// Best-effort shutdown used by `Drop`; never blocks and never panics.
+    pub(crate) fn request_shutdown_best_effort(&self) {
+        let (reply, _done) = oneshot::channel();
+        if let Err(error) = self.commands.try_send(ActorMessage::Shutdown { reply }) {
+            warn!(
+                event = "engine_drop_shutdown_skipped",
+                category = "engine",
+                error = %error,
+                "best-effort engine shutdown could not be queued"
+            );
+        }
+    }
+
+    /// Atomically pair the current status snapshot with the event sequence.
+    pub async fn snapshot(&self) -> Result<EngineSnapshot, NetError> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(ActorMessage::Snapshot { reply })
+            .await
+            .map_err(|_| NetError::Internal("engine actor is not running".to_string()))?;
+        response
+            .await
+            .map_err(|_| NetError::Internal("engine actor stopped before replying".to_string()))
+    }
+
+    /// Register a sequenced receiver and take a snapshot in the actor's
+    /// serialization point, so any event delivered after registration carries
+    /// `seq > snapshot.event_seq` (SPEC §18.4.3).
+    pub async fn subscribe_sequenced(
+        &self,
+    ) -> Result<(EngineSnapshot, broadcast::Receiver<SequencedEvent>), NetError> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(ActorMessage::SubscribeSequenced { reply })
+            .await
+            .map_err(|_| NetError::Internal("engine actor is not running".to_string()))?;
+        response
+            .await
+            .map_err(|_| NetError::Internal("engine actor stopped before replying".to_string()))?
+            .ok_or_else(|| {
+                NetError::Internal("embedded event sequencing is unavailable".to_string())
+            })
+    }
+
+    /// The sequenced emitter, for command-result sequencing.
+    pub(crate) fn emitter(&self) -> &EventEmitter {
+        &self.events
+    }
 }
 
 #[cfg(all(unix, feature = "control-socket"))]
@@ -611,6 +717,12 @@ enum ActorMessage {
     },
     Shutdown {
         reply: oneshot::Sender<()>,
+    },
+    Snapshot {
+        reply: oneshot::Sender<EngineSnapshot>,
+    },
+    SubscribeSequenced {
+        reply: oneshot::Sender<Option<(EngineSnapshot, broadcast::Receiver<SequencedEvent>)>>,
     },
 }
 
@@ -820,12 +932,8 @@ fn ensure_disconnectable(state: SessionState) -> Result<(), NetError> {
 }
 
 /// Emit the command error and answer the requester with the same failure.
-fn fail_command(
-    events: &broadcast::Sender<Event>,
-    error: NetError,
-    reply: oneshot::Sender<CommandOutcome>,
-) {
-    let _ = events.send(Event::Error(error.clone()));
+fn fail_command(events: &EventEmitter, error: NetError, reply: oneshot::Sender<CommandOutcome>) {
+    events.send(Event::Error(error.clone()));
     let _ = reply.send(CommandOutcome::failure(error));
 }
 
@@ -877,11 +985,13 @@ struct Actor {
     /// `sudo` caller ownership restored on every write.
     owner: Option<Owner>,
     data_plane: Option<DataPlaneHandle>,
-    events: broadcast::Sender<Event>,
+    events: EventEmitter,
     commands: mpsc::Receiver<ActorMessage>,
     feedback_rx: mpsc::UnboundedReceiver<Feedback>,
     feedback_tx: mpsc::UnboundedSender<Feedback>,
     engine_events: broadcast::Receiver<Event>,
+    /// Sequence-exhaustion signal from the embedded event emitter.
+    fatal: watch::Receiver<bool>,
     engine: EngineState,
     sessions: SessionTable,
     backend: Arc<dyn PairingBackend>,
@@ -974,6 +1084,17 @@ impl Actor {
                         let _ = reply.send(());
                         return;
                     }
+                    Some(ActorMessage::Snapshot { reply }) => {
+                        let _ = reply.send(self.engine_snapshot());
+                    }
+                    Some(ActorMessage::SubscribeSequenced { reply }) => {
+                        // Register the receiver before reading the snapshot so
+                        // any event emitted afterwards has seq greater than the
+                        // snapshot baseline (SPEC §18.4.3).
+                        let receiver = self.events.subscribe_sequenced();
+                        let snapshot = self.engine_snapshot();
+                        let _ = reply.send(receiver.map(|receiver| (snapshot, receiver)));
+                    }
                     None => {
                         self.shutdown_engine().await;
                         return;
@@ -990,7 +1111,35 @@ impl Actor {
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => {}
                 },
+                _ = self.fatal.changed() => {
+                    // The shared sequence space is exhausted; a non-wrapping
+                    // event channel cannot continue, so stop the engine
+                    // (SPEC §18.4.3).
+                    warn!(
+                        event = "event_sequence_exhausted",
+                        category = "engine",
+                        "event sequence exhausted; stopping the engine"
+                    );
+                    self.shutdown_engine().await;
+                    return;
+                }
             }
+        }
+    }
+
+    /// Build a status snapshot atomically paired with the event sequence.
+    ///
+    /// The emitter guard freezes sequence assignment while status is computed,
+    /// so every event with `seq <= event_seq` has already taken effect in the
+    /// returned status.
+    fn engine_snapshot(&self) -> EngineSnapshot {
+        let guard = self.events.snapshot_guard();
+        let event_seq = guard.last_seq();
+        let status = self.status();
+        EngineSnapshot {
+            status,
+            event_seq,
+            instance_id: self.instance_id.clone(),
         }
     }
 
@@ -1338,12 +1487,15 @@ impl Actor {
                 // Only the short credential and the joiner steps are printed;
                 // the assigned IP is embedded in the credential and must not
                 // be shown as something the user has to copy.
-                let events = vec![Event::JoinCredential {
+                let event = Event::JoinCredential {
                     inviter: entry.inviter,
                     assigned: entry.assigned,
                     credential,
-                }];
-                let _ = reply.send(CommandOutcome::success(events));
+                };
+                // The short credential is a command outcome for the CLI, but
+                // the embedded GUI receives it on the sequenced event stream.
+                self.events.send_sequenced_only(event.clone());
+                let _ = reply.send(CommandOutcome::success(vec![event]));
             }
             Err(error) => fail_command(&self.events, error, reply),
         }
@@ -1410,6 +1562,7 @@ impl Actor {
         }
         if entry.state == ReservationState::Acknowledged {
             let event = self.reservation_event(&entry, self.reservation_persisted(&entry));
+            self.events.send_sequenced_only(event.clone());
             // Ticket 037: a repeated acknowledgement still returns the
             // connection-stage INVITE for the same address (it never
             // allocates or rolls the reservation back).
@@ -1425,6 +1578,7 @@ impl Actor {
                 // broadcast, generate the connection-stage INVITE for that
                 // same address. Never allocate a new one.
                 let event = self.reservation_event(&stored, true);
+                self.events.send_sequenced_only(event.clone());
                 self.start_connection_invite(stored.assigned, vec![event], reply);
             }
             Err(error) => fail_command(&self.events, error, reply),
@@ -1455,6 +1609,7 @@ impl Actor {
         };
         if entry.state == ReservationState::Released {
             let event = self.reservation_event(&entry, self.reservation_persisted(&entry));
+            self.events.send_sequenced_only(event.clone());
             let _ = reply.send(CommandOutcome::success(vec![event]));
             return;
         }
@@ -1466,6 +1621,7 @@ impl Actor {
                 self.cancel_pairing_silently(peer);
                 self.broadcast_reservation(&stored).await;
                 let event = self.reservation_event(&stored, true);
+                self.events.send_sequenced_only(event.clone());
                 let _ = reply.send(CommandOutcome::success(vec![event]));
             }
             Err(error) => fail_command(&self.events, error, reply),
@@ -1527,6 +1683,7 @@ impl Actor {
             owner: false,
             persisted: true,
         };
+        self.events.send_sequenced_only(event.clone());
         let _ = reply.send(CommandOutcome::success(vec![event]));
     }
 
@@ -2887,13 +3044,15 @@ impl Actor {
                                 // The successful merge promoted the reserved
                                 // address to a persisted peer and already
                                 // removed it from the reservation table.
+                                let event = Event::PeerState {
+                                    peer,
+                                    state: SessionState::Connected,
+                                };
+                                // The CLI reads this outcome directly, so the
+                                // sequenced stream needs its own copy.
+                                self.events.send_sequenced_only(event.clone());
                                 if let Some(record) = self.sessions.get_mut(peer) {
-                                    record.resolve(CommandOutcome::success(vec![
-                                        Event::PeerState {
-                                            peer,
-                                            state: SessionState::Connected,
-                                        },
-                                    ]));
+                                    record.resolve(CommandOutcome::success(vec![event]));
                                 }
                             }
                             Err(error) => {
@@ -7432,17 +7591,19 @@ level = "debug"
         let (_commands_tx, commands) = mpsc::channel(1);
         let (feedback_tx, feedback_rx) = mpsc::unbounded_channel();
         let (_engine_tx, engine_events) = broadcast::channel(4);
+        let (_fatal_tx, fatal) = tokio::sync::watch::channel(false);
         let actor = Actor {
             config,
             hostname: None,
             config_path: None,
             owner: None,
             data_plane: None,
-            events,
+            events: EventEmitter::raw(events),
             commands,
             feedback_rx,
             feedback_tx,
             engine_events,
+            fatal,
             engine: EngineState::Running,
             sessions: SessionTable::new(),
             backend: Arc::new(MockPairingBackend {

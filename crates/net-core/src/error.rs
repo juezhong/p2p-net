@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 use serde::{Deserialize, Serialize};
 
 use crate::config::VirtualIp;
+use crate::redact::Redaction;
 
 /// Configuration errors. Every variant maps to CLI exit code 2.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -245,6 +246,80 @@ pub enum PacketError {
     UnknownDestination,
 }
 
+/// Stable, user-facing error shape shared by the embedded engine, the IPC
+/// layer and the GUI (SPEC §18.4.4).
+///
+/// `code` and `category` are the API contract; `message_zh` is display text and
+/// may change without a protocol bump. `detail` is already redacted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UiError {
+    /// Stable machine-readable code, for example `tun.permission`.
+    pub code: &'static str,
+    /// Coarse category: config/tun/route/pairing/transport/packet/engine.
+    pub category: &'static str,
+    /// Human-readable Chinese message, safe to display directly.
+    pub message_zh: String,
+    /// Optional folded detail, always redacted.
+    pub detail: Option<String>,
+}
+
+impl UiError {
+    /// Build one stable error.
+    pub fn new(
+        code: &'static str,
+        category: &'static str,
+        message_zh: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            code,
+            category,
+            message_zh: message_zh.into(),
+            detail,
+        }
+    }
+}
+
+impl std::fmt::Display for UiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message_zh)?;
+        if let Some(detail) = &self.detail {
+            write!(f, "（{detail}）")?;
+        }
+        Ok(())
+    }
+}
+
+/// Map configuration errors onto stable UI codes (SPEC §18.4.4).
+fn config_ui(error: &ConfigError) -> (&'static str, &'static str, &'static str) {
+    match error {
+        ConfigError::Io(_) => ("config.io", "config", "读取或写入配置文件失败"),
+        ConfigError::Persist(_) => ("config.persist", "config", "配置无法保存"),
+        ConfigError::ReservationStore(_) | ConfigError::Reservation(_) => (
+            "config.reservation_store",
+            "config",
+            "预留文件不可用或预留操作失败",
+        ),
+        ConfigError::Parse(_) | ConfigError::UnknownField(_) => {
+            ("config.invalid", "config", "配置文件语法无效")
+        }
+        ConfigError::NetworkOrBroadcast(_)
+        | ConfigError::PeerNotInSubnet(_)
+        | ConfigError::PeerIsSelf(_)
+        | ConfigError::PeerNotConfigured(_)
+        | ConfigError::DuplicatePeer(_)
+        | ConfigError::TooManyPeers(_)
+        | ConfigError::AddressExhausted
+        | ConfigError::UnsupportedPrefixLen(_)
+        | ConfigError::MtuOutOfRange(_)
+        | ConfigError::InvalidTunName(_)
+        | ConfigError::UnsafePath(_)
+        | ConfigError::InvalidAddress
+        | ConfigError::InvalidPeerName(_)
+        | ConfigError::NotConfiguredPeer(_) => ("config.invalid", "config", "配置内容无效"),
+    }
+}
+
 /// Top-level error for `net-core`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -312,6 +387,96 @@ impl NetError {
             NetError::Packet(_) => "packet",
             NetError::Internal(_) => "internal",
         }
+    }
+
+    /// Convert to the stable [`UiError`] shape consumed by the engine IPC and
+    /// GUI (SPEC §18.4.4).
+    ///
+    /// The detail string reuses the existing [`Redaction`] policy, so a public
+    /// endpoint or port is hidden before it can reach the UI.
+    pub fn ui(&self) -> UiError {
+        let detail = Some(Redaction::new(false).text(&self.to_string()).to_string());
+        let (code, category, message_zh) = match self {
+            NetError::Config(error) => config_ui(error),
+            NetError::Tun(error) => match error {
+                TunError::Permission => {
+                    ("tun.permission", "tun", "缺少管理员权限，无法创建虚拟网卡")
+                }
+                TunError::DeviceBusy => ("tun.device_busy", "tun", "虚拟网卡已被占用"),
+                TunError::Io(_) => ("tun.io", "tun", "虚拟网卡读写出错"),
+            },
+            NetError::Route(error) => match error {
+                RouteError::AddFailed(_) => ("route.add_failed", "route", "添加虚拟子网路由失败"),
+                RouteError::RemoveFailed(_) => {
+                    ("route.remove_failed", "route", "删除虚拟子网路由失败")
+                }
+                RouteError::Conflict(_) => ("route.conflict", "route", "路由与现有配置冲突"),
+            },
+            NetError::Pairing(error) => match error {
+                PairingError::Rejected => ("pairing.rejected", "pairing", "对端拒绝了配对"),
+                PairingError::Timeout => ("pairing.timeout", "pairing", "配对超时"),
+                PairingError::CodeMismatch => ("pairing.code_mismatch", "pairing", "比较码不一致"),
+                PairingError::InvalidText(_) => ("pairing.invalid_text", "pairing", "配对文本无效"),
+                PairingError::Conflict(_) => ("pairing.conflict", "pairing", "虚拟地址冲突"),
+                PairingError::PeerMismatch { .. } => {
+                    ("pairing.peer_mismatch", "pairing", "配对地址不匹配")
+                }
+                PairingError::NoActiveSession => (
+                    "pairing.no_active_session",
+                    "pairing",
+                    "没有进行中的配对会话",
+                ),
+                PairingError::NotReady(_) => ("pairing.not_ready", "pairing", "配对尚未就绪"),
+                PairingError::AlreadyConnected => {
+                    ("pairing.already_connected", "pairing", "对端已有活动会话")
+                }
+                PairingError::NotConnected => ("pairing.not_connected", "pairing", "对端未连接"),
+                PairingError::FreshInviteRequired => (
+                    "pairing.fresh_invite_required",
+                    "pairing",
+                    "需要重新生成连接 INVITE",
+                ),
+            },
+            NetError::Transport(error) => match error {
+                TransportError::NoDirectPath => (
+                    "transport.no_direct_path",
+                    "transport",
+                    "无法建立直连路径（不回退中继）",
+                ),
+                TransportError::DatagramUnsupported => (
+                    "transport.datagram_unsupported",
+                    "transport",
+                    "链路不支持数据报",
+                ),
+                TransportError::LinkClosed => ("transport.link_closed", "transport", "链路已关闭"),
+                TransportError::MtuTooSmall => {
+                    ("transport.mtu_too_small", "transport", "有效 MTU 过小")
+                }
+                TransportError::ReconnectExhausted => (
+                    "transport.reconnect_exhausted",
+                    "transport",
+                    "对端不可达或可能已重启，需要重新配对",
+                ),
+            },
+            NetError::Packet(error) => match error {
+                PacketError::TooLarge => ("packet.too_large", "packet", "数据包超过有效 MTU"),
+                PacketError::UnknownDestination => (
+                    "packet.unknown_destination",
+                    "packet",
+                    "目标地址不在地址簿中",
+                ),
+            },
+            NetError::Internal(message) => {
+                if self.is_fatal_panic() {
+                    ("engine.runtime_fatal", "engine", "引擎发生致命内部错误")
+                } else if message.contains("not running") || message.contains("stopped before") {
+                    ("engine.not_running", "engine", "引擎未运行或已停止")
+                } else {
+                    ("engine.internal", "engine", "引擎内部错误")
+                }
+            }
+        };
+        UiError::new(code, category, message_zh, detail)
     }
 }
 
@@ -412,5 +577,99 @@ mod tests {
                 "{error:?} must mention {needle}"
             );
         }
+    }
+
+    #[test]
+    fn ui_codes_and_categories_are_stable() {
+        let cases = [
+            (
+                NetError::Config(ConfigError::Parse("bad toml".into())),
+                "config.invalid",
+                "config",
+            ),
+            (
+                NetError::Config(ConfigError::Io("permission denied".into())),
+                "config.io",
+                "config",
+            ),
+            (
+                NetError::Config(ConfigError::ReservationStore("corrupt".into())),
+                "config.reservation_store",
+                "config",
+            ),
+            (NetError::Tun(TunError::Permission), "tun.permission", "tun"),
+            (
+                NetError::Tun(TunError::DeviceBusy),
+                "tun.device_busy",
+                "tun",
+            ),
+            (
+                NetError::Route(RouteError::Conflict("taken".into())),
+                "route.conflict",
+                "route",
+            ),
+            (
+                NetError::Pairing(PairingError::NoActiveSession),
+                "pairing.no_active_session",
+                "pairing",
+            ),
+            (
+                NetError::Transport(TransportError::NoDirectPath),
+                "transport.no_direct_path",
+                "transport",
+            ),
+            (
+                NetError::Transport(TransportError::ReconnectExhausted),
+                "transport.reconnect_exhausted",
+                "transport",
+            ),
+            (
+                NetError::Packet(PacketError::TooLarge),
+                "packet.too_large",
+                "packet",
+            ),
+            (
+                NetError::Internal("engine actor is not running".into()),
+                "engine.not_running",
+                "engine",
+            ),
+            (
+                NetError::fatal_panic("peer task panicked"),
+                "engine.runtime_fatal",
+                "engine",
+            ),
+        ];
+        for (error, code, category) in cases {
+            let ui = error.ui();
+            assert_eq!(ui.code, code, "{error:?}");
+            assert_eq!(ui.category, category, "{error:?}");
+            assert!(!ui.message_zh.is_empty(), "{error:?}");
+            assert!(ui.detail.is_some(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn ui_detail_is_redacted() {
+        let error = NetError::Config(ConfigError::Io(
+            "connect 203.0.113.7:51820 failed".to_string(),
+        ));
+        let ui = error.ui();
+        let detail = ui.detail.expect("detail");
+        assert!(!detail.contains("203.0.113.7"), "{detail}");
+        assert!(!detail.contains("51820"), "{detail}");
+    }
+
+    #[test]
+    fn ui_error_serializes_the_ipc_shape() {
+        let ui = NetError::Tun(TunError::Permission).ui();
+        assert_eq!(
+            serde_json::to_value(&ui).unwrap(),
+            serde_json::json!({
+                "code": "tun.permission",
+                "category": "tun",
+                "message_zh": "缺少管理员权限，无法创建虚拟网卡",
+                "detail": "TUN error: missing CAP_NET_ADMIN (or permission denied) for /dev/net/tun"
+            })
+        );
     }
 }

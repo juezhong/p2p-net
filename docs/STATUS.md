@@ -11,6 +11,16 @@
 - 实现票：052–064 已按 tracer-bullet 拆分并进入 `issues/`（052–056 平台/引擎/首个端到端，057–060 GUI，061–062 安装/卸载，063 真机验收，064 发布）；Android 未拆。
 - 验收归属：SPEC §18.11；只接受真实 Windows 10/11 x64 与真实 Linux v0.1.0 的配对证据；CI/netns/loopback/虚拟机/WSL/mock 不替代。Android v0.3 不在本次范围。
 
+## 2026-12-03：票 053 可嵌入 Engine facade、事件序号与快照（仅有源码，未交付 Windows 功能）
+
+- 有源码：新增 `net_core::embedded`：`Engine/EngineHandle/EngineOptions/EngineSnapshot/SequencedEvent/CommandResult/TunProvider/TunHandle/ConfigStore/UiError`，以及纯配置面 `ConfigApi`（creator/joiner/load/validate/commit/rename/delete/reserve_offline/acknowledge_offline，全部使用平台提供的绝对路径）。
+- 事件：actor 与数据面共用一个 `EventEmitter`；`Seq` 从 1 开始、0 为基线，在 actor 序列化点分配，`checked_add` 到顶发 `Internal("event sequence exhausted")` 并停引擎；线路编码为十进制字符串。`snapshot()` 在序号锁内生成状态，`subscribe()` 先注册再取快照；`Lagged` 不重放，重订阅即新基线。
+- 兼容：Linux CLI 继续使用 `ActorHandle::subscribe()` 的裸 `Event` 通道；新增事件（凭证、预留状态、`Connected` 等仅存在于命令结果的事件）只进入序号通道，不改变 CLI 输出/退出码/配置格式。`send(Start/Stop)` 返回 `engine.lifecycle_command`；`CommandResult` 不含 events，仅 `QueryStatus` 返回快照。
+- 错误：`UiError { code, category, message_zh, detail }` 与 `NetError::ui()`；`detail` 复用 `Redaction`，稳定码按 SPEC §18.4.4（如 `tun.permission`、`transport.no_direct_path`、`engine.runtime_fatal`）。
+- 测试：新增 `MockTunProvider`（复用 `io_mock`）与 18 个 facade 用例，覆盖启动失败回滚、shutdown 幂等/顺序、序号连续与 `u64::MAX` 边界及耗尽停引擎、快照原子性、`Lagged` 重订阅、`instance_id` 重置、生命周期命令拒绝、离线预留前置条件、原子配置写；net-core 单元用例 447。自动化全绿：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
+- Windows 编译：`x86_64-pc-windows-gnu` 代理 `cargo check -p net-core` 通过（CARGO_TARGET_DIR 隔离）；MSVC 本机仍受 `ring`/`lib.exe` 限制，由 `windows-check` CI 覆盖。
+- 未交付/未验证：本票不实现 Wintun、`net-engine`、命名管道、GUI 或 UAC；`EngineOptions.config_store` 目前为运行时提供绝对配置路径（文件写仍走既有原子写助手），自定义非文件存储的运行时接线留给 054/055；无任何 Windows 真机证据。
+
 ## 2026-12-03：票 052 net-core 平台面拆分（仅有源码，未交付 Windows 功能）
 
 - 有源码：`sys` 按平台拆分（Windows hostname=`GetComputerNameExW`、随机数=`BCryptGenRandom`）；`tun` 拆为 `mod/linux/windows`，Windows 为明确失败的占位；`control` 改为 `cfg(unix)` + `control-socket` feature 双重门控，仅 `net-cli` 启用；`config_path` 仅 Unix；`libc`/`tun` 改为目标条件依赖。
