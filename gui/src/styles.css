@@ -434,6 +434,95 @@ code {
   font-size: 12px;
 }
 
+.banner.info {
+  background: var(--surface-2);
+  border: 1px solid var(--accent);
+  color: var(--accent-strong);
+}
+
+.btn.small {
+  padding: 6px 11px;
+  font-size: 0.82rem;
+}
+
+.choice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.choice {
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.choice:hover {
+  border-color: var(--accent);
+}
+
+.choice.selected,
+.btn.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent) inset;
+}
+
+.choice span {
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.peer-table {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.peer-row {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--surface-2);
+}
+
+.peer-main {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.peer-label {
+  color: var(--muted);
+}
+
+.peer-detail {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.peer-failure {
+  margin-top: 6px;
+  color: var(--danger);
+  font-size: 0.86rem;
+}
+
+.row-actions {
+  margin-top: 10px;
+  gap: 8px;
+}
+
 @media (max-width: 640px) {
   .role-grid {
     grid-template-columns: 1fr;

@@ -1,26 +1,53 @@
 import "./styles.css";
 
-import { api } from "./api";
+import { api, type EngineEventPayload } from "./api";
 import {
+  applyEngineEvent,
   applyEngineView,
+  awaitCredential,
+  awaitInvite,
+  backToMethod,
+  cancelAddMember,
   cancelWizard,
+  chooseAddMemberMethod,
   chooseRole,
+  continueAddMember,
+  credentialSent,
+  finishAddMember,
   hydrate,
   initialModel,
+  inviteSent,
+  markOneTimeLost,
   openDelete,
   openEdit,
+  openManualPairing,
+  overviewText,
+  peerStateLabel,
   primaryAction,
   receiptStep,
+  receiptStepForAddMember,
+  replySent,
+  reservationCandidates,
   secondaryActions,
+  selectNewReservation,
+  selectReservation,
+  selectedReservation,
   setBusy,
   setCloseConfirmOpen,
   setDataDirError,
   setDataDirInput,
   setDeleteConfirmed,
   setDiagnostics,
-  setEngineEventSeq,
+  setDisconnectAllConfirm,
+  setDisconnectConfirmPeer,
   setError,
+  setInviteInput,
+  setManualPeer,
+  setNotice,
+  setReceiptInput,
+  setReplyInput,
   setStopConfirmOpen,
+  startAddMember,
   startWizard,
   toggleDiagnostics,
   updateCredential,
@@ -28,6 +55,7 @@ import {
   updateNetworkName,
   wizardDirty,
   type Action,
+  type EngineStatusSummary,
   type EngineView,
   type Model,
   type UiError,
@@ -64,10 +92,13 @@ function render(): void {
       <button class="btn ghost" data-action="toggle-diagnostics">诊断</button>
     </header>
     ${model.error ? errorBanner(model.error) : ""}
+    ${model.notice ? `<div class="banner info" role="status">${esc(model.notice)}</div>` : ""}
     <main class="content">${screenHtml()}</main>
     ${diagnosticsOverlay()}
     ${closeModal()}
     ${stopModal()}
+    ${disconnectModal()}
+    ${disconnectAllModal()}
   `;
   syncActions();
   void syncWizardDirty();
@@ -136,6 +167,8 @@ function screenHtml(): string {
       </section>`;
     case "wizard":
       return wizardHtml();
+    case "add-member":
+      return addMemberHtml();
     case "edit":
       return editHtml();
     case "delete":
@@ -205,24 +238,79 @@ function startingHtml(): string {
   </section>`;
 }
 
+function peerRowActionButton(ip: string, rowAction: string): string {
+  const label =
+    rowAction === "disconnect"
+      ? "断开此成员"
+      : rowAction === "cancel_pairing"
+        ? "取消配对"
+        : "重新配对";
+  const kind = rowAction === "disconnect" ? "danger" : "secondary";
+  return `<button class="btn ${kind} small" data-action="row-action"
+    data-peer="${esc(ip)}" data-row-action="${esc(rowAction)}">${label}</button>`;
+}
+
+function peerRowsHtml(status: EngineStatusSummary | null): string {
+  if (!status || status.peers.length === 0) {
+    return `<p class="muted">当前没有已配置成员。</p>`;
+  }
+  return `<div class="peer-table">${status.peers
+    .map((row) => {
+      const label = row.label
+        ? ` <span class="peer-label">${esc(row.label)}</span>`
+        : "";
+      const unpersisted = row.unpersisted
+        ? `<span class="badge warn-badge">已连接但未持久化</span>`
+        : "";
+      const detail =
+        row.state === "connected"
+          ? `<span class="peer-stats">RTT ${
+              row.rtt_ms === null ? "—" : `${row.rtt_ms} ms`
+            } · 收/发 ${row.received_packets}/${row.sent_packets} 包 · 丢弃 ${row.drop_total}</span>`
+          : "";
+      const failure = row.last_failure
+        ? `<div class="peer-failure">${esc(row.last_failure.message_zh)}${
+            row.last_failure.detail
+              ? `（${esc(row.last_failure.detail)}）`
+              : ""
+          }</div>`
+        : "";
+      const left = row.remote_left
+        ? `<div class="hint">对端已离开（${esc(row.remote_left)}）</div>`
+        : "";
+      const actions = row.actions
+        .map((rowAction) => peerRowActionButton(row.ip, rowAction))
+        .join("");
+      return `<div class="peer-row" data-peer-row="${esc(row.ip)}">
+        <div class="peer-main">
+          <strong>${esc(row.ip)}</strong>${label}
+          <span class="badge">${esc(peerStateLabel(row.state))}</span>${unpersisted}
+        </div>
+        <div class="peer-detail">${detail}</div>
+        ${failure}${left}
+        <div class="actions row-actions">${actions}</div>
+      </div>`;
+    })
+    .join("")}</div>`;
+}
+
 function runningHtml(): string {
   const config = model.snapshot?.config;
   const engine = model.snapshot?.engine;
   if (!config || !engine) {
     return `<section class="card"><p class="muted">运行状态不可用。</p></section>`;
   }
-  const connected = engine.status?.peer_connected ?? 0;
-  const total = engine.status?.peer_total ?? config.peer_count;
-  const title = total === 0 ? "运行中 · 无成员" : `运行中 · 已连接 ${connected}/${total}`;
-  const counters = engine.status
+  const status = engine.status;
+  const title = status ? overviewText(status) : "运行中";
+  const counters = status
     ? `<dl class="summary compact">
         <dt>丢弃（未知地址/离线/无效）</dt>
-        <dd>${engine.status.drop_unknown_address} / ${engine.status.drop_peer_offline} / ${engine.status.drop_invalid}</dd>
+        <dd>${status.drop_unknown_address} / ${status.drop_peer_offline} / ${status.drop_invalid}</dd>
       </dl>`
     : "";
   return `<section class="card">
     <div class="status-row">
-      <h1>${title}</h1>
+      <h1>${esc(title)}</h1>
       <span class="badge ok">引擎运行中</span>
     </div>
     <dl class="summary">
@@ -238,13 +326,16 @@ function runningHtml(): string {
       <dt>事件序号</dt><dd>${esc(engine.event_seq ?? "0")}</dd>
     </dl>
     ${counters}
+    <h2>成员</h2>
+    ${peerRowsHtml(status)}
     <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
     <div class="actions secondary">${secondaryActions(model)
       .map((action) => actionButton(action, "secondary"))
       .join("")}</div>
-    <p class="hint">“添加成员”在本票为占位；配对与一次性凭证由票 059 实现。</p>
+    <p class="hint">单个成员的失败或重连只影响该行，不会把整个网络判为失败。</p>
   </section>`;
 }
+
 
 function stoppingHtml(): string {
   const engine = model.snapshot?.engine;
@@ -356,6 +447,189 @@ function wizardHtml(): string {
     <pre class="receipt" data-testid="join-receipt">${esc(model.receipt ?? "")}</pre>
     <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
   </section>`;
+}
+
+function oneTimeCard(
+  title: string,
+  text: string,
+  testId: string,
+  nextHint: string,
+): string {
+  return `<h1>${esc(title)}</h1>
+    <p class="muted">以下文本只显示这一次，不会进入快照或写入磁盘。离开此页后无法恢复。</p>
+    <pre class="receipt" data-testid="${esc(testId)}">${esc(text)}</pre>
+    <p class="hint">${esc(nextHint)}</p>`;
+}
+
+function addMemberActions(primaryKind: "primary" | "danger" = "primary"): string {
+  return `<div class="actions">${actionButton(primaryAction(model), primaryKind)}
+    ${secondaryActions(model)
+      .map((action) => actionButton(action, "secondary"))
+      .join("")}</div>`;
+}
+
+function reservationListHtml(): string {
+  const rows = reservationCandidates(model);
+  if (rows.length === 0) {
+    return `<p class="muted">本机没有活跃预留；请选择“新建预留”。</p>`;
+  }
+  return `<div class="choice-list">${rows
+    .map((row) => {
+      const selected =
+        model.reservationSelection?.kind === "existing" &&
+        model.reservationSelection.assigned === row.assigned;
+      const state = row.state === "acknowledged" ? "已确认回执" : "已发放凭证";
+      return `<button class="choice ${selected ? "selected" : ""}"
+        data-action="select-reservation" data-assigned="${esc(row.assigned)}">
+        <strong>${esc(row.assigned)}</strong>
+        <span>${state}${row.pending_broadcast ? " · 待广播" : ""}</span>
+      </button>`;
+    })
+    .join("")}</div>
+    <p class="hint">即使只有一条预留，也必须显式点选；不会自动选择。</p>`;
+}
+
+function addMemberHtml(): string {
+  const step = model.screen.kind === "add-member" ? model.screen.step : "method";
+  switch (step) {
+    case "method":
+      return `<section class="card">
+        <h1>添加成员</h1>
+        <p class="muted">两种方式互斥，必须显式选择，没有默认项。</p>
+        <div class="role-grid">
+          <button class="role ${model.addMemberMethod === "invite" ? "selected" : ""}"
+            data-action="add-method-invite">
+            <strong>邀请新成员</strong><span>创建或复用预留，显示一次性的 p2pjoin1: 凭证</span>
+          </button>
+          <button class="role ${model.addMemberMethod === "paste_invite" ? "selected" : ""}"
+            data-action="add-method-paste">
+            <strong>粘贴连接邀请</strong><span>已收到对方的 p2pnet1: INVITE，生成 REPLY</span>
+          </button>
+        </div>
+        ${addMemberActions()}
+        <button class="btn ghost" data-action="open-manual-pairing">高级：手动配对</button>
+        <p class="hint">手动配对是逃生口，不替代主流程。</p>
+      </section>`;
+    case "reserve":
+      return `<section class="card">
+        <h1>邀请新成员 · 选择预留</h1>
+        ${reservationListHtml()}
+        <button class="btn secondary ${model.reservationSelection?.kind === "new" ? "selected" : ""}"
+          data-action="select-new-reservation">新建预留（分配新地址）</button>
+        ${addMemberActions()}
+        ${
+          model.reservationSelection?.kind === "existing" &&
+          selectedReservation(model)?.state === "offered"
+            ? `<p class="warn">若尚未把凭证发给对方，原 p2pjoin1: 文本已无法从本机恢复；可返回新建预留或等待票 060 的恢复动作。</p>`
+            : ""
+        }
+      </section>`;
+    case "await-credential":
+      return `<section class="card">
+        <h1>正在生成入网凭证…</h1>
+        <p class="muted">引擎分配地址并写入预留后会通过事件返回一次性 p2pjoin1: 凭证。</p>
+        ${addMemberActions()}
+      </section>`;
+    case "join-credential":
+      return `<section class="card">
+        ${oneTimeCard(
+          "把入网凭证发给对方",
+          model.oneTimeJoinCredential ?? "",
+          "one-time-join-credential",
+          "对方完成配置后会回传 p2pack1: 回执。",
+        )}
+        ${addMemberActions()}
+      </section>`;
+    case "await-receipt":
+      return `<section class="card">
+        <h1>粘贴对方回执</h1>
+        <p class="muted">回执地址必须属于所选预留；不一致时会拒绝，不会静默覆盖。</p>
+        <label class="field"><span>p2pack1: 回执</span>
+          <textarea data-field="receipt-input" rows="3" spellcheck="false"
+            placeholder="p2pack1:…">${esc(model.receiptInput)}</textarea>
+        </label>
+        ${errorBox(model.error)}
+        ${addMemberActions()}
+        <p class="hint">取消会保留预留，不会自动释放。</p>
+      </section>`;
+    case "await-invite":
+      return `<section class="card">
+        <h1>正在生成连接邀请…</h1>
+        <p class="muted">连接 INVITE 复用已确认预留的同一地址，不重新分配地址。</p>
+        ${addMemberActions()}
+      </section>`;
+    case "invite":
+      return `<section class="card">
+        ${oneTimeCard(
+          "把连接邀请发给对方",
+          model.oneTimeInvite ?? "",
+          "one-time-invite",
+          "对方粘贴 INVITE 后会回传 REPLY；本流程没有应用层超时。",
+        )}
+        ${addMemberActions()}
+      </section>`;
+    case "await-reply":
+      return `<section class="card">
+        <h1>粘贴对方 REPLY</h1>
+        <p class="muted">提交后会按现有 core 行为自动确认比较码，不显示 6 位码。</p>
+        <label class="field"><span>p2pnet1: REPLY</span>
+          <textarea data-field="reply-input" rows="3" spellcheck="false"
+            placeholder="p2pnet1:…">${esc(model.replyInput)}</textarea>
+        </label>
+        ${errorBox(model.error)}
+        ${addMemberActions()}
+      </section>`;
+    case "paste-invite":
+      return `<section class="card">
+        <h1>粘贴连接邀请</h1>
+        <p class="muted">本机地址在配置阶段已固定。地址不匹配时会提示邀请方用同一预留地址重新生成，不会修改本机地址。</p>
+        <label class="field"><span>p2pnet1: INVITE</span>
+          <textarea data-field="invite-input" rows="4" spellcheck="false"
+            placeholder="p2pnet1:…">${esc(model.inviteInput)}</textarea>
+        </label>
+        ${errorBox(model.error)}
+        ${addMemberActions()}
+        <p class="hint">生成 REPLY 后没有应用层超时；可随时取消。</p>
+      </section>`;
+    case "reply":
+      return `<section class="card">
+        ${oneTimeCard(
+          "把 REPLY 发给邀请方",
+          model.oneTimeReply ?? "",
+          "one-time-reply",
+          "发送后等待对方确认；取消不会释放预留。",
+        )}
+        ${addMemberActions()}
+      </section>`;
+    case "await-confirmation":
+      return `<section class="card">
+        <h1>等待对方确认…</h1>
+        <p class="muted">配对没有应用层超时。对方收到 REPLY 并确认后，成员行会进入“已连接”。</p>
+        ${addMemberActions()}
+      </section>`;
+    case "manual":
+      return `<section class="card">
+        <h1>高级：手动配对</h1>
+        <p class="muted">逃生口：为已配置成员或已有预留显式生成连接 INVITE。不会分配新地址。</p>
+        <label class="field"><span>成员地址</span>
+          <input data-field="manual-peer" value="${esc(model.manualPeer)}"
+            spellcheck="false" autocomplete="off" placeholder="10.77.0.2" />
+        </label>
+        ${errorBox(model.error)}
+        ${addMemberActions()}
+      </section>`;
+    case "lost":
+      return `<section class="card">
+        <h1>一次性文本已丢失</h1>
+        <p class="warn">${esc(
+          model.lostReason ??
+            "事件流曾出现缺口或引擎实例已变化，一次性文本无法恢复。",
+        )}</p>
+        <p class="muted">应用不会伪造恢复。连接阶段的邀请可以按同一预留重新生成；凭证阶段请返回主控台重新开始。完整恢复动作由票 060 提供。</p>
+        <p class="hint">预留与地址保持不变；不会自动释放。</p>
+        ${addMemberActions()}
+      </section>`;
+  }
 }
 
 function editHtml(): string {
@@ -489,6 +763,38 @@ function stopModal(): string {
   </div>`;
 }
 
+function disconnectModal(): string {
+  if (!model.disconnectConfirmPeer) {
+    return "";
+  }
+  return `<div class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal">
+      <h2>断开 ${esc(model.disconnectConfirmPeer)}？</h2>
+      <p class="muted">只关闭这个成员的会话；其他成员、引擎与虚拟网卡不受影响。地址与预留保持不变。</p>
+      <div class="actions">
+        <button class="btn danger" data-action="disconnect-peer-confirm">断开此成员</button>
+        <button class="btn secondary" data-action="disconnect-peer-cancel">取消</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function disconnectAllModal(): string {
+  if (!model.disconnectAllConfirm) {
+    return "";
+  }
+  return `<div class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal">
+      <h2>断开全部成员？</h2>
+      <p class="muted">只关闭所有成员会话；引擎与 TUN 继续运行，地址与预留保持不变。停止网络才会清理虚拟网卡与路由。</p>
+      <div class="actions">
+        <button class="btn danger" data-action="disconnect-all-confirm">断开全部</button>
+        <button class="btn secondary" data-action="disconnect-all-cancel">取消</button>
+      </div>
+    </div>
+  </div>`;
+}
+
 function syncActions(): void {
   const actions = [primaryAction(model), ...secondaryActions(model)];
   for (const action of actions) {
@@ -559,6 +865,40 @@ async function refresh(): Promise<void> {
   model = hydrate(await api.state());
 }
 
+let refreshTimer: number | undefined;
+
+/** Coalesce status re-queries after events that change peers/reservations. */
+function scheduleEngineRefresh(): void {
+  if (refreshTimer !== undefined) {
+    return;
+  }
+  refreshTimer = window.setTimeout(async () => {
+    refreshTimer = undefined;
+    try {
+      const view = await api.refreshEngineStatus();
+      model = applyEngineView(model, view);
+      render();
+    } catch {
+      // The next event or command will retry; never fake fresh statistics.
+    }
+  }, 120);
+}
+
+function eventChangesStatus(event: unknown): boolean {
+  if (!event || typeof event !== "object") {
+    return false;
+  }
+  const record = event as Record<string, unknown>;
+  return [
+    "PeerState",
+    "PeerFailure",
+    "PeerLeft",
+    "LinkStats",
+    "ReservationState",
+    "ReservationConflict",
+  ].some((key) => key in record);
+}
+
 function peerEdits(): Array<{ ip: string; label: string; original: string }> {
   return Array.from(root.querySelectorAll<HTMLInputElement>("input[data-peer]")).map(
     (input) => ({
@@ -567,6 +907,18 @@ function peerEdits(): Array<{ ip: string; label: string; original: string }> {
       original: input.dataset.original ?? "",
     }),
   );
+}
+
+function applyPairingResponse(model: Model, response: {
+  view: EngineView;
+  error: UiError | null;
+  retryable: boolean;
+}): Model {
+  let next = applyEngineView(model, response.view);
+  if (response.error) {
+    next = setError(next, response.error);
+  }
+  return next;
 }
 
 async function handleAction(id: string, element: HTMLElement): Promise<void> {
@@ -686,7 +1038,242 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       });
       break;
     case "add-member":
-      // Placeholder: pairing and one-time credentials are ticket 059.
+      model = startAddMember(model);
+      render();
+      break;
+    case "add-method-invite":
+      model = chooseAddMemberMethod(model, "invite");
+      render();
+      break;
+    case "add-method-paste":
+      model = chooseAddMemberMethod(model, "paste_invite");
+      render();
+      break;
+    case "add-member-continue":
+      model = continueAddMember(model);
+      render();
+      break;
+    case "select-reservation":
+      model = selectReservation(model, element.dataset.assigned ?? "");
+      render();
+      break;
+    case "select-new-reservation":
+      model = selectNewReservation(model);
+      render();
+      break;
+    case "reserve-new":
+      model = awaitCredential(model);
+      await withBusy(async () => {
+        // `reserve new` is the explicit opt-in when a local reservation
+        // already exists; bare `reserve` otherwise (ticket 036 semantics).
+        const mode = reservationCandidates(model).length === 0 ? "bare" : "new";
+        const response = await api.reserveMember(mode);
+        model = applyPairingResponse(model, response);
+        if (
+          response.error &&
+          model.screen.kind === "add-member" &&
+          model.screen.step === "await-credential"
+        ) {
+          model = { ...model, screen: { kind: "add-member", step: "reserve" } };
+        }
+      });
+      break;
+    case "paste-receipt":
+      model = receiptStepForAddMember(model);
+      render();
+      break;
+    case "credential-sent":
+      model = credentialSent(model);
+      render();
+      break;
+    case "create-connection-invite":
+    case "regenerate-invite": {
+      const peer =
+        model.pairingPeer ??
+        (model.reservationSelection?.kind === "existing"
+          ? model.reservationSelection.assigned
+          : null);
+      if (!peer) {
+        break;
+      }
+      model = awaitInvite(model);
+      await withBusy(async () => {
+        const response = await api.createMemberInvite(peer);
+        model = applyPairingResponse(model, response);
+        if (
+          response.error &&
+          model.screen.kind === "add-member" &&
+          model.screen.step === "await-invite"
+        ) {
+          model = {
+            ...model,
+            screen: { kind: "add-member", step: "reserve" },
+          };
+        }
+      });
+      break;
+    }
+    case "ack-receipt": {
+      const reservation =
+        model.pairingPeer ??
+        (model.reservationSelection?.kind === "existing"
+          ? model.reservationSelection.assigned
+          : null);
+      if (!reservation) {
+        break;
+      }
+      model = awaitInvite(model);
+      await withBusy(async () => {
+        const response = await api.ackMemberReceipt(
+          model.receiptInput,
+          reservation,
+        );
+        model = applyPairingResponse(model, response);
+        if (
+          response.error &&
+          model.screen.kind === "add-member" &&
+          model.screen.step === "await-invite"
+        ) {
+          model = { ...model, screen: { kind: "add-member", step: "reserve" } };
+        }
+      });
+      break;
+    }
+    case "invite-sent":
+      model = inviteSent(model);
+      render();
+      break;
+    case "submit-reply": {
+      const peer = model.pairingPeer;
+      if (!peer) {
+        break;
+      }
+      await withBusy(async () => {
+        const response = await api.submitMemberReply(
+          peer,
+          model.replyInput,
+        );
+        model = applyPairingResponse(model, response);
+        if (
+          !response.error &&
+          model.screen.kind === "add-member" &&
+          model.screen.step === "await-reply"
+        ) {
+          model = replySent(model);
+        }
+      });
+      break;
+    }
+    case "generate-reply":
+      await withBusy(async () => {
+        const response = await api.joinMemberInvite(model.inviteInput);
+        model = applyPairingResponse(model, response);
+        if (
+          !response.error &&
+          model.screen.kind === "add-member" &&
+          model.screen.step === "paste-invite"
+        ) {
+          model = markOneTimeLost(
+            model,
+            "引擎未返回 REPLY 文本（事件可能已丢失）",
+          );
+        }
+      });
+      break;
+    case "reply-sent":
+      model = replySent(model);
+      render();
+      break;
+    case "cancel-add-member": {
+      const peer = model.pairingPeer;
+      await withBusy(async () => {
+        if (peer) {
+          const response = await api.cancelMemberPairing(peer);
+          model = applyPairingResponse(model, response);
+        }
+        model = cancelAddMember(model);
+      });
+      break;
+    }
+    case "finish-add-member":
+      model = finishAddMember(model);
+      render();
+      break;
+    case "open-manual-pairing":
+      model = openManualPairing(model);
+      render();
+      break;
+    case "back-to-method":
+      model = backToMethod(model);
+      render();
+      break;
+    case "create-manual-invite": {
+      const peer = model.manualPeer.trim();
+      model = awaitInvite(model);
+      await withBusy(async () => {
+        const response = await api.createMemberInvite(peer);
+        model = applyPairingResponse(model, response);
+        if (
+          response.error &&
+          model.screen.kind === "add-member" &&
+          model.screen.step === "await-invite"
+        ) {
+          model = { ...model, screen: { kind: "add-member", step: "manual" } };
+        }
+      });
+      break;
+    }
+    case "row-action": {
+      const peer = element.dataset.peer ?? "";
+      const rowAction = element.dataset.rowAction;
+      if (!peer || !rowAction) {
+        break;
+      }
+      if (rowAction === "disconnect") {
+        model = setDisconnectConfirmPeer(model, peer);
+        render();
+      } else if (rowAction === "reprime") {
+        model = openManualPairing(model, peer);
+        render();
+      } else if (rowAction === "cancel_pairing") {
+        await withBusy(async () => {
+          const response = await api.cancelMemberPairing(peer);
+          model = applyPairingResponse(model, response);
+          model = setNotice(model, "已取消配对；预留保留。");
+        });
+      }
+      break;
+    }
+    case "disconnect-peer-cancel":
+      model = setDisconnectConfirmPeer(model, null);
+      render();
+      break;
+    case "disconnect-peer-confirm": {
+      const peer = model.disconnectConfirmPeer;
+      model = setDisconnectConfirmPeer(model, null);
+      if (!peer) {
+        break;
+      }
+      await withBusy(async () => {
+        const response = await api.disconnectPeer(peer);
+        model = applyPairingResponse(model, response);
+      });
+      break;
+    }
+    case "disconnect-all":
+      model = setDisconnectAllConfirm(model, true);
+      render();
+      break;
+    case "disconnect-all-cancel":
+      model = setDisconnectAllConfirm(model, false);
+      render();
+      break;
+    case "disconnect-all-confirm":
+      model = setDisconnectAllConfirm(model, false);
+      await withBusy(async () => {
+        const response = await api.disconnectAllPeers();
+        model = applyPairingResponse(model, response);
+      });
       break;
     case "show-engine-error":
     case "toggle-engine-error":
@@ -749,6 +1336,18 @@ root.addEventListener("input", (event) => {
     case "credential":
       model = updateCredential(model, target.value);
       break;
+    case "receipt-input":
+      model = setReceiptInput(model, target.value);
+      break;
+    case "invite-input":
+      model = setInviteInput(model, target.value);
+      break;
+    case "reply-input":
+      model = setReplyInput(model, target.value);
+      break;
+    case "manual-peer":
+      model = setManualPeer(model, target.value);
+      break;
     default:
       return;
   }
@@ -796,15 +1395,42 @@ async function bootstrap(): Promise<void> {
       model = applyEngineView(model, view);
       render();
     });
-    await api.onEngineEvent((payload) => {
-      model = setEngineEventSeq(model, payload.seq);
+    await api.onEngineEvent((payload: EngineEventPayload) => {
+      model = applyEngineEvent(model, payload);
       render();
+      if (eventChangesStatus(payload.event)) {
+        scheduleEngineRefresh();
+      }
     });
-    // The backend re-baselines on a gap / instance change; 059 will use the
-    // hooks to reset one-time texts.
-    await api.onEngineGap(() => undefined);
-    await api.onEngineInstanceChanged(() => undefined);
+    await api.onEngineGap(() => {
+      model = markOneTimeLost(
+        model,
+        "事件流出现缺口，一次性文本无法恢复。",
+      );
+      render();
+      scheduleEngineRefresh();
+    });
+    await api.onEngineInstanceChanged(() => {
+      model = markOneTimeLost(
+        model,
+        "引擎实例已变化，一次性文本无法恢复。",
+      );
+      render();
+      scheduleEngineRefresh();
+    });
     await refresh();
+    // A rebuild loses the frontend-only one-time texts. If the engine still
+    // reports an in-progress pairing, say so honestly instead of pretending
+    // to restore the text (full recovery actions belong to ticket 060).
+    const pairing = (model.snapshot?.engine.status?.peers ?? []).some(
+      (row) => row.state === "pairing" || row.state === "connecting",
+    );
+    if (pairing) {
+      model = setNotice(
+        model,
+        "检测到成员仍处于配对/连接中。若窗口或 WebView 曾重建，一次性文本已丢失；可取消后重新配对（完整恢复由票 060 提供）。",
+      );
+    }
     render();
   } catch (error) {
     model = setBusy(setError(model, toUiError(error)), false);
