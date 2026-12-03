@@ -63,6 +63,14 @@ impl MockControls {
         self.state.send_replace(LinkState::Closed);
     }
 
+    /// Move this link to `RemoteLeft { generation }`, simulating the SDK
+    /// classifying a remote graceful application close (ticket 045).
+    pub fn remote_left(&self) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        self.state
+            .send_replace(LinkState::RemoteLeft { generation });
+    }
+
     /// Permanently fail this link (`AuthenticationFailed`/`Stopped`).
     pub fn fail(&self) {
         let generation = self.generation.load(Ordering::SeqCst);
