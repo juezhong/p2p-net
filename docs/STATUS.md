@@ -4,12 +4,22 @@
 
 ## 2026-12-03：票 041 本机 peer 名称与名称寻址（`feat/041-peer-names`，未发布）
 
-- 基线：`feat/v0.1-rc9` @ `ffab7c7`；实现分支 `feat/041-peer-names`，提交 `40de0a8`（core）、`87e7f2c`（CLI）。未推送、未创建 tag/Release；真实双机验收归票 015。
+- 基线：`feat/v0.1-rc9` @ `ffab7c7`；实现分支 `feat/041-peer-names`，提交 `40de0a8`（core）、`87e7f2c`（CLI），并合入 `feat/v0.1-rc9` @ `5eaeb5d`（含票 040）。未推送、未创建 tag/Release；真实双机验收归票 015。
 - 本机名称：新增 `Command::RenamePeer { peer, label }` 与 `peers rename <IP|名称> <新名称>` / `--clear`（交互菜单 + 非交互 CLI）。仅允许已配置 peer；`sys::sanitize_display_name` 去首尾空白、拒绝空/控制字符、截断 64 字符，并额外拒绝 IP 形名称；经 `write_peers_atomic` 原子写回 `[[peers]] label`（0600、属主规则沿用），写盘失败报错且内存不变。名称只在本机显示/输入寻址，允许重名，不是身份；改名不广播、不改变对端视图、不进入凭证/INVITE/REPLY。
 - 名称寻址：`invite`/`disconnect`/`pair` 目标先按 `VirtualIp`、再按引擎实时 `QueryStatus` 快照的 `display_name` 精确解析；零匹配提示用 `peers`，重名列出全部匹配 IP，绝不静默选第一个；发给 actor 的仍是虚拟 IP。裸 `disconnect` 改为从实时快照选择，不再依赖 CLI 启动配置；候选/选择统一显示 `10.77.0.2 (老王)`，IP 始终保留。`reserve cancel`/`reserve forget` 仍只接受 IP。
 - Roster：只通告本机 hostname，不再转发本地 peer 别名（改名不改变对端视图）；接收方仍只在 `label` 为空时学习 hostname。
-- 自动化（Linux x86_64，先 `source env.sh`；使用独立 `CARGO_TARGET_DIR` 避免与并发 worktree 共享目标目录）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **506**（net-core 单元 361、net-cli 单元 116、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 自动化（Linux x86_64，先 `source env.sh`；使用独立 `CARGO_TARGET_DIR` 避免与并发 worktree 共享目标目录；已合入含票 040 的 rc.9 集成分支）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **524**（net-core 单元 377、net-cli 单元 118、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
 - 未验证：真实双机上的改名持久化、跨重启、重名歧义与名称寻址归票 015；`reserve cancel`/`reserve forget` 不支持名称；裸 `invite`/`disconnect` 的候选过滤与显式选择语义仍归票 042。
+
+## 2026-12-03：票 040 优雅退出通告完成（`feat/040-going-away`，未发布）
+
+- 基线：集成分支 `feat/v0.1-rc9` @ `ffab7c7`；实现分支 `feat/040-going-away`。未推送、未创建 tag/Release；真实双机/三机验收仍归票 015。
+- 控制面：新增 `ControlBody::GoingAway { reason }`，`GoingAwayReason` = `shutdown` / `disconnect`（`snake_case`，缺省 `shutdown`）；`is_forwardable() == false`、`session_id() == None`，只走已认证直连控制流，不中继、不承载业务数据。旧版本收到新变体走既有 malformed 丢弃并计数，不崩溃；协议版本保持 1。
+- 发送：`Command::Stop`（含 SIGINT/SIGTERM 停止路径）在关闭链路前向每个已认证控制流各发 `shutdown`；`disconnect <peer>` 发 `disconnect`；`disconnect --all` 对每个活动 peer 各发一条。best-effort，单条 500 ms、整体约 2 s，失败只记日志，不阻止退出，也不引入连接/配对超时。
+- 接收：仅接受 `channel_from == from`、`to == 本机`、发送方为已配置 peer/已知会话的 `GoingAway`；接受后立即关闭数据面 link、移除控制通道/队列、清理介绍状态并置 `Closed`，记录 `remote_left`，后续 SDK `Reconnecting` 不会恢复；不写配置/预留、不改地址簿/信任。之后裸 `invite` 可直接重新配对。
+- UI/事件：新增 `Event::PeerLeft { peer, reason }`；`PeerStatus.remote_left`（serde default，旧快照兼容）。`peers`/`status` 按原因显示“对端已离线/已断开本连接，可 invite 重新配对”，始终保留 `peer <IP> (<显示名>)`；本地 `disconnect`、新配对、重连成功清除标记。
+- 自动化（Linux x86_64，先 `source ../env.sh`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿（用例数见验证记录），真实双机未验证。
+- 边界：对端崩溃/断网仍是 `Reconnecting`；混合版本时 rc.8 及更早对端忽略该消息，自动关闭只在双方均为本票之后版本生效。
 
 ## 2026-12-03：v0.1.0-rc.8 发布（`feat/v0.1-rc6`）
 
@@ -372,6 +382,7 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [035](../issues/035-config-mode-reserve.md) | UX | config 模式离线预留与待广播 | closed（`8e8771a`，审查修复 `8739420`） |
 | [036](../issues/036-reserve-cli-syntax-and-help.md) | UX | reserve 语法、帮助与严格分阶段文案 | closed（`c95d920`，审查修复 `8739420`） |
 | [037](../issues/037-simplify-pairing-flow.md) | UX | 简化配对流程（4 步 + 向导） | closed（`a2d8b50`，审查修复 `8739420`） |
+| [040](../issues/040-graceful-offline-notice.md) | 会话 | 优雅退出通告与对端自动关闭 | open（实现完成，待评审/合并；真实双机归 015） |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 

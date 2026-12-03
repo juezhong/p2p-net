@@ -50,6 +50,7 @@
 | Peer | 另一个已配对节点；由虚拟 IP 唯一标识。 |
 | 显示名（display name / 本机名称） | 仅用于本机 `status`/`peers`/邀请候选展示及命令输入寻址的 peer 别名（如 OS hostname，或用户用 `peers rename` 写入的 `[[peers]] label`）；允许重名，**不是身份**，不参与信任、路由、地址分配或成员判定。改名只写本机配置，不广播、不改变对端视图、不进入凭证/INVITE/REPLY。 |
 | 会话 | 本端与某个 peer 之间的一条 SDK 认证 QUIC 连接及其托管生命周期。 |
+| 优雅离开（GoingAway） | 已认证控制流上的直接通告：发送方正常退出（`shutdown`）或用户显式断开（`disconnect`）该会话。接收方立即关闭该会话并停止重连，可直接重新 `invite`；不转发、不改变信任/地址簿/预留。崩溃或断网不是优雅离开，仍进入 `Reconnecting`。 |
 | 链路（Link） | `net-core` 对“可收发 IP 包的数据通道”的抽象；v0.1 唯一实现是 QUIC DATAGRAM。 |
 | DATAGRAM | RFC 9221 的不可靠 QUIC 数据报；不重传、不保证顺序、受拥塞控制。 |
 | 配对 | 交换 INVITE/REPLY、建立互信并拿到直连候选的流程；分为手工配对与介绍配对。 |
@@ -278,6 +279,7 @@ pub enum Event {
     IntroductionStarted { peer: VirtualIp, introducer: VirtualIp, session_id: String },
     IntroductionSucceeded { peer: VirtualIp, introducer: VirtualIp, session_id: String },
     IntroductionFailed { peer: VirtualIp, introducer: VirtualIp, session_id: String, error: NetError },
+    PeerLeft { peer: VirtualIp, reason: GoingAwayReason }, // 对端优雅离开，本端已自动关闭会话
     LinkStats { peer: VirtualIp, stats: LinkStats },
     Error(NetError),
     Log(LogRecord),
@@ -287,6 +289,7 @@ pub enum Event {
 - core 以单个 actor 任务串行处理 Command，向外广播 Event；UI 不做业务判断。
 - 同一 peer 同一时间只允许一个配对流程；新 `Pair` 覆盖旧的 `Pairing` 会话前必须先取消。
 - `Event` 必须可序列化（CLI `--json` 与未来 GUI 复用），不含 SDK 类型。介绍事件的 `session_id` 带 `serde(default)`，旧 JSON 缺少该字段时按空串解码。
+- 票 040：`Event::PeerLeft { peer, reason }` 在收到合法 `GoingAway` 时广播（`reason` 为 `shutdown`/`disconnect`）。`PeerStatus` 增加可选 `remote_left: Option<GoingAwayReason>`（`serde(default)`，旧快照仍可解码）；本地 `disconnect`、新配对、重连成功时清除。
 
 ### 6.3 PacketLink 抽象
 
@@ -351,12 +354,14 @@ Idle ──Pair──▶ Pairing ──成功──▶ Connecting ──认证�
                                         Connected ──链路断──▶ Reconnecting
                                         Reconnecting ──重连成功──▶ Connected
                                         Reconnecting ──认证失败/会话关闭──▶ Failed
+                                        Connected/Reconnecting ──已认证 GoingAway──▶ Closed
 ```
 
 - `Failed` 是终态（对该 peer），只能由用户重新 `Pair` 或 `Disconnect` 清除。SDK managed link 自身无限退避重连，因此 `Reconnecting` 不会因“重试次数”自动变成 `Failed`；只有 SDK 报告 `AuthenticationFailed`/`Stopped` 或用户关闭会话时进入 `Failed`。
 - 进入 `Connected` 的前提：SDK 链路已认证，且 `max_datagram_size()` 为 `Some`。
 - `Reconnecting` 由 SDK managed link 驱动；core 只观察状态，不自己重拨。
 - 状态迁移全部产生 `PeerState` 事件；UI 不推断状态。
+- 票 040：收到合法 `GoingAway` 后该 peer 直接进入 `Closed`，移除数据面 link、控制通道与队列，清理介绍状态；后续 SDK `Reconnecting` 事件不得把它恢复为 `Reconnecting`。`Closed` 允许重新 `Pair`/裸 `invite`。`GoingAway` 不是连接失败，也不是应用层超时。
 
 ### 6.5 错误模型
 
@@ -574,11 +579,15 @@ level = "info"        # error|warn|info|debug
 - core 不主动重拨、不重建 TUN；重连期间缓冲最多 50 ms，之后丢包并计数。
 - 重连使用 SDK 当前行为（bootstrap 的旧远端地址）；NAT 映射变化导致失败属于已知风险，v0.1 不自行修复。
 - SDK 的 managed link 无限退避重连，`net-core` 不自行重拨、不设次数上限。只有 SDK 报告认证失败/停止（`ManagedLinkPhase::AuthenticationFailed`/`Stopped`）时进入 `Failed`（`Transport(LinkClosed)` 或 `NoDirectPath`）；用户可随时 `disconnect` 终止重连。
+- **优雅离开与故障的区分（票 040）**：对端正常退出或显式断开时，本端在已认证控制流上收到 `GoingAway`，立即 `Closed` 并停止重连；对端崩溃、拔网或丢包仍没有该消息，继续按 `Reconnecting` 处理。没有新增保活、心跳或应用层超时；发送端的退出清理等待上限（每 peer 500 ms、整体约 2 s）只用于递送通告，不是连接/配对超时。
 
 ### 9.5 断开语义
 
-- `Disconnect`：关闭该 peer 的 link、清空队列、状态 `Closed`；配置与 TUN 不变。
-- 进程退出：所有 peer 进入 `Closed` 后关闭 TUN。
+- `Disconnect`：先向该 peer 发送 `GoingAway { reason: disconnect }`（尽力而为、有界等待），再关闭 link、清空队列、状态 `Closed`；配置与 TUN 不变。
+- `DisconnectAll`：对每个活动 peer 各发一条 `GoingAway { reason: disconnect }`，再全部关闭；TUN 保留。
+- 进程退出（`Command::Stop`、`SIGINT`、`SIGTERM`）：在关闭任何 peer 链路前，向**每一个有已认证控制流的 peer**各发一条 `GoingAway { reason: shutdown }`；full mesh 下即广播所有活动会话，不经介绍人转发。发送为 best-effort：单条至多 500 ms、整体至多约 2 s，失败只记日志，绝不阻止退出。之后所有 peer 进入 `Closed`，再关闭 TUN。
+- 接收 `GoingAway`：仅在 `channel_from == message.from`、`message.to == 本机`、发送方是已配置 peer/已知会话时接受；否则按既有 rejected 统计丢弃且不改变状态。接受后立即关闭该 peer 的 link、移除控制通道/队列、清理介绍状态，状态 `Closed` 并记录 `remote_left`；不写 `config.toml`/`reservations.toml`，不改变地址簿、预留、信任或成员关系。之后可直接裸 `invite`/`invite <IP>` 重新配对，无需先手动 `disconnect`。
+- 混合版本：旧版本收到 `GoingAway` 按 malformed 丢弃并计数；自动关闭只在双方均为票 040 之后版本时生效，不作为跨版本保证。
 - 用户取消配对：释放临时资源，状态 `Idle`。
 
 ### 9.6 peer 介绍（rc.3）
@@ -602,6 +611,7 @@ level = "info"        # error|warn|info|debug
 | `PairCommit` | `from, to, session_id` | 创建方已接受 REPLY，通知目标可以自动确认并连接；用于消除创建方尚未 Ready 的时序竞争。 |
 | `PairReject`（可选） | `from, to, session_id, reason` | 目标拒绝、校验失败，或介绍人无路径时由介绍人代发。接收方按 `(channel_from, session_id)` 关联，不以 `from` 关联。 |
 | `AddressReservation` | `state, inviter, assigned, nonce, roster, epoch, origin, ttl` | 配置阶段地址预留广播；只让成员/owner 跳过地址，不建立成员、不修改 roster、不转发数据。按 `(inviter, assigned, nonce)` 去重，忽略旧 epoch，`Released` 为墓碑；`ttl` 是跳数（默认 1），不是过期时间。 |
+| `GoingAway` | `from, to, reason: shutdown｜disconnect`（票 040） | 发送方优雅离开本会话。只走直连已认证控制流：`is_forwardable() == false`、`session_id() == None`，不经介绍人转发、不承载业务数据。接收方校验 `channel_from == from`、`to == 本机`、发送方为已配置 peer/已知会话后，立即移除 link/控制通道/队列并置 `Closed`，记录 `remote_left`；不写配置/预留，不改 roster/信任。新代码缺少 `reason` 时按 `shutdown` 解码；旧代码收到该变体按 malformed 丢弃并计数。 |
 
 #### 9.6.3 自动建链流程
 
@@ -758,6 +768,7 @@ p2p-net doctor [--config PATH]
 - `invite` 说明为“连接阶段生成邀请（优先复用活跃预留，不分配）”：`invite <IP|名称>` 只对已有配置 peer 或本机活跃预留（`Offered`/`Acknowledged`）复用地址；名称为本机唯一显示名，按引擎实时快照解析（票 041）。裸 `invite` 通过只读 `QueryInviteCandidates` 取得候选：优先本机活跃 `Acknowledged` 预留（有则绝不混入已配置 peer），没有时才列出全部已配置成员（含已连接）；恰好一个直接复用并打印 `复用 10.77.0.2 (老王)（半确认预留）` 或 `复用 10.77.0.2 (老王)（已配置成员）`，多个编号列出地址、显示名（来自 `PeerConfig.label`，为空时只显示 IP）与类型/状态并要求显式选择，空行取消且不建会话；选中已连接 peer 时要求二次确认，拒绝/取消不建会话。最终以 `Pair { peer, CreateInvite }` 交 actor 复核，不使用 CLI 快照直接建会话，也绝不分配新地址。输出只含连接阶段可复制粘贴的 INVITE 文本与一句“让对方 `join`”，不打印 `已分配地址`/`给你的地址`/`已用`，不出现 config 阶段内容。配置阶段的短入网凭证由 `reserve` 生成，不在菜单 `invite` 中输出。`status`/`peers` 把已持久化 peer、本机半预留/半确认、远程半预留/半确认分开展示，后两者标注“未上线”，写盘失败标注“未持久化”；已连接但地址簿写盘失败的 peer 另列“已连接但未持久化”，不得隐藏。预留文件损坏时 `status` 显示错误并说明新地址分配已被阻止。
 - `disconnect` 说明：`disconnect <IP|名称>` 关闭一个 peer（名称为本机唯一显示名，按引擎实时快照解析）；裸 `disconnect` 从引擎实时快照列出已配置 peer 供选择（显示 `IP (名称)` 与会话状态）；`disconnect --all` 关闭全部会话但保留 TUN。列表中的 IP 始终保留。
 - `join` 说明为“加入网络（连接阶段，粘贴 INVITE）”：配置阶段已在 `config init` 用短入网凭证完成；这里粘贴一次 INVITE，使用 v2 信封，但**不从中改号**：校验邀请方 `ip` 与已知 peer/地址簿一致、roster 含邀请方与本机后显示 REPLY，随后自动确认并连接（不显示/不要求 `[y/N]` 比较码），连接前打印安全提示。本机 peer 表非空时邀请方必须已在表中；peer 表为空时只有 legacy 规则派生的本机地址被接受，否则返回可操作错误，要求先用 `config init` 粘贴 `p2pjoin1:` 短入网凭证（或使用与 legacy 规则一致的旧版 INVITE），不接受仅用 `--address` 登记地址后直接 join 任意邀请方。旧版 `assigned_ip` 不匹配时提示邀请方用同一预留地址重新 `invite`，不提示改本机地址或 `config set-address`。**只有自动确认、连接成功且地址簿写盘成功后**才提示“地址簿已从 INVITE 导入”；写盘失败时不提示。`join` 不输出 config 凭证/回执/`config init` 等内容。
+- **优雅离开文案（票 040）**：对端发来 `GoingAway` 后，本端在事件流立即打印 `peer <IP>: 对端已离线，会话已自动关闭（可直接 invite 重新配对）`（`shutdown`）或 `peer <IP>: 对端已断开本连接，会话已自动关闭（可直接 invite 重新配对）`（`disconnect`），不能只显示笼统的“已关闭”。`peers`/`status` 仍保留 `peer <IP> (<显示名>)`，状态行分别为“已配置、当前未连接（对端已离线，可 invite 重新配对）”与“已配置、当前未连接（对端已断开本连接，可 invite 重新配对）”。本地 `disconnect`、新配对开始或重连成功清除该标记。
 - 升级兼容：新 CLI 的裸 `invite` 先使用只读 `Command::QueryInviteCandidates` 获取候选，再以 `Command::Pair { action: CreateInvite }` 启动；旧引擎不认识候选查询命令。升级后必须先停止旧引擎（`quit` 不会停止附着的引擎，需要另行结束其进程）再启动新引擎；不承诺新 CLI 与旧引擎跨版本互通。`Command::CreateNewInvite` 保留兼容，仍由 actor 按同一两级候选规则解析。
 - UI 统一称呼为**邀请方**与**加入方**。
 - `config` 显示路径/来源/内容入口（调用 11.2）。

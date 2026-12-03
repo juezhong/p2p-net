@@ -13,7 +13,10 @@ use net_core::domain::{Command, Event, PairAction, PairingPrompt, SessionState};
 use net_core::error::NetError;
 use net_core::reservation::{ReservationState, ReserveMode};
 
-use crate::labels::{engine_state_zh, reservation_line_zh, reservation_state_zh, session_state_zh};
+use crate::labels::{
+    engine_state_zh, going_away_state_zh, reservation_line_zh, reservation_state_zh,
+    session_state_zh,
+};
 
 /// Message used whenever the control socket cannot be reached (SPEC §11).
 const RUN_FIRST: &str = "先运行 p2p-net run";
@@ -554,6 +557,14 @@ fn peer_headline(peer: &PeerStatus) -> String {
 /// its counters after this line, so this helper never includes them.
 fn peer_state_line(peer: &PeerStatus) -> String {
     let headline = peer_headline(peer);
+    // Ticket 040: a graceful leave closes the session but keeps the peer
+    // configured, so the line says why and that a bare invite can retry.
+    if let Some(reason) = peer.remote_left {
+        return format!(
+            "{headline}: 已配置、当前未连接（{}）",
+            going_away_state_zh(reason)
+        );
+    }
     if peer.state == SessionState::Idle {
         return format!("{headline}: 已配置、当前未连接（可 invite 重新配对）");
     }
@@ -738,6 +749,7 @@ mod tests {
                     introduced_by: None,
                     control_available: false,
                     display_name: None,
+                    remote_left: None,
                 },
                 PeerStatus {
                     peer: vip("10.77.0.3"),
@@ -749,6 +761,7 @@ mod tests {
                     introduced_by: None,
                     control_available: false,
                     display_name: None,
+                    remote_left: None,
                 },
             ],
             unpersisted_peers: Vec::new(),
@@ -773,6 +786,29 @@ mod tests {
         assert!(
             report.contains("peer 10.77.0.3: 已配置、当前未连接"),
             "a peer without a name keeps the plain IP form and ticket 038 wording: {report}"
+        );
+    }
+
+    #[test]
+    fn peers_report_explains_a_remote_graceful_leave() {
+        use net_core::domain::GoingAwayReason;
+
+        let mut snapshot = snapshot();
+        snapshot.peers[1].state = SessionState::Closed;
+        snapshot.peers[1].remote_left = Some(GoingAwayReason::Shutdown);
+        let report = peers_report(&snapshot);
+        assert!(
+            report.contains("peer 10.77.0.3: 已配置、当前未连接（对端已离线，可 invite 重新配对）"),
+            "a normal exit must render its own reason: {report}"
+        );
+
+        snapshot.peers[1].remote_left = Some(GoingAwayReason::Disconnect);
+        let report = peers_report(&snapshot);
+        assert!(
+            report.contains(
+                "peer 10.77.0.3: 已配置、当前未连接（对端已断开本连接，可 invite 重新配对）"
+            ),
+            "an explicit disconnect must render its own reason: {report}"
         );
     }
 

@@ -42,6 +42,30 @@ pub enum PairingOrigin {
     Introduced,
 }
 
+/// Why a peer gracefully left an authenticated session (ticket 040).
+///
+/// Carried by `ControlBody::GoingAway`. It is a best-effort notification, not
+/// an authentication signal: receiving it only closes the sender's session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoingAwayReason {
+    /// The sender's engine is shutting down normally.
+    #[default]
+    Shutdown,
+    /// The user explicitly disconnected this peer.
+    Disconnect,
+}
+
+impl GoingAwayReason {
+    /// Stable lowercase name used by logs and JSON output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GoingAwayReason::Shutdown => "shutdown",
+            GoingAwayReason::Disconnect => "disconnect",
+        }
+    }
+}
+
 /// Whole-engine state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -315,6 +339,17 @@ pub enum Event {
         /// `p2pjoin1:` text.
         credential: String,
     },
+    /// A peer gracefully left and its session was closed automatically
+    /// (ticket 040).
+    ///
+    /// Emitted only for a valid authenticated `GoingAway`; a crashed or
+    /// unreachable peer still follows the `Reconnecting` path.
+    PeerLeft {
+        /// Peer that left.
+        peer: VirtualIp,
+        /// Why it left.
+        reason: GoingAwayReason,
+    },
     /// A reservation changed state or was merged from a peer.
     ReservationState {
         /// Owner/inviter.
@@ -504,6 +539,43 @@ mod tests {
                 error: NetError::Transport(TransportError::NoDirectPath),
             }
         );
+    }
+
+    #[test]
+    fn going_away_reason_defaults_to_shutdown_and_serializes_snake_case() {
+        assert_eq!(GoingAwayReason::default(), GoingAwayReason::Shutdown);
+        assert_eq!(
+            serde_json::to_value(GoingAwayReason::Shutdown).unwrap(),
+            json!("shutdown")
+        );
+        assert_eq!(
+            serde_json::to_value(GoingAwayReason::Disconnect).unwrap(),
+            json!("disconnect")
+        );
+        assert_eq!(GoingAwayReason::Shutdown.as_str(), "shutdown");
+        assert_eq!(GoingAwayReason::Disconnect.as_str(), "disconnect");
+    }
+
+    #[test]
+    fn peer_left_event_json_is_stable_and_roundtrips() {
+        for (reason, expected) in [
+            (GoingAwayReason::Shutdown, "shutdown"),
+            (GoingAwayReason::Disconnect, "disconnect"),
+        ] {
+            let event = Event::PeerLeft {
+                peer: ip("10.77.0.2"),
+                reason,
+            };
+            let value = serde_json::to_value(&event).unwrap();
+            assert_eq!(
+                value,
+                json!({"PeerLeft": {"peer": "10.77.0.2", "reason": expected}})
+            );
+            assert_eq!(
+                serde_json::from_value::<Event>(value).expect("peer-left event decodes"),
+                event
+            );
+        }
     }
 
     #[test]

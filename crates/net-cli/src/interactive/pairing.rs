@@ -18,7 +18,7 @@ use net_core::pairing::{address_mismatch_message, decode_envelope};
 use net_core::reservation::{ReservationState, ReserveMode};
 
 use crate::client::{self, ClientError, INVITE_NEXT_STEP};
-use crate::labels::{reservation_state_zh, session_state_zh};
+use crate::labels::{peer_left_event_zh, reservation_state_zh, session_state_zh};
 
 /// Security note shown before the automatic confirmation.
 pub(super) const SECURITY_WARNING: &str =
@@ -59,6 +59,9 @@ fn handle_response(response: &ControlResponse) -> Result<PairingTexts, String> {
             Event::PairingPrompt(PairingPrompt::ComparisonCode { .. }) => {}
             Event::PeerState { peer, state } => {
                 println!("peer {peer}: {}", session_state_zh(*state));
+            }
+            Event::PeerLeft { peer, reason } => {
+                println!("peer {peer}: {}", peer_left_event_zh(*reason));
             }
             Event::IntroductionStarted {
                 peer,
@@ -848,6 +851,7 @@ mod tests {
             introduced_by: None,
             control_available: false,
             display_name: None,
+            remote_left: None,
         }
     }
 

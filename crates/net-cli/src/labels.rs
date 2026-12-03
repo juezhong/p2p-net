@@ -5,7 +5,7 @@
 
 use net_core::config::VirtualIp;
 use net_core::config_path::ConfigSource;
-use net_core::domain::{EngineState, SessionState};
+use net_core::domain::{EngineState, GoingAwayReason, SessionState};
 use net_core::reservation::ReservationState;
 
 /// Chinese label for a config-stage reservation state (ticket 033).
@@ -77,5 +77,47 @@ pub fn engine_state_zh(state: EngineState) -> &'static str {
         EngineState::Running => "运行中",
         EngineState::Stopping => "停止中",
         EngineState::Stopped => "已停止",
+    }
+}
+
+/// Why a peer gracefully left, as shown in the `peers`/`status` state line
+/// (ticket 040).
+pub fn going_away_state_zh(reason: GoingAwayReason) -> &'static str {
+    match reason {
+        GoingAwayReason::Shutdown => "对端已离线，可 invite 重新配对",
+        GoingAwayReason::Disconnect => "对端已断开本连接，可 invite 重新配对",
+    }
+}
+
+/// Event text for [`net_core::domain::Event::PeerLeft`] (ticket 040).
+pub fn peer_left_event_zh(reason: GoingAwayReason) -> &'static str {
+    match reason {
+        GoingAwayReason::Shutdown => "对端已离线，会话已自动关闭（可直接 invite 重新配对）",
+        GoingAwayReason::Disconnect => "对端已断开本连接，会话已自动关闭（可直接 invite 重新配对）",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_left_event_text_distinguishes_the_two_reasons() {
+        assert_eq!(
+            peer_left_event_zh(GoingAwayReason::Shutdown),
+            "对端已离线，会话已自动关闭（可直接 invite 重新配对）"
+        );
+        assert_eq!(
+            peer_left_event_zh(GoingAwayReason::Disconnect),
+            "对端已断开本连接，会话已自动关闭（可直接 invite 重新配对）"
+        );
+        assert_eq!(
+            going_away_state_zh(GoingAwayReason::Shutdown),
+            "对端已离线，可 invite 重新配对"
+        );
+        assert_eq!(
+            going_away_state_zh(GoingAwayReason::Disconnect),
+            "对端已断开本连接，可 invite 重新配对"
+        );
     }
 }
