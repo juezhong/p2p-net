@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use net_core::domain::Command;
-use net_core::embedded::CommandResult;
+use net_core::embedded::{CommandResult, EngineSnapshot};
 use net_core::error::UiError;
 use p2p_net_gui_core::app::{AppService, AppSnapshot, Diagnostics};
 use p2p_net_gui_core::engine::{
@@ -167,45 +167,19 @@ impl EngineRuntime {
     /// peer rows and reservations are fresh without a separate poll.
     pub async fn refresh_view(self: &Arc<Self>, app: &AppHandle) -> Result<EngineView, UiError> {
         let session = self.session_handle()?;
-        for _ in 0..20 {
-            match session.request(Command::QueryStatus).await {
-                Ok(result) => {
-                    if let Some(error) = result.error {
-                        return Err(error);
-                    }
-                    let Some(snapshot) = result.snapshot else {
-                        return Err(UiError::new(
-                            "ipc.protocol_mismatch",
-                            "ipc",
-                            "QueryStatus 没有返回快照",
-                            None,
-                        ));
-                    };
-                    {
-                        let mut state = self.lock();
-                        // The process may have exited while the request was in
-                        // flight; never resurrect a stopped view.
-                        if state.session.is_some() {
-                            state.machine.apply_snapshot(&snapshot);
-                        } else {
-                            return Err(not_running());
-                        }
-                    }
-                    self.emit(app);
-                    return Ok(self.view());
-                }
-                Err(error) if error.code == "ipc.busy" => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(error) => return Err(error),
+        let snapshot = query_status_snapshot(&session, Some(20), Duration::from_millis(50)).await?;
+        {
+            let mut state = self.lock();
+            // The process may have exited while the request was in
+            // flight; never resurrect a stopped view.
+            if state.session.is_some() {
+                state.machine.apply_snapshot(&snapshot);
+            } else {
+                return Err(not_running());
             }
         }
-        Err(UiError::new(
-            "ipc.busy",
-            "ipc",
-            "引擎请求繁忙，请稍后重试",
-            None,
-        ))
+        self.emit(app);
+        Ok(self.view())
     }
 
     /// Reconcile a rebuilt WebView with the live engine: take a fresh
@@ -492,25 +466,7 @@ impl EngineRuntime {
         self.emit(&app);
 
         // QueryStatus establishes the running panel and the event baseline.
-        let status = loop {
-            match session.handle.request(Command::QueryStatus).await {
-                Ok(result) => match result.snapshot {
-                    Some(snapshot) => break Ok(snapshot),
-                    None => {
-                        break Err(UiError::new(
-                            "ipc.protocol_mismatch",
-                            "ipc",
-                            "QueryStatus 没有返回快照",
-                            None,
-                        ))
-                    }
-                },
-                Err(error) if error.code == "ipc.busy" => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(error) => break Err(error),
-            }
-        };
+        let status = query_status_snapshot(&session.handle, None, Duration::from_millis(100)).await;
         match status {
             Ok(snapshot) => {
                 let mut state = self.lock();
@@ -582,24 +538,19 @@ impl EngineRuntime {
                                 let _ = app.emit(ENGINE_GAP, (expected.to_string(), got.to_string()));
                                 // Re-baseline with QueryStatus (SPEC §18.4.3). Retry
                                 // if another request is in flight.
-                                for _ in 0..20 {
-                                    match handle.request(Command::QueryStatus).await {
-                                        Ok(result) => {
-                                            if let Some(snapshot) = result.snapshot {
-                                                if let Ok(mut state) = runtime.state.lock() {
-                                                    if state.generation == generation {
-                                                        state.machine.apply_snapshot(&snapshot);
-                                                    }
-                                                }
-                                                runtime.emit(&app);
-                                            }
-                                            break;
+                                if let Ok(snapshot) = query_status_snapshot(
+                                    &handle,
+                                    Some(20),
+                                    Duration::from_millis(50),
+                                )
+                                .await
+                                {
+                                    if let Ok(mut state) = runtime.state.lock() {
+                                        if state.generation == generation {
+                                            state.machine.apply_snapshot(&snapshot);
                                         }
-                                        Err(error) if error.code == "ipc.busy" => {
-                                            tokio::time::sleep(Duration::from_millis(50)).await;
-                                        }
-                                        Err(_) => break,
                                     }
+                                    runtime.emit(&app);
                                 }
                             }
                             Ok(SessionEvent::InstanceChanged { instance_id, event_seq }) => {
@@ -622,24 +573,19 @@ impl EngineRuntime {
                                 runtime.log_error(&format!(
                                     "event receiver lagged by {skipped}; re-querying status"
                                 ));
-                                for _ in 0..20 {
-                                    match handle.request(Command::QueryStatus).await {
-                                        Ok(result) => {
-                                            if let Some(snapshot) = result.snapshot {
-                                                if let Ok(mut state) = runtime.state.lock() {
-                                                    if state.generation == generation {
-                                                        state.machine.apply_snapshot(&snapshot);
-                                                    }
-                                                }
-                                                runtime.emit(&app);
-                                            }
-                                            break;
+                                if let Ok(snapshot) = query_status_snapshot(
+                                    &handle,
+                                    Some(20),
+                                    Duration::from_millis(50),
+                                )
+                                .await
+                                {
+                                    if let Ok(mut state) = runtime.state.lock() {
+                                        if state.generation == generation {
+                                            state.machine.apply_snapshot(&snapshot);
                                         }
-                                        Err(error) if error.code == "ipc.busy" => {
-                                            tokio::time::sleep(Duration::from_millis(50)).await;
-                                        }
-                                        Err(_) => break,
                                     }
+                                    runtime.emit(&app);
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -802,6 +748,51 @@ impl EngineRuntime {
 
 fn not_running() -> UiError {
     UiError::new("engine.not_running", "engine", "引擎未运行", None)
+}
+
+/// Stable code the pipe driver returns when another request is in flight.
+const IPC_BUSY: &str = "ipc.busy";
+
+/// Ask the engine for a `QueryStatus` snapshot, retrying only on `ipc.busy`.
+///
+/// `attempts = None` retries until the engine answers or a non-busy error
+/// occurs; `Some(n)` caps the retries and returns `ipc.busy` afterwards. This
+/// is the single retry loop used by the running-panel refresh, the initial
+/// `QueryStatus` and both event-gap re-baselines.
+async fn query_status_snapshot(
+    session: &SessionHandle,
+    attempts: Option<usize>,
+    delay: Duration,
+) -> Result<EngineSnapshot, UiError> {
+    let mut attempt = 0usize;
+    loop {
+        if attempts.is_some_and(|max| attempt >= max) {
+            return Err(UiError::new(
+                IPC_BUSY,
+                "ipc",
+                "引擎请求繁忙，请稍后重试",
+                None,
+            ));
+        }
+        attempt += 1;
+        match session.request(Command::QueryStatus).await {
+            Ok(result) => {
+                if let Some(error) = result.error {
+                    return Err(error);
+                }
+                return result.snapshot.ok_or_else(|| {
+                    UiError::new(
+                        "ipc.protocol_mismatch",
+                        "ipc",
+                        "QueryStatus 没有返回快照",
+                        None,
+                    )
+                });
+            }
+            Err(error) if error.code == IPC_BUSY => tokio::time::sleep(delay).await,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[async_trait::async_trait]

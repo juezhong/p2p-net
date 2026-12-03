@@ -222,7 +222,7 @@ describe("configured console", () => {
     ]);
   });
 
-  it("opens the edit screen for the display name and peers", () => {
+  it("opens the edit screen for the local display name only", () => {
     let model = hydrate({ ...configured, local_display_name: "Alice" });
     model = openEdit(model);
     expect(model.screen).toEqual({ kind: "edit" });

@@ -147,7 +147,7 @@ fn require_stopped(state: &AppState) -> Result<(), UiError> {
     match state.engine().phase() {
         EnginePhase::Stopped => Ok(()),
         phase => Err(UiError::new(
-            "engine.not_running",
+            "engine.stop_required",
             "engine",
             "请先停止网络，再执行此配置操作",
             Some(format!("当前引擎阶段：{}", phase.as_str())),
@@ -157,7 +157,7 @@ fn require_stopped(state: &AppState) -> Result<(), UiError> {
 
 fn engine_busy() -> UiError {
     UiError::new(
-        "engine.not_running",
+        "engine.busy",
         "engine",
         "引擎正在启动或停止，暂不能执行此操作",
         None,
@@ -221,17 +221,6 @@ pub async fn join_network(
 ) -> Result<JoinOutcome, UiError> {
     let service = state.engine().service();
     run_blocking(move || service.join_network(&credential, &display_name)).await?
-}
-
-/// Rename one configured peer (writes `config.toml`).
-#[tauri::command(rename_all = "snake_case")]
-pub async fn rename_peer(
-    state: State<'_, AppState>,
-    peer: String,
-    label: String,
-) -> Result<AppSnapshot, UiError> {
-    let service = state.engine().service();
-    run_blocking(move || service.rename_peer(&peer, &label)).await?
 }
 
 /// Set or clear the GUI-local display name.

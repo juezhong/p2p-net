@@ -26,6 +26,31 @@ use crate::pairing::{
     peer_rows, reservation_rows, session_overview, PeerRow, ReservationRow, SessionOverview,
 };
 
+/// Engine process exit codes (SPEC §18.2.5).
+///
+/// Mirrors the constants in `net-engine` without taking a build dependency on
+/// that crate; sharing the names here removes magic numbers from the GUI.
+pub mod exit_code {
+    /// Normal stop.
+    pub const SUCCESS: u32 = 0;
+    /// Invalid arguments/configuration.
+    pub const USAGE: u32 = 2;
+    /// Token was not elevated.
+    pub const NOT_ELEVATED: u32 = 10;
+    /// Post-UAC preflight failed.
+    pub const PREFLIGHT: u32 = 11;
+    /// Another engine holds the instance mutex.
+    pub const ALREADY_RUNNING: u32 = 12;
+    /// Pipe/handshake/protocol failure.
+    pub const IPC: u32 = 13;
+    /// Fatal runtime error.
+    pub const RUNTIME_FATAL: u32 = 14;
+    /// GUI absent or connect timeout (clean exit path).
+    pub const GUI_ABSENT: u32 = 15;
+    /// Cleanup incomplete.
+    pub const CLEANUP_INCOMPLETE: u32 = 16;
+}
+
 /// How long the GUI waits for the engine process to exit after `stop`.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -358,7 +383,7 @@ impl EngineStateMachine {
         self.view.engine_pid = None;
         self.view.status = None;
         self.view.exit_code = Some(code);
-        if was_stopping && code == 0 {
+        if was_stopping && code == exit_code::SUCCESS {
             self.view = EngineView::stopped();
             return;
         }
@@ -370,7 +395,7 @@ impl EngineStateMachine {
             return;
         }
         match code {
-            16 => self.fatal(UiError::new(
+            exit_code::CLEANUP_INCOMPLETE => self.fatal(UiError::new(
                 "engine.cleanup_incomplete",
                 "engine",
                 "引擎清理未完成，适配器或路由可能残留",
@@ -390,63 +415,60 @@ impl EngineStateMachine {
             self.view = EngineView::stopped();
         }
     }
-
-    /// Record that a second GUI instance asked to focus (no state change).
-    pub fn focus_requested(&mut self) {}
 }
 
 /// Map SPEC §18.2.5 engine exit codes onto stable UI errors.
 pub fn exit_code_error(code: u32) -> UiError {
     match code {
-        2 => UiError::new(
+        exit_code::USAGE => UiError::new(
             "engine.preflight_failed",
             "engine",
             "引擎拒绝启动参数或配置无效",
             Some(format!("退出码 {code}")),
         ),
-        10 => UiError::new(
+        exit_code::NOT_ELEVATED => UiError::new(
             "engine.not_elevated",
             "engine",
             "引擎没有管理员权限",
             Some(format!("退出码 {code}")),
         ),
-        11 => UiError::new(
+        exit_code::PREFLIGHT => UiError::new(
             "engine.preflight_failed",
             "engine",
             "引擎在 UAC 后自检失败",
             Some(format!("退出码 {code}")),
         ),
-        12 => UiError::new(
+        exit_code::ALREADY_RUNNING => UiError::new(
             "engine.already_running",
             "engine",
             "已有引擎在运行或正在退出，请稍候重试",
             Some(format!("退出码 {code}")),
         ),
-        13 => UiError::new(
+        exit_code::IPC => UiError::new(
             "ipc.handshake",
             "ipc",
             "引擎管道握手失败",
             Some(format!("退出码 {code}")),
         ),
-        14 => UiError::new(
+        exit_code::RUNTIME_FATAL => UiError::new(
             "engine.runtime_fatal",
             "engine",
             "引擎运行时发生致命错误",
             Some(format!("退出码 {code}")),
         ),
-        15 => UiError::new(
+        exit_code::GUI_ABSENT => UiError::new(
             "ipc.pipe",
             "ipc",
             "引擎在 GUI 连接前退出",
             Some(format!("退出码 {code}")),
         ),
-        16 => UiError::new(
+        exit_code::CLEANUP_INCOMPLETE => UiError::new(
             "engine.cleanup_incomplete",
             "engine",
             "引擎清理未完成",
             Some(format!("退出码 {code}")),
         ),
-        0 => UiError::new(
+        exit_code::SUCCESS => UiError::new(
             "engine.exited_unexpectedly",
             "engine",
             "引擎已退出",

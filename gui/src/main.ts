@@ -666,27 +666,12 @@ function addMemberHtml(): string {
 }
 
 function editHtml(): string {
-  const peers = model.snapshot?.config?.peers ?? [];
-  const peerRows =
-    peers.length === 0
-      ? `<p class="muted">当前没有已配置成员。</p>`
-      : peers
-          .map(
-            (peer) => `<label class="field peer">
-              <span>${esc(peer.ip)}</span>
-              <input data-peer="${esc(peer.ip)}" data-original="${esc(peer.label ?? "")}"
-                value="${esc(peer.label ?? "")}" autocomplete="off" />
-            </label>`,
-          )
-          .join("");
   return `<section class="card">
     <h1>修改配置</h1>
-    <p class="muted">v1 只允许修改显示名（不是身份）；其他字段只读。运行中不提供此入口。</p>
+    <p class="muted">v1 只允许修改本机显示名（不是身份）；其他字段与成员显示名只读。运行中不提供此入口。</p>
     <label class="field"><span>本机显示名</span>
       <input data-field="local-display-name" value="${esc(model.localDisplayName)}" autocomplete="off" />
     </label>
-    <h2>成员显示名</h2>
-    ${peerRows}
     <div class="actions">${actionButton(primaryAction(model), "primary")}
       ${actionButton(secondaryActions(model)[0]!, "secondary")}</div>
   </section>`;
@@ -1033,16 +1018,6 @@ function eventChangesStatus(event: unknown): boolean {
   ].some((key) => key in record);
 }
 
-function peerEdits(): Array<{ ip: string; label: string; original: string }> {
-  return Array.from(root.querySelectorAll<HTMLInputElement>("input[data-peer]")).map(
-    (input) => ({
-      ip: input.dataset.peer ?? "",
-      label: input.value,
-      original: input.dataset.original ?? "",
-    }),
-  );
-}
-
 function applyPairingResponse(
   model: Model,
   response: {
@@ -1135,19 +1110,12 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         await refresh();
       });
       break;
-    case "save-edit": {
-      const edits = peerEdits();
+    case "save-edit":
       await withBusy(async () => {
-        for (const edit of edits) {
-          if (edit.label !== edit.original) {
-            await api.renamePeer(edit.ip, edit.label);
-          }
-        }
         const snapshot = await api.setLocalDisplayName(model.localDisplayName);
         model = hydrate(snapshot);
       });
       break;
-    }
     case "toggle-delete-confirm":
       model = setDeleteConfirmed(
         model,
