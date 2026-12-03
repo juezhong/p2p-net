@@ -51,3 +51,15 @@ cargo check -p net-cli --target x86_64-pc-windows-msvc || true
 ## 备注
 
 - 这是 expand 阶段：先把平台差异变成可编译的 shim，不删除 Linux 路径，也不改 CLI 行为。
+
+## 实现记录（2026-12-03）
+
+- `sys` 拆为 `sys/{mod,unix,windows}.rs`：Unix 保留 `geteuid`/`/proc` hostname/`/dev/urandom`；Windows 用 `GetComputerNameExW` 与 `BCryptGenRandom`（`windows-sys`）真实实现 hostname/随机数，`effective_uid` 仅 Unix 提供。
+- `tun` 拆为 `tun/{mod,linux,windows}.rs`；Windows 占位在打开时明确失败，后续票 054 填 Wintun。
+- `control` 为 `cfg(unix)` + `feature = "control-socket"` 双重门控，仅 `net-cli` 启用；`config_path` 仅 Unix。
+- `libc`/`tun` 改为 net-core 目标条件依赖；`config_store` 的 0600/0700/owner 在 Unix 行为逐项不变，Windows 跳过 Unix 模式/属主（ACL 硬化留给后续票），测试仍全部在 Unix 执行。
+- 本地 Linux 门禁通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
+- 本地 Windows 代理（`x86_64-pc-windows-gnu`，CARGO_TARGET_DIR 隔离）通过：`cargo check -p net-core --target x86_64-pc-windows-gnu`。
+- 本地 `x86_64-pc-windows-msvc` 无法完成：`ring v0.17.14` 构建脚本调用找不到 `lib.exe`（本机无 MSVC 工具链），属环境限制而非源码错误。真实 MSVC 门禁由 `.github/workflows/ci.yml` 的 `windows-check`（windows-latest）执行。
+- `net-cli` 的 Windows 检查仍失败且不在本票范围：源码含 `std::os::unix`、`tokio::signal::unix`，并引用本票门控掉的 `net_core::control`/`config_path`；交由 053/056 的 Windows 前端处理。
+

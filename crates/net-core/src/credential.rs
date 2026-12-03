@@ -60,8 +60,9 @@ impl JoinNonce {
 
     /// Draw a fresh nonce from the OS.
     ///
-    /// `/dev/urandom` is used instead of pulling in a new dependency for the
-    /// only random value in the config stage.
+    /// The platform CSPRNG (`/dev/urandom` on Unix, `BCryptGenRandom` on
+    /// Windows) is used instead of pulling in a new dependency for the only
+    /// random value in the config stage.
     pub fn generate() -> Result<Self, CredentialError> {
         let mut bytes = [0u8; NONCE_LEN];
         crate::util::fill_os_random(&mut bytes)

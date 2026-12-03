@@ -11,7 +11,6 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::config::{
@@ -333,7 +332,7 @@ fn ensure_parent_dir(path: &Path, owner: Option<Owner>) -> Result<(), ConfigErro
             parent.display()
         ))
     })?;
-    fs::set_permissions(parent, fs::Permissions::from_mode(CONFIG_DIR_MODE)).map_err(|error| {
+    set_dir_mode(parent).map_err(|error| {
         ConfigError::Io(format!(
             "set mode {:o} on {}: {error}",
             CONFIG_DIR_MODE,
@@ -342,7 +341,7 @@ fn ensure_parent_dir(path: &Path, owner: Option<Owner>) -> Result<(), ConfigErro
     })?;
     if let Some(owner) = owner {
         for dir in &created {
-            chown_path(dir, owner)?;
+            apply_owner_to_path(dir, owner)?;
         }
     }
     Ok(())
@@ -376,17 +375,12 @@ fn write_temp_file(
         temp_name.push(file_name);
         temp_name.push(format!(".tmp.{}.{}", std::process::id(), sequence));
         let temp = parent.join(temp_name);
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(SECRET_FILE_MODE)
-            .open(&temp)
-        {
+        match create_temp_file(&temp) {
             Ok(mut file) => {
                 let result: std::io::Result<()> = (|| {
-                    fs::set_permissions(&temp, fs::Permissions::from_mode(SECRET_FILE_MODE))?;
+                    set_file_mode(&temp)?;
                     if let Some(owner) = owner {
-                        fchown(&file, owner)?;
+                        apply_owner_to_file(&file, owner)?;
                     }
                     file.write_all(contents)?;
                     file.sync_all()?;
@@ -420,7 +414,52 @@ fn write_temp_file(
     }
 }
 
-fn fchown(file: &fs::File, owner: Owner) -> std::io::Result<()> {
+/// Create the temporary file, applying mode 0600 at creation on Unix.
+///
+/// Windows has no Unix mode bits; ACL hardening is a later ticket (SPEC
+/// §18.6.3), so the file is created with the platform default there.
+fn create_temp_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(SECRET_FILE_MODE);
+    }
+    options.open(path)
+}
+
+/// Apply the file mode used by every secret/config file.
+#[cfg(unix)]
+fn set_file_mode(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(SECRET_FILE_MODE))
+}
+
+/// Windows has no Unix mode bits; ACL hardening is a later ticket (SPEC
+/// §18.6.3). Keeping this a no-op preserves the cross-platform call shape.
+#[cfg(windows)]
+fn set_file_mode(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Apply mode 0700 to a newly created configuration directory.
+#[cfg(unix)]
+fn set_dir_mode(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(CONFIG_DIR_MODE))
+}
+
+/// Windows has no Unix mode bits; ACL hardening is a later ticket (SPEC
+/// §18.6.3). Keeping this a no-op preserves the cross-platform call shape.
+#[cfg(windows)]
+fn set_dir_mode(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Apply the `sudo` caller's `(uid, gid)` to the temporary file before rename.
+#[cfg(unix)]
+fn apply_owner_to_file(file: &fs::File, owner: Owner) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     // SAFETY: `fchown` only reads the file descriptor and scalar ids; it has no
     // other preconditions and does not access Rust memory.
@@ -432,7 +471,18 @@ fn fchown(file: &fs::File, owner: Owner) -> std::io::Result<()> {
     }
 }
 
-fn chown_path(path: &Path, owner: Owner) -> Result<(), ConfigError> {
+/// Windows ownership is an ACL concern, not `uid`/`gid`; hardening is a later
+/// ticket (SPEC §18.6.3). The embedded Windows writer passes `None`, so this
+/// branch is only a compile-time shape, never a silent claim that a Unix
+/// ownership change happened.
+#[cfg(windows)]
+fn apply_owner_to_file(_file: &fs::File, _owner: Owner) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Hand a directory created on behalf of a `sudo` caller to that caller.
+#[cfg(unix)]
+fn apply_owner_to_path(path: &Path, owner: Owner) -> Result<(), ConfigError> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|error| {
         ConfigError::Io(format!(
@@ -455,11 +505,18 @@ fn chown_path(path: &Path, owner: Owner) -> Result<(), ConfigError> {
     }
 }
 
-#[cfg(test)]
+/// Windows ownership is an ACL concern (SPEC §18.6.3); see
+/// [`apply_owner_to_file`].
+#[cfg(windows)]
+fn apply_owner_to_path(_path: &Path, _owner: Owner) -> Result<(), ConfigError> {
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::config::PeerConfig;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn unique_dir(tag: &str) -> PathBuf {

@@ -40,6 +40,14 @@ quinn = "0.11"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 tun = "0.7"
+# Windows-only system APIs for the platform shims (ticket 052): the real
+# hostname and CSPRNG equivalents. `cfg(windows)` dependencies only, so the
+# Linux workspace never builds this crate.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_SystemInformation",
+] }
 
 # Ticket 001 requires the full unified version table up front, while M0 only
 # uses a subset. Later tickets (002/005/006) consume the rest, so this Cargo

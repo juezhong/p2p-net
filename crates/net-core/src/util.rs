@@ -2,21 +2,21 @@
 
 use std::any::Any;
 use std::future::Future;
-use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll};
 
-/// Fill `bytes` from the OS CSPRNG via `/dev/urandom`.
+/// Fill `bytes` from the OS CSPRNG (`/dev/urandom` on Unix,
+/// `BCryptGenRandom` on Windows).
 ///
-/// This stays dependency-free because it is the only random source in
+/// This stays dependency-free on Unix because it is the only random source in
 /// `net-core`. Failure handling deliberately differs per caller: join nonces
 /// must fail closed (a reservation nonce is security-relevant), while the
-/// engine instance id has a defensive mixed fallback so a broken `/dev/urandom`
-/// does not prevent startup.
+/// engine instance id has a defensive mixed fallback so a broken OS RNG does
+/// not prevent startup.
 pub(crate) fn fill_os_random(bytes: &mut [u8]) -> std::io::Result<()> {
-    std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(bytes))
+    crate::sys::fill_os_random(bytes)
 }
 
 /// Lock a mutex, recovering the value if a previous holder panicked.

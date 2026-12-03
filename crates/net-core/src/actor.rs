@@ -28,6 +28,7 @@ use crate::config::MAX_PEERS;
 use crate::config::{load_config, NetworkConfig, PeerConfig, VirtualIp};
 use crate::config_init::derive_self_ip;
 use crate::config_store::{write_peers_atomic, Owner};
+#[cfg(all(unix, feature = "control-socket"))]
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
 use crate::credential::{JoinNonce, JoinReceipt};
 use crate::domain::{
@@ -83,9 +84,10 @@ fn now_secs() -> u64 {
 /// Message counters reset on every process start, so an id such as
 /// `"{virtual_ip}-{counter}"` would repeat across restarts and be rejected as
 /// a replay by peers that still remember the previous session. Sixteen random
-/// bytes from `/dev/urandom` (the same dependency-free source used for join
-/// nonces) keep ids unique per engine instance; `msg_id` remains an opaque
-/// string and the control protocol version stays 1.
+/// bytes from the OS CSPRNG (`/dev/urandom` on Unix, `BCryptGenRandom` on
+/// Windows, the same dependency-free source used for join nonces) keep ids
+/// unique per engine instance; `msg_id` remains an opaque string and the
+/// control protocol version stays 1.
 fn random_instance_id() -> String {
     let mut bytes = [0u8; 16];
     if crate::util::fill_os_random(&mut bytes).is_err() {
@@ -587,6 +589,7 @@ impl ActorHandle {
     }
 }
 
+#[cfg(all(unix, feature = "control-socket"))]
 #[async_trait]
 impl ControlHandler for ActorHandle {
     async fn handle(&self, request: ControlRequest) -> ControlResponse {
