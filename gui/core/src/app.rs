@@ -930,10 +930,14 @@ mod tests {
     #[test]
     fn reparse_pointer_requires_reselection() {
         let root = temp_root("reparse-pointer");
-        let settings = Arc::new(FakeSettings::new().with_data_dir("/data/p2p-net"));
+        // Build the pointer from the platform temp root: `/data/p2p-net` is
+        // drive-relative on Windows, so the validator would reject it as
+        // not-absolute before it ever checks for a reparse point.
+        let pointer = root.join("data").to_string_lossy().into_owned();
+        let settings = Arc::new(FakeSettings::new().with_data_dir(&pointer));
         let service = AppService::new(
             settings,
-            Arc::new(FakeFs::new().with_reparse("/data/p2p-net")),
+            Arc::new(FakeFs::new().with_reparse(&pointer)),
             Arc::new(FileConfigApi::new()),
             root.join("install").join("data"),
             root.join("install").join("logs"),

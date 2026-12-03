@@ -623,7 +623,19 @@ mod tests {
         ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
         GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
     };
-    use windows_sys::Win32::Security::LABEL_SECURITY_INFORMATION;
+    use windows_sys::Win32::Security::{
+        GetAce, GetSecurityDescriptorDacl, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        LABEL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    };
+
+    /// SID of `SYSTEM`; SDDL calls it `SY`, so compare the parsed SID instead.
+    const SYSTEM_SID: &str = "S-1-5-18";
+    /// SID of `Everyone` and builtin `Users`; both must stay off every DACL.
+    const EVERYONE_SID: &str = "S-1-1-0";
+    const USERS_SID: &str = "S-1-5-32-545";
 
     fn unique_pipe_name() -> String {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -665,20 +677,42 @@ mod tests {
         let name = unique_pipe_name();
         let pipe = create_pipe(&name, &security).expect("create pipe");
         let sddl = pipe_security_sddl(&pipe).expect("read pipe security");
+
+        // Windows abbreviates well-known SIDs in SDDL (`SY`, `BA`, and often
+        // the current local account as `LA`) and maps GENERIC_* to concrete
+        // rights. Read the SIDs from the pipe's DACL itself instead of trying
+        // to reverse an abbreviation in the text form.
+        let aces = pipe_dacl_aces(&pipe).expect("read pipe DACL");
+        let system: Vec<_> = aces.iter().filter(|(sid, _)| sid == SYSTEM_SID).collect();
+        assert_eq!(system.len(), 1, "exactly one SYSTEM ACE: {sddl}");
         assert!(
-            sddl.contains(&format!("(A;;GA;;;{})", identity.sid)),
-            "{sddl}"
+            system[0].1 & FILE_ALL_ACCESS == FILE_ALL_ACCESS,
+            "SYSTEM keeps full access: {sddl}"
         );
-        assert!(sddl.contains("(A;;GA;;;SY)"), "{sddl}");
+
+        // SYSTEM plus the GUI user is the whole DACL.
+        assert_eq!(aces.len(), 2, "only SYSTEM and the GUI SID: {sddl}");
+        let gui: Vec<_> = aces
+            .iter()
+            .filter(|(sid, _)| sid == &identity.sid)
+            .collect();
+        assert_eq!(gui.len(), 1, "exactly one ACE for the GUI SID: {sddl}");
+        let expected = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+        assert_eq!(
+            gui[0].1, expected,
+            "GUI gets read/write, not GENERIC_ALL: {sddl}"
+        );
+
+        assert!(
+            !aces
+                .iter()
+                .any(|(sid, _)| sid == EVERYONE_SID || sid == USERS_SID),
+            "Everyone/Users must not be granted: {sddl}"
+        );
         assert!(
             sddl.contains("ML;;NW;;;ME"),
             "medium mandatory label: {sddl}"
         );
-        assert!(
-            !sddl.contains(";;;WD"),
-            "Everyone must not be granted: {sddl}"
-        );
-        assert!(!sddl.contains(";;;BU"), "Users must not be granted: {sddl}");
         drop(pipe);
     }
 
@@ -745,9 +779,97 @@ mod tests {
         let file = dir.join("engine-test.log");
         std::fs::write(&file, "log").expect("file");
         grant_file_read(&file, &identity.sid).expect("grant");
-        let sddl = named_file_sddl(&file).expect("read file security");
-        assert!(sddl.contains(&identity.sid), "{sddl}");
+
+        // Same SID-abbreviation issue as the pipe test: read the concrete SIDs
+        // and masks from the file's DACL rather than matching `FR`/`LA` text.
+        let aces = file_dacl_aces(&file).expect("read file DACL");
+        let gui: Vec<_> = aces
+            .iter()
+            .filter(|(sid, _)| sid == &identity.sid)
+            .collect();
+        assert_eq!(gui.len(), 1, "exactly one ACE for the GUI SID: {aces:?}");
+        assert_eq!(
+            gui[0].1, FILE_GENERIC_READ,
+            "GUI gets read access, not write/full: {aces:?}"
+        );
+        assert!(
+            !aces
+                .iter()
+                .any(|(sid, _)| sid == EVERYONE_SID || sid == USERS_SID),
+            "Everyone/Users must not be granted: {aces:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Parse a security descriptor's DACL into `(concrete SID, access mask)`.
+    ///
+    /// Reading the SIDs from the descriptor avoids the SDDL text form, which
+    /// abbreviates well-known SIDs (`SY`, `BA`, `LA`, ...) and maps generic
+    /// rights. The caller keeps ownership of `descriptor`.
+    fn descriptor_dacl_aces(
+        descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+    ) -> Vec<(String, u32)> {
+        // ACCESS_ALLOWED_ACE_TYPE is 0 in Win32; the constant lives behind an
+        // extra windows-sys feature we do not otherwise need.
+        const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+        let mut present = 0;
+        let mut dacl: *mut ACL = null_mut();
+        let mut defaulted = 0;
+        // SAFETY: the descriptor is valid and all out pointers are valid.
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+        };
+        assert!(
+            ok != 0,
+            "GetSecurityDescriptorDacl: {}",
+            io::Error::last_os_error()
+        );
+        assert!(present != 0 && !dacl.is_null(), "DACL must be present");
+        // SAFETY: GetSecurityDescriptorDacl returned a valid DACL.
+        let count = unsafe { (*dacl).AceCount };
+
+        let mut aces = Vec::new();
+        for index in 0..count {
+            let mut ace: *mut c_void = null_mut();
+            // SAFETY: `index` is within `AceCount`.
+            let ok = unsafe { GetAce(dacl, index as u32, &mut ace) };
+            assert!(ok != 0, "GetAce({index}): {}", io::Error::last_os_error());
+            // SAFETY: every ACE begins with an ACE_HEADER.
+            let header = unsafe { &*(ace as *const ACE_HEADER) };
+            if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+                continue;
+            }
+            // SAFETY: an ACCESS_ALLOWED_ACE starts at the returned pointer;
+            // `SidStart` is the first byte of its trailing SID.
+            let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+            let sid = &allowed.SidStart as *const u32 as windows_sys::Win32::Security::PSID;
+            aces.push((sid_to_string(sid).expect("convert ACE SID"), allowed.Mask));
+        }
+        aces
+    }
+
+    fn pipe_dacl_aces(pipe: &NamedPipeServer) -> io::Result<Vec<(String, u32)>> {
+        let mut descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: the pipe handle is valid and all out pointers are valid.
+        let status = unsafe {
+            GetSecurityInfo(
+                pipe.as_raw_handle() as HANDLE,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let result = descriptor_dacl_aces(descriptor);
+        unsafe { LocalFree(descriptor) };
+        Ok(result)
     }
 
     fn pipe_security_sddl(pipe: &NamedPipeServer) -> io::Result<String> {
@@ -780,7 +902,7 @@ mod tests {
         result
     }
 
-    fn named_file_sddl(path: &Path) -> io::Result<String> {
+    fn file_dacl_aces(path: &Path) -> io::Result<Vec<(String, u32)>> {
         let path = wide(&path.to_string_lossy());
         let mut descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR = null_mut();
         // SAFETY: the path is NUL-terminated and out pointers are valid.
@@ -799,9 +921,9 @@ mod tests {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
-        let result = descriptor_sddl(descriptor, DACL_SECURITY_INFORMATION);
+        let result = descriptor_dacl_aces(descriptor);
         unsafe { LocalFree(descriptor) };
-        result
+        Ok(result)
     }
 
     fn descriptor_sddl(
