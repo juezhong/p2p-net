@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -45,6 +45,17 @@ const CONTROL_MAX_CONCURRENT_STREAMS: usize = 16;
 /// future, so the driver gets a short chance to transmit it before the socket
 /// and runtime go away (ticket 045).
 const LINK_CLOSE_FLUSH_WINDOW: Duration = Duration::from_millis(100);
+/// How long the link monitor waits after a non-graceful bootstrap-QUIC loss
+/// for a new authenticated `Connected` generation before declaring the peer
+/// terminal (ticket 050, SPEC §9.4).
+///
+/// This is a local session-management policy, not a pairing/connection timeout.
+/// It exists because an engine restart cannot be recovered by the SDK's
+/// transport-level reconnect: the old credentials and remote address no longer
+/// match, so the peer may remain `Reconnecting` forever. A graceful application
+/// close (code 0) still maps to `RemoteLeft` immediately; only an explicit
+/// `Connected` generation cancels the window.
+const RECONNECT_TERMINAL_WINDOW: Duration = Duration::from_secs(60);
 
 /// Control-channel counters shared by the accept loop and senders.
 #[derive(Debug, Default)]
@@ -399,7 +410,31 @@ impl QuicDatagramLink {
             let bootstrap_close = bootstrap.closed();
             tokio::pin!(bootstrap_close);
             let mut bootstrap_closed = false;
+            // Ticket 050: armed when the bootstrap QUIC closes without the
+            // graceful application close code. While the SDK is
+            // `Reconnecting`, an explicit `Connected` generation cancels it;
+            // otherwise the peer turns terminal after the local window.
+            let mut bootstrap_lost_at: Option<Instant> = None;
+            // Last generation the SDK had already authenticated when the
+            // bootstrap was lost. Only a newer `Connected` generation means a
+            // real recovery; a stale duplicate of the same generation does not
+            // cancel the window.
+            let mut bootstrap_loss_generation = 0u64;
             loop {
+                // Re-create the timer each iteration so a cancelled window
+                // never wakes the loop. Without an armed window this branch is
+                // disabled by its guard.
+                let window_timer = async {
+                    match bootstrap_lost_at {
+                        Some(lost_at) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(
+                                lost_at + RECONNECT_TERMINAL_WINDOW,
+                            ))
+                            .await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     biased;
                     reason = &mut bootstrap_close, if !bootstrap_closed => {
@@ -412,8 +447,11 @@ impl QuicDatagramLink {
                             break;
                         }
                         // A timeout/reset on the bootstrap is not a leave by
-                        // itself; the managed-link status still distinguishes
-                        // `Reconnecting` from a terminal failure.
+                        // itself. Start the terminal window: the managed link
+                        // may still recover within it, but an engine restart
+                        // cannot be recovered by the SDK.
+                        bootstrap_loss_generation = monitor_status.borrow().generation;
+                        bootstrap_lost_at = Some(Instant::now());
                     }
                     changed = monitor_status.changed() => {
                         if changed.is_err() {
@@ -424,10 +462,37 @@ impl QuicDatagramLink {
                             snapshot.phase,
                             ManagedLinkPhase::AuthenticationFailed | ManagedLinkPhase::Stopped
                         );
+                        // Recovery inside the window: a *newer* authenticated
+                        // generation means the peer is still on the same engine
+                        // session, so stop counting.
+                        if snapshot.phase == ManagedLinkPhase::Connected
+                            && snapshot.generation > bootstrap_loss_generation
+                        {
+                            bootstrap_lost_at = None;
+                        }
                         let _ = monitor_tx.send_replace(map_state(&snapshot));
                         if terminal {
                             break;
                         }
+                    }
+                    _ = window_timer, if bootstrap_lost_at.is_some() => {
+                        let snapshot = monitor_status.borrow().clone();
+                        if reconnect_window_expired(
+                            bootstrap_lost_at,
+                            Instant::now(),
+                            snapshot.phase,
+                            RECONNECT_TERMINAL_WINDOW,
+                        ) {
+                            let _ = monitor_tx.send_replace(
+                                LinkState::ReconnectExhausted {
+                                    generation: snapshot.generation,
+                                },
+                            );
+                            break;
+                        }
+                        // The link stopped reconnecting by the deadline (for
+                        // example it stayed `Connected`); nothing to exhaust.
+                        bootstrap_lost_at = None;
                     }
                 }
             }
@@ -640,6 +705,25 @@ fn is_graceful_remote_close(reason: Option<&ConnectionError>) -> bool {
     )
 }
 
+/// Whether an armed terminal window has expired while still reconnecting.
+///
+/// Pure decision helper (ticket 050) so the timing policy can be unit tested
+/// without a real clock. The window only fires in `Reconnecting`: a link that
+/// is (still) `Connected` has not lost its path, and any new `Connected`
+/// generation is treated as recovery and cancels the window before this is
+/// called.
+fn reconnect_window_expired(
+    lost_at: Option<Instant>,
+    now: Instant,
+    phase: ManagedLinkPhase,
+    window: Duration,
+) -> bool {
+    let Some(lost_at) = lost_at else {
+        return false;
+    };
+    phase == ManagedLinkPhase::Reconnecting && now.saturating_duration_since(lost_at) >= window
+}
+
 fn map_state(status: &ManagedLinkStatus) -> LinkState {
     match status.phase {
         ManagedLinkPhase::Connecting => LinkState::Connecting,
@@ -764,6 +848,50 @@ mod tests {
             })
         )));
         assert!(!is_graceful_remote_close(None));
+    }
+
+    #[test]
+    fn terminal_window_requires_a_loss_and_reconnecting_phase() {
+        let window = Duration::from_secs(60);
+        let now = Instant::now();
+        assert!(
+            !reconnect_window_expired(None, now, ManagedLinkPhase::Reconnecting, window),
+            "no bootstrap loss means no window"
+        );
+        assert!(
+            !reconnect_window_expired(
+                Some(now - Duration::from_secs(59)),
+                now,
+                ManagedLinkPhase::Reconnecting,
+                window
+            ),
+            "the window has not expired yet"
+        );
+        assert!(
+            reconnect_window_expired(
+                Some(now - window),
+                now,
+                ManagedLinkPhase::Reconnecting,
+                window
+            ),
+            "a full window while reconnecting is exhausted"
+        );
+        for phase in [
+            ManagedLinkPhase::Connected,
+            ManagedLinkPhase::Connecting,
+            ManagedLinkPhase::AuthenticationFailed,
+            ManagedLinkPhase::Stopped,
+        ] {
+            assert!(
+                !reconnect_window_expired(Some(now - Duration::from_secs(61)), now, phase, window),
+                "only Reconnecting can exhaust the window: {phase:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_window_is_sixty_seconds() {
+        assert_eq!(RECONNECT_TERMINAL_WINDOW, Duration::from_secs(60));
     }
 
     #[test]

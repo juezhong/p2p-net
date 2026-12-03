@@ -37,6 +37,18 @@ pub enum LinkState {
         /// Generation of the last connected link.
         generation: u64,
     },
+    /// The bootstrap QUIC was lost without a graceful close and no new
+    /// authenticated generation appeared within the terminal window.
+    ///
+    /// This is terminal for the peer like [`Self::Failed`], but it is kept
+    /// distinct so the engine can report the specific
+    /// [`crate::error::TransportError::ReconnectExhausted`] and the CLI can
+    /// explain that the peer may be unreachable or restarted and needs a
+    /// manual re-pair (ticket 050, SPEC §9.4). It never means the peer left.
+    ReconnectExhausted {
+        /// Generation of the last connected link.
+        generation: u64,
+    },
     /// The remote deliberately closed the authenticated link with the SDK's
     /// graceful-leave close code (application close code 0).
     ///
@@ -151,4 +163,21 @@ pub trait PacketLink: Send + Sync {
 
     /// Close the link and release resources.
     async fn shutdown(&self);
+}
+
+/// `ReconnectExhausted` uses the same snake_case tag shape as the other
+/// states, so status consumers can decode it without special cases.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_exhausted_state_is_snake_case() {
+        let value = serde_json::to_value(LinkState::ReconnectExhausted { generation: 4 })
+            .expect("serialize state");
+        assert_eq!(
+            value,
+            serde_json::json!({"state": "reconnect_exhausted", "generation": 4})
+        );
+    }
 }

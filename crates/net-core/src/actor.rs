@@ -233,6 +233,16 @@ pub struct PeerStatus {
     /// stay byte-for-byte stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_left: Option<GoingAwayReason>,
+    /// Specific terminal engine failure for a `Failed` peer (ticket 050).
+    ///
+    /// For example `Transport(ReconnectExhausted)` means the bootstrap was
+    /// lost and the 60-second terminal window expired without recovery. This
+    /// is not a graceful leave: the peer may be unreachable or restarted and
+    /// needs a manual re-pair. Cleared by a new pairing, a successful
+    /// connection/reconnection, or a local disconnect; omitted from JSON when
+    /// absent so old snapshots stay byte-for-byte stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<NetError>,
 }
 
 fn is_manual_origin(origin: &PairingOrigin) -> bool {
@@ -515,6 +525,7 @@ impl ActorHandle {
             reservations_synced,
             unpersisted: BTreeSet::new(),
             introduced_by: HashMap::new(),
+            peer_failures: HashMap::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
             intro_stats: IntroductionStatus::default(),
@@ -906,6 +917,12 @@ struct Actor {
     unpersisted: BTreeSet<VirtualIp>,
     /// Peers successfully introduced by an authenticated introducer.
     introduced_by: HashMap<VirtualIp, VirtualIp>,
+    /// Most recent terminal engine failure per peer (ticket 050).
+    ///
+    /// Surfaced as `PeerStatus::last_failure` so `status` can explain why a
+    /// peer stopped retrying (for example `ReconnectExhausted`). Cleared by a
+    /// new pairing, a new `Connected` generation, or a local disconnect.
+    peer_failures: HashMap<VirtualIp, NetError>,
     /// In-flight introduced pairing per peer (creator or target side).
     introductions: HashMap<VirtualIp, IntroSession>,
     /// Bounded `(from, msg_id)` replay filter.
@@ -2362,6 +2379,9 @@ impl Actor {
                 return false;
             }
         };
+        // A new pairing attempt supersedes any previous terminal failure
+        // (ticket 050); it is still visible until the pairing actually starts.
+        self.peer_failures.remove(&peer);
         if let Some(record) = self.sessions.get_mut(peer) {
             record.pending = reply;
             record.commit = commit;
@@ -2656,6 +2676,8 @@ impl Actor {
     }
 
     fn close_peer(&mut self, peer: VirtualIp) {
+        // A local disconnect clears the terminal-failure explanation.
+        self.peer_failures.remove(&peer);
         if let Some(mut record) = self.sessions.records.remove(&peer) {
             record.abort_job();
             record.resolve(CommandOutcome::failure(NetError::Internal(
@@ -2840,8 +2862,10 @@ impl Actor {
                             record.state = SessionState::Connected;
                             record.job = None;
                             // A successful (re)connection clears any earlier
-                            // graceful-leave marker (ticket 040).
+                            // graceful-leave marker (ticket 040) and terminal
+                            // failure explanation (ticket 050).
                             record.remote_left = None;
+                            self.peer_failures.remove(&peer);
                             record.commit.take()
                         } else {
                             None
@@ -3982,6 +4006,17 @@ impl Actor {
             }
             return;
         }
+        // Ticket 050: the engine reports a specific terminal reason (for
+        // example `ReconnectExhausted`) together with `PeerState::Failed`.
+        // Record it for `status`; it is never a graceful leave.
+        if let Event::PeerFailure { peer, error } = event {
+            if let Some(record) = self.sessions.get_mut(peer) {
+                if !matches!(record.state, SessionState::Idle | SessionState::Pairing) {
+                    self.peer_failures.insert(peer, error);
+                }
+            }
+            return;
+        }
         let Event::PeerState { peer, state } = event else {
             return;
         };
@@ -4038,8 +4073,14 @@ impl Actor {
             _ => {}
         }
         record.state = state;
+        if state == SessionState::Connected {
+            // A successful reconnect on the same engine session clears any
+            // earlier terminal-failure explanation (ticket 050).
+            self.peer_failures.remove(&peer);
+        }
         if state == SessionState::Closed {
             self.controls.remove(&peer);
+            self.peer_failures.remove(&peer);
             if let Some(plane) = self.data_plane.as_ref() {
                 plane.remove_peer(peer);
             }
@@ -4107,6 +4148,7 @@ impl Actor {
                         .records
                         .get(&peer)
                         .and_then(|record| record.remote_left),
+                    last_failure: self.peer_failures.get(&peer).cloned(),
                 }
             })
             .collect();
@@ -4205,6 +4247,7 @@ mod tests {
     use crate::config::PeerConfig;
     use crate::credential::JoinCredential;
     use crate::engine::spawn_data_plane;
+    use crate::error::TransportError;
     use crate::io_mock::MockIo;
     use std::sync::Arc;
 
@@ -7025,6 +7068,133 @@ level = "debug"
     }
 
     #[test]
+    fn status_last_failure_is_optional_and_old_json_still_decodes() {
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let peer = ip("10.77.0.2");
+
+        // Absent by default, so snapshots stay byte-for-byte stable.
+        let value = serde_json::to_value(actor.status()).expect("serialize status");
+        assert!(
+            value["peers"][0].get("last_failure").is_none(),
+            "no failure means no field"
+        );
+        let decoded: StatusSnapshot =
+            serde_json::from_value(value).expect("a snapshot without the field decodes");
+        assert_eq!(decoded.peers[0].last_failure, None);
+
+        actor.peer_failures.insert(
+            peer,
+            NetError::Transport(TransportError::ReconnectExhausted),
+        );
+        let value = serde_json::to_value(actor.status()).expect("serialize status");
+        assert_eq!(
+            value["peers"][0]["last_failure"],
+            serde_json::json!({"transport": "reconnect_exhausted"}),
+            "the terminal reason is serialized for the CLI"
+        );
+        let decoded: StatusSnapshot =
+            serde_json::from_value(value).expect("the new field round-trips");
+        assert_eq!(
+            decoded.peers[0].last_failure,
+            Some(NetError::Transport(TransportError::ReconnectExhausted))
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_engine_event_records_and_clears_terminal_failure() {
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let peer = ip("10.77.0.2");
+        let error = NetError::Transport(TransportError::ReconnectExhausted);
+        actor.sessions.records.insert(
+            peer,
+            PeerRecord {
+                state: SessionState::Reconnecting,
+                ..PeerRecord::idle()
+            },
+        );
+
+        actor.observe_engine_event(Event::PeerState {
+            peer,
+            state: SessionState::Failed,
+        });
+        actor.observe_engine_event(Event::PeerFailure {
+            peer,
+            error: error.clone(),
+        });
+        assert_eq!(actor.peer_failures.get(&peer), Some(&error));
+
+        // A new connected generation on the same engine session clears it.
+        // (The engine only produces this while recovering from `Reconnecting`,
+        // not after the terminal `Failed`.)
+        if let Some(record) = actor.sessions.get_mut(peer) {
+            record.state = SessionState::Reconnecting;
+        }
+        actor.observe_engine_event(Event::PeerState {
+            peer,
+            state: SessionState::Connected,
+        });
+        assert_eq!(actor.peer_failures.get(&peer), None);
+
+        // A new pairing clears it.
+        actor.peer_failures.insert(peer, error.clone());
+        actor.sessions.records.insert(
+            peer,
+            PeerRecord {
+                state: SessionState::Failed,
+                ..PeerRecord::idle()
+            },
+        );
+        let started = actor.start_pairing(PairingStart {
+            peer,
+            kind: PromptKind::Invite,
+            invite: None,
+            roster: Vec::new(),
+            commit: None,
+            origin: PairingOrigin::Manual,
+            introduced_by: None,
+            reply: None,
+            success_prefix: Vec::new(),
+        });
+        assert!(started, "a failed peer is re-invitable");
+        assert_eq!(actor.peer_failures.get(&peer), None);
+
+        // A local disconnect clears it.
+        actor.peer_failures.insert(peer, error);
+        actor.sessions.records.insert(
+            peer,
+            PeerRecord {
+                state: SessionState::Failed,
+                ..PeerRecord::idle()
+            },
+        );
+        actor.close_peer(peer);
+        assert_eq!(actor.peer_failures.get(&peer), None);
+    }
+
+    #[test]
+    fn reconnect_exhausted_peer_is_still_a_bare_invite_candidate() {
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let peer = ip("10.77.0.2");
+        actor.sessions.records.insert(
+            peer,
+            PeerRecord {
+                state: SessionState::Failed,
+                ..PeerRecord::idle()
+            },
+        );
+        actor.peer_failures.insert(
+            peer,
+            NetError::Transport(TransportError::ReconnectExhausted),
+        );
+
+        let candidates = actor.invite_candidates().expect("candidates");
+        assert!(
+            candidates.iter().any(|candidate| candidate.peer == peer),
+            "a failed peer must be offered for manual re-pairing: {candidates:?}"
+        );
+    }
+
+    #[test]
     fn old_status_json_with_the_lumped_drop_counter_still_deserializes() {
         let (actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
         let mut legacy = serde_json::to_value(actor.status()).expect("serialize status");
@@ -7284,6 +7454,7 @@ level = "debug"
             reservations_synced: true,
             unpersisted: BTreeSet::new(),
             introduced_by: HashMap::new(),
+            peer_failures: HashMap::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
             intro_stats: IntroductionStatus::default(),

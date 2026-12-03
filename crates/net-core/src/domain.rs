@@ -409,6 +409,21 @@ pub enum Event {
         /// Why it left.
         reason: GoingAwayReason,
     },
+    /// A peer session reached a terminal failure in the data-plane engine
+    /// (ticket 050).
+    ///
+    /// Emitted next to the matching `PeerState { Failed }` and before the
+    /// generic [`Self::Error`] log event. It lets the actor record the specific
+    /// reason (for example [`crate::error::TransportError::ReconnectExhausted`])
+    /// in `status`, without turning it into a fabricated `PeerLeft`: a terminal
+    /// failure means "stop retrying until the user re-pairs", not "the peer
+    /// deliberately left".
+    PeerFailure {
+        /// Peer whose session failed.
+        peer: VirtualIp,
+        /// Terminal failure reason.
+        error: NetError,
+    },
     /// A reservation changed state or was merged from a peer.
     ReservationState {
         /// Owner/inviter.
