@@ -1,6 +1,15 @@
 # p2p-net 状态交接
 
-> 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
+> 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
+
+## 2026-12-03：票 038–039 完成（裸 invite 候选 + peer hostname，`feat/v0.1-rc6`，未发布）
+
+- 基线：`feat/v0.1-rc6` @ `f964576`；票 039 实现分支 `feat/039-peer-hostname`（`2b39864`、`aaf1040`），合并 `4d33361`；票 038 实现分支 `feat/038-invite-candidates`（`d4b130d`、`c93e074`），合并 `b7fe2a6`；两轴评审修复 `371d75f`，合并 `3ef80ab`（当前 tip）。未推送、未创建 tag/Release；票 038/039 已关闭，验收仍归票 015 真机。
+- 038：裸 `invite` 由 actor 两级解析候选——先本机 owner 的活跃 `Acknowledged` 预留（存在时绝不混入已配置成员），无此类预留时才用 `config.peers`；单候选自动复用，多候选列出地址/显示名/状态并要求显式选择，空行取消，已连接 peer 需二次确认；新增只读 `QueryInviteCandidates`，选择阶段不写预留/配置、不建会话、不分配地址，最终由 `Pair { peer, CreateInvite }` 复核。`invite <IP>` 行为不变；`peers` 未连接文案改为“已配置、当前未连接（可 invite 重新配对）”。
+- 039：启动读取 `/proc/sys/kernel/hostname`（trim、拒绝空/控制字符、截断 64 字符）；`ControlBody::Roster` 新增可选 `names` 映射（serde default，旧消息兼容），广播本机 hostname 与已知 peer 显示名，第三方可经 roster 学到；收到后仅在该 peer `label` 为空时持久化，绝不覆盖手写 label，写盘失败只告警；`PeerStatus.display_name`（serde default，旧快照兼容）；`peers`/`status`/invite 候选显示 `10.77.0.2 (fedora-vm)` 并始终保留 IP。名称仅显示，允许重名，不参与信任、路由、地址分配或成员判定；短凭证/回执/INVITE/REPLY 不含名称。
+- 评审修复：候选显示名统一走 `sys::sanitize_display_name`（与 peers/status 一致，拒绝控制字符/超长）；`peer_line`/`print_status` 共用状态行；删除重复零候选文案与不可达分支；移除冗余 `InviteCandidate.connected`（由 session 推导）；旧引擎不支持的提示不再被通用错误挡住；补取消/拒绝不建会话的决策测试。
+- 自动化（Linux x86_64，先 `source env.sh`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **492**（net-core 单元 354、net-cli 单元 109、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 未验证：真实双机/三机上的 hostname 展示与“断开后裸 invite 重连”、跨平台（Windows 主机名）与分区/重连场景，归票 015；本分支不发布。
 
 ## 2026-12-02：票 034–037 完成（`feat/v0.1-rc6`，未发布）
 

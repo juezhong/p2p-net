@@ -9,7 +9,10 @@ use net_core::actor::StatusSnapshot;
 use net_core::config::{NetworkConfig, VirtualIp};
 use net_core::control::ControlResponse;
 use net_core::credential::JoinReceipt;
-use net_core::domain::{Command as CoreCommand, Event, PairAction, PairingPrompt};
+use net_core::domain::{
+    Command as CoreCommand, Event, InviteCandidate, InviteCandidateKind, PairAction, PairingPrompt,
+    SessionState,
+};
 use net_core::error::{NetError, PairingError};
 use net_core::pairing::{address_mismatch_message, decode_envelope};
 use net_core::reservation::{ReservationState, ReserveMode};
@@ -167,17 +170,196 @@ fn auto_confirm(peer: VirtualIp) -> Result<(), String> {
     Ok(())
 }
 
-/// Bare `invite`: ask the actor to reuse the sole acknowledged reservation.
+/// Hint shown when the engine does not know `QueryInviteCandidates` (an older
+/// engine cannot decode the command; see `control::is_unsupported_request`).
+const OLD_ENGINE_HINT: &str =
+    "引擎未返回邀请候选（旧引擎可能不支持 QueryInviteCandidates）；请先停止旧引擎再启动新引擎";
+
+/// One bare-`invite` selection outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InviteChoice {
+    Selected(InviteCandidate),
+    Cancelled,
+}
+
+/// Short form used by the reuse line, e.g. `.2` in the fixed `/24`.
+fn short_address(peer: VirtualIp) -> String {
+    format!(".{}", peer.get().octets()[3])
+}
+
+/// Human label for the candidate's origin/state (ticket 038).
+fn candidate_kind_zh(candidate: &InviteCandidate) -> &'static str {
+    match candidate.kind {
+        InviteCandidateKind::Reservation => "半确认预留",
+        InviteCandidateKind::ConfiguredPeer => "已配置成员",
+    }
+}
+
+/// `10.77.0.2 (fedora-vm)` when a label exists, otherwise the address only.
+fn candidate_display(candidate: &InviteCandidate) -> String {
+    match candidate.label.as_deref() {
+        Some(label) if !label.trim().is_empty() => {
+            format!("{} ({})", candidate.peer, label.trim())
+        }
+        _ => candidate.peer.to_string(),
+    }
+}
+
+/// `半确认预留，已连接` — kind/state plus the live session state when relevant.
+fn candidate_status_zh(candidate: &InviteCandidate) -> String {
+    let mut parts = vec![candidate_kind_zh(candidate).to_string()];
+    if candidate.session == SessionState::Connected {
+        parts.push("已连接".to_string());
+    } else if candidate.session != SessionState::Idle {
+        parts.push(session_state_zh(candidate.session).to_string());
+    }
+    parts.join("，")
+}
+
+/// Map the user's input to a candidate.
 ///
-/// Ticket 034: the connection stage never allocates or recommends an address.
-/// The actor resolves the reservation from its live table; the CLI only prints
-/// the copy/paste INVITE text.
-pub(super) fn pair_create() -> Result<(), String> {
-    let response = send_command(CoreCommand::CreateNewInvite)?;
-    let texts = handle_response(&response)?;
-    let Some(peer) = texts.peer else {
-        return Err("引擎没有返回 INVITE".to_string());
+/// A single candidate is reused directly; several require an explicit 1-based
+/// index, and an empty/cancel input returns [`InviteChoice::Cancelled`]
+/// without selecting anything. `0` and out-of-range values are rejected
+/// instead of silently selecting the first entry (ticket 030/038).
+///
+/// The actor reports zero candidates as an error before the CLI gets here, so
+/// an empty slice selects nothing rather than duplicating that message.
+fn select_invite_candidate(
+    candidates: &[InviteCandidate],
+    input: &str,
+) -> Result<InviteChoice, String> {
+    let [only, rest @ ..] = candidates else {
+        return Ok(InviteChoice::Cancelled);
     };
+    if rest.is_empty() {
+        return Ok(InviteChoice::Selected(only.clone()));
+    }
+    if super::is_cancel_input(input) {
+        return Ok(InviteChoice::Cancelled);
+    }
+    let index = input
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| "无效序号".to_string())?;
+    let Some(index) = index.checked_sub(1) else {
+        return Err("无效序号：请从 1 开始".to_string());
+    };
+    candidates
+        .get(index)
+        .cloned()
+        .map(InviteChoice::Selected)
+        .ok_or_else(|| "无效序号：超出范围".to_string())
+}
+
+/// Whether the answer confirms re-pairing an already-connected peer.
+///
+/// Only an explicit yes confirms; empty, `n` and unknown input all decline.
+fn confirm_reconnect(candidate: &InviteCandidate, answer: &str) -> bool {
+    candidate.session != SessionState::Connected
+        || matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "是")
+}
+
+/// Address to start pairing for, or `None` when the user cancelled/declined.
+///
+/// This is the single gate before `Pair { peer, CreateInvite }`: a `None`
+/// result means the caller must return without sending anything, so a cancel
+/// cannot create a session or mutate files/reservations.
+fn pairing_target(candidate: &InviteCandidate, answer: &str) -> Option<VirtualIp> {
+    confirm_reconnect(candidate, answer).then_some(candidate.peer)
+}
+
+/// Ask for the extra confirmation an already-connected peer needs and return
+/// the address to pair; `None` means the reconnect was declined.
+fn confirm_connected_candidate(candidate: &InviteCandidate) -> Result<Option<VirtualIp>, String> {
+    let answer = if candidate.session == SessionState::Connected {
+        super::prompt(&format!(
+            "{} 当前已连接；重新配对会先断开现有会话。确认重新配对？[y/N]: ",
+            candidate_display(candidate)
+        ))?
+    } else {
+        String::new()
+    };
+    Ok(pairing_target(candidate, &answer))
+}
+
+/// Explain a `QueryInviteCandidates` reply that carried no candidates.
+///
+/// An older engine cannot decode the command and replies with an
+/// “invalid control request” internal error, so show the upgrade hint instead
+/// of that raw protocol text. A new engine with a real failure (for example
+/// zero candidates) already supplies the actionable actor error.
+fn no_candidates_error(error: Option<&NetError>) -> String {
+    match error {
+        Some(error) if net_core::control::is_unsupported_request(error) => {
+            OLD_ENGINE_HINT.to_string()
+        }
+        Some(error) => format!("引擎返回错误：{error}"),
+        None => OLD_ENGINE_HINT.to_string(),
+    }
+}
+
+/// Bare `invite`: ask the actor for candidates, let the user choose, then ask
+/// the actor to start the pairing for that choice.
+///
+/// Ticket 038: candidates are resolved by the actor (active local
+/// `Acknowledged` reservations first, otherwise configured peers). The CLI
+/// only displays and collects the choice; the final step is
+/// `Pair { peer, CreateInvite }`, so the actor revalidates it rather than
+/// trusting a stale CLI snapshot. Nothing here allocates a new address.
+pub(super) fn pair_create() -> Result<(), String> {
+    let response = send_command(CoreCommand::QueryInviteCandidates)?;
+    // A zero-candidate actor error is surfaced here with its actionable text;
+    // an older engine instead fails to decode the command (upgrade hint).
+    let Some(candidates) = response.invite_candidates else {
+        return Err(no_candidates_error(response.error.as_ref()));
+    };
+
+    // The actor reports zero candidates as an error, so a successful query
+    // always carries at least one; a defensive empty reply cancels.
+    let [only, rest @ ..] = candidates.as_slice() else {
+        println!("已取消，未创建配对会话。");
+        return Ok(());
+    };
+    let choice = if rest.is_empty() {
+        InviteChoice::Selected(only.clone())
+    } else {
+        println!("有多个候选可重新邀请，请选择：");
+        for (index, candidate) in candidates.iter().enumerate() {
+            println!(
+                "  {}) {}（{}）",
+                index + 1,
+                candidate_display(candidate),
+                candidate_status_zh(candidate)
+            );
+        }
+        let answer = super::prompt("序号（直接回车取消）: ")?;
+        select_invite_candidate(&candidates, &answer)?
+    };
+
+    let InviteChoice::Selected(candidate) = choice else {
+        println!("已取消，未创建配对会话。");
+        return Ok(());
+    };
+    println!(
+        "复用 {}（{}）",
+        short_address(candidate.peer),
+        candidate_kind_zh(&candidate)
+    );
+    // `None` means the connected-peer confirmation was declined: return before
+    // sending `Pair`, so no session is created and no file/reservation changes.
+    let Some(peer) = confirm_connected_candidate(&candidate)? else {
+        println!("已取消，未创建配对会话。");
+        return Ok(());
+    };
+
+    // The actor revalidates the selected address; the CLI never starts a
+    // session straight from its candidate snapshot.
+    let response = send_command(CoreCommand::Pair {
+        peer,
+        action: PairAction::CreateInvite,
+    })?;
+    let texts = handle_response(&response)?;
     if texts.invite.is_none() {
         return Err("引擎没有返回 INVITE".to_string());
     }
@@ -613,6 +795,206 @@ mod tests {
                 "{invalid:?} must be rejected"
             );
         }
+    }
+
+    fn invite_candidate(
+        peer: &str,
+        kind: InviteCandidateKind,
+        label: Option<&str>,
+        connected: bool,
+    ) -> InviteCandidate {
+        InviteCandidate {
+            peer: ip(peer),
+            kind,
+            reservation: match kind {
+                InviteCandidateKind::Reservation => Some(ReservationState::Acknowledged),
+                InviteCandidateKind::ConfiguredPeer => None,
+            },
+            session: if connected {
+                SessionState::Connected
+            } else {
+                SessionState::Idle
+            },
+            label: label.map(ToString::to_string),
+        }
+    }
+
+    #[test]
+    fn a_single_candidate_is_reused_without_a_prompt() {
+        let only = invite_candidate("10.77.0.2", InviteCandidateKind::Reservation, None, false);
+        assert_eq!(
+            select_invite_candidate(std::slice::from_ref(&only), ""),
+            Ok(InviteChoice::Selected(only.clone()))
+        );
+        // Even a non-selection input cannot change a single candidate.
+        assert_eq!(
+            select_invite_candidate(std::slice::from_ref(&only), "nope"),
+            Ok(InviteChoice::Selected(only)),
+        );
+    }
+
+    #[test]
+    fn multiple_candidates_require_an_explicit_choice_and_reject_zero_or_out_of_range() {
+        let candidates = vec![
+            invite_candidate(
+                "10.77.0.2",
+                InviteCandidateKind::Reservation,
+                Some("fedora-vm"),
+                false,
+            ),
+            invite_candidate(
+                "10.77.0.3",
+                InviteCandidateKind::ConfiguredPeer,
+                None,
+                false,
+            ),
+        ];
+        assert_eq!(
+            select_invite_candidate(&candidates, "1"),
+            Ok(InviteChoice::Selected(candidates[0].clone()))
+        );
+        assert_eq!(
+            select_invite_candidate(&candidates, " 2 "),
+            Ok(InviteChoice::Selected(candidates[1].clone()))
+        );
+        for invalid in ["0", "3", "-1", "nope"] {
+            assert!(
+                select_invite_candidate(&candidates, invalid).is_err(),
+                "{invalid:?} must not select anything"
+            );
+        }
+        for cancel in ["", "q", "quit", "exit"] {
+            assert_eq!(
+                select_invite_candidate(&candidates, cancel),
+                Ok(InviteChoice::Cancelled),
+                "{cancel:?} must cancel without selecting"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_candidates_select_nothing_instead_of_duplicating_the_actor_error() {
+        for input in ["", "1", "q"] {
+            assert_eq!(
+                select_invite_candidate(&[], input),
+                Ok(InviteChoice::Cancelled),
+                "{input:?} must select nothing when there are no candidates"
+            );
+        }
+    }
+
+    #[test]
+    fn no_candidates_error_keeps_the_actor_message_and_the_old_engine_hint() {
+        // A new engine's zero-candidate error is actionable and must survive.
+        let actor_error = NetError::Config(net_core::error::ConfigError::Reservation(
+            "本机没有可复用的已确认预留，也没有已配置成员".to_string(),
+        ));
+        let message = no_candidates_error(Some(&actor_error));
+        assert!(message.contains("没有已配置成员"), "{message}");
+        assert!(message.contains("引擎返回错误"), "{message}");
+        assert!(!message.contains("旧引擎可能不支持"), "{message}");
+
+        // An old engine cannot decode the command and must suggest upgrading.
+        let old_engine = NetError::Internal(
+            "invalid control request: unknown variant `query_invite_candidates`".to_string(),
+        );
+        assert!(no_candidates_error(Some(&old_engine)).contains("旧引擎可能不支持"));
+        assert!(no_candidates_error(None).contains("旧引擎可能不支持"));
+    }
+
+    #[test]
+    fn cancelling_selection_or_declining_reconnect_yields_no_pairing_target() {
+        let idle = invite_candidate(
+            "10.77.0.3",
+            InviteCandidateKind::ConfiguredPeer,
+            None,
+            false,
+        );
+        let connected =
+            invite_candidate("10.77.0.2", InviteCandidateKind::ConfiguredPeer, None, true);
+
+        // Cancelling a multi-selection selects nothing, so there is no target.
+        let candidates = [idle.clone(), connected.clone()];
+        assert_eq!(
+            select_invite_candidate(&candidates, ""),
+            Ok(InviteChoice::Cancelled)
+        );
+
+        // Declining the connected-peer confirmation yields no target, so the
+        // caller returns before `Pair` and nothing is mutated.
+        for decline in ["", "n", "no", "否"] {
+            assert_eq!(pairing_target(&connected, decline), None, "{decline:?}");
+        }
+        assert_eq!(pairing_target(&idle, ""), Some(idle.peer));
+        assert_eq!(pairing_target(&connected, "y"), Some(connected.peer));
+    }
+
+    #[test]
+    fn candidate_lines_show_address_label_kind_and_connected_state() {
+        let reservation = invite_candidate(
+            "10.77.0.2",
+            InviteCandidateKind::Reservation,
+            Some("fedora-vm"),
+            false,
+        );
+        assert_eq!(candidate_display(&reservation), "10.77.0.2 (fedora-vm)");
+        assert_eq!(candidate_status_zh(&reservation), "半确认预留");
+
+        let connected = invite_candidate(
+            "10.77.0.2",
+            InviteCandidateKind::Reservation,
+            Some("fedora-vm"),
+            true,
+        );
+        assert_eq!(candidate_status_zh(&connected), "半确认预留，已连接");
+
+        let configured = invite_candidate(
+            "10.77.0.3",
+            InviteCandidateKind::ConfiguredPeer,
+            None,
+            false,
+        );
+        assert_eq!(candidate_display(&configured), "10.77.0.3");
+        assert_eq!(candidate_status_zh(&configured), "已配置成员");
+
+        let empty_label = invite_candidate(
+            "10.77.0.4",
+            InviteCandidateKind::ConfiguredPeer,
+            Some("   "),
+            false,
+        );
+        assert_eq!(candidate_display(&empty_label), "10.77.0.4");
+
+        assert_eq!(short_address(ip("10.77.0.2")), ".2");
+    }
+
+    #[test]
+    fn connected_candidates_need_an_explicit_reconnect_confirmation() {
+        let connected =
+            invite_candidate("10.77.0.2", InviteCandidateKind::ConfiguredPeer, None, true);
+        for decline in ["", "n", "no", "否", "maybe"] {
+            assert!(
+                !confirm_reconnect(&connected, decline),
+                "{decline:?} must decline the re-pairing"
+            );
+        }
+        for accept in ["y", "YES", " 是 "] {
+            assert!(
+                confirm_reconnect(&connected, accept),
+                "{accept:?} must confirm the re-pairing"
+            );
+        }
+
+        let idle = invite_candidate(
+            "10.77.0.3",
+            InviteCandidateKind::ConfiguredPeer,
+            None,
+            false,
+        );
+        assert!(
+            confirm_reconnect(&idle, ""),
+            "an unconnected candidate needs no extra confirmation"
+        );
     }
 
     #[test]
