@@ -5,9 +5,16 @@ pub mod actor;
 pub mod address;
 pub mod config;
 pub mod config_init;
+/// Unix-only configuration path resolution (`XDG`/`sudo` caller). Windows
+/// clients receive an absolute data directory instead (SPEC §18.6.2).
+#[cfg(unix)]
 pub mod config_path;
 pub mod config_stage;
 pub mod config_store;
+/// Local Unix control socket. Double-gated: never compiled for Windows and
+/// only compiled when a Unix frontend (`net-cli`) enables `control-socket`
+/// (ticket 052, SPEC §18.4.1).
+#[cfg(all(unix, feature = "control-socket"))]
 pub mod control;
 pub mod credential;
 pub mod domain;
@@ -26,6 +33,6 @@ pub mod reservation;
 pub mod roster;
 pub mod sdk_link;
 pub mod sys;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod tun;
 pub(crate) mod util;

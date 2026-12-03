@@ -14,7 +14,8 @@ path = "src/main.rs"
 clap.workspace = true
 # Used for geteuid(), SIGTERM and the interactive CLI's process handling.
 libc.workspace = true
-net-core = { path = "../net-core" }
+# The CLI is the only consumer of the Unix control socket (ticket 052).
+net-core = { path = "../net-core", features = ["control-socket"] }
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

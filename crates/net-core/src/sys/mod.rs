@@ -1,7 +1,11 @@
 //! Small platform helpers shared by the core and its frontends.
 //!
-//! Keeping these in one place avoids each crate re-implementing the same
-//! `libc` call (for example `geteuid` for runtime/config path selection).
+//! Keeping these in one place avoids each crate re-implementing the same OS
+//! call. The Unix and Windows bodies live in `unix.rs`/`windows.rs`; everything
+//! that is genuinely platform-neutral (display-name sanitization) stays here.
+//!
+//! Ticket 052 split the Unix-only helpers out so `net-core` builds for Windows
+//! without `geteuid`, `/proc` or Unix file modes on the compile path.
 
 /// Maximum number of characters kept from a display name (ticket 039).
 ///
@@ -9,23 +13,19 @@
 /// readable and bounds a value learned from a peer.
 pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
 
-/// Effective user id of the current process.
-pub fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and does not access Rust memory.
-    unsafe { libc::geteuid() }
-}
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub(crate) use unix::fill_os_random;
+#[cfg(unix)]
+pub use unix::{effective_uid, local_hostname};
 
-/// Read this host's OS hostname for display only (ticket 039).
-///
-/// Linux exposes the hostname as a single line in
-/// `/proc/sys/kernel/hostname`. The value is trimmed, must be non-empty and
-/// free of control characters, and is capped at
-/// [`MAX_DISPLAY_NAME_CHARS`]. An unreadable or invalid value yields `None`;
-/// no fallback identity is invented.
-pub fn local_hostname() -> Option<String> {
-    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-    sanitize_display_name(&raw)
-}
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::fill_os_random;
+#[cfg(windows)]
+pub use windows::local_hostname;
 
 /// Trim and validate a display name.
 ///
@@ -66,12 +66,5 @@ mod tests {
             sanitize_display_name(&long),
             Some("a".repeat(MAX_DISPLAY_NAME_CHARS))
         );
-    }
-
-    #[test]
-    fn local_hostname_is_sanitized_proc_contents() {
-        let raw = std::fs::read_to_string("/proc/sys/kernel/hostname")
-            .expect("Linux exposes /proc/sys/kernel/hostname");
-        assert_eq!(local_hostname(), sanitize_display_name(&raw));
     }
 }

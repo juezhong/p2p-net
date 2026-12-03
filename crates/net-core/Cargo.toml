@@ -9,12 +9,14 @@ description = "Core configuration, domain and link abstractions for p2p-net"
 [features]
 # Exposes the in-memory `MockIo` packet source/sink for integration tests.
 test-util = []
+# Unix control socket (`net_core::control`). Enabled only by `net-cli`; the
+# Windows engine/GUI clients do not compile it (ticket 052, SPEC §18.4.1).
+control-socket = []
 
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
-libc.workspace = true
 p2p-sdk.workspace = true
 quinn.workspace = true
 serde.workspace = true
@@ -23,7 +25,18 @@ thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
+
+# Unix-only syscall helpers (`geteuid`, `getpwuid_r`, `flock`, ...) and the
+# Linux TUN device. Target-scoped so a Windows core build never links them.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 tun.workspace = true
+
+# Real Windows equivalents for the platform shims (ticket 052).
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 # Deterministic `tokio::time::pause`/`advance` for the reconnect-buffer tests
