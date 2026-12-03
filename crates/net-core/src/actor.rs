@@ -30,7 +30,8 @@ use crate::config_store::{write_peers_atomic, Owner};
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
 use crate::credential::{JoinNonce, JoinReceipt};
 use crate::domain::{
-    Command, EngineState, Event, PairAction, PairingOrigin, PairingPrompt, SessionState,
+    Command, EngineState, Event, InviteCandidate, InviteCandidateKind, PairAction, PairingOrigin,
+    PairingPrompt, SessionState,
 };
 use crate::engine::DataPlaneHandle;
 use crate::error::{ConfigError, NetError, PairingError};
@@ -184,6 +185,15 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Normalize a configured display label. Empty/whitespace labels render as the
+/// address only (ticket 038).
+fn normalized_label(label: Option<&str>) -> Option<String> {
+    label
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(ToString::to_string)
+}
+
 /// One config-stage address reservation shown by `status`/`peers`
 /// (ticket 033).
 ///
@@ -297,6 +307,8 @@ pub struct CommandOutcome {
     pub error: Option<NetError>,
     /// Status snapshot, only for `QueryStatus`.
     pub status: Option<StatusSnapshot>,
+    /// Read-only candidates, only for `QueryInviteCandidates` (ticket 038).
+    pub invite_candidates: Option<Vec<InviteCandidate>>,
 }
 
 impl CommandOutcome {
@@ -305,6 +317,7 @@ impl CommandOutcome {
             events,
             error: None,
             status: None,
+            invite_candidates: None,
         }
     }
 
@@ -313,6 +326,7 @@ impl CommandOutcome {
             events: Vec::new(),
             error: Some(error),
             status: None,
+            invite_candidates: None,
         }
     }
 }
@@ -497,6 +511,7 @@ impl ControlHandler for ActorHandle {
             events: outcome.events,
             error: outcome.error,
             status: outcome.status,
+            invite_candidates: outcome.invite_candidates,
         }
     }
 }
@@ -882,6 +897,16 @@ impl Actor {
                     status: Some(status),
                     ..CommandOutcome::default()
                 });
+            }
+            Command::QueryInviteCandidates => {
+                let outcome = match self.invite_candidates() {
+                    Ok(candidates) => CommandOutcome {
+                        invite_candidates: Some(candidates),
+                        ..CommandOutcome::default()
+                    },
+                    Err(error) => CommandOutcome::failure(error),
+                };
+                let _ = reply.send(outcome);
             }
         }
     }
@@ -1614,48 +1639,145 @@ impl Actor {
                 }
                 Err(ConfigError::PeerNotConfigured(peer.get()).into())
             }
-            None => {
-                // A corrupt reservation store must fail closed even though the
-                // connection stage allocates nothing: treating it as "no
-                // reservations" could reuse the wrong address.
-                if let Some(error) = &self.reservation_error {
-                    return Err(ConfigError::ReservationStore(error.clone()).into());
-                }
-                let mut active: Vec<&Reservation> = self
-                    .reservations
-                    .entries()
+            None => self.resolve_bare_invite(),
+        }
+    }
+
+    /// Read-only candidate set for a bare `invite` (ticket 038).
+    ///
+    /// Tier 1: active local `Acknowledged` reservations. When any exists they
+    /// are the only candidates and configured peers are never mixed in. An
+    /// `Offered` reservation is not a candidate until `reserve ack` confirms
+    /// it. Tier 2: with no such reservation, every configured peer (including
+    /// connected ones). Nothing here allocates or writes a file.
+    ///
+    /// A corrupt reservation store still fails closed: treating it as "no
+    /// reservations" could reuse the wrong address.
+    fn invite_candidates(&self) -> Result<Vec<InviteCandidate>, NetError> {
+        if let Some(error) = &self.reservation_error {
+            return Err(ConfigError::ReservationStore(error.clone()).into());
+        }
+        let mut acknowledged: Vec<&Reservation> = self
+            .reservations
+            .entries()
+            .iter()
+            .filter(|entry| entry.owner && entry.state == ReservationState::Acknowledged)
+            .collect();
+        if !acknowledged.is_empty() {
+            acknowledged.sort_by_key(|entry| entry.assigned);
+            return Ok(acknowledged
+                .into_iter()
+                .map(|entry| self.reservation_candidate(entry))
+                .collect());
+        }
+        Ok(self
+            .config
+            .peers
+            .iter()
+            .map(|peer| self.configured_candidate(peer))
+            .collect())
+    }
+
+    /// Resolve a bare `invite` to exactly one address, never choosing silently
+    /// when several candidates exist.
+    fn resolve_bare_invite(&self) -> Result<VirtualIp, NetError> {
+        let candidates = self.invite_candidates()?;
+        match candidates.as_slice() {
+            [] => Err(ConfigError::Reservation(self.no_invite_candidates_message()).into()),
+            [only] => Ok(only.peer),
+            many => {
+                let reservations = many
                     .iter()
-                    .filter(|entry| entry.owner && entry.is_active())
-                    .collect();
-                active.sort_by_key(|entry| entry.assigned);
-                match active.as_slice() {
-                    [] => Err(ConfigError::Reservation(
-                        "本机没有可复用的地址预留；连接阶段不分配地址。请先在 config 阶段执行 reserve 生成短入网凭证并 reserve ack 确认，再用 invite <IP> 复用该地址；对已配置 peer 可直接 invite <IP>"
-                            .to_string(),
-                    )
-                    .into()),
-                    [only] if only.state == ReservationState::Acknowledged => Ok(only.assigned),
-                    [only] => Err(ConfigError::Reservation(format!(
-                        "本机预留 {} 尚未确认（{}）；请先在 config 阶段执行 reserve ack 确认，或用 invite {} 显式复用该地址",
-                        only.assigned,
-                        only.state.as_str(),
-                        only.assigned
-                    ))
-                    .into()),
-                    many => {
-                        let list = many
-                            .iter()
-                            .map(|entry| format!("{} ({})", entry.assigned, entry.state.as_str()))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        Err(ConfigError::Reservation(format!(
-                            "本机有多个活跃预留：{list}；请用 invite <IP> 显式选择要复用的地址（reserve list / status 查看），连接阶段不会自动分配或选择"
-                        ))
-                        .into())
-                    }
-                }
+                    .all(|candidate| candidate.kind == InviteCandidateKind::Reservation);
+                let list = many
+                    .iter()
+                    .map(|candidate| match candidate.kind {
+                        InviteCandidateKind::Reservation => {
+                            let state = candidate
+                                .reservation
+                                .map(ReservationState::as_str)
+                                .unwrap_or("acknowledged");
+                            format!("{} ({state})", candidate.peer)
+                        }
+                        InviteCandidateKind::ConfiguredPeer => candidate.peer.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let scope = if reservations {
+                    "本机有多个活跃预留"
+                } else {
+                    "本机有多个已配置成员"
+                };
+                Err(ConfigError::Reservation(format!(
+                    "{scope}：{list}；请用 invite <IP> 显式选择要重新邀请的地址（reserve list / status 查看），连接阶段不会自动分配或选择"
+                ))
+                .into())
             }
         }
+    }
+
+    fn reservation_candidate(&self, entry: &Reservation) -> InviteCandidate {
+        let session = self.sessions.state(entry.assigned);
+        InviteCandidate {
+            peer: entry.assigned,
+            kind: InviteCandidateKind::Reservation,
+            reservation: Some(entry.state),
+            session,
+            connected: session == SessionState::Connected,
+            label: self.peer_label(entry.assigned),
+        }
+    }
+
+    fn configured_candidate(&self, peer: &PeerConfig) -> InviteCandidate {
+        let session = self.sessions.state(peer.virtual_ip);
+        InviteCandidate {
+            peer: peer.virtual_ip,
+            kind: InviteCandidateKind::ConfiguredPeer,
+            reservation: None,
+            session,
+            connected: session == SessionState::Connected,
+            label: normalized_label(peer.label.as_deref()),
+        }
+    }
+
+    /// Display name from the configured peer entry, if non-empty.
+    fn peer_label(&self, peer: VirtualIp) -> Option<String> {
+        self.config
+            .peers
+            .iter()
+            .find(|entry| entry.virtual_ip == peer)
+            .and_then(|entry| normalized_label(entry.label.as_deref()))
+    }
+
+    /// Zero-candidate error that names both supported paths (ticket 038).
+    fn no_invite_candidates_message(&self) -> String {
+        let mut offered: Vec<VirtualIp> = self
+            .reservations
+            .entries()
+            .iter()
+            .filter(|entry| entry.owner && entry.state == ReservationState::Offered)
+            .map(|entry| entry.assigned)
+            .collect();
+        offered.sort();
+        offered.dedup();
+        let offered_hint = if offered.is_empty() {
+            String::new()
+        } else {
+            let list = offered
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "本机预留 {list} 尚未确认（offered），不作为候选；请先在 config 阶段执行 reserve ack 确认回执。"
+            )
+        };
+        format!(
+            "{offered_hint}本机没有可复用的已确认预留，也没有已配置成员可重新邀请；\
+             新成员请先在 config 阶段执行 reserve 生成短入网凭证，并用 reserve ack 确认回执；\
+             已有成员请确认配置中已写入该 peer，或用 invite <IP> 显式复用已配置/预留地址。\
+             连接阶段不分配地址。"
+        )
     }
 
     /// Reject a new invitation when the persisted peers plus active
@@ -1911,6 +2033,7 @@ impl Actor {
                         events: success_prefix,
                         error: Some(error),
                         status: None,
+                        invite_candidates: None,
                     });
                 } else {
                     let _ = self.events.send(Event::Error(error));
@@ -2317,6 +2440,7 @@ impl Actor {
                                     events: prefix,
                                     error: Some(actionable.into()),
                                     status: None,
+                                    invite_candidates: None,
                                 });
                             }
                         }
@@ -4270,6 +4394,189 @@ level = "debug"
         );
 
         node.handle.shutdown().await;
+    }
+
+    #[test]
+    fn acknowledged_reservation_outranks_configured_peers_without_mixing() {
+        let config = test_config("10.77.0.1", &["10.77.0.3"]);
+        let (mut actor, _events) = bare_actor(config);
+        actor.reservations.merge(Reservation::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            JoinNonce::from_bytes([1; 8]),
+            ReservationState::Acknowledged,
+            true,
+            1,
+            0,
+        ));
+        // A second, still-Offered reservation is not a candidate at all.
+        actor.reservations.merge(Reservation::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.4"),
+            JoinNonce::from_bytes([4; 8]),
+            ReservationState::Offered,
+            true,
+            1,
+            0,
+        ));
+
+        let candidates = actor
+            .invite_candidates()
+            .expect("candidates resolve despite the configured peer");
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].peer, ip("10.77.0.2"));
+        assert_eq!(candidates[0].kind, InviteCandidateKind::Reservation);
+        assert_eq!(
+            candidates[0].reservation,
+            Some(ReservationState::Acknowledged)
+        );
+        assert_eq!(candidates[0].session, SessionState::Idle);
+        assert!(!candidates[0].connected);
+        assert_eq!(
+            candidates[0].label, None,
+            "the reserved address has no configured label"
+        );
+        assert_eq!(
+            actor.reuse_invite_address(None).unwrap(),
+            ip("10.77.0.2"),
+            "the configured `.3` peer must never be mixed into this tier"
+        );
+    }
+
+    #[test]
+    fn offered_only_reservation_is_not_a_bare_invite_candidate() {
+        let (mut actor, _events) = bare_actor(creator_config());
+        actor.reservations.merge(Reservation::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            JoinNonce::from_bytes([2; 8]),
+            ReservationState::Offered,
+            true,
+            1,
+            0,
+        ));
+
+        assert!(
+            actor.invite_candidates().unwrap().is_empty(),
+            "an Offered reservation is not a candidate until reserve ack"
+        );
+        let error = actor
+            .reuse_invite_address(None)
+            .expect_err("an Offered-only reservation cannot be reused by bare invite");
+        let message = error.to_string();
+        assert!(message.contains("尚未确认"), "{message}");
+        assert!(message.contains("reserve ack"), "{message}");
+        assert!(message.contains("没有已配置成员"), "{message}");
+    }
+
+    #[test]
+    fn candidate_query_marks_connected_configured_peers() {
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        let (mut actor, _events) = bare_actor(config);
+        actor.sessions.records.insert(
+            ip("10.77.0.2"),
+            PeerRecord {
+                state: SessionState::Connected,
+                ..PeerRecord::idle()
+            },
+        );
+
+        let candidates = actor.invite_candidates().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].kind, InviteCandidateKind::ConfiguredPeer);
+        assert_eq!(candidates[0].session, SessionState::Connected);
+        assert!(candidates[0].connected);
+    }
+
+    #[test]
+    fn bare_invite_uses_configured_peers_when_no_acknowledged_reservation_exists() {
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        let (actor, _events) = bare_actor(config);
+
+        let candidates = actor.invite_candidates().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].peer, ip("10.77.0.2"));
+        assert_eq!(candidates[0].kind, InviteCandidateKind::ConfiguredPeer);
+        assert_eq!(candidates[0].reservation, None);
+        assert_eq!(candidates[0].session, SessionState::Idle);
+        assert!(!candidates[0].connected);
+        assert_eq!(actor.reuse_invite_address(None).unwrap(), ip("10.77.0.2"));
+    }
+
+    #[test]
+    fn bare_invite_refuses_to_choose_between_multiple_configured_peers() {
+        let config = test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]);
+        let (actor, _events) = bare_actor(config);
+
+        assert_eq!(actor.invite_candidates().unwrap().len(), 2);
+        let error = actor
+            .reuse_invite_address(None)
+            .expect_err("several configured peers require an explicit choice");
+        let message = error.to_string();
+        assert!(message.contains("10.77.0.2"), "{message}");
+        assert!(message.contains("10.77.0.3"), "{message}");
+        assert!(message.contains("invite <IP>"), "{message}");
+        assert!(message.contains("多个已配置成员"), "{message}");
+    }
+
+    #[test]
+    fn zero_candidates_error_names_both_new_and_existing_member_paths() {
+        let (actor, _events) = bare_actor(creator_config());
+        assert!(actor.invite_candidates().unwrap().is_empty());
+
+        let error = actor
+            .reuse_invite_address(None)
+            .expect_err("there is nothing to invite");
+        let message = error.to_string();
+        assert!(message.contains("reserve ack"), "{message}");
+        assert!(message.contains("没有已配置成员"), "{message}");
+        assert!(message.contains("连接阶段不分配地址"), "{message}");
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[tokio::test]
+    async fn query_invite_candidates_is_read_only_and_carries_the_configured_label() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("query-candidates");
+        let path = dir.join("config.toml");
+        let config = NetworkConfig {
+            peers: vec![PeerConfig {
+                virtual_ip: ip("10.77.0.2"),
+                label: Some("fedora-vm".to_string()),
+            }],
+            ..creator_config()
+        };
+        seed_config_file(&path, &config);
+        let before = std::fs::read(&path).expect("config before query");
+        let node = spawn_node_persistent(&net, config, &path);
+
+        let outcome = node.handle.execute(Command::QueryInviteCandidates).await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let candidates = outcome
+            .invite_candidates
+            .expect("the query returns candidates");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].peer, ip("10.77.0.2"));
+        assert_eq!(candidates[0].kind, InviteCandidateKind::ConfiguredPeer);
+        assert_eq!(candidates[0].label.as_deref(), Some("fedora-vm"));
+        assert_eq!(candidates[0].session, SessionState::Idle);
+        assert!(!candidates[0].connected);
+
+        assert_eq!(
+            std::fs::read(&path).expect("config after query"),
+            before,
+            "a read-only candidate query must not rewrite the config"
+        );
+        let status = status_of(&node).await;
+        assert!(status.reservations.is_empty());
+        assert!(status
+            .peers
+            .iter()
+            .all(|peer| peer.state == SessionState::Idle));
+        assert!(outcome.events.is_empty());
+
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
@@ -6363,7 +6670,11 @@ level = "debug"
         let net = Arc::new(MockNet::default());
         let node = spawn_node_persistent(&net, creator_config(), &path);
 
-        for command in [Command::CreateNewInvite, Command::Reserve] {
+        for command in [
+            Command::CreateNewInvite,
+            Command::QueryInviteCandidates,
+            Command::Reserve,
+        ] {
             let outcome = node.handle.execute(command).await;
             assert!(
                 matches!(

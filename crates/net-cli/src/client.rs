@@ -477,9 +477,17 @@ fn peer_details(peer: &PeerStatus) -> String {
 }
 
 fn peer_line(peer: &PeerStatus) -> String {
+    if peer.state == SessionState::Idle {
+        // Ticket 038: a configured but idle peer can be re-invited; make that
+        // zero-argument path discoverable without implying trust.
+        return format!(
+            "peer {}: 已配置、当前未连接（可 invite 重新配对）",
+            peer.peer
+        );
+    }
     if peer.state != SessionState::Connected {
         return format!(
-            "peer {}: 未连接/未信任（{}）",
+            "peer {}: 已配置、当前未连接（{}）",
             peer.peer,
             session_state_zh(peer.state)
         );
@@ -599,13 +607,26 @@ pub(crate) fn print_status(snapshot: &StatusSnapshot) {
         snapshot.drop_unknown_destination, snapshot.drop_invalid
     );
     for peer in &snapshot.peers {
-        println!(
-            "peer {}: {}{}（{}）",
-            peer.peer,
-            session_state_zh(peer.state),
-            peer_details(peer),
-            origin_zh(peer)
-        );
+        if peer.state == SessionState::Idle {
+            println!(
+                "peer {}: 已配置、当前未连接（可 invite 重新配对）",
+                peer.peer
+            );
+        } else if peer.state != SessionState::Connected {
+            println!(
+                "peer {}: 已配置、当前未连接（{}）",
+                peer.peer,
+                session_state_zh(peer.state)
+            );
+        } else {
+            println!(
+                "peer {}: {}{}（{}）",
+                peer.peer,
+                session_state_zh(peer.state),
+                peer_details(peer),
+                origin_zh(peer)
+            );
+        }
         println!(
             "  发送 {} 包/{} 字节，接收 {} 包/{} 字节",
             peer.stats.sent_packets,
@@ -857,16 +878,22 @@ mod tests {
     }
 
     #[test]
-    fn peers_report_marks_every_non_connected_peer_as_untrusted() {
+    fn peers_report_marks_every_non_connected_peer_as_configured_and_reinvitable() {
         let report = peers_report(&snapshot());
         assert!(report.contains("peer 10.77.0.2: 已连接"), "{report}");
         assert!(report.contains("generation=3"), "{report}");
-        assert!(report.contains("未连接/未信任"), "{report}");
+        assert!(
+            report.contains("已配置、当前未连接（可 invite 重新配对）"),
+            "{report}"
+        );
         let unconnected = report
             .lines()
             .find(|line| line.contains("10.77.0.3"))
             .expect("idle peer is listed");
-        assert!(unconnected.contains("未连接/未信任（空闲）"), "{report}");
+        assert!(
+            unconnected.contains("已配置、当前未连接（可 invite 重新配对）"),
+            "{report}"
+        );
         assert!(!unconnected.contains("已连接"), "{report}");
     }
 
