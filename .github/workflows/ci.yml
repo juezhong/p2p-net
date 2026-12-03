@@ -69,3 +69,51 @@ jobs:
       - name: Check net-cli for Windows (informational)
         run: cargo check -p net-cli --target x86_64-pc-windows-msvc
         continue-on-error: true
+
+  # Ticket 057: the first Windows Tauri vertical slice. This is the build gate
+  # for the GUI (a Linux host cannot build Tauri without webkit2gtk). It does
+  # not prove HKCU writes, window behavior or real UAC; those are ticket 063.
+  windows-gui:
+    name: Windows GUI (build + tests)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci --prefix gui
+
+      - name: Build frontend
+        run: npm run build --prefix gui
+
+      - name: Frontend state-machine tests
+        run: npm test --prefix gui
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo (GUI workspace)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "gui -> target"
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path gui/Cargo.toml --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --manifest-path gui/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: GUI core tests
+        run: cargo test --manifest-path gui/Cargo.toml -p p2p-net-gui-core
+
+      - name: Build GUI
+        run: cargo build --manifest-path gui/Cargo.toml -p p2p-net-gui
