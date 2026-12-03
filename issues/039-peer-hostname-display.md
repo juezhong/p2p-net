@@ -1,7 +1,7 @@
 ---
 id: 039
 title: 记录并显示 peer 的 hostname
-status: open
+status: closed
 blocked_by: []
 blocks: [015]
 assignee: Claude Code
@@ -49,3 +49,11 @@ rc.7 真机测试中，A 只能看到 `peer 10.77.0.2`。用户希望在 `invite
 
 - 与票 038 配套；038 的候选列表使用本票的显示名。
 - 不改短凭证/回执格式；不改“无自动过期/无租约”。
+
+## Resolution
+
+- 分支：`feat/039-peer-hostname`；提交 `2b39864`（hostname 读取、控制面交换、持久化与显示）、`aaf1040`（STATUS 记录）；合并 `4d33361` 合入 `feat/v0.1-rc6`。
+- 结果：启动读取 `/proc/sys/kernel/hostname` 并净化；`ControlBody::Roster` 增加可选 `names` 映射（serde default），广播本机与已知 peer 名称，第三方可经 roster 学到；仅在 `PeerConfig.label` 为空时持久化，绝不覆盖手写 label，写盘失败 fail-soft；`PeerStatus.display_name`（serde default）与 `peers`/`status`/invite 候选统一显示 `10.77.0.2 (fedora-vm)`，始终保留 IP；名称仅显示，允许重名，不参与信任、路由、地址分配或成员判定。
+- 审查修复：`371d75f`（合并 `3ef80ab`）让 invite 候选与 peers/status 使用同一净化规则，拒绝控制字符/超长 label 回显。
+- 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 492，0 failed / 0 ignored。
+- 残余：恶意已认证 peer 可为其第三方成员伪造显示名（设计允许，仅显示）；写盘失败时内存显示名与磁盘暂时不一致（后续成功写盘会持久化）；hostname 来源为 Linux `/proc`，其他本机平台不发送名称；真实双机 hostname 展示仍归票 015。

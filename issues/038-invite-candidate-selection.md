@@ -1,7 +1,7 @@
 ---
 id: 038
 title: 裸 invite 优先活跃预留并列出候选
-status: open
+status: closed
 blocked_by: []
 blocks: [015]
 assignee: Claude Code
@@ -72,3 +72,11 @@ A 已有持久成员 `.2`，但必须手输 `invite 10.77.0.2` 才能重新配�
 
 - 与票 039 配套：039 提供显示名；038 在名称为空时只显示 IP。
 - 不改“无自动过期/无租约”；真实双机回归仍归票 015。
+
+## Resolution
+
+- 分支：`feat/038-invite-candidates`；提交 `d4b130d`（actor 两级候选解析与 CLI 选择）、`c93e074`（零候选查询返回 actor 可操作错误）；合并 `b7fe2a6` 合入 `feat/v0.1-rc6`。
+- 结果：裸 `invite` 先取本机 owner 的活跃 `Acknowledged` 预留（存在时不混入已配置成员），无此类预留才取 `config.peers`；单候选自动复用，多候选编号列出地址/显示名/类型/状态并要求显式选择，空行取消，已连接 peer 需二次确认；新增只读 `Command::QueryInviteCandidates`，选择阶段不写 `reservations.toml`/`config.toml`、不建会话、不分配地址，最终 `Pair { peer, CreateInvite }` 由 actor 复核；`invite <IP>` 与未配置地址拒绝行为不变。
+- 审查修复：`371d75f`（合并 `3ef80ab`）统一候选显示名净化、去除重复状态行/零候选文案与冗余字段、补齐旧引擎提示与取消/拒绝决策测试。
+- 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 492，0 failed / 0 ignored。
+- 残余：新 CLI 裸 `invite` 依赖 `QueryInviteCandidates`，旧引擎需先停止（SPEC/README 已注明）；候选快照与最终 `Pair` 之间若候选消失，由 actor 复核报错；真实双机 rc.7 场景（B 断开后裸 `invite` 重连）仍归票 015。
