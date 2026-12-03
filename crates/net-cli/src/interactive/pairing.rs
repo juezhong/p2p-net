@@ -102,49 +102,89 @@ fn handle_response(response: &ControlResponse) -> Result<PairingTexts, String> {
     Ok(texts)
 }
 
-fn peer_display(peer: &net_core::actor::PeerStatus) -> String {
-    match peer.display_name.as_deref() {
-        Some(name) if !name.trim().is_empty() => format!("{} ({})", peer.peer, name.trim()),
-        _ => peer.peer.to_string(),
+/// One bare-`disconnect` candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisconnectCandidate {
+    peer: VirtualIp,
+    display_name: Option<String>,
+    /// Real session state for a configured peer. `None` means the engine
+    /// reported the peer as connected-but-unpersisted, and the status snapshot
+    /// carries no session state for that address.
+    state: Option<SessionState>,
+}
+
+impl DisconnectCandidate {
+    fn from_peer(peer: &net_core::actor::PeerStatus) -> Self {
+        Self {
+            peer: peer.peer,
+            display_name: peer.display_name.clone(),
+            state: Some(peer.state),
+        }
+    }
+
+    fn unpersisted(peer: VirtualIp) -> Self {
+        Self {
+            peer,
+            display_name: None,
+            state: None,
+        }
+    }
+
+    /// `10.77.0.2 (name)` when a local alias exists, otherwise the IP.
+    fn display(&self) -> String {
+        match self.display_name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => format!("{} ({name})", self.peer),
+            _ => self.peer.to_string(),
+        }
+    }
+
+    /// The real session state when known, otherwise the fallback that makes a
+    /// connected-but-unpersisted peer unmistakable.
+    fn state_text_zh(&self) -> &'static str {
+        match self.state {
+            Some(state) => session_state_zh(state),
+            None => "已连接但未持久化",
+        }
     }
 }
 
-/// Session states a bare `disconnect` may close (ticket 042).
+/// Live snapshot peers that can be disconnected right now, in snapshot order,
+/// followed by connected-but-unpersisted peers (ticket 042).
 ///
-/// `Idle`/`Closed`/`Pairing` have nothing to disconnect; `Failed` is terminal
-/// but still owns a session record and must be disconnectable.
-fn is_active_session(state: SessionState) -> bool {
-    matches!(
-        state,
-        SessionState::Connecting
-            | SessionState::Connected
-            | SessionState::Reconnecting
-            | SessionState::Failed
-    )
-}
-
-/// Live snapshot peers that can be disconnected right now, in snapshot order.
-///
-/// This never consults the CLI's startup `NetworkConfig` (ticket 041/042).
-fn disconnectable_peers(peers: &[net_core::actor::PeerStatus]) -> Vec<net_core::actor::PeerStatus> {
-    peers
+/// Unpersisted peers connected successfully but their address-book write
+/// failed; they are active sessions and must not be hidden from bare
+/// `disconnect`. The snapshot carries only their addresses, so they are
+/// labelled “已连接但未持久化” instead of a session state. This never consults
+/// the CLI's startup `NetworkConfig` (ticket 041/042).
+fn disconnectable_candidates(
+    peers: &[net_core::actor::PeerStatus],
+    unpersisted: &[VirtualIp],
+) -> Vec<DisconnectCandidate> {
+    let mut candidates: Vec<DisconnectCandidate> = peers
         .iter()
-        .filter(|peer| is_active_session(peer.state))
-        .cloned()
-        .collect()
+        .filter(|peer| peer.state.is_active_session())
+        .map(DisconnectCandidate::from_peer)
+        .collect();
+    for peer in unpersisted {
+        if candidates.iter().any(|candidate| candidate.peer == *peer) {
+            continue;
+        }
+        candidates.push(DisconnectCandidate::unpersisted(*peer));
+    }
+    candidates
 }
 
 /// One numbered `IP (name): state` line per active session.
-fn render_disconnect_candidates(peers: &[net_core::actor::PeerStatus]) -> String {
-    peers
+fn render_disconnect_candidates(candidates: &[DisconnectCandidate]) -> String {
+    candidates
         .iter()
         .enumerate()
-        .map(|(index, peer)| {
+        .map(|(index, candidate)| {
             format!(
                 "  {}) {}: {}",
                 index + 1,
-                peer_display(peer),
-                session_state_zh(peer.state)
+                candidate.display(),
+                candidate.state_text_zh()
             )
         })
         .collect::<Vec<_>>()
@@ -164,24 +204,25 @@ enum PeerChoice {
 /// input selects nothing; zero, out-of-range and non-numeric input is an error
 /// and disconnects nothing (ticket 030/042).
 fn select_disconnect_peer(
-    peers: &[net_core::actor::PeerStatus],
+    candidates: &[DisconnectCandidate],
     input: &str,
 ) -> Result<PeerChoice, String> {
-    if peers.is_empty() {
+    if candidates.is_empty() {
         return Err("当前没有可断开的活动会话。".to_string());
     }
     if super::is_cancel_input(input) {
         return Ok(PeerChoice::Cancelled);
     }
-    select_peer_by_index(peers, input).map(PeerChoice::Selected)
+    select_disconnect_by_index(candidates, input).map(PeerChoice::Selected)
 }
 
-/// Map a 1-based menu choice to a peer, rejecting `0` and out-of-range values.
+/// Map a 1-based menu choice to a candidate, rejecting `0` and out-of-range
+/// values.
 ///
 /// Ticket 030 fixes the old `saturating_sub(1)`, which silently turned `0`
 /// into the first peer.
-fn select_peer_by_index(
-    peers: &[net_core::actor::PeerStatus],
+fn select_disconnect_by_index(
+    candidates: &[DisconnectCandidate],
     choice: &str,
 ) -> Result<VirtualIp, String> {
     let index = choice
@@ -191,9 +232,9 @@ fn select_peer_by_index(
     let Some(index) = index.checked_sub(1) else {
         return Err("无效序号：请从 1 开始".to_string());
     };
-    peers
+    candidates
         .get(index)
-        .map(|peer| peer.peer)
+        .map(|candidate| candidate.peer)
         .ok_or_else(|| "无效序号：超出范围".to_string())
 }
 
@@ -432,14 +473,10 @@ pub(super) fn pair_create() -> Result<(), String> {
 
 /// Resolve `<IP|名称>` against the engine's live status snapshot.
 ///
-/// An IP is accepted without a round trip. A name always comes from the live
-/// snapshot: the CLI never resolves against its startup config (ticket 041).
+/// Delegates to the one shared resolver used by the subcommands as well
+/// (ticket 041/042); the CLI never resolves against its startup config.
 pub(super) fn resolve_target(target: &str) -> Result<VirtualIp, String> {
-    if let Some(peer) = crate::names::parse_virtual_ip(target) {
-        return Ok(peer);
-    }
-    let snapshot = fetch_snapshot()?;
-    crate::names::resolve_peer_target(&snapshot, target)
+    client::resolve_target(target)
 }
 
 /// `invite <IP|名称>`: reuse the configured or already reserved address.
@@ -792,7 +829,7 @@ fn handle_reservation_response(response: &ControlResponse) -> Result<(), String>
 /// after startup is still visible (tickets 041/042).
 pub(super) fn disconnect() -> Result<(), String> {
     let snapshot = fetch_snapshot()?;
-    let active = disconnectable_peers(&snapshot.peers);
+    let active = disconnectable_candidates(&snapshot.peers, &snapshot.unpersisted_peers);
     if active.is_empty() {
         return Err("当前没有可断开的活动会话。".to_string());
     }
@@ -831,14 +868,7 @@ pub(super) fn rename_peer(target: &str, label: Option<String>) -> Result<(), Str
         label: requested.clone(),
     })?;
     handle_response(&response)?;
-    match requested {
-        Some(raw) => {
-            let name = net_core::sys::sanitize_display_name(&raw)
-                .unwrap_or_else(|| raw.trim().to_string());
-            println!("peer {peer}: 本机名称已设为 {name}（仅本机显示，不是身份）");
-        }
-        None => println!("peer {peer}: 已清除本机名称；对端下一次 roster 可能重新填入 hostname"),
-    }
+    client::print_rename_outcome(peer, requested.as_deref());
     Ok(())
 }
 
@@ -902,10 +932,6 @@ mod tests {
         }
     }
 
-    fn peer_status(address: &str) -> net_core::actor::PeerStatus {
-        peer_with_state(address, SessionState::Idle)
-    }
-
     fn peer_with_state(address: &str, state: SessionState) -> net_core::actor::PeerStatus {
         net_core::actor::PeerStatus {
             peer: ip(address),
@@ -923,15 +949,22 @@ mod tests {
 
     #[test]
     fn selection_rejects_zero_and_out_of_range_indexes() {
-        let peers = vec![peer_status("10.77.0.1"), peer_status("10.77.0.2")];
-        assert_eq!(select_peer_by_index(&peers, "1").unwrap(), ip("10.77.0.1"));
+        let peers = vec![
+            peer_with_state("10.77.0.1", SessionState::Connected),
+            peer_with_state("10.77.0.2", SessionState::Connected),
+        ];
+        let candidates = disconnectable_candidates(&peers, &[]);
         assert_eq!(
-            select_peer_by_index(&peers, " 2 ").unwrap(),
+            select_disconnect_by_index(&candidates, "1").unwrap(),
+            ip("10.77.0.1")
+        );
+        assert_eq!(
+            select_disconnect_by_index(&candidates, " 2 ").unwrap(),
             ip("10.77.0.2")
         );
         for invalid in ["0", "3", "-1", "nope", ""] {
             assert!(
-                select_peer_by_index(&peers, invalid).is_err(),
+                select_disconnect_by_index(&candidates, invalid).is_err(),
                 "{invalid:?} must be rejected"
             );
         }
@@ -947,11 +980,14 @@ mod tests {
     }
 
     #[test]
-    fn peer_display_keeps_the_ip_and_adds_the_local_name() {
-        let mut peer = peer_status("10.77.0.2");
-        assert_eq!(peer_display(&peer), "10.77.0.2");
+    fn candidate_display_keeps_the_ip_and_adds_the_local_name() {
+        let mut peer = peer_with_state("10.77.0.2", SessionState::Connected);
+        assert_eq!(DisconnectCandidate::from_peer(&peer).display(), "10.77.0.2");
         peer.display_name = Some("老王".to_string());
-        assert_eq!(peer_display(&peer), "10.77.0.2 (老王)");
+        assert_eq!(
+            DisconnectCandidate::from_peer(&peer).display(),
+            "10.77.0.2 (老王)"
+        );
     }
 
     fn invite_candidate(
@@ -1140,7 +1176,7 @@ mod tests {
             peer_with_state("10.77.0.7", SessionState::Pairing),
             peer_with_state("10.77.0.8", SessionState::Closed),
         ];
-        let active = disconnectable_peers(&peers);
+        let active = disconnectable_candidates(&peers, &[]);
         assert_eq!(
             active.iter().map(|peer| peer.peer).collect::<Vec<_>>(),
             vec![
@@ -1155,8 +1191,10 @@ mod tests {
 
     #[test]
     fn a_single_active_session_still_requires_an_explicit_choice() {
-        let mut active =
-            disconnectable_peers(&[peer_with_state("10.77.0.2", SessionState::Connected)]);
+        let mut active = disconnectable_candidates(
+            &[peer_with_state("10.77.0.2", SessionState::Connected)],
+            &[],
+        );
         active[0].display_name = Some("老王".to_string());
 
         let text = render_disconnect_candidates(&active);
@@ -1185,11 +1223,14 @@ mod tests {
 
     #[test]
     fn zero_active_sessions_is_a_clear_error_without_config_init_guidance() {
-        let active = disconnectable_peers(&[
-            peer_with_state("10.77.0.2", SessionState::Idle),
-            peer_with_state("10.77.0.3", SessionState::Pairing),
-            peer_with_state("10.77.0.4", SessionState::Closed),
-        ]);
+        let active = disconnectable_candidates(
+            &[
+                peer_with_state("10.77.0.2", SessionState::Idle),
+                peer_with_state("10.77.0.3", SessionState::Pairing),
+                peer_with_state("10.77.0.4", SessionState::Closed),
+            ],
+            &[],
+        );
         assert!(active.is_empty());
         let error = select_disconnect_peer(&active, "").unwrap_err();
         assert!(error.contains("没有可断开的活动会话"), "{error}");
@@ -1200,11 +1241,45 @@ mod tests {
     /// supplies the active peer, with no `NetworkConfig` involved.
     #[test]
     fn the_live_snapshot_supplies_an_active_peer_without_startup_config() {
-        let active = disconnectable_peers(&[peer_with_state("10.77.0.2", SessionState::Connected)]);
+        let active = disconnectable_candidates(
+            &[peer_with_state("10.77.0.2", SessionState::Connected)],
+            &[],
+        );
         assert_eq!(
             select_disconnect_peer(&active, "1"),
             Ok(PeerChoice::Selected(ip("10.77.0.2")))
         );
+    }
+
+    /// Ticket 042 follow-up: a peer that connected but whose config write
+    /// failed is still an active session and must appear in the bare
+    /// `disconnect` list, with an unmistakable fallback label.
+    #[test]
+    fn connected_but_unpersisted_peers_are_disconnect_candidates() {
+        let active = disconnectable_candidates(
+            &[peer_with_state("10.77.0.2", SessionState::Connected)],
+            &[ip("10.77.0.4")],
+        );
+        let text = render_disconnect_candidates(&active);
+        assert!(text.contains("1) 10.77.0.2: 已连接"), "{text}");
+        assert!(
+            text.contains("2) 10.77.0.4: 已连接但未持久化"),
+            "an unpersisted active peer must be labelled clearly: {text}"
+        );
+        assert_eq!(
+            select_disconnect_peer(&active, "2"),
+            Ok(PeerChoice::Selected(ip("10.77.0.4")))
+        );
+    }
+
+    #[test]
+    fn unpersisted_peers_do_not_duplicate_a_peer_already_listed() {
+        let active = disconnectable_candidates(
+            &[peer_with_state("10.77.0.2", SessionState::Connected)],
+            &[ip("10.77.0.2")],
+        );
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].state_text_zh(), "已连接");
     }
 
     #[test]
