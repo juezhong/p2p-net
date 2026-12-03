@@ -50,6 +50,8 @@
 | [035](035-config-mode-reserve.md) | UX：config 模式凭证与离线冲突防护 |
 | [036](036-reserve-cli-syntax-and-help.md) | UX：reserve 语法、帮助与严格分阶段文案 |
 | [037](037-simplify-pairing-flow.md) | UX：简化配对流程（严格分阶段） |
+| [038](038-invite-candidate-selection.md) | UX：裸 invite 优先预留并列出候选 |
+| [039](039-peer-hostname-display.md) | UX：记录并显示 peer hostname |
 
 ## SDK 基线
 
