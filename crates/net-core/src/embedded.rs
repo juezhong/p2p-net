@@ -363,6 +363,12 @@ impl EngineHandle {
         }
     }
 
+    /// Force the sequence-exhaustion path (tests only).
+    #[cfg(test)]
+    pub(crate) fn exhaust_event_sequence_for_test(&self) {
+        self.actor.emitter().exhaust_for_test();
+    }
+
     /// Atomically paired status and event sequence.
     ///
     /// If the actor has already stopped, a `Stopped` snapshot with the last
@@ -1001,6 +1007,34 @@ mod tests {
             serde_json::to_value(&result).unwrap()["events"],
             serde_json::Value::Null
         );
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn event_sequence_exhaustion_stops_the_engine_without_wrapping() {
+        let (engine, _provider) = start_engine(creator_config()).await;
+        let handle = engine.handle();
+        let (_baseline, mut events) = engine.subscribe().await;
+
+        handle.exhaust_event_sequence_for_test();
+
+        let mut stopped = false;
+        for _ in 0..200 {
+            if engine.snapshot().await.status.engine == EngineState::Stopped {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(stopped, "sequence exhaustion stops the engine");
+
+        // Exhaustion cannot assign a sequence, so no wrapped or partial event
+        // may appear on the sequenced stream.
+        match events.try_recv() {
+            Ok(event) => panic!("no sequenced event after exhaustion: {event:?}"),
+            Err(TryRecvError::Empty | TryRecvError::Closed) => {}
+            Err(TryRecvError::Lagged(_)) => panic!("test receiver must not lag"),
+        }
         engine.shutdown().await;
     }
 

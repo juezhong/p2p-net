@@ -240,6 +240,13 @@ impl EventEmitter {
     pub(crate) fn is_exhausted_for_test(&self) -> bool {
         self.inner.exhausted.load(Ordering::SeqCst)
     }
+
+    /// Force the exhaustion path without allocating `u64::MAX` events.
+    #[cfg(test)]
+    pub(crate) fn exhaust_for_test(&self) {
+        *lock(&self.inner.next) = None;
+        self.exhausted();
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

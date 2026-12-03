@@ -17,7 +17,7 @@
 - 事件：actor 与数据面共用一个 `EventEmitter`；`Seq` 从 1 开始、0 为基线，在 actor 序列化点分配，`checked_add` 到顶发 `Internal("event sequence exhausted")` 并停引擎；线路编码为十进制字符串。`snapshot()` 在序号锁内生成状态，`subscribe()` 先注册再取快照；`Lagged` 不重放，重订阅即新基线。
 - 兼容：Linux CLI 继续使用 `ActorHandle::subscribe()` 的裸 `Event` 通道；新增事件（凭证、预留状态、`Connected` 等仅存在于命令结果的事件）只进入序号通道，不改变 CLI 输出/退出码/配置格式。`send(Start/Stop)` 返回 `engine.lifecycle_command`；`CommandResult` 不含 events，仅 `QueryStatus` 返回快照。
 - 错误：`UiError { code, category, message_zh, detail }` 与 `NetError::ui()`；`detail` 复用 `Redaction`，稳定码按 SPEC §18.4.4（如 `tun.permission`、`transport.no_direct_path`、`engine.runtime_fatal`）。
-- 测试：新增 `MockTunProvider`（复用 `io_mock`）与 17 个 facade 用例，覆盖启动失败回滚、shutdown 幂等/顺序、序号连续与 `u64::MAX` 边界、快照原子性、`Lagged` 重订阅、`instance_id` 重置、生命周期命令拒绝、离线预留前置条件、原子配置写；net-core 单元用例 446。自动化全绿：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
+- 测试：新增 `MockTunProvider`（复用 `io_mock`）与 18 个 facade 用例，覆盖启动失败回滚、shutdown 幂等/顺序、序号连续与 `u64::MAX` 边界及耗尽停引擎、快照原子性、`Lagged` 重订阅、`instance_id` 重置、生命周期命令拒绝、离线预留前置条件、原子配置写；net-core 单元用例 447。自动化全绿：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
 - Windows 编译：`x86_64-pc-windows-gnu` 代理 `cargo check -p net-core` 通过（CARGO_TARGET_DIR 隔离）；MSVC 本机仍受 `ring`/`lib.exe` 限制，由 `windows-check` CI 覆盖。
 - 未交付/未验证：本票不实现 Wintun、`net-engine`、命名管道、GUI 或 UAC；`EngineOptions.config_store` 目前为运行时提供绝对配置路径（文件写仍走既有原子写助手），自定义非文件存储的运行时接线留给 054/055；无任何 Windows 真机证据。
 
