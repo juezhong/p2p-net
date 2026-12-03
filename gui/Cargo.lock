@@ -2534,12 +2534,15 @@ dependencies = [
  "quinn",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
  "tracing",
  "tun",
  "windows-sys 0.61.2",
+ "wintun-bindings",
 ]
 
 [[package]]
