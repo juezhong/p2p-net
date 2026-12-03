@@ -78,7 +78,7 @@ impl MockControls {
     }
 
     /// Exhaust the reconnect terminal window (ticket 050).
-    pub fn exhaust(&self) {
+    pub fn exhaust_reconnect_window(&self) {
         let generation = self.generation.load(Ordering::SeqCst);
         self.state
             .send_replace(LinkState::ReconnectExhausted { generation });

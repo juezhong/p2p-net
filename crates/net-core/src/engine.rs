@@ -854,15 +854,23 @@ fn fail_peer(context: &PeerContext, error: NetError, last_session: &mut SessionS
             state: SessionState::Failed,
         },
     );
-    // Carry the specific terminal reason so the actor's `status` can explain
-    // it; `Event::Error` remains the generic log/stream event (ticket 050).
-    send_event(
-        &context.events,
-        Event::PeerFailure {
-            peer: context.peer,
-            error: error.clone(),
-        },
-    );
+    // Only reconnect exhaustion gets the specific terminal reason: it is the
+    // one failure whose actionable next step ("the peer may have restarted;
+    // pair again") differs from the generic `Failed` text. `Event::Error`
+    // remains the generic log/stream event for every terminal failure
+    // (ticket 050).
+    if matches!(
+        &error,
+        NetError::Transport(TransportError::ReconnectExhausted)
+    ) {
+        send_event(
+            &context.events,
+            Event::PeerFailure {
+                peer: context.peer,
+                error: error.clone(),
+            },
+        );
+    }
     send_event(&context.events, Event::Error(error));
 }
 
@@ -1575,6 +1583,21 @@ mod tests {
         .expect("failure events were not broadcast")
     }
 
+    /// Drain queued broadcast events and collect `PeerFailure` reasons.
+    ///
+    /// Stops at the currently queued events; a `PeerFailure` is always sent
+    /// before the terminal `Error`, so draining after [`wait_for_failure`]
+    /// observes the whole terminal sequence.
+    fn drain_peer_failures(events: &mut broadcast::Receiver<Event>) -> Vec<NetError> {
+        let mut failures = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Event::PeerFailure { error, .. } = event {
+                failures.push(error);
+            }
+        }
+        failures
+    }
+
     async fn wait_for_task_exit(plane: &DataPlaneHandle, peer: VirtualIp) {
         wait_for(|| {
             !plane
@@ -1790,6 +1813,53 @@ mod tests {
         plane.shutdown().await;
     }
 
+    /// Ticket 050 review: only reconnect exhaustion has an actionable
+    /// "pair again" reason; the generic terminal failures stay `Error`-only.
+    #[tokio::test]
+    async fn link_closed_failure_does_not_broadcast_peer_failure() {
+        let peer = vip(PEER);
+        let config_1 = config(LOCAL, 1160, &[PEER]);
+        let io = MockIo::new();
+        let (plane, mut events) = plane(&config_1, &io);
+        let (link, _peer_link, controls, _peer_controls) = MockLink::pair(1160);
+        plane.add_peer(peer, Box::new(link));
+
+        controls.fail();
+        assert_eq!(
+            wait_for_failure(&mut events).await,
+            NetError::Transport(TransportError::LinkClosed)
+        );
+        wait_for_task_exit(&plane, peer).await;
+        assert!(
+            drain_peer_failures(&mut events).is_empty(),
+            "a generic link failure must not populate `last_failure`"
+        );
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mtu_failure_does_not_broadcast_peer_failure() {
+        let peer = vip(PEER);
+        let config_1 = config(LOCAL, 1160, &[PEER]);
+        let io = MockIo::new();
+        let (plane, mut events) = plane(&config_1, &io);
+        let (link, _peer_link, controls, _peer_controls) = MockLink::pair(1160);
+        plane.add_peer(peer, Box::new(link));
+
+        controls.set_max_packet_size(500);
+        controls.reconnect();
+        assert_eq!(
+            wait_for_failure(&mut events).await,
+            NetError::Transport(TransportError::MtuTooSmall)
+        );
+        wait_for_task_exit(&plane, peer).await;
+        assert!(
+            drain_peer_failures(&mut events).is_empty(),
+            "an MTU failure must not populate `last_failure`"
+        );
+        plane.shutdown().await;
+    }
+
     #[tokio::test]
     async fn reconnect_exhaustion_maps_to_failed_with_specific_error() {
         let peer = vip(PEER);
@@ -1799,7 +1869,7 @@ mod tests {
         let (link, _peer_link, controls, _peer_controls) = MockLink::pair(1160);
         plane.add_peer(peer, Box::new(link));
 
-        controls.exhaust();
+        controls.exhaust_reconnect_window();
         let error = wait_for_failure(&mut events).await;
         assert_eq!(
             error,
@@ -1822,7 +1892,7 @@ mod tests {
         let (link, _peer_link, controls, _peer_controls) = MockLink::pair(1160);
         plane.add_peer(peer, Box::new(link));
 
-        controls.exhaust();
+        controls.exhaust_reconnect_window();
         let mut saw_failure = None;
         let mut saw_peer_left = false;
         tokio::time::timeout(Duration::from_secs(2), async {
