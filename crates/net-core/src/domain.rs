@@ -30,6 +30,54 @@ pub enum SessionState {
     Closed,
 }
 
+impl SessionState {
+    /// Whether this state still owns an active session that must be
+    /// disconnected explicitly (ticket 042).
+    ///
+    /// This is the bare-`disconnect` list and the `Disconnect`/`DisconnectAll`
+    /// guard. `Failed` is terminal but still owns a session record, so it is
+    /// included; `Pairing` is not an active connected session.
+    pub fn is_active_session(self) -> bool {
+        matches!(
+            self,
+            SessionState::Connecting
+                | SessionState::Connected
+                | SessionState::Reconnecting
+                | SessionState::Failed
+        )
+    }
+
+    /// Whether a bare `invite` may start a fresh session for this address
+    /// (ticket 042).
+    ///
+    /// Only `Idle`, `Closed` and `Failed` are re-invitable. `Pairing` is
+    /// already in progress and the remaining states own an active session.
+    pub fn is_invite_available(self) -> bool {
+        matches!(
+            self,
+            SessionState::Idle | SessionState::Closed | SessionState::Failed
+        )
+    }
+
+    /// Whether `Disconnect` can act on this state (SPEC §6.4).
+    ///
+    /// Same set as [`Self::is_active_session`]: a `Failed` peer must be
+    /// disconnectable to reach `Closed`; `Idle` has nothing to disconnect.
+    pub fn is_disconnectable(self) -> bool {
+        self.is_active_session()
+    }
+
+    /// Whether the legacy `Command::CreateNewInvite` compatibility path may
+    /// resolve this state.
+    ///
+    /// The old path predates the read-only candidate query and keeps its
+    /// "regenerate an in-progress INVITE" semantics, so it additionally allows
+    /// `Pairing`. The current CLI never uses this classification (ticket 042).
+    pub fn is_legacy_invite_available(self) -> bool {
+        self.is_invite_available() || self == SessionState::Pairing
+    }
+}
+
 /// How a peer session was established (ticket 021, SPEC §9.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -743,5 +791,52 @@ mod tests {
                 "roundtrip failed for {json}"
             );
         }
+    }
+
+    #[test]
+    fn session_state_availability_classification_is_single_sourced() {
+        use SessionState::*;
+        let all = [
+            Idle,
+            Pairing,
+            Connecting,
+            Connected,
+            Reconnecting,
+            Failed,
+            Closed,
+        ];
+
+        // Bare `disconnect` and the actor's Disconnect guard.
+        let active: Vec<SessionState> = all
+            .iter()
+            .copied()
+            .filter(|s| s.is_active_session())
+            .collect();
+        assert_eq!(active, vec![Connecting, Connected, Reconnecting, Failed]);
+        for state in [Connecting, Connected, Reconnecting, Failed] {
+            assert!(state.is_disconnectable(), "{state:?} is disconnectable");
+        }
+        for state in [Idle, Pairing, Closed] {
+            assert!(
+                !state.is_disconnectable(),
+                "{state:?} is not disconnectable"
+            );
+        }
+
+        // Bare `invite` candidates exclude Pairing and active sessions.
+        let invitable: Vec<SessionState> = all
+            .iter()
+            .copied()
+            .filter(|s| s.is_invite_available())
+            .collect();
+        assert_eq!(invitable, vec![Idle, Failed, Closed]);
+
+        // The retained legacy compatibility path may supersede `Pairing`.
+        let legacy: Vec<SessionState> = all
+            .iter()
+            .copied()
+            .filter(|s| s.is_legacy_invite_available())
+            .collect();
+        assert_eq!(legacy, vec![Idle, Pairing, Failed, Closed]);
     }
 }

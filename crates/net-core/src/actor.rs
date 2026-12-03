@@ -713,10 +713,7 @@ impl SessionTable {
 /// progress and the remaining states own an established/active session that
 /// must be disconnected explicitly first.
 fn invite_available(state: SessionState) -> bool {
-    matches!(
-        state,
-        SessionState::Idle | SessionState::Closed | SessionState::Failed
-    )
+    state.is_invite_available()
 }
 
 /// States the legacy `Command::CreateNewInvite` may still resolve.
@@ -727,10 +724,7 @@ fn invite_available(state: SessionState) -> bool {
 /// this path; its bare `invite` goes through `QueryInviteCandidates`, which
 /// excludes `Pairing` as well (ticket 042).
 fn legacy_invite_available(state: SessionState) -> bool {
-    matches!(
-        state,
-        SessionState::Idle | SessionState::Pairing | SessionState::Closed | SessionState::Failed
-    )
+    state.is_legacy_invite_available()
 }
 
 /// A configured peer may always start a new pairing; an active session must be
@@ -751,12 +745,10 @@ fn ensure_pairing_allowed(state: SessionState) -> Result<(), NetError> {
 /// failure: a `Failed` peer must be disconnectable to reach `Closed`
 /// (SPEC §6.4). `Idle` has nothing to disconnect.
 fn ensure_disconnectable(state: SessionState) -> Result<(), NetError> {
-    match state {
-        SessionState::Connecting
-        | SessionState::Connected
-        | SessionState::Reconnecting
-        | SessionState::Failed => Ok(()),
-        _ => Err(PairingError::NotConnected.into()),
+    if state.is_disconnectable() {
+        Ok(())
+    } else {
+        Err(PairingError::NotConnected.into())
     }
 }
 
@@ -1882,13 +1874,56 @@ impl Actor {
         configured_blocked || reservations_blocked
     }
 
+    /// Session states of the invite tier that produced the empty candidate set.
+    ///
+    /// Mirrors [`Self::invite_candidates_where`]: active local `Acknowledged`
+    /// reservations when any exist, otherwise configured peers.
+    fn blocked_invite_target_states(&self) -> Vec<SessionState> {
+        let acknowledged: Vec<&Reservation> = self
+            .reservations
+            .entries()
+            .iter()
+            .filter(|entry| entry.owner && entry.state == ReservationState::Acknowledged)
+            .collect();
+        if !acknowledged.is_empty() {
+            return acknowledged
+                .iter()
+                .map(|entry| self.sessions.state(entry.assigned))
+                .collect();
+        }
+        self.config
+            .peers
+            .iter()
+            .map(|peer| self.sessions.state(peer.virtual_ip))
+            .collect()
+    }
+
     /// Error shown when every available target is already active.
+    ///
+    /// A `Pairing`-only state cannot be cleared through bare `disconnect`
+    /// (that list excludes `Pairing`), so it must not point there. An explicit
+    /// `invite <IP>` can replace an in-progress pairing; waiting is the other
+    /// option (ticket 042 follow-up).
     fn all_invite_targets_active_message(&self) -> String {
+        let states = self.blocked_invite_target_states();
+        let pairing_only =
+            !states.is_empty() && states.iter().all(|state| *state == SessionState::Pairing);
+        if pairing_only {
+            return format!(
+                "{}所有可邀请目标都在配对中；请用显式 `invite <IP>` 重新发起（会替换进行中的配对），或等待当前配对结束；裸 `disconnect` 不会列出配对中的 peer。",
+                self.offered_reservation_hint()
+            );
+        }
+        let pairing_hint = if states.contains(&SessionState::Pairing) {
+            "其中仍在配对中的目标不会被裸 `disconnect` 列出；请等待配对结束，或用显式 `invite <IP>` 替换。"
+        } else {
+            ""
+        };
         format!(
             "{}\
              所有可邀请目标都处于活动会话（配对中/连接中/已连接/重连中）；\
              请先执行裸 `disconnect`，在活动会话列表中选择要断开的 peer，再重新 `invite`；\
-             不会自动断开或复用活动会话。",
+             {pairing_hint}不会自动断开或复用活动会话。",
             self.offered_reservation_hint()
         )
     }
@@ -5041,6 +5076,62 @@ level = "debug"
             .queryable_invite_candidates()
             .expect_err("the read-only query uses the same actionable error");
         assert_eq!(query_error.to_string(), message);
+    }
+
+    #[test]
+    fn pairing_only_invite_targets_are_not_a_bare_disconnect_dead_end() {
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        let (mut actor, _events) = bare_actor(config);
+        actor.sessions.records.insert(
+            ip("10.77.0.2"),
+            PeerRecord {
+                state: SessionState::Pairing,
+                ..PeerRecord::idle()
+            },
+        );
+
+        assert!(actor.invite_candidates().unwrap().is_empty());
+        let error = actor
+            .queryable_invite_candidates()
+            .expect_err("a Pairing-only target still has no invite candidate");
+        let message = error.to_string();
+        assert!(message.contains("配对中"), "{message}");
+        assert!(message.contains("invite <IP>"), "{message}");
+        assert!(message.contains("替换进行中的配对"), "{message}");
+        assert!(
+            !message.contains("请先执行裸 `disconnect`"),
+            "bare disconnect cannot list a Pairing peer, so the hint must not point at it: {message}"
+        );
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn mixed_pairing_and_disconnectable_targets_keep_both_hints() {
+        let config = test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]);
+        let (mut actor, _events) = bare_actor(config);
+        for (address, state) in [
+            ("10.77.0.2", SessionState::Connected),
+            ("10.77.0.3", SessionState::Pairing),
+        ] {
+            actor.sessions.records.insert(
+                ip(address),
+                PeerRecord {
+                    state,
+                    ..PeerRecord::idle()
+                },
+            );
+        }
+
+        let error = actor
+            .queryable_invite_candidates()
+            .expect_err("an active target still has no invite candidate");
+        let message = error.to_string();
+        assert!(message.contains("请先执行裸 `disconnect`"), "{message}");
+        assert!(
+            message.contains("其中仍在配对中的目标不会被裸 `disconnect` 列出"),
+            "{message}"
+        );
+        assert!(message.contains("invite <IP>"), "{message}");
     }
 
     #[test]
