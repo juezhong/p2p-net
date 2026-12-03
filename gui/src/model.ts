@@ -105,6 +105,7 @@ export interface Diagnostics {
   config_error: UiError | null;
   data_dir_error: UiError | null;
   engine: EngineView;
+  engine_log_tail: string | null;
 }
 
 export interface DataDirCheck {

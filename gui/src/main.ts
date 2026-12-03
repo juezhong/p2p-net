@@ -441,6 +441,11 @@ function diagnosticsOverlay(): string {
       <header class="status-row"><h2>诊断（只读）</h2>
         <button class="btn ghost" data-action="toggle-diagnostics">关闭</button></header>
       <dl class="summary compact">${rows}</dl>
+      ${data?.engine_log_tail
+        ? `<h3>引擎日志（只读尾部）</h3><pre class="receipt log-tail">${esc(
+            data.engine_log_tail,
+          )}</pre>`
+        : `<p class="hint">暂无引擎日志；导出诊断包由票 060 实现。</p>`}
       <p class="hint">本票不导出诊断包；不显示凭证、回执或 nonce。</p>
     </div>
   </div>`;

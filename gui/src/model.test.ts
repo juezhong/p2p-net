@@ -253,6 +253,7 @@ describe("diagnostics overlay", () => {
       config_error: null,
       data_dir_error: null,
       engine: stoppedEngine(),
+      engine_log_tail: null,
     });
     expect(model.diagnostics?.config_path).toContain("config.toml");
     expect(model.diagnostics?.reservations_present).toBe(true);

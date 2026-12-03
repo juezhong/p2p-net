@@ -743,6 +743,65 @@ mod tests {
         assert_eq!(*session.end.borrow(), SessionEnd::Closed);
     }
 
+    #[tokio::test]
+    async fn mock_engine_drives_the_global_state_machine_to_running_and_back() {
+        use crate::engine::{EnginePhase, EngineStateMachine};
+        let (client, server) = split_fixture();
+        let (session, mut fake, _connector) = handshake_pair(client, server).await;
+
+        let mut machine = EngineStateMachine::new();
+        machine.begin_start().expect("start");
+        machine.uac_allowed();
+        machine.engine_launched(4242);
+        machine.hello_ack(
+            session.info.engine_version.clone(),
+            session.info.instance_id.clone(),
+        );
+        assert_eq!(machine.view().phase, EnginePhase::Starting);
+
+        let handle = session.handle.clone();
+        let request =
+            tokio::spawn(
+                async move { handle.request(Command::QueryStatus).await.expect("status") },
+            );
+        let mut line = Vec::new();
+        fake.reader.read_until(b'\n', &mut line).await.unwrap();
+        fake.send(ServerFrame::Response {
+            ok: true,
+            error: None,
+            snapshot: Some(snapshot(5, INSTANCE)),
+            invite_candidates: None,
+            event_seq: Some(Seq::new(5)),
+        })
+        .await;
+        let result = request.await.unwrap();
+        machine.mark_running(&result.snapshot.expect("snapshot"));
+        assert_eq!(machine.view().phase, EnginePhase::Running);
+
+        // Stopping is honest: the state is only `stopped` after the process
+        // exit, not when the reply arrives.
+        machine.begin_stop().expect("stop");
+        assert_eq!(machine.view().phase, EnginePhase::Stopping);
+        let handle = session.handle.clone();
+        let stop = tokio::spawn(async move { handle.stop().await });
+        line.clear();
+        fake.reader.read_until(b'\n', &mut line).await.unwrap();
+        let stop_frame: serde_json::Value =
+            serde_json::from_slice(&line[..line.len() - 1]).unwrap();
+        assert_eq!(stop_frame["type"], "stop");
+        fake.send(ServerFrame::Response {
+            ok: true,
+            error: None,
+            snapshot: None,
+            invite_candidates: None,
+            event_seq: None,
+        })
+        .await;
+        stop.await.unwrap().expect("stop ack");
+        machine.process_exited(0);
+        assert_eq!(machine.view().phase, EnginePhase::Stopped);
+    }
+
     #[test]
     fn protocol_version_and_timeouts_are_the_documented_values() {
         assert_eq!(PIPE_PROTOCOL_VERSION, 1);

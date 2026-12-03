@@ -17,6 +17,40 @@ use net_core::redact::Redaction;
 pub const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 /// Keep this many files (current plus rotated) per log directory.
 pub const KEEP_LOGS: usize = 5;
+/// Maximum bytes of the newest engine log shown read-only in diagnostics.
+pub const ENGINE_LOG_TAIL_BYTES: u64 = 16 * 1024;
+
+/// Read the tail of the newest `engine-*.log` in `dir` (read-only).
+///
+/// The engine already redacts every line before writing; the GUI never opens
+/// the engine log for writing and never lists non-engine files. A missing
+/// directory, no engine log, or an I/O error yields `None` instead of failing
+/// diagnostics.
+pub fn read_engine_log_tail(dir: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut logs: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("engine-") && name.contains(".log"))
+        })
+        .collect();
+    logs.sort();
+    let newest = logs.pop()?;
+    let mut file = File::open(newest).ok()?;
+    let length = file.metadata().ok()?.len();
+    let skip = length.saturating_sub(max_bytes);
+    if skip > 0 {
+        file.seek(SeekFrom::Start(skip)).ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 /// Cloneable handle to one rotating GUI log.
 #[derive(Clone)]
@@ -235,6 +269,29 @@ mod tests {
         assert!(!dir.join("gui-00000000000000000001-1.log").exists());
         assert_eq!(gui_log_count(&dir), 3);
         assert!(log.path().exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn engine_log_tail_reads_only_the_newest_engine_file() {
+        let dir = temp_dir("engine-tail");
+        fs::write(dir.join("engine-00000000000000000001-1.log"), "old").expect("old engine log");
+        fs::write(
+            dir.join("engine-00000000000000000002-1.log"),
+            "newest engine line",
+        )
+        .expect("new engine log");
+        fs::write(dir.join("gui-00000000000000000001-1.log"), "gui").expect("gui log");
+        let tail = read_engine_log_tail(&dir, 1024).expect("tail");
+        assert_eq!(tail, "newest engine line");
+        assert!(!tail.contains("gui"), "only engine logs are read");
+
+        // Truncation keeps the most recent bytes.
+        let long = "x".repeat(100);
+        fs::write(dir.join("engine-00000000000000000003-1.log"), &long).expect("long log");
+        let tail = read_engine_log_tail(&dir, 10).expect("tail");
+        assert_eq!(tail, "x".repeat(10));
+        assert_eq!(read_engine_log_tail(&temp_dir("empty-tail"), 10), None);
         fs::remove_dir_all(&dir).ok();
     }
 }

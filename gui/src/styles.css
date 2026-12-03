@@ -426,6 +426,14 @@ code {
   box-shadow: 0 20px 50px rgb(0 0 0 / 0.3);
 }
 
+.log-tail {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-size: 12px;
+}
+
 @media (max-width: 640px) {
   .role-grid {
     grid-template-columns: 1fr;

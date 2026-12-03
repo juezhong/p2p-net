@@ -130,6 +130,8 @@ pub struct Diagnostics {
     pub data_dir_error: Option<UiError>,
     /// Engine lifecycle view (running panel / diagnostics).
     pub engine: EngineView,
+    /// Read-only tail of the newest `engine-*.log` (ticket 058; export is 060).
+    pub engine_log_tail: Option<String>,
 }
 
 /// Data-directory resolution: ready, or a selection/repair is required.
@@ -385,6 +387,10 @@ impl AppService {
             config_error: snapshot.config_error,
             data_dir_error: snapshot.data_dir_error,
             engine: EngineView::stopped(),
+            engine_log_tail: crate::gui_log::read_engine_log_tail(
+                &self.log_dir,
+                crate::gui_log::ENGINE_LOG_TAIL_BYTES,
+            ),
         }
     }
 
