@@ -46,8 +46,14 @@ jobs:
   # Ticket 052: the real MSVC gate for the platform split. A Linux host cannot
   # run this (ring's build script needs MSVC `lib.exe`), so windows-latest is
   # where `cargo check -p net-core --target x86_64-pc-windows-msvc` is proven.
+  #
+  # Ticket 055: the same job proves the privileged engine's named pipe, DACL,
+  # mutex, handshake and process lifecycle. The runner's elevated
+  # administrator token satisfies the elevation check; `--features test-tun`
+  # selects the in-memory TUN and the deterministic `--mock-unelevated` seam,
+  # so no Wintun driver and no interactive UAC are involved.
   windows-check:
-    name: Windows check (net-core)
+    name: Windows check and engine lifecycle
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -57,12 +63,26 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: clippy
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
       - name: Check net-core for Windows
         run: cargo check -p net-core --target x86_64-pc-windows-msvc
+
+      - name: Check net-engine for Windows
+        run: cargo check -p net-engine --target x86_64-pc-windows-msvc
+
+      - name: Clippy net-engine (with test seams)
+        run: cargo clippy -p net-engine --target x86_64-pc-windows-msvc --all-targets --features test-tun -- -D warnings
+
+      # Unit tests cover the pipe DACL/mandatory label, mutex conflict, token
+      # identity and disconnect; the integration test drives a real
+      # net-engine.exe with a mock TUN through handshake, a business command,
+      # `stop`, disconnect, exit 10, exit 12 and exit 15.
+      - name: Test net-engine lifecycle
+        run: cargo test -p net-engine --target x86_64-pc-windows-msvc --features test-tun -- --test-threads=1
 
       # net-cli remains Linux-only until the v0.2 engine/GUI frontends land
       # (tickets 053/056); record its Windows state without gating this job.
