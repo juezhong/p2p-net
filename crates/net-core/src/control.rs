@@ -22,7 +22,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
 use crate::actor::StatusSnapshot;
-use crate::domain::{Command, Event};
+use crate::domain::{Command, Event, InviteCandidate};
 use crate::error::NetError;
 use crate::sys::effective_uid;
 
@@ -58,6 +58,12 @@ pub struct ControlResponse {
     pub error: Option<NetError>,
     /// Status snapshot, only for `QueryStatus`.
     pub status: Option<StatusSnapshot>,
+    /// Invite candidates, only for `QueryInviteCandidates` (ticket 038).
+    ///
+    /// Omitted for every other command so existing responses stay
+    /// byte-for-byte stable and older clients keep decoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_candidates: Option<Vec<InviteCandidate>>,
 }
 
 impl ControlResponse {
@@ -68,6 +74,7 @@ impl ControlResponse {
             events,
             error: None,
             status,
+            invite_candidates: None,
         }
     }
 
@@ -78,6 +85,7 @@ impl ControlResponse {
             events: Vec::new(),
             error: Some(error),
             status: None,
+            invite_candidates: None,
         }
     }
 }
@@ -448,8 +456,9 @@ mod tests {
     use super::*;
     use crate::actor::{PeerStatus, StatusSnapshot};
     use crate::config::VirtualIp;
-    use crate::domain::EngineState;
+    use crate::domain::{EngineState, InviteCandidateKind, SessionState};
     use crate::link::LinkStats;
+    use crate::reservation::ReservationState;
     use serde_json::json;
     use std::time::Duration;
 
@@ -539,6 +548,49 @@ mod tests {
             serde_json::to_vec(&ControlRequest::new(command)).expect("request serializes");
         line.push(b'\n');
         request(path, &line).await
+    }
+
+    #[test]
+    fn invite_candidate_responses_are_additive_and_optional() {
+        let response = ControlResponse {
+            ok: true,
+            events: Vec::new(),
+            error: None,
+            status: None,
+            invite_candidates: Some(vec![InviteCandidate {
+                peer: vip("10.77.0.2"),
+                kind: InviteCandidateKind::Reservation,
+                reservation: Some(ReservationState::Acknowledged),
+                session: SessionState::Idle,
+                connected: false,
+                label: Some("fedora-vm".to_string()),
+            }]),
+        };
+        let value = serde_json::to_value(&response).expect("response serializes");
+        assert_eq!(value["invite_candidates"][0]["peer"], "10.77.0.2");
+        assert_eq!(value["invite_candidates"][0]["kind"], "reservation");
+        assert_eq!(
+            serde_json::from_value::<ControlResponse>(value).expect("response decodes"),
+            response
+        );
+
+        // Older responses without the field keep decoding, and ordinary
+        // responses omit it.
+        let legacy: ControlResponse = serde_json::from_value(json!({
+            "ok": true,
+            "events": [],
+            "error": null,
+            "status": null
+        }))
+        .expect("legacy response decodes");
+        assert!(legacy.invite_candidates.is_none());
+
+        let ordinary = ControlResponse::success(Vec::new(), None);
+        let value = serde_json::to_value(ordinary).expect("ordinary response serializes");
+        assert!(
+            value.get("invite_candidates").is_none(),
+            "empty candidate sets must be omitted: {value}"
+        );
     }
 
     #[tokio::test]

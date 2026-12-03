@@ -489,9 +489,15 @@ fn peer_headline(peer: &PeerStatus) -> String {
 
 fn peer_line(peer: &PeerStatus) -> String {
     let headline = peer_headline(peer);
+    if peer.state == SessionState::Idle {
+        // Ticket 038: a configured but idle peer can be re-invited; make that
+        // zero-argument path discoverable without implying trust. Ticket 039
+        // keeps the display name in front while always retaining the IP.
+        return format!("{headline}: 已配置、当前未连接（可 invite 重新配对）");
+    }
     if peer.state != SessionState::Connected {
         return format!(
-            "{headline}: 未连接/未信任（{}）",
+            "{headline}: 已配置、当前未连接（{}）",
             session_state_zh(peer.state)
         );
     }
@@ -609,13 +615,22 @@ pub(crate) fn print_status(snapshot: &StatusSnapshot) {
         snapshot.drop_unknown_destination, snapshot.drop_invalid
     );
     for peer in &snapshot.peers {
-        println!(
-            "{}: {}{}（{}）",
-            peer_headline(peer),
-            session_state_zh(peer.state),
-            peer_details(peer),
-            origin_zh(peer)
-        );
+        let headline = peer_headline(peer);
+        if peer.state == SessionState::Idle {
+            println!("{headline}: 已配置、当前未连接（可 invite 重新配对）");
+        } else if peer.state != SessionState::Connected {
+            println!(
+                "{headline}: 已配置、当前未连接（{}）",
+                session_state_zh(peer.state)
+            );
+        } else {
+            println!(
+                "{headline}: {}{}（{}）",
+                session_state_zh(peer.state),
+                peer_details(peer),
+                origin_zh(peer)
+            );
+        }
         println!(
             "  发送 {} 包/{} 字节，接收 {} 包/{} 字节",
             peer.stats.sent_packets,
@@ -708,8 +723,8 @@ mod tests {
             "a learned name is shown next to the IP: {report}"
         );
         assert!(
-            report.contains("peer 10.77.0.3: 未连接"),
-            "a peer without a name keeps the plain IP form: {report}"
+            report.contains("peer 10.77.0.3: 已配置、当前未连接"),
+            "a peer without a name keeps the plain IP form and ticket 038 wording: {report}"
         );
     }
 
@@ -884,16 +899,22 @@ mod tests {
     }
 
     #[test]
-    fn peers_report_marks_every_non_connected_peer_as_untrusted() {
+    fn peers_report_marks_every_non_connected_peer_as_configured_and_reinvitable() {
         let report = peers_report(&snapshot());
         assert!(report.contains("peer 10.77.0.2: 已连接"), "{report}");
         assert!(report.contains("generation=3"), "{report}");
-        assert!(report.contains("未连接/未信任"), "{report}");
+        assert!(
+            report.contains("已配置、当前未连接（可 invite 重新配对）"),
+            "{report}"
+        );
         let unconnected = report
             .lines()
             .find(|line| line.contains("10.77.0.3"))
             .expect("idle peer is listed");
-        assert!(unconnected.contains("未连接/未信任（空闲）"), "{report}");
+        assert!(
+            unconnected.contains("已配置、当前未连接（可 invite 重新配对）"),
+            "{report}"
+        );
         assert!(!unconnected.contains("已连接"), "{report}");
     }
 
