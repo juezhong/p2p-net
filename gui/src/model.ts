@@ -93,6 +93,7 @@ export interface EngineView {
   engine_version: string | null;
   instance_id: string | null;
   event_seq: string | null;
+  exit_code: number | null;
   stop_timeout: boolean;
   status: EngineStatusSummary | null;
 }
@@ -106,6 +107,7 @@ export function stoppedEngine(): EngineView {
     engine_version: null,
     instance_id: null,
     event_seq: null,
+    exit_code: null,
     stop_timeout: false,
     status: null,
   };
@@ -144,6 +146,10 @@ export interface AppSnapshot {
   version: string;
   log_dir: string;
   engine: EngineView;
+  /** Owner reservations loaded from disk while the engine is stopped. */
+  offline_reservations: ReservationRow[];
+  /** Corrupt/unreadable reservations.toml; fail closed. */
+  reservations_error: UiError | null;
 }
 
 export interface Diagnostics {
@@ -159,6 +165,8 @@ export interface Diagnostics {
   config_error: UiError | null;
   data_dir_error: UiError | null;
   engine: EngineView;
+  local_reservations: ReservationRow[];
+  reservations_error: UiError | null;
   engine_log_tail: string | null;
 }
 
@@ -184,6 +192,7 @@ export type Screen =
   | { kind: "stopping" }
   | { kind: "needs-admin" }
   | { kind: "engine-error" }
+  | { kind: "recovering" }
   | { kind: "wizard"; step: "role" | "create" | "join" | "receipt" }
   | { kind: "add-member"; step: AddMemberStep }
   | { kind: "edit" }
@@ -216,6 +225,16 @@ export type ReservationSelection =
 
 /** Close-confirmation variants the backend can request. */
 export type CloseKind = "wizard" | "engine" | "engine_error";
+
+/**
+ * Correct recovery for a lost one-time text (SPEC §18.7.5/§18.7.8).
+ * The action is chosen by pairing type, never invented.
+ */
+export type LostRecovery =
+  | "regenerate_invite"
+  | "re_paste_invite"
+  | "cancel_reservation_reinvite"
+  | "re_paste_receipt";
 
 export interface Action {
   id: string;
@@ -259,6 +278,10 @@ export interface Model {
   lostReason: string | null;
   /** Step whose one-time text was lost; controls honest recovery actions. */
   lostFromStep: AddMemberStep | null;
+  /** Correct recovery action for the lost text. */
+  lostRecovery: LostRecovery | null;
+  /** Diagnostics: confirm deleting a leftover reservations.toml. */
+  clearReservationsConfirm: boolean;
   /** Inputs typed into the add-member flow. */
   receiptInput: string;
   inviteInput: string;
@@ -306,6 +329,7 @@ export function initialModel(): Model {
     pairingPeer: null,
     lostReason: null,
     lostFromStep: null,
+    lostRecovery: null,
     receiptInput: "",
     inviteInput: "",
     replyInput: "",
@@ -313,6 +337,7 @@ export function initialModel(): Model {
     notice: null,
     disconnectConfirmPeer: null,
     disconnectAllConfirm: false,
+    clearReservationsConfirm: false,
   };
 }
 
@@ -418,11 +443,52 @@ export function peerRows(model: Model): PeerRow[] {
   return engineStatus(model)?.peers ?? [];
 }
 
+/** Whether the engine is running and can accept commands. */
+export function engineRunning(model: Model): boolean {
+  return model.snapshot?.engine.phase === "running";
+}
+
+/**
+ * Offline `reserve`/`reserve ack` gate (SPEC §18.6.5): initial `.1`, no
+ * configured peers, engine stopped, and a readable reservation file.
+ */
+export function offlineReserveAvailable(model: Model): boolean {
+  const config = model.snapshot?.config;
+  const engine = model.snapshot?.engine;
+  return Boolean(
+    config &&
+      config.virtual_ip === "10.77.0.1" &&
+      config.peer_count === 0 &&
+      engine?.phase === "stopped" &&
+      !model.snapshot?.reservations_error,
+  );
+}
+
+/** Why the offline action is unavailable, for the configured console. */
+export function offlineReserveReason(model: Model): string | null {
+  if (model.snapshot?.reservations_error) {
+    return "预留文件无法读取，请先修复或清理";
+  }
+  const config = model.snapshot?.config;
+  if (!config || config.virtual_ip !== "10.77.0.1") {
+    return "只有初始 10.77.0.1 可以在引擎停止时预留";
+  }
+  if (config.peer_count > 0) {
+    return "已有成员，预留需要引擎运行";
+  }
+  if (model.snapshot?.engine.phase !== "stopped") {
+    return "引擎未停止，不能离线写入预留";
+  }
+  return null;
+}
+
 /** Active local owner reservations usable by the inviter step. */
 export function reservationCandidates(model: Model): ReservationRow[] {
-  return (engineStatus(model)?.reservations ?? []).filter(
-    (row) => row.owner && row.state !== "released",
-  );
+  const status = engineStatus(model);
+  const rows = status
+    ? status.reservations
+    : (model.snapshot?.offline_reservations ?? []);
+  return rows.filter((row) => row.owner && row.state !== "released");
 }
 
 /** The explicitly selected reservation row, if it is still selectable. */
@@ -442,6 +508,7 @@ function clearOneTime(model: Model): Model {
     oneTimeReply: null,
     lostReason: null,
     lostFromStep: null,
+    lostRecovery: null,
   };
 }
 
@@ -620,23 +687,34 @@ export function backToMethod(model: Model): Model {
 /**
  * A one-time text can no longer be shown (gap, instance change, WebView
  * rebuild). Clear it and say so honestly; never fabricate recovery.
+ *
+ * The correct recovery action is inferred from the pairing step/type, or
+ * supplied explicitly when a reload only leaves a `pairing/connecting` peer
+ * and persisted reservation behind.
  */
-export function markOneTimeLost(model: Model, reason: string): Model {
+export function markOneTimeLost(
+  model: Model,
+  reason: string,
+  recoveryOverride: LostRecovery | null = null,
+  force = false,
+): Model {
   const cleared = clearOneTime(model);
-  if (model.screen.kind !== "add-member") {
+  const step = model.screen.kind === "add-member" ? model.screen.step : null;
+  if (!force && step === null) {
     return cleared;
   }
-  const step = model.screen.step;
-  const hadOneTime = [
-    "await-credential",
-    "join-credential",
-    "await-receipt",
-    "await-invite",
-    "invite",
-    "await-reply",
-    "reply",
-    "await-confirmation",
-  ].includes(step);
+  const hadOneTime =
+    step === null ||
+    [
+      "await-credential",
+      "join-credential",
+      "await-receipt",
+      "await-invite",
+      "invite",
+      "await-reply",
+      "reply",
+      "await-confirmation",
+    ].includes(step);
   if (!hadOneTime) {
     return cleared;
   }
@@ -645,22 +723,144 @@ export function markOneTimeLost(model: Model, reason: string): Model {
     screen: { kind: "add-member", step: "lost" },
     lostReason: reason,
     lostFromStep: step,
+    lostRecovery:
+      recoveryOverride ?? inferLostRecovery(model, step, model.addMemberMethod),
+    receiptInput: "",
+    inviteInput: "",
+    replyInput: "",
+    manualPeer: "",
   };
 }
 
-/** Whether the lost text can be regenerated without inventing a recovery. */
-export function canRegenerateLostText(model: Model): boolean {
-  return (
-    model.pairingPeer !== null &&
-    model.lostFromStep !== null &&
-    [
-      "await-invite",
-      "invite",
-      "await-reply",
-      "reply",
-      "await-confirmation",
-    ].includes(model.lostFromStep)
+function inferLostRecovery(
+  model: Model,
+  step: AddMemberStep | null,
+  method: AddMemberMethod | null,
+): LostRecovery | null {
+  switch (step) {
+    case "await-credential":
+    case "join-credential":
+      return "cancel_reservation_reinvite";
+    case "await-invite":
+    case "invite":
+    case "await-reply":
+      return "regenerate_invite";
+    case "await-receipt":
+      return "re_paste_receipt";
+    case "reply":
+    case "await-confirmation":
+      return method === "paste_invite" ? "re_paste_invite" : "regenerate_invite";
+    case "lost":
+      return model.lostRecovery;
+    default:
+      return null;
+  }
+}
+
+/** Address a lost-text recovery action applies to, without guessing between
+ * multiple candidates. */
+export function recoveryPeer(model: Model): string | null {
+  if (model.pairingPeer) {
+    return model.pairingPeer;
+  }
+  if (model.reservationSelection?.kind === "existing") {
+    return model.reservationSelection.assigned;
+  }
+  const candidates = reservationCandidates(model);
+  return candidates.length === 1 ? candidates[0]!.assigned : null;
+}
+
+/** The single correct action offered for a lost one-time text. */
+export function lostRecoveryAction(model: Model): Action | null {
+  const recovery = model.lostRecovery;
+  if (!recovery) {
+    return null;
+  }
+  const running = engineRunning(model);
+  const peer = recoveryPeer(model);
+  const engineReason = running ? null : "需要引擎运行才能继续配对";
+  switch (recovery) {
+    case "regenerate_invite":
+      return action(
+        "regenerate-invite",
+        "重新生成连接邀请",
+        running && peer !== null && !model.busy,
+        peer === null
+          ? "找不到当前配对的成员地址"
+          : engineReason ?? (model.busy ? "正在处理" : null),
+      );
+    case "re_paste_invite":
+      return action(
+        "re-paste-invite",
+        "重新粘贴连接邀请",
+        !model.busy,
+        model.busy ? "正在处理" : null,
+      );
+    case "cancel_reservation_reinvite":
+      return action(
+        "cancel-reservation-reinvite",
+        "取消预留并重新邀请",
+        running && peer !== null && !model.busy,
+        peer === null
+          ? "找不到要取消的预留地址"
+          : engineReason ?? (model.busy ? "正在处理" : null),
+      );
+    case "re_paste_receipt":
+      return action(
+        "re-paste-receipt",
+        "重新粘贴凭证",
+        !model.busy,
+        model.busy ? "正在处理" : null,
+      );
+  }
+}
+
+/** Enter the explicit recovery screen; every operation is disabled there. */
+export function beginRecovery(model: Model): Model {
+  return { ...model, screen: { kind: "recovering" } };
+}
+
+/** Leave recovery for the screen implied by the reconciled snapshot. */
+export function finishRecovery(model: Model): Model {
+  if (!model.snapshot) {
+    return model;
+  }
+  return { ...model, screen: screenForSnapshot(model.snapshot) };
+}
+
+/**
+ * Reconcile a rebuilt WebView from the snapshot alone: engine/peer/reservation
+ * state comes back, one-time texts do not. A `pairing/connecting` peer with no
+ * persisted owner reservation means the joiner lost its REPLY; an `offered`
+ * owner reservation means the `p2pjoin1:` credential is gone; an
+ * `acknowledged` owner reservation means the connection INVITE is gone.
+ */
+export function recoverAfterReload(model: Model, reason: string): Model {
+  if (!model.snapshot) {
+    return model;
+  }
+  const peers = model.snapshot.engine.status?.peers ?? [];
+  const pairing = peers.find(
+    (row) => row.state === "pairing" || row.state === "connecting",
   );
+  if (!pairing) {
+    return model;
+  }
+  const rows = reservationCandidates(model);
+  const owner = rows.find((row) => row.assigned === pairing.ip);
+  let recovery: LostRecovery;
+  if (!owner) {
+    recovery = "re_paste_invite";
+  } else if (owner.state === "offered") {
+    recovery = "cancel_reservation_reinvite";
+  } else {
+    recovery = "regenerate_invite";
+  }
+  return {
+    ...markOneTimeLost(model, reason, recovery, true),
+    pairingPeer: pairing.ip,
+    addMemberMethod: recovery === "re_paste_invite" ? "paste_invite" : "invite",
+  };
 }
 
 /** A pairing reached Connected: leave the wizard for the peer row. */
@@ -810,6 +1010,16 @@ export function setDisconnectConfirmPeer(
 
 export function setDisconnectAllConfirm(model: Model, open: boolean): Model {
   return { ...model, disconnectAllConfirm: open };
+}
+
+/** Diagnostics "clean leftover reservations" second confirmation. */
+export function setClearReservationsConfirm(model: Model, open: boolean): Model {
+  return { ...model, clearReservationsConfirm: open };
+}
+
+/** Leave the lost screen for a user-chosen recovery navigation step. */
+export function clearLostState(model: Model): Model {
+  return { ...model, lostReason: null, lostFromStep: null, lostRecovery: null };
 }
 
 /** Enter the one-time receipt step after the config has been written. */
@@ -1031,11 +1241,14 @@ function addMemberPrimary(model: Model): Action {
         );
       }
       if (model.reservationSelection.kind === "new") {
+        const available = engineRunning(model) || offlineReserveAvailable(model);
         return action(
           "reserve-new",
           "新建预留（分配新地址）",
-          !model.busy,
-          busyReason,
+          available && !model.busy,
+          available
+            ? busyReason
+            : (offlineReserveReason(model) ?? "请先启动网络（引擎）"),
         );
       }
       const row = selectedReservation(model);
@@ -1046,11 +1259,22 @@ function addMemberPrimary(model: Model): Action {
         return action(
           "create-connection-invite",
           "生成连接邀请",
-          !model.busy,
-          busyReason,
+          engineRunning(model) && !model.busy,
+          engineRunning(model)
+            ? busyReason
+            : "生成连接邀请需要引擎运行；请先启动网络",
         );
       }
-      return action("paste-receipt", "粘贴对方回执", !model.busy, busyReason);
+      const ackAvailable =
+        engineRunning(model) || offlineReserveAvailable(model);
+      return action(
+        "paste-receipt",
+        "粘贴对方回执",
+        ackAvailable && !model.busy,
+        ackAvailable
+          ? busyReason
+          : (offlineReserveReason(model) ?? "请先启动网络（引擎）"),
+      );
     }
     case "await-credential":
       return action("none", "等待引擎生成凭证…", false, "请稍候");
@@ -1063,11 +1287,15 @@ function addMemberPrimary(model: Model): Action {
       );
     case "await-receipt": {
       const issue = receiptIssue(model.receiptInput);
+      const ackAvailable =
+        engineRunning(model) || offlineReserveAvailable(model);
       return action(
         "ack-receipt",
         "确认回执",
-        issue === null && !model.busy,
-        issue ?? busyReason,
+        issue === null && ackAvailable && !model.busy,
+        issue ?? (!ackAvailable
+          ? (offlineReserveReason(model) ?? "请先启动网络（引擎）")
+          : busyReason),
       );
     }
     case "await-invite":
@@ -1084,8 +1312,11 @@ function addMemberPrimary(model: Model): Action {
       return action(
         "submit-reply",
         "提交 REPLY",
-        issue === null && !model.busy,
-        issue ?? busyReason,
+        issue === null && engineRunning(model) && !model.busy,
+        issue ??
+          (engineRunning(model)
+            ? busyReason
+            : "提交 REPLY 需要引擎运行；请先启动网络"),
       );
     }
     case "paste-invite": {
@@ -1093,8 +1324,11 @@ function addMemberPrimary(model: Model): Action {
       return action(
         "generate-reply",
         "生成 REPLY",
-        issue === null && !model.busy,
-        issue ?? busyReason,
+        issue === null && engineRunning(model) && !model.busy,
+        issue ??
+          (engineRunning(model)
+            ? busyReason
+            : "生成 REPLY 需要引擎运行；请先启动网络"),
       );
     }
     case "reply":
@@ -1111,12 +1345,18 @@ function addMemberPrimary(model: Model): Action {
       return action(
         "create-manual-invite",
         "生成连接邀请",
-        issue === null && !model.busy,
-        issue ?? busyReason,
+        issue === null && engineRunning(model) && !model.busy,
+        issue ??
+          (engineRunning(model)
+            ? busyReason
+            : "手动配对需要引擎运行；请先启动网络"),
       );
     }
     case "lost":
-      return action("finish-add-member", "返回主控台", !model.busy, busyReason);
+      return (
+        lostRecoveryAction(model) ??
+        action("finish-add-member", "返回主控台", !model.busy, busyReason)
+      );
   }
 }
 
@@ -1172,6 +1412,13 @@ export function primaryAction(model: Model): Action {
       );
     case "engine-error":
       return action("show-engine-error", "查看详情", true, null);
+    case "recovering":
+      return action(
+        "none",
+        "恢复中…",
+        false,
+        "正在与引擎对账；完成前禁用所有操作",
+      );
     case "stopping":
       return action(
         "none",
@@ -1267,10 +1514,22 @@ export function secondaryActions(model: Model): Action[] {
       return [action("toggle-diagnostics", "诊断", enabled, null)];
     case "configured":
       return [
+        ...(offlineReserveAvailable(model)
+          ? [
+              action(
+                "add-member-offline",
+                "添加成员（离线预留）",
+                !model.busy,
+                model.busy ? "正在处理" : null,
+              ),
+            ]
+          : []),
         action("open-edit", "修改配置", enabled, null),
         action("open-delete", "删除配置", enabled, null),
         action("toggle-diagnostics", "诊断", enabled, null),
       ];
+    case "recovering":
+      return [];
     case "starting":
     case "stopping":
       return [action("toggle-diagnostics", "诊断", true, null)];
@@ -1315,16 +1574,11 @@ export function secondaryActions(model: Model): Action[] {
         null,
       );
       if (step === "lost") {
-        const canRegenerate = canRegenerateLostText(model);
+        const recovery = lostRecoveryAction(model);
         return [
-          action(
-            "regenerate-invite",
-            "重新生成连接邀请",
-            canRegenerate && enabled,
-            canRegenerate
-              ? null
-              : "原一次性文本已丢失；凭据无法恢复，请返回主控台重新开始",
-          ),
+          ...(recovery
+            ? [action("finish-add-member", "返回主控台", enabled, null)]
+            : []),
           cancel,
         ];
       }

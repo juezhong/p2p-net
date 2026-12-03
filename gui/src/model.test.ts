@@ -2,18 +2,23 @@ import { describe, expect, it } from "vitest";
 
 import {
   applyEngineView,
+  beginRecovery,
   chooseRole,
   displayNameIssue,
+  engineRunning,
   finishReceipt,
+  finishRecovery,
   hydrate,
   initialModel,
   joinCredentialIssue,
   networkNameIssue,
+  offlineReserveAvailable,
   openDelete,
   openEdit,
   primaryAction,
   receiptStep,
   secondaryActions,
+  setClearReservationsConfirm,
   setCloseConfirmOpen,
   setDeleteConfirmed,
   setDiagnostics,
@@ -45,6 +50,8 @@ function snapshot(overrides: Partial<AppSnapshot> = {}): AppSnapshot {
     version: "0.2.0",
     log_dir: "C:\\app\\logs",
     engine: stoppedEngine(),
+    offline_reservations: [],
+    reservations_error: null,
     ...overrides,
   };
 }
@@ -205,9 +212,10 @@ describe("configured console", () => {
     expect(action.enabled).toBe(true);
   });
 
-  it("offers modify, delete and diagnostics as secondary actions", () => {
+  it("offers offline member reservation, modify, delete and diagnostics", () => {
     const model = hydrate(configured);
     expect(secondaryActions(model).map((action) => action.id)).toEqual([
+      "add-member-offline",
       "open-edit",
       "open-delete",
       "toggle-diagnostics",
@@ -253,6 +261,8 @@ describe("diagnostics overlay", () => {
       config_error: null,
       data_dir_error: null,
       engine: stoppedEngine(),
+      local_reservations: [],
+      reservations_error: null,
       engine_log_tail: null,
     });
     expect(model.diagnostics?.config_path).toContain("config.toml");
@@ -411,6 +421,94 @@ describe("engine lifecycle screens", () => {
     const wizard = startWizard(hydrate(snapshot({ phase: "unconfigured" })));
     const applied = applyEngineView(wizard, engine({ phase: "running" }));
     expect(applied.screen.kind).toBe("wizard");
+  });
+});
+
+describe("offline reservation gate", () => {
+  it("is available only for the initial creator without peers while stopped", () => {
+    expect(offlineReserveAvailable(hydrate(configured))).toBe(true);
+
+    const withPeer = {
+      ...configured,
+      config: { ...configured.config!, peer_count: 1 },
+    };
+    expect(offlineReserveAvailable(hydrate(withPeer))).toBe(false);
+
+    const joiner = {
+      ...configured,
+      config: {
+        ...configured.config!,
+        role: "joiner" as const,
+        virtual_ip: "10.77.0.2",
+      },
+    };
+    expect(offlineReserveAvailable(hydrate(joiner))).toBe(false);
+
+    const running = {
+      ...configured,
+      engine: engine({ phase: "running" }),
+    };
+    expect(offlineReserveAvailable(hydrate(running))).toBe(false);
+    expect(engineRunning(hydrate(running))).toBe(true);
+  });
+
+  it("hides the offline action when the reservation file is corrupt", () => {
+    const corrupted = hydrate({
+      ...configured,
+      reservations_error: {
+        code: "config.reservation_store",
+        category: "config",
+        message_zh: "预留文件无法读取",
+        detail: null,
+      },
+    });
+    expect(offlineReserveAvailable(corrupted)).toBe(false);
+    expect(
+      secondaryActions(corrupted).map((action) => action.id),
+    ).not.toContain("add-member-offline");
+  });
+});
+
+describe("recovery screen", () => {
+  it("disables every operation until reconciliation finishes", () => {
+    let model = beginRecovery(hydrate({ ...configured, engine: engine({ phase: "running" }) }));
+    expect(model.screen).toEqual({ kind: "recovering" });
+    expect(primaryAction(model).enabled).toBe(false);
+    expect(primaryAction(model).reason).toContain("对账");
+    expect(secondaryActions(model)).toEqual([]);
+
+    model = finishRecovery(model);
+    expect(model.screen.kind).toBe("running");
+  });
+});
+
+describe("diagnostics actions", () => {
+  it("requires an explicit confirmation before clearing reservations", () => {
+    let model = hydrate(configured);
+    model = setClearReservationsConfirm(model, true);
+    expect(model.clearReservationsConfirm).toBe(true);
+    model = setClearReservationsConfirm(model, false);
+    expect(model.clearReservationsConfirm).toBe(false);
+  });
+});
+
+describe("engine error details", () => {
+  it("keeps the exit code and error code for the error page", () => {
+    const model = hydrate({
+      ...configured,
+      engine: engine({
+        phase: "engine_error",
+        exit_code: 14,
+        message: {
+          code: "engine.runtime_fatal",
+          category: "engine",
+          message_zh: "引擎运行时发生致命错误",
+          detail: "退出码 14",
+        },
+      }),
+    });
+    expect(model.snapshot?.engine.exit_code).toBe(14);
+    expect(model.snapshot?.engine.message?.code).toBe("engine.runtime_fatal");
   });
 });
 

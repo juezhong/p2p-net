@@ -19,7 +19,9 @@ import {
   primaryAction,
   receiptIssue,
   receiptStepForAddMember,
+  recoverAfterReload,
   replySent,
+  reservationCandidates,
   secondaryActions,
   selectNewReservation,
   selectReservation,
@@ -54,6 +56,8 @@ const stoppedSnapshot: AppSnapshot = {
   version: "0.2.0",
   log_dir: "C:\\app\\logs",
   engine: stoppedEngine(),
+  offline_reservations: [],
+  reservations_error: null,
 };
 
 function engine(overrides: Partial<EngineView> = {}): EngineView {
@@ -312,7 +316,7 @@ describe("inviter and joiner one-time texts", () => {
 });
 
 describe("one-time text loss is reported honestly", () => {
-  it("clears the text and offers only trivial regeneration", () => {
+  it("offers the correct regeneration action for a lost connection INVITE", () => {
     let model = inviteStepModel();
     model = applyEngineEvent(model, {
       seq: "2",
@@ -324,26 +328,55 @@ describe("one-time text loss is reported honestly", () => {
     expect(model.screen).toEqual({ kind: "add-member", step: "lost" });
     expect(model.oneTimeInvite).toBe(null);
     expect(model.lostReason).toContain("缺口");
-    expect(primaryAction(model).id).toBe("finish-add-member");
-    const regenerate = secondaryActions(model).find(
-      (action) => action.id === "regenerate-invite",
-    );
-    expect(regenerate?.enabled).toBe(true);
+    expect(model.lostRecovery).toBe("regenerate_invite");
+    expect(primaryAction(model).id).toBe("regenerate-invite");
+    expect(primaryAction(model).enabled).toBe(true);
+    expect(secondaryActions(model).map((action) => action.id)).toEqual([
+      "finish-add-member",
+      "cancel-add-member",
+    ]);
   });
 
-  it("does not pretend a lost credential can be regenerated in this ticket", () => {
+  it("asks the inviter to cancel the reservation when the credential is lost", () => {
     let model = inviteStepModel();
     model = awaitCredential(model);
     model = markOneTimeLost(model, "引擎实例已变化");
-    expect(model.screen.kind).toBe("add-member");
-    if (model.screen.kind === "add-member") {
-      expect(model.screen.step).toBe("lost");
-    }
-    const regenerate = secondaryActions(model).find(
-      (action) => action.id === "regenerate-invite",
+    expect(model.screen).toEqual({ kind: "add-member", step: "lost" });
+    expect(model.lostRecovery).toBe("cancel_reservation_reinvite");
+    expect(primaryAction(model).id).toBe("cancel-reservation-reinvite");
+    expect(primaryAction(model).enabled).toBe(true);
+
+    const stopped = hydrate(stoppedSnapshot);
+    const lostStopped = markOneTimeLost(
+      { ...stopped, pairingPeer: "10.77.0.2" },
+      "WebView 重建",
+      "cancel_reservation_reinvite",
+      true,
     );
-    expect(regenerate?.enabled).toBe(false);
-    expect(regenerate?.reason).toContain("无法恢复");
+    expect(primaryAction(lostStopped).enabled).toBe(false);
+    expect(primaryAction(lostStopped).reason).toContain("引擎");
+  });
+
+  it("offers re-paste actions for the joiner and the receipt", () => {
+    let joiner = startAddMember(hydrate(runningSnapshot()));
+    joiner = chooseAddMemberMethod(joiner, "paste_invite");
+    joiner = continueAddMember(joiner);
+    joiner = applyEngineEvent(joiner, {
+      seq: "2",
+      event: {
+        PairingPrompt: { kind: "reply", peer: "10.77.0.1", text: "p2pnet1:REP" },
+      },
+    });
+    joiner = markOneTimeLost(joiner, "WebView 重建");
+    expect(joiner.lostRecovery).toBe("re_paste_invite");
+    expect(primaryAction(joiner).id).toBe("re-paste-invite");
+
+    let inviter = inviteStepModel([reservationRow({ state: "offered" })]);
+    inviter = selectReservation(inviter, "10.77.0.2");
+    inviter = receiptStepForAddMember(inviter);
+    inviter = markOneTimeLost(inviter, "事件缺口");
+    expect(inviter.lostRecovery).toBe("re_paste_receipt");
+    expect(primaryAction(inviter).id).toBe("re-paste-receipt");
   });
 
   it("a fresh snapshot never restores one-time text", () => {
@@ -427,6 +460,98 @@ describe("add-member field validation", () => {
     expect(peerAddressIssue("10.77.0.1")).toBe(null);
     expect(peerAddressIssue("10.77.0.255")).toContain("10.77.0.2");
     expect(peerAddressIssue("192.168.1.2")).toContain("10.77.0.2");
+  });
+});
+
+describe("WebView rebuild recovery", () => {
+  it("infers the correct lost action from the pairing and reservation state", () => {
+    const pairing = peerRow({ state: "pairing", actions: ["cancel_pairing"] });
+
+    const offered = recoverAfterReload(
+      hydrate(runningSnapshot([pairing], [reservationRow({ state: "offered" })])),
+      "WebView 重建",
+    );
+    expect(offered.screen).toEqual({ kind: "add-member", step: "lost" });
+    expect(offered.lostRecovery).toBe("cancel_reservation_reinvite");
+    expect(offered.pairingPeer).toBe("10.77.0.2");
+
+    const acknowledged = recoverAfterReload(
+      hydrate(runningSnapshot([pairing], [reservationRow()])),
+      "WebView 重建",
+    );
+    expect(acknowledged.lostRecovery).toBe("regenerate_invite");
+
+    const joiner = recoverAfterReload(
+      hydrate(
+        runningSnapshot(
+          [pairing],
+          [reservationRow({ owner: false, state: "offered" })],
+        ),
+      ),
+      "WebView 重建",
+    );
+    expect(joiner.lostRecovery).toBe("re_paste_invite");
+    expect(joiner.addMemberMethod).toBe("paste_invite");
+  });
+
+  it("stays on the running console when nothing was pairing", () => {
+    const model = recoverAfterReload(
+      hydrate(runningSnapshot([peerRow()])),
+      "WebView 重建",
+    );
+    expect(model.screen.kind).toBe("running");
+    expect(model.lostRecovery).toBe(null);
+
+    // A gap on the running console must not hijack the screen: no one-time
+    // text is on display there.
+    const gap = markOneTimeLost(hydrate(runningSnapshot([peerRow()])), "事件缺口");
+    expect(gap.screen.kind).toBe("running");
+    expect(gap.lostRecovery).toBe(null);
+  });
+});
+
+describe("offline reservations in the add-member flow", () => {
+  it("uses reservations.toml rows when the engine is stopped", () => {
+    const stopped = {
+      ...stoppedSnapshot,
+      offline_reservations: [
+        reservationRow({
+          state: "offered",
+          pending_broadcast: true,
+          session: "idle",
+        }),
+      ],
+    };
+    expect(reservationCandidates(hydrate(stopped))).toHaveLength(1);
+
+    let model = startAddMember(hydrate(stopped));
+    model = chooseAddMemberMethod(model, "invite");
+    model = continueAddMember(model);
+    expect(model.screen).toEqual({ kind: "add-member", step: "reserve" });
+    model = selectReservation(model, "10.77.0.2");
+    expect(primaryAction(model).id).toBe("paste-receipt");
+    expect(primaryAction(model).enabled).toBe(true);
+  });
+
+  it("blocks connection-stage actions while the engine is stopped", () => {
+    // A configured joiner cannot reserve offline and has no running engine.
+    const joiner = {
+      ...stoppedSnapshot,
+      config: {
+        ...stoppedSnapshot.config!,
+        role: "joiner" as const,
+        virtual_ip: "10.77.0.2",
+        peer_count: 1,
+      },
+      offline_reservations: [reservationRow({ state: "acknowledged" })],
+    };
+    let model = startAddMember(hydrate(joiner));
+    model = chooseAddMemberMethod(model, "invite");
+    model = continueAddMember(model);
+    model = selectReservation(model, "10.77.0.2");
+    expect(primaryAction(model).id).toBe("create-connection-invite");
+    expect(primaryAction(model).enabled).toBe(false);
+    expect(primaryAction(model).reason).toContain("引擎");
   });
 });
 
