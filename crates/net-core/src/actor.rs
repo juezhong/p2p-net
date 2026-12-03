@@ -30,8 +30,8 @@ use crate::config_store::{write_peers_atomic, Owner};
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
 use crate::credential::{JoinNonce, JoinReceipt};
 use crate::domain::{
-    Command, EngineState, Event, InviteCandidate, InviteCandidateKind, PairAction, PairingOrigin,
-    PairingPrompt, SessionState,
+    Command, EngineState, Event, GoingAwayReason, InviteCandidate, InviteCandidateKind, PairAction,
+    PairingOrigin, PairingPrompt, SessionState,
 };
 use crate::engine::DataPlaneHandle;
 use crate::error::{ConfigError, NetError, PairingError};
@@ -55,6 +55,13 @@ const COMMAND_CHANNEL_CAPACITY: usize = 32;
 const MAX_INTRODUCTIONS: u32 = 3;
 /// Base retry delay after a failed introduction (grows linearly, capped).
 const INTRODUCTION_BACKOFF: Duration = Duration::from_millis(250);
+/// Per-peer cap for delivering a `GoingAway` notice (ticket 040).
+///
+/// This bounds only the best-effort shutdown/disconnect flush; it is not an
+/// application-level connection or pairing timeout.
+const GOING_AWAY_PER_PEER_TIMEOUT: Duration = Duration::from_millis(500);
+/// Overall cap for one best-effort `GoingAway` burst (ticket 040).
+const GOING_AWAY_TOTAL_TIMEOUT: Duration = Duration::from_millis(2000);
 
 /// Current Unix time in seconds, used only for the reservation audit field.
 fn now_secs() -> u64 {
@@ -182,6 +189,13 @@ pub struct PeerStatus {
     /// absent so old snapshots stay byte-for-byte stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Most recent graceful-leave notice received from this peer (ticket 040).
+    ///
+    /// Set only by a valid authenticated `GoingAway`; cleared by a local
+    /// disconnect, a new pairing or a successful reconnect. Omitted from JSON
+    /// when absent so old snapshots stay byte-for-byte stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_left: Option<GoingAwayReason>,
 }
 
 fn is_manual_origin(origin: &PairingOrigin) -> bool {
@@ -190,6 +204,22 @@ fn is_manual_origin(origin: &PairingOrigin) -> bool {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// Whether an explicit display name is really an IP literal (ticket 041).
+///
+/// Names and addresses are different inputs. Rejecting IP-shaped names keeps
+/// `disconnect <target>` unambiguous: the IP branch always wins, so a name
+/// such as `10.77.0.9` could never be typed. Dashed IPv4-ish values that do
+/// not parse are still rejected to avoid near-miss aliases.
+fn looks_like_ip_address(name: &str) -> bool {
+    if name.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    name.contains('.')
+        && name
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.')
 }
 
 /// One config-stage address reservation shown by `status`/`peers`
@@ -583,6 +613,8 @@ struct PeerRecord {
     /// Earlier-stage events returned together with the generated text (ticket
     /// 037).
     success_prefix: Vec<Event>,
+    /// Most recent graceful-leave notice received from this peer (ticket 040).
+    remote_left: Option<GoingAwayReason>,
 }
 
 impl PeerRecord {
@@ -598,6 +630,7 @@ impl PeerRecord {
             origin: PairingOrigin::Manual,
             introduced_by: None,
             success_prefix: Vec::new(),
+            remote_left: None,
         }
     }
 
@@ -667,10 +700,31 @@ impl SessionTable {
                 origin: PairingOrigin::Manual,
                 introduced_by: None,
                 success_prefix: Vec::new(),
+                remote_left: None,
             },
         );
         Ok((pairing_id, previous))
     }
+}
+
+/// Whether an invite may start a fresh session for this address (ticket 042).
+///
+/// Only `Idle`, `Closed` and `Failed` are re-invitable. Pairing is already in
+/// progress and the remaining states own an established/active session that
+/// must be disconnected explicitly first.
+fn invite_available(state: SessionState) -> bool {
+    state.is_invite_available()
+}
+
+/// States the legacy `Command::CreateNewInvite` may still resolve.
+///
+/// The compatibility command predates the read-only candidate query and keeps
+/// its "regenerate an in-progress INVITE" semantics: `Pairing` may be
+/// superseded by a fresh `Pair` (SPEC §6.4). The interactive CLI never uses
+/// this path; its bare `invite` goes through `QueryInviteCandidates`, which
+/// excludes `Pairing` as well (ticket 042).
+fn legacy_invite_available(state: SessionState) -> bool {
+    state.is_legacy_invite_available()
 }
 
 /// A configured peer may always start a new pairing; an active session must be
@@ -691,12 +745,10 @@ fn ensure_pairing_allowed(state: SessionState) -> Result<(), NetError> {
 /// failure: a `Failed` peer must be disconnectable to reach `Closed`
 /// (SPEC §6.4). `Idle` has nothing to disconnect.
 fn ensure_disconnectable(state: SessionState) -> Result<(), NetError> {
-    match state {
-        SessionState::Connecting
-        | SessionState::Connected
-        | SessionState::Reconnecting
-        | SessionState::Failed => Ok(()),
-        _ => Err(PairingError::NotConnected.into()),
+    if state.is_disconnectable() {
+        Ok(())
+    } else {
+        Err(PairingError::NotConnected.into())
     }
 }
 
@@ -879,8 +931,9 @@ impl Actor {
             Command::Pair { peer, action } => self.handle_pair(peer, action, reply).await,
             Command::CreateNewInvite => self.create_invite(None, reply).await,
             Command::CancelPairing { peer } => self.handle_cancel_pairing(peer, reply),
-            Command::Disconnect { peer } => self.handle_disconnect(peer, reply),
-            Command::DisconnectAll => self.handle_disconnect_all(reply),
+            Command::RenamePeer { peer, label } => self.handle_rename_peer(peer, label, reply),
+            Command::Disconnect { peer } => self.handle_disconnect(peer, reply).await,
+            Command::DisconnectAll => self.handle_disconnect_all(reply).await,
             Command::Reserve => self.handle_reserve(ReserveMode::Bare, reply).await,
             Command::ReserveNew => self.handle_reserve(ReserveMode::New, reply).await,
             Command::ReserveAck { receipt } => self.handle_reserve_ack(&receipt, reply).await,
@@ -909,6 +962,80 @@ impl Actor {
                 let _ = reply.send(outcome);
             }
         }
+    }
+
+    /// Persist an explicit local display name for a configured peer
+    /// (ticket 041).
+    ///
+    /// The value is sanitized exactly like a learned hostname. Empty/control
+    /// text and IP-shaped names are rejected. The write is atomic and the
+    /// in-memory config changes only after it succeeds, so a failed rename is
+    /// visible now and cannot silently disappear on restart. No control
+    /// message, credential, INVITE/REPLY, trust, route, address or membership
+    /// state is touched: the name is a local alias.
+    fn handle_rename_peer(
+        &mut self,
+        peer: VirtualIp,
+        label: Option<String>,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
+        let sanitized = match label {
+            None => None,
+            Some(raw) => {
+                let Some(name) = crate::sys::sanitize_display_name(&raw) else {
+                    return fail_command(
+                        &self.events,
+                        ConfigError::InvalidPeerName(
+                            "name must be non-empty and contain no control characters".to_string(),
+                        )
+                        .into(),
+                        reply,
+                    );
+                };
+                if looks_like_ip_address(&name) {
+                    return fail_command(
+                        &self.events,
+                        ConfigError::InvalidPeerName(format!(
+                            "{name:?} looks like an IP address; enter the IP directly instead"
+                        ))
+                        .into(),
+                        reply,
+                    );
+                }
+                Some(name)
+            }
+        };
+        let Some(index) = self
+            .config
+            .peers
+            .iter()
+            .position(|configured| configured.virtual_ip == peer)
+        else {
+            return fail_command(
+                &self.events,
+                ConfigError::NotConfiguredPeer(peer.get()).into(),
+                reply,
+            );
+        };
+        let mut next = self.config.clone();
+        next.peers[index].label = sanitized;
+        let Some(path) = self.config_path.clone() else {
+            return fail_command(
+                &self.events,
+                ConfigError::Persist(
+                    "engine has no config file to persist the peer name".to_string(),
+                )
+                .into(),
+                reply,
+            );
+        };
+        if let Err(error) = write_peers_atomic(&path, &next.peers, self.owner) {
+            // Memory keeps the previous name; the failure is surfaced instead
+            // of pretending the rename succeeded.
+            return fail_command(&self.events, error.into(), reply);
+        }
+        self.config = next;
+        let _ = reply.send(CommandOutcome::default());
     }
 
     async fn handle_pair(
@@ -1643,17 +1770,37 @@ impl Actor {
         }
     }
 
-    /// Read-only candidate set for a bare `invite` (ticket 038).
+    /// Read-only candidate set for a bare `invite` (ticket 038, revised by 042).
     ///
-    /// Tier 1: active local `Acknowledged` reservations. When any exists they
-    /// are the only candidates and configured peers are never mixed in. An
-    /// `Offered` reservation is not a candidate until `reserve ack` confirms
-    /// it. Tier 2: with no such reservation, every configured peer (including
-    /// connected ones). Nothing here allocates or writes a file.
+    /// Tier 1: active local `Acknowledged` reservations whose address has no
+    /// active session. When any exists they are the only candidates and
+    /// configured peers are never mixed in. An `Offered` reservation is not a
+    /// candidate until `reserve ack` confirms it. Tier 2: with no such
+    /// reservation, every configured peer without an active session.
+    ///
+    /// `Pairing`/`Connecting`/`Connected`/`Reconnecting` are never candidates:
+    /// an active session must be disconnected explicitly, not re-invited.
+    /// Nothing here allocates or writes a file.
     ///
     /// A corrupt reservation store still fails closed: treating it as "no
     /// reservations" could reuse the wrong address.
     fn invite_candidates(&self) -> Result<Vec<InviteCandidate>, NetError> {
+        self.invite_candidates_where(invite_available)
+    }
+
+    /// Legacy candidate set for `Command::CreateNewInvite` (ticket 038 compat).
+    ///
+    /// Same reservation-first tiers, but an in-progress `Pairing` target may
+    /// still be superseded so an old client can regenerate its INVITE. The
+    /// interactive CLI never sees this set (ticket 042).
+    fn legacy_bare_invite_candidates(&self) -> Result<Vec<InviteCandidate>, NetError> {
+        self.invite_candidates_where(legacy_invite_available)
+    }
+
+    fn invite_candidates_where(
+        &self,
+        available: fn(SessionState) -> bool,
+    ) -> Result<Vec<InviteCandidate>, NetError> {
         if let Some(error) = &self.reservation_error {
             return Err(ConfigError::ReservationStore(error.clone()).into());
         }
@@ -1661,7 +1808,11 @@ impl Actor {
             .reservations
             .entries()
             .iter()
-            .filter(|entry| entry.owner && entry.state == ReservationState::Acknowledged)
+            .filter(|entry| {
+                entry.owner
+                    && entry.state == ReservationState::Acknowledged
+                    && available(self.sessions.state(entry.assigned))
+            })
             .collect();
         if !acknowledged.is_empty() {
             acknowledged.sort_by_key(|entry| entry.assigned);
@@ -1674,6 +1825,7 @@ impl Actor {
             .config
             .peers
             .iter()
+            .filter(|peer| available(self.sessions.state(peer.virtual_ip)))
             .map(|peer| self.configured_candidate(peer))
             .collect())
     }
@@ -1683,17 +1835,105 @@ impl Actor {
     fn queryable_invite_candidates(&self) -> Result<Vec<InviteCandidate>, NetError> {
         let candidates = self.invite_candidates()?;
         if candidates.is_empty() {
-            return Err(ConfigError::Reservation(self.no_invite_candidates_message()).into());
+            return Err(self.no_invite_candidates_error());
         }
         Ok(candidates)
     }
 
-    /// Resolve a bare `invite` to exactly one address, never choosing silently
-    /// when several candidates exist.
+    /// Actionable error for an empty candidate set.
+    ///
+    /// All targets already in an active session need an explicit `disconnect`
+    /// first; an actually empty configuration keeps the ticket-038 guidance to
+    /// reserve/ack or add a configured peer.
+    fn no_invite_candidates_error(&self) -> NetError {
+        if self.has_only_active_invite_targets() {
+            return ConfigError::Reservation(self.all_invite_targets_active_message()).into();
+        }
+        ConfigError::Reservation(self.no_invite_candidates_message()).into()
+    }
+
+    /// Whether there are invite targets but every one of them owns an active
+    /// session, so the only way forward is an explicit disconnect (ticket 042).
+    fn has_only_active_invite_targets(&self) -> bool {
+        let configured_blocked = !self.config.peers.is_empty()
+            && self
+                .config
+                .peers
+                .iter()
+                .all(|peer| !invite_available(self.sessions.state(peer.virtual_ip)));
+        let acknowledged: Vec<&Reservation> = self
+            .reservations
+            .entries()
+            .iter()
+            .filter(|entry| entry.owner && entry.state == ReservationState::Acknowledged)
+            .collect();
+        let reservations_blocked = !acknowledged.is_empty()
+            && acknowledged
+                .iter()
+                .all(|entry| !invite_available(self.sessions.state(entry.assigned)));
+        configured_blocked || reservations_blocked
+    }
+
+    /// Session states of the invite tier that produced the empty candidate set.
+    ///
+    /// Mirrors [`Self::invite_candidates_where`]: active local `Acknowledged`
+    /// reservations when any exist, otherwise configured peers.
+    fn blocked_invite_target_states(&self) -> Vec<SessionState> {
+        let acknowledged: Vec<&Reservation> = self
+            .reservations
+            .entries()
+            .iter()
+            .filter(|entry| entry.owner && entry.state == ReservationState::Acknowledged)
+            .collect();
+        if !acknowledged.is_empty() {
+            return acknowledged
+                .iter()
+                .map(|entry| self.sessions.state(entry.assigned))
+                .collect();
+        }
+        self.config
+            .peers
+            .iter()
+            .map(|peer| self.sessions.state(peer.virtual_ip))
+            .collect()
+    }
+
+    /// Error shown when every available target is already active.
+    ///
+    /// A `Pairing`-only state cannot be cleared through bare `disconnect`
+    /// (that list excludes `Pairing`), so it must not point there. An explicit
+    /// `invite <IP>` can replace an in-progress pairing; waiting is the other
+    /// option (ticket 042 follow-up).
+    fn all_invite_targets_active_message(&self) -> String {
+        let states = self.blocked_invite_target_states();
+        let pairing_only =
+            !states.is_empty() && states.iter().all(|state| *state == SessionState::Pairing);
+        if pairing_only {
+            return format!(
+                "{}所有可邀请目标都在配对中；请用显式 `invite <IP>` 重新发起（会替换进行中的配对），或等待当前配对结束；裸 `disconnect` 不会列出配对中的 peer。",
+                self.offered_reservation_hint()
+            );
+        }
+        let pairing_hint = if states.contains(&SessionState::Pairing) {
+            "其中仍在配对中的目标不会被裸 `disconnect` 列出；请等待配对结束，或用显式 `invite <IP>` 替换。"
+        } else {
+            ""
+        };
+        format!(
+            "{}\
+             所有可邀请目标都处于活动会话（配对中/连接中/已连接/重连中）；\
+             请先执行裸 `disconnect`，在活动会话列表中选择要断开的 peer，再重新 `invite`；\
+             {pairing_hint}不会自动断开或复用活动会话。",
+            self.offered_reservation_hint()
+        )
+    }
+
+    /// Resolve the legacy `Command::CreateNewInvite` to exactly one address,
+    /// never choosing silently when several candidates exist.
     fn resolve_bare_invite(&self) -> Result<VirtualIp, NetError> {
-        let candidates = self.invite_candidates()?;
+        let candidates = self.legacy_bare_invite_candidates()?;
         match candidates.as_slice() {
-            [] => Err(ConfigError::Reservation(self.no_invite_candidates_message()).into()),
+            [] => Err(self.no_invite_candidates_error()),
             [only] => Ok(only.peer),
             many => {
                 let all_reservations = many
@@ -1761,8 +2001,8 @@ impl Actor {
             })
     }
 
-    /// Zero-candidate error that names both supported paths (ticket 038).
-    fn no_invite_candidates_message(&self) -> String {
+    /// Hint naming local `Offered` reservations that are not candidates yet.
+    fn offered_reservation_hint(&self) -> String {
         let mut offered: Vec<VirtualIp> = self
             .reservations
             .entries()
@@ -1772,18 +2012,22 @@ impl Actor {
             .collect();
         offered.sort();
         offered.dedup();
-        let offered_hint = if offered.is_empty() {
-            String::new()
-        } else {
-            let list = offered
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "本机预留 {list} 尚未确认（offered），不作为候选；请先在 config 阶段执行 reserve ack 确认回执。"
-            )
-        };
+        if offered.is_empty() {
+            return String::new();
+        }
+        let list = offered
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "本机预留 {list} 尚未确认（offered），不作为候选；请先在 config 阶段执行 reserve ack 确认回执。"
+        )
+    }
+
+    /// Zero-candidate error that names both supported paths (ticket 038).
+    fn no_invite_candidates_message(&self) -> String {
+        let offered_hint = self.offered_reservation_hint();
         format!(
             "{offered_hint}本机没有可复用的已确认预留，也没有已配置成员可重新邀请；\
              新成员请先在 config 阶段执行 reserve 生成短入网凭证，并用 reserve ack 确认回执；\
@@ -2270,10 +2514,14 @@ impl Actor {
         let _ = reply.send(CommandOutcome::success(vec![idle_event]));
     }
 
-    fn handle_disconnect(&mut self, peer: VirtualIp, reply: oneshot::Sender<CommandOutcome>) {
+    async fn handle_disconnect(&mut self, peer: VirtualIp, reply: oneshot::Sender<CommandOutcome>) {
         if let Err(error) = ensure_disconnectable(self.sessions.state(peer)) {
             return fail_command(&self.events, error, reply);
         }
+        // Tell the peer before tearing the link down so it closes this session
+        // instead of reconnecting forever (ticket 040). Best effort only.
+        self.announce_going_away(&[peer], GoingAwayReason::Disconnect)
+            .await;
         let generation = self
             .data_plane
             .as_ref()
@@ -2304,7 +2552,7 @@ impl Actor {
         let _ = reply.send(CommandOutcome::success(vec![closed]));
     }
 
-    fn handle_disconnect_all(&mut self, reply: oneshot::Sender<CommandOutcome>) {
+    async fn handle_disconnect_all(&mut self, reply: oneshot::Sender<CommandOutcome>) {
         let peers: Vec<VirtualIp> = self
             .sessions
             .records
@@ -2312,6 +2560,10 @@ impl Actor {
             .filter(|(_, record)| ensure_disconnectable(record.state).is_ok())
             .map(|(peer, _)| *peer)
             .collect();
+        // Every active peer gets one direct notice before any link closes
+        // (ticket 040); full mesh means this is a broadcast without a relay.
+        self.announce_going_away(&peers, GoingAwayReason::Disconnect)
+            .await;
         let count = peers.len();
         let mut events = Vec::new();
         for peer in peers {
@@ -2522,6 +2774,9 @@ impl Actor {
                         let commit = if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Connected;
                             record.job = None;
+                            // A successful (re)connection clears any earlier
+                            // graceful-leave marker (ticket 040).
+                            record.remote_left = None;
                             record.commit.take()
                         } else {
                             None
@@ -2760,6 +3015,7 @@ impl Actor {
         // authenticated and the body is validated below.
         let is_offer = matches!(&message.body, ControlBody::PairOffer { .. });
         let is_reservation = matches!(&message.body, ControlBody::AddressReservation { .. });
+        let is_going_away = matches!(&message.body, ControlBody::GoingAway { .. });
         let known = self
             .config
             .peers
@@ -2768,7 +3024,7 @@ impl Actor {
             // An introduced target has not persisted the creator yet; the
             // in-flight introduction is the authority until it succeeds.
             || self.introductions.contains_key(&message.from);
-        if !is_offer && !is_reservation && !known {
+        if !is_offer && !is_reservation && !is_going_away && !known {
             self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
             return;
         }
@@ -2796,7 +3052,62 @@ impl Actor {
             ControlBody::PairReject { reason, .. } => {
                 self.handle_pair_reject(channel_from, message, reason);
             }
+            ControlBody::GoingAway { reason } => {
+                self.handle_going_away(channel_from, message.from, reason);
+            }
         }
+    }
+
+    /// Handle a graceful-leave notice from `from` (ticket 040).
+    ///
+    /// Accepted only when it arrived directly on `from`'s own authenticated
+    /// control stream, is addressed to this node (checked by the caller), and
+    /// `from` is a configured peer or a known live session. On acceptance the
+    /// peer's session is closed immediately so a later SDK `Reconnecting`
+    /// event cannot revive it; no config, reservation, roster or trust state is
+    /// touched.
+    fn handle_going_away(
+        &mut self,
+        channel_from: VirtualIp,
+        from: VirtualIp,
+        reason: GoingAwayReason,
+    ) {
+        let configured = self
+            .config
+            .peers
+            .iter()
+            .any(|entry| entry.virtual_ip == from);
+        let known_session = self
+            .sessions
+            .records
+            .get(&from)
+            .is_some_and(|record| record.state != SessionState::Idle);
+        if channel_from != from || (!configured && !known_session) {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            return;
+        }
+        info!(
+            peer = %from,
+            reason = reason.as_str(),
+            event = "peer_left",
+            category = "session",
+            "peer gracefully left; closing the session instead of reconnecting"
+        );
+        self.close_peer(from);
+        // `close_peer` installs a fresh `Closed` record; keep the reason so
+        // `peers`/`status` can explain why the session ended.
+        if let Some(record) = self.sessions.get_mut(from) {
+            record.remote_left = Some(reason);
+        }
+        self.introductions.remove(&from);
+        self.introduced_by.remove(&from);
+        self.intro_attempts.remove(&from);
+        self.intro_next_at.remove(&from);
+        let _ = self.events.send(Event::PeerLeft { peer: from, reason });
+        let _ = self.events.send(Event::PeerState {
+            peer: from,
+            state: SessionState::Closed,
+        });
     }
 
     async fn forward_control(&mut self, channel_from: VirtualIp, message: ControlMessage) {
@@ -3327,10 +3638,13 @@ impl Actor {
     }
 
     /// Display names to advertise on the control plane: this host's own
-    /// hostname plus every non-empty local peer label (ticket 039).
+    /// hostname only (ticket 039).
     ///
-    /// The map lets a third member learn a name it never connected to
-    /// directly. All values are sanitized before they reach the wire.
+    /// Ticket 041: local peer aliases (including names set with
+    /// `peers rename`) are **not** re-advertised. A rename changes only this
+    /// machine's display; it must not alter another member's view. Receivers
+    /// still learn each directly connected peer's own hostname, and only fill
+    /// an empty label.
     fn roster_names(&self) -> BTreeMap<VirtualIp, String> {
         let mut names = BTreeMap::new();
         if let Some(name) = self
@@ -3339,15 +3653,6 @@ impl Actor {
             .and_then(crate::sys::sanitize_display_name)
         {
             names.insert(self.config.virtual_ip, name);
-        }
-        for peer in &self.config.peers {
-            if let Some(name) = peer
-                .label
-                .as_deref()
-                .and_then(crate::sys::sanitize_display_name)
-            {
-                names.insert(peer.virtual_ip, name);
-            }
         }
         names
     }
@@ -3476,6 +3781,63 @@ impl Actor {
             .map_err(|error| NetError::Internal(format!("control send to {via} failed: {error}")))
     }
 
+    /// Best-effort `GoingAway` to every peer in `peers` that has an
+    /// authenticated control channel (ticket 040).
+    ///
+    /// The total wait is capped at [`GOING_AWAY_TOTAL_TIMEOUT`] and each send at
+    /// [`GOING_AWAY_PER_PEER_TIMEOUT`], so a slow or dead peer can never block
+    /// shutdown/disconnect. The remaining budget is shared across the peers so
+    /// every active peer still gets one attempt inside the cap. Failures are
+    /// logged and ignored; this is a best-effort flush, not a connection
+    /// timeout.
+    async fn announce_going_away(&mut self, peers: &[VirtualIp], reason: GoingAwayReason) {
+        let deadline = tokio::time::Instant::now() + GOING_AWAY_TOTAL_TIMEOUT;
+        let total = peers.len();
+        for (index, &peer) in peers.iter().enumerate() {
+            let Some(control) = self.controls.get(&peer).cloned() else {
+                continue;
+            };
+            let message = self.next_message(peer, ControlBody::GoingAway { reason });
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                warn!(
+                    peer = %peer,
+                    reason = reason.as_str(),
+                    event = "going_away_budget_exhausted",
+                    category = "session",
+                    "graceful leave notice budget exhausted; continuing to close"
+                );
+                break;
+            }
+            let left = total.saturating_sub(index).max(1) as u32;
+            let limit = (remaining / left).min(GOING_AWAY_PER_PEER_TIMEOUT);
+            match tokio::time::timeout(limit, control.send_control(&message)).await {
+                Ok(Ok(())) => info!(
+                    peer = %peer,
+                    reason = reason.as_str(),
+                    event = "going_away_sent",
+                    category = "session",
+                    "sent graceful leave notice"
+                ),
+                Ok(Err(error)) => warn!(
+                    peer = %peer,
+                    reason = reason.as_str(),
+                    event = "going_away_send_failed",
+                    category = "session",
+                    error = %error,
+                    "could not send graceful leave notice; continuing to close"
+                ),
+                Err(_) => warn!(
+                    peer = %peer,
+                    reason = reason.as_str(),
+                    event = "going_away_send_timeout",
+                    category = "session",
+                    "graceful leave notice timed out; continuing to close"
+                ),
+            }
+        }
+    }
+
     /// Keep the peer's control receiver pumping into the actor feedback queue.
     fn attach_control(&mut self, peer: VirtualIp, control: Arc<dyn ControlTransport>) {
         if let Some(mut incoming) = control.take_incoming() {
@@ -3594,6 +3956,11 @@ impl Actor {
                         .label
                         .as_deref()
                         .and_then(crate::sys::sanitize_display_name),
+                    remote_left: self
+                        .sessions
+                        .records
+                        .get(&peer)
+                        .and_then(|record| record.remote_left),
                 }
             })
             .collect();
@@ -3652,6 +4019,13 @@ impl Actor {
             "engine stopping; closing all sessions"
         );
         let _ = self.events.send(Event::EngineState(EngineState::Stopping));
+
+        // Notify every peer with an authenticated control channel before any
+        // link is torn down. The bounded flush cannot extend shutdown beyond a
+        // couple of seconds and never fails the stop (ticket 040).
+        let connected: Vec<VirtualIp> = self.controls.keys().copied().collect();
+        self.announce_going_away(&connected, GoingAwayReason::Shutdown)
+            .await;
 
         let peers: Vec<VirtualIp> = self.sessions.records.keys().copied().collect();
         for peer in peers {
@@ -4577,9 +4951,65 @@ level = "debug"
     }
 
     #[test]
-    fn candidate_query_marks_connected_configured_peers() {
-        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+    fn candidate_query_excludes_active_sessions_and_keeps_non_active_peers() {
+        let addresses = [
+            "10.77.0.2",
+            "10.77.0.3",
+            "10.77.0.4",
+            "10.77.0.5",
+            "10.77.0.6",
+            "10.77.0.7",
+            "10.77.0.8",
+        ];
+        let config = test_config("10.77.0.1", &addresses);
         let (mut actor, _events) = bare_actor(config);
+        let states = [
+            SessionState::Pairing,
+            SessionState::Connecting,
+            SessionState::Connected,
+            SessionState::Reconnecting,
+            SessionState::Idle,
+            SessionState::Closed,
+            SessionState::Failed,
+        ];
+        for (address, state) in addresses.iter().zip(states) {
+            actor.sessions.records.insert(
+                ip(address),
+                PeerRecord {
+                    state,
+                    ..PeerRecord::idle()
+                },
+            );
+        }
+
+        let candidates = actor.invite_candidates().unwrap();
+        assert_eq!(candidates.len(), 3, "{candidates:?}");
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.peer)
+                .collect::<Vec<_>>(),
+            vec![ip("10.77.0.6"), ip("10.77.0.7"), ip("10.77.0.8")],
+            "Pairing/Connecting/Connected/Reconnecting must never be candidates"
+        );
+        assert_eq!(candidates[0].session, SessionState::Idle);
+        assert_eq!(candidates[1].session, SessionState::Closed);
+        assert_eq!(candidates[2].session, SessionState::Failed);
+    }
+
+    #[test]
+    fn active_acknowledged_reservations_are_not_candidates_and_configured_peers_fill_in() {
+        let config = test_config("10.77.0.1", &["10.77.0.3"]);
+        let (mut actor, _events) = bare_actor(config);
+        actor.reservations.merge(Reservation::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            JoinNonce::from_bytes([5; 8]),
+            ReservationState::Acknowledged,
+            true,
+            1,
+            0,
+        ));
         actor.sessions.records.insert(
             ip("10.77.0.2"),
             PeerRecord {
@@ -4589,9 +5019,119 @@ level = "debug"
         );
 
         let candidates = actor.invite_candidates().unwrap();
-        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].peer, ip("10.77.0.3"));
         assert_eq!(candidates[0].kind, InviteCandidateKind::ConfiguredPeer);
-        assert_eq!(candidates[0].session, SessionState::Connected);
+    }
+
+    #[test]
+    fn acknowledged_reservation_still_outranks_non_active_configured_peers() {
+        let config = test_config("10.77.0.1", &["10.77.0.3"]);
+        let (mut actor, _events) = bare_actor(config);
+        actor.reservations.merge(Reservation::new(
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            JoinNonce::from_bytes([6; 8]),
+            ReservationState::Acknowledged,
+            true,
+            1,
+            0,
+        ));
+
+        let candidates = actor.invite_candidates().unwrap();
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].peer, ip("10.77.0.2"));
+        assert_eq!(candidates[0].kind, InviteCandidateKind::Reservation);
+    }
+
+    #[test]
+    fn all_configured_peers_active_is_an_actionable_disconnect_error() {
+        let config = test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]);
+        let (mut actor, _events) = bare_actor(config);
+        for (address, state) in [
+            ("10.77.0.2", SessionState::Connected),
+            ("10.77.0.3", SessionState::Reconnecting),
+        ] {
+            actor.sessions.records.insert(
+                ip(address),
+                PeerRecord {
+                    state,
+                    ..PeerRecord::idle()
+                },
+            );
+        }
+
+        assert!(actor.invite_candidates().unwrap().is_empty());
+        let error = actor
+            .reuse_invite_address(None)
+            .expect_err("all active targets need an explicit disconnect first");
+        let message = error.to_string();
+        assert!(message.contains("disconnect"), "{message}");
+        assert!(message.contains("活动会话"), "{message}");
+        assert!(message.contains("invite"), "{message}");
+        assert!(!message.contains("reserve ack"), "{message}");
+        assert_eq!(error.exit_code(), 2);
+
+        let query_error = actor
+            .queryable_invite_candidates()
+            .expect_err("the read-only query uses the same actionable error");
+        assert_eq!(query_error.to_string(), message);
+    }
+
+    #[test]
+    fn pairing_only_invite_targets_are_not_a_bare_disconnect_dead_end() {
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        let (mut actor, _events) = bare_actor(config);
+        actor.sessions.records.insert(
+            ip("10.77.0.2"),
+            PeerRecord {
+                state: SessionState::Pairing,
+                ..PeerRecord::idle()
+            },
+        );
+
+        assert!(actor.invite_candidates().unwrap().is_empty());
+        let error = actor
+            .queryable_invite_candidates()
+            .expect_err("a Pairing-only target still has no invite candidate");
+        let message = error.to_string();
+        assert!(message.contains("配对中"), "{message}");
+        assert!(message.contains("invite <IP>"), "{message}");
+        assert!(message.contains("替换进行中的配对"), "{message}");
+        assert!(
+            !message.contains("请先执行裸 `disconnect`"),
+            "bare disconnect cannot list a Pairing peer, so the hint must not point at it: {message}"
+        );
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn mixed_pairing_and_disconnectable_targets_keep_both_hints() {
+        let config = test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]);
+        let (mut actor, _events) = bare_actor(config);
+        for (address, state) in [
+            ("10.77.0.2", SessionState::Connected),
+            ("10.77.0.3", SessionState::Pairing),
+        ] {
+            actor.sessions.records.insert(
+                ip(address),
+                PeerRecord {
+                    state,
+                    ..PeerRecord::idle()
+                },
+            );
+        }
+
+        let error = actor
+            .queryable_invite_candidates()
+            .expect_err("an active target still has no invite candidate");
+        let message = error.to_string();
+        assert!(message.contains("请先执行裸 `disconnect`"), "{message}");
+        assert!(
+            message.contains("其中仍在配对中的目标不会被裸 `disconnect` 列出"),
+            "{message}"
+        );
+        assert!(message.contains("invite <IP>"), "{message}");
     }
 
     #[test]
@@ -5380,6 +5920,40 @@ level = "debug"
         }
     }
 
+    /// Ticket 042: explicit `invite <IP>` toward an active session still
+    /// returns `AlreadyConnected` and must not auto-disconnect it.
+    #[tokio::test]
+    async fn explicit_invite_to_an_active_session_returns_already_connected() {
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let peer = ip("10.77.0.2");
+        actor.sessions.records.insert(
+            peer,
+            PeerRecord {
+                state: SessionState::Connected,
+                ..PeerRecord::idle()
+            },
+        );
+
+        let (reply, response) = oneshot::channel();
+        actor
+            .handle_pair(peer, PairAction::CreateInvite, reply)
+            .await;
+        let outcome = response.await.expect("command reply");
+        assert!(
+            matches!(
+                outcome.error,
+                Some(NetError::Pairing(PairingError::AlreadyConnected))
+            ),
+            "{:?}",
+            outcome.error
+        );
+        assert_eq!(
+            actor.sessions.state(peer),
+            SessionState::Connected,
+            "the actor must never disconnect automatically"
+        );
+    }
+
     #[test]
     fn disconnect_clears_active_and_failed_sessions_but_not_idle() {
         for state in [
@@ -5885,6 +6459,224 @@ level = "debug"
         (invite, reply)
     }
 
+    // ---- Explicit local peer names (ticket 041) ---------------------------
+
+    async fn run_bare(actor: &mut Actor, command: Command) -> CommandOutcome {
+        let (reply, outcome) = oneshot::channel();
+        actor.handle_command(command, reply).await;
+        outcome.await.expect("actor replies to a bare command")
+    }
+
+    fn stored_label(path: &std::path::Path, peer: VirtualIp) -> Option<String> {
+        crate::config::load_config(path)
+            .expect("config loads")
+            .peers
+            .iter()
+            .find(|configured| configured.virtual_ip == peer)
+            .and_then(|configured| configured.label.clone())
+    }
+
+    #[tokio::test]
+    async fn rename_persists_and_appears_in_status_without_touching_the_address() {
+        let dir = unique_dir("rename-persist");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+
+        let outcome = run_bare(
+            &mut actor,
+            Command::RenamePeer {
+                peer: ip("10.77.0.2"),
+                label: Some("  老王  ".to_string()),
+            },
+        )
+        .await;
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(
+            stored_label(&path, ip("10.77.0.2")).as_deref(),
+            Some("老王"),
+            "the trimmed name is written to config.toml"
+        );
+        let status = actor.status();
+        assert_eq!(
+            peer_name(&status, ip("10.77.0.2")).as_deref(),
+            Some("老王"),
+            "the live snapshot reflects the rename immediately"
+        );
+        assert_eq!(status.peers[0].peer, ip("10.77.0.2"));
+        assert_eq!(actor.config.peers.len(), 1);
+        assert!(
+            !actor.roster_names().contains_key(&ip("10.77.0.2")),
+            "a local rename must never be advertised to the peer"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_and_ip_shaped_names_are_rejected_without_persisting() {
+        let dir = unique_dir("rename-invalid");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+
+        for raw in ["", "   ", "bad\nname", "bad\0name"] {
+            let outcome = run_bare(
+                &mut actor,
+                Command::RenamePeer {
+                    peer: ip("10.77.0.2"),
+                    label: Some(raw.to_string()),
+                },
+            )
+            .await;
+            assert!(
+                matches!(
+                    outcome.error,
+                    Some(NetError::Config(ConfigError::InvalidPeerName(_)))
+                ),
+                "invalid name {raw:?} must be rejected: {:?}",
+                outcome.error
+            );
+        }
+        for raw in ["10.77.0.9", "192.168.0.1", "10.77.0.999"] {
+            let outcome = run_bare(
+                &mut actor,
+                Command::RenamePeer {
+                    peer: ip("10.77.0.2"),
+                    label: Some(raw.to_string()),
+                },
+            )
+            .await;
+            assert!(
+                matches!(
+                    outcome.error,
+                    Some(NetError::Config(ConfigError::InvalidPeerName(_)))
+                ),
+                "IP-shaped name {raw:?} must be rejected: {:?}",
+                outcome.error
+            );
+        }
+        assert_eq!(actor.config.peers[0].label, None);
+        assert_eq!(stored_label(&path, ip("10.77.0.2")), None);
+    }
+
+    #[tokio::test]
+    async fn an_overlong_name_is_truncated_like_a_learned_hostname() {
+        let dir = unique_dir("rename-long");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        let long = "x".repeat(crate::sys::MAX_DISPLAY_NAME_CHARS + 20);
+
+        let outcome = run_bare(
+            &mut actor,
+            Command::RenamePeer {
+                peer: ip("10.77.0.2"),
+                label: Some(long),
+            },
+        )
+        .await;
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let expected = "x".repeat(crate::sys::MAX_DISPLAY_NAME_CHARS);
+        assert_eq!(
+            actor.config.peers[0].label.as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(stored_label(&path, ip("10.77.0.2")), Some(expected));
+    }
+
+    #[tokio::test]
+    async fn rename_rejects_unconfigured_peers() {
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let outcome = run_bare(
+            &mut actor,
+            Command::RenamePeer {
+                peer: ip("10.77.0.9"),
+                label: Some("nobody".to_string()),
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome.error,
+                Some(NetError::Config(ConfigError::NotConfiguredPeer(_)))
+            ),
+            "{:?}",
+            outcome.error
+        );
+        assert_eq!(actor.config.peers[0].label, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_reports_an_error_and_keeps_the_old_name() {
+        let dir = unique_dir("rename-write-fail");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.2"]);
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+
+        crate::config_store::inject_readback_failure();
+        let outcome = run_bare(
+            &mut actor,
+            Command::RenamePeer {
+                peer: ip("10.77.0.2"),
+                label: Some("老王".to_string()),
+            },
+        )
+        .await;
+
+        assert!(outcome.error.is_some(), "a failed write must be visible");
+        assert_eq!(
+            actor.config.peers[0].label, None,
+            "memory must not change when persistence fails"
+        );
+        assert_eq!(
+            peer_name(&actor.status(), ip("10.77.0.2")),
+            None,
+            "the snapshot keeps the old (empty) name"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_removes_the_label_and_lets_a_later_roster_refill_it() {
+        let dir = unique_dir("rename-clear");
+        let path = dir.join("config.toml");
+        let mut config = test_config("10.77.0.1", &["10.77.0.2"]);
+        config.peers[0].label = Some("老王".to_string());
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+
+        let outcome = run_bare(
+            &mut actor,
+            Command::RenamePeer {
+                peer: ip("10.77.0.2"),
+                label: None,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(actor.config.peers[0].label, None);
+        assert_eq!(stored_label(&path, ip("10.77.0.2")), None);
+
+        let mut names = BTreeMap::new();
+        names.insert(ip("10.77.0.2"), "beta-host".to_string());
+        actor
+            .handle_roster(
+                ip("10.77.0.2"),
+                vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                names,
+            )
+            .await;
+        assert_eq!(
+            actor.config.peers[0].label.as_deref(),
+            Some("beta-host"),
+            "after --clear, a learned hostname may fill the empty label again"
+        );
+    }
+
     // ---- Peer display hostnames (ticket 039) ------------------------------
 
     fn peer_name(snapshot: &StatusSnapshot, peer: VirtualIp) -> Option<String> {
@@ -6025,11 +6817,10 @@ level = "debug"
     }
 
     #[tokio::test]
-    async fn roster_names_reach_a_third_member_and_duplicates_are_allowed() {
+    async fn duplicate_display_names_are_allowed_and_never_re_advertised() {
         let (mut actor, _events) =
             bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
         let mut names = BTreeMap::new();
-        // `.3` never connects to `.2`; it learns the name through the roster.
         names.insert(ip("10.77.0.2"), "same-host".to_string());
         names.insert(ip("10.77.0.3"), "same-host".to_string());
         actor
@@ -6051,23 +6842,34 @@ level = "debug"
             "duplicate display names are fine; they are not identities"
         );
         assert_eq!(
-            actor.roster_names().get(&ip("10.77.0.3")),
-            Some(&"same-host".to_string()),
-            "A re-advertises the name it learned for a third member"
+            actor.roster_names(),
+            BTreeMap::new(),
+            "ticket 041: local aliases are never re-advertised to other members"
         );
     }
 
     #[test]
-    fn old_status_json_without_display_name_still_deserializes() {
+    fn old_status_json_without_display_name_or_remote_left_still_deserializes() {
         let (actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
         let value = serde_json::to_value(actor.status()).expect("serialize status");
         assert!(
             value["peers"][0].get("display_name").is_none(),
             "an unknown name is omitted from JSON"
         );
+        assert!(
+            value["peers"][0].get("remote_left").is_none(),
+            "an absent leave marker is omitted from JSON"
+        );
+        // Simulate a snapshot written before ticket 040 added `remote_left`.
+        let mut legacy = value;
+        legacy["peers"][0]
+            .as_object_mut()
+            .expect("peer object")
+            .remove("remote_left");
         let decoded: StatusSnapshot =
-            serde_json::from_value(value).expect("old snapshot without the field decodes");
+            serde_json::from_value(legacy).expect("old snapshot without the fields decodes");
         assert_eq!(decoded.peers[0].display_name, None);
+        assert_eq!(decoded.peers[0].remote_left, None);
     }
 
     fn ipv4_packet(source: VirtualIp, destination: VirtualIp, payload_len: usize) -> bytes::Bytes {
@@ -8098,6 +8900,456 @@ updated_at = 1
 
         for node in [&a, &b] {
             node.handle.shutdown().await;
+        }
+    }
+
+    // ---- Graceful leave notices (ticket 040) ------------------------------
+
+    mod going_away {
+        use super::*;
+        use crate::introduction::{ControlSendError, ControlStats};
+
+        type SentLog = Arc<std::sync::Mutex<Vec<ControlMessage>>>;
+
+        #[derive(Clone, Copy)]
+        enum SendBehavior {
+            Ok,
+            Fail,
+            Hang,
+        }
+
+        struct RecordingControl {
+            sent: SentLog,
+            behavior: SendBehavior,
+        }
+
+        impl RecordingControl {
+            fn new(behavior: SendBehavior) -> (Arc<Self>, SentLog) {
+                let sent: SentLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+                (
+                    Arc::new(Self {
+                        sent: Arc::clone(&sent),
+                        behavior,
+                    }),
+                    sent,
+                )
+            }
+        }
+
+        #[async_trait]
+        impl ControlTransport for RecordingControl {
+            async fn send_control(&self, message: &ControlMessage) -> Result<(), ControlSendError> {
+                match self.behavior {
+                    SendBehavior::Ok => {
+                        self.sent
+                            .lock()
+                            .expect("sent log lock")
+                            .push(message.clone());
+                        Ok(())
+                    }
+                    SendBehavior::Fail => Err(ControlSendError::Closed),
+                    SendBehavior::Hang => {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        Ok(())
+                    }
+                }
+            }
+
+            fn take_incoming(&self) -> Option<mpsc::Receiver<ControlMessage>> {
+                None
+            }
+
+            fn stats(&self) -> ControlStats {
+                ControlStats::default()
+            }
+        }
+
+        /// Install a connected session plus a recording control channel.
+        fn add_connected(actor: &mut Actor, peer: VirtualIp, behavior: SendBehavior) -> SentLog {
+            actor.sessions.records.insert(
+                peer,
+                PeerRecord {
+                    state: SessionState::Connected,
+                    ..PeerRecord::idle()
+                },
+            );
+            let (control, sent) = RecordingControl::new(behavior);
+            actor.controls.insert(peer, control);
+            sent
+        }
+
+        fn sent_messages(sent: &SentLog) -> Vec<ControlMessage> {
+            sent.lock().expect("sent log lock").clone()
+        }
+
+        fn assert_single_notice(
+            sent: &SentLog,
+            from: VirtualIp,
+            to: VirtualIp,
+            reason: GoingAwayReason,
+        ) {
+            let messages = sent_messages(sent);
+            assert_eq!(
+                messages.len(),
+                1,
+                "expected exactly one notice: {messages:?}"
+            );
+            assert_eq!(messages[0].from, from);
+            assert_eq!(messages[0].to, to);
+            assert_eq!(messages[0].body, ControlBody::GoingAway { reason });
+        }
+
+        async fn disconnect(actor: &mut Actor, peer: VirtualIp) -> CommandOutcome {
+            let (reply, outcome) = oneshot::channel();
+            actor.handle_disconnect(peer, reply).await;
+            outcome.await.expect("disconnect replies")
+        }
+
+        async fn disconnect_all(actor: &mut Actor) -> CommandOutcome {
+            let (reply, outcome) = oneshot::channel();
+            actor.handle_disconnect_all(reply).await;
+            outcome.await.expect("disconnect --all replies")
+        }
+
+        #[tokio::test]
+        async fn shutdown_notifies_every_connected_peer_with_shutdown() {
+            let (mut actor, _events) =
+                bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+            let logs: Vec<(VirtualIp, SentLog)> = ["10.77.0.2", "10.77.0.3"]
+                .into_iter()
+                .map(|address| {
+                    let peer = ip(address);
+                    let sent = add_connected(&mut actor, peer, SendBehavior::Ok);
+                    (peer, sent)
+                })
+                .collect();
+
+            actor.shutdown_engine().await;
+
+            assert_eq!(actor.engine, EngineState::Stopped);
+            for (peer, sent) in logs {
+                assert_single_notice(&sent, ip("10.77.0.1"), peer, GoingAwayReason::Shutdown);
+            }
+            assert!(actor.controls.is_empty());
+        }
+
+        #[tokio::test]
+        async fn disconnect_notifies_only_that_peer_with_disconnect() {
+            let (mut actor, _events) =
+                bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+            let target = ip("10.77.0.2");
+            let other = ip("10.77.0.3");
+            let target_log = add_connected(&mut actor, target, SendBehavior::Ok);
+            let other_log = add_connected(&mut actor, other, SendBehavior::Ok);
+
+            let outcome = disconnect(&mut actor, target).await;
+
+            assert!(outcome.error.is_none(), "{:?}", outcome.error);
+            assert_single_notice(
+                &target_log,
+                ip("10.77.0.1"),
+                target,
+                GoingAwayReason::Disconnect,
+            );
+            assert!(
+                sent_messages(&other_log).is_empty(),
+                "a single disconnect must not notify other peers"
+            );
+            assert_eq!(actor.sessions.state(target), SessionState::Closed);
+            assert_eq!(actor.sessions.state(other), SessionState::Connected);
+        }
+
+        #[tokio::test]
+        async fn disconnect_all_notifies_every_active_peer_with_disconnect() {
+            let (mut actor, _events) =
+                bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+            let first = ip("10.77.0.2");
+            let second = ip("10.77.0.3");
+            let first_log = add_connected(&mut actor, first, SendBehavior::Ok);
+            let second_log = add_connected(&mut actor, second, SendBehavior::Ok);
+
+            let outcome = disconnect_all(&mut actor).await;
+
+            assert!(outcome.error.is_none(), "{:?}", outcome.error);
+            assert_single_notice(
+                &first_log,
+                ip("10.77.0.1"),
+                first,
+                GoingAwayReason::Disconnect,
+            );
+            assert_single_notice(
+                &second_log,
+                ip("10.77.0.1"),
+                second,
+                GoingAwayReason::Disconnect,
+            );
+            assert_eq!(actor.sessions.state(first), SessionState::Closed);
+            assert_eq!(actor.sessions.state(second), SessionState::Closed);
+        }
+
+        #[tokio::test]
+        async fn a_failed_notice_never_blocks_the_disconnect() {
+            let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+            let peer = ip("10.77.0.2");
+            let sent = add_connected(&mut actor, peer, SendBehavior::Fail);
+
+            let outcome = disconnect(&mut actor, peer).await;
+
+            assert!(
+                outcome.error.is_none(),
+                "a best-effort notice failure must not fail the disconnect: {:?}",
+                outcome.error
+            );
+            assert_eq!(actor.sessions.state(peer), SessionState::Closed);
+            assert!(sent_messages(&sent).is_empty(), "nothing was delivered");
+        }
+
+        #[tokio::test]
+        async fn a_hanging_notice_is_bounded_and_never_blocks_shutdown() {
+            let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+            let peer = ip("10.77.0.2");
+            add_connected(&mut actor, peer, SendBehavior::Hang);
+
+            // The per-peer cap is 500 ms; allow generous slack but far below
+            // the 60 s the fake channel would otherwise wait.
+            tokio::time::timeout(Duration::from_secs(3), actor.shutdown_engine())
+                .await
+                .expect("shutdown must not wait on a hung control channel");
+
+            assert_eq!(actor.engine, EngineState::Stopped);
+            assert_eq!(actor.sessions.state(peer), SessionState::Closed);
+        }
+
+        #[tokio::test]
+        async fn received_going_away_closes_the_session_and_marks_the_reason() {
+            for reason in [GoingAwayReason::Shutdown, GoingAwayReason::Disconnect] {
+                let (mut actor, mut events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+                let peer = ip("10.77.0.2");
+                add_connected(&mut actor, peer, SendBehavior::Ok);
+                actor.introductions.insert(
+                    peer,
+                    IntroSession::Target {
+                        creator: peer,
+                        introducer: ip("10.77.0.3"),
+                        session_id: "s-going-away".to_string(),
+                    },
+                );
+                let config_before = actor.config.clone();
+
+                let message = ControlMessage::new(
+                    format!("going-away-{}", reason.as_str()),
+                    peer,
+                    ip("10.77.0.1"),
+                    ControlBody::GoingAway { reason },
+                );
+                actor.handle_control(peer, message).await;
+
+                assert_eq!(
+                    actor.sessions.state(peer),
+                    SessionState::Closed,
+                    "the session must close immediately ({reason:?})"
+                );
+                assert_eq!(
+                    actor
+                        .sessions
+                        .records
+                        .get(&peer)
+                        .and_then(|r| r.remote_left),
+                    Some(reason)
+                );
+                assert!(
+                    !actor.controls.contains_key(&peer),
+                    "the control channel must be removed"
+                );
+                assert!(
+                    !actor.introductions.contains_key(&peer),
+                    "introduction state must be cleared"
+                );
+                assert_eq!(
+                    actor.config, config_before,
+                    "a leave notice must not rewrite config/address books"
+                );
+                assert_eq!(actor.intro_stats.rejected, 0);
+
+                // A later SDK reconnect event cannot revive the session.
+                actor.observe_engine_event(Event::PeerState {
+                    peer,
+                    state: SessionState::Reconnecting,
+                });
+                assert_eq!(actor.sessions.state(peer), SessionState::Closed);
+                assert_eq!(
+                    actor
+                        .sessions
+                        .records
+                        .get(&peer)
+                        .and_then(|r| r.remote_left),
+                    Some(reason)
+                );
+
+                // The notice is visible on the event stream.
+                let mut saw_peer_left = false;
+                while let Ok(event) = events.try_recv() {
+                    if let Event::PeerLeft {
+                        peer: left,
+                        reason: left_reason,
+                    } = event
+                    {
+                        saw_peer_left |= left == peer && left_reason == reason;
+                    }
+                }
+                assert!(saw_peer_left, "Event::PeerLeft was not broadcast");
+
+                // A bare invite is usable again without a manual disconnect.
+                assert!(ensure_pairing_allowed(actor.sessions.state(peer)).is_ok());
+                assert_eq!(
+                    actor.resolve_bare_invite().expect("bare invite resolves"),
+                    peer
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn going_away_from_a_forwarding_channel_is_rejected() {
+            let (mut actor, _events) =
+                bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+            let peer = ip("10.77.0.2");
+            let introducer = ip("10.77.0.3");
+            add_connected(&mut actor, peer, SendBehavior::Ok);
+
+            let message = ControlMessage::new(
+                "going-away-forwarded",
+                peer,
+                ip("10.77.0.1"),
+                ControlBody::GoingAway {
+                    reason: GoingAwayReason::Shutdown,
+                },
+            );
+            // `channel_from` is the introducer, not the author: never accept.
+            actor.handle_control(introducer, message).await;
+
+            assert_eq!(actor.intro_stats.rejected, 1);
+            assert_eq!(actor.sessions.state(peer), SessionState::Connected);
+            assert_eq!(
+                actor
+                    .sessions
+                    .records
+                    .get(&peer)
+                    .and_then(|r| r.remote_left),
+                None
+            );
+        }
+
+        #[tokio::test]
+        async fn going_away_for_another_recipient_is_rejected_not_forwarded() {
+            let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+            let peer = ip("10.77.0.2");
+            add_connected(&mut actor, peer, SendBehavior::Ok);
+
+            let message = ControlMessage::new(
+                "going-away-other",
+                peer,
+                ip("10.77.0.3"),
+                ControlBody::GoingAway {
+                    reason: GoingAwayReason::Shutdown,
+                },
+            );
+            actor.handle_control(peer, message).await;
+
+            assert_eq!(actor.intro_stats.rejected, 1);
+            assert_eq!(actor.sessions.state(peer), SessionState::Connected);
+            assert!(actor.intro_stats.forwarded == 0);
+        }
+
+        #[tokio::test]
+        async fn going_away_from_an_unknown_sender_is_rejected() {
+            let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+            let unknown = ip("10.77.0.9");
+            let message = ControlMessage::new(
+                "going-away-unknown",
+                unknown,
+                ip("10.77.0.1"),
+                ControlBody::GoingAway {
+                    reason: GoingAwayReason::Shutdown,
+                },
+            );
+            actor.handle_control(unknown, message).await;
+
+            assert_eq!(actor.intro_stats.rejected, 1);
+            assert_eq!(actor.sessions.state(unknown), SessionState::Idle);
+        }
+
+        async fn wait_for_remote_left(
+            handle: &ActorHandle,
+            peer: VirtualIp,
+            reason: GoingAwayReason,
+        ) {
+            let handle = handle.clone();
+            wait_until("peer is marked as having left", move || {
+                let handle = handle.clone();
+                Box::pin(async move {
+                    status_of_handle(&handle).await.peers.iter().any(|entry| {
+                        entry.peer == peer
+                            && entry.state == SessionState::Closed
+                            && entry.remote_left == Some(reason)
+                    })
+                })
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_graceful_stop_is_received_and_closes_the_peer_session() {
+            let net = Arc::new(MockNet::default());
+            let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.2"]));
+            let b = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+            manual_pair(&a, &b).await;
+
+            // B exits normally; A must close B's session, not reconnect.
+            b.handle.shutdown().await;
+            wait_for_remote_left(&a.handle, b.ip, GoingAwayReason::Shutdown).await;
+
+            let status = status_of(&a).await;
+            let peer = status.peers.iter().find(|p| p.peer == b.ip).unwrap();
+            assert!(
+                !peer.control_available,
+                "the control channel must be gone after the automatic close"
+            );
+
+            // Bare invite is immediately usable; no manual disconnect needed.
+            let outcome = a.handle.execute(Command::CreateNewInvite).await;
+            assert!(outcome.error.is_none(), "{:?}", outcome.error);
+            assert!(
+                outcome.events.iter().any(|event| matches!(
+                    event,
+                    Event::PairingPrompt(PairingPrompt::Invite { .. })
+                )),
+                "a bare invite must generate a fresh INVITE: {:?}",
+                outcome.events
+            );
+
+            a.handle.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn an_explicit_disconnect_is_received_with_the_disconnect_reason() {
+            let net = Arc::new(MockNet::default());
+            let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.2"]));
+            let b = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+            manual_pair(&a, &b).await;
+
+            let outcome = a.handle.execute(Command::Disconnect { peer: b.ip }).await;
+            assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+            wait_for_remote_left(&b.handle, a.ip, GoingAwayReason::Disconnect).await;
+
+            // The initiating side cleared any marker (local disconnect).
+            let status = status_of(&a).await;
+            let peer = status.peers.iter().find(|p| p.peer == b.ip).unwrap();
+            assert_eq!(peer.state, SessionState::Closed);
+            assert_eq!(peer.remote_left, None);
+
+            a.handle.shutdown().await;
+            b.handle.shutdown().await;
         }
     }
 }

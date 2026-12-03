@@ -27,7 +27,7 @@
 | [012](012-interactive-cli.md) | UX：交互式 CLI |
 | [013](013-zero-handwritten-config.md) | UX：零手写配置 |
 | [014](014-release-rc2.md) | 发布 rc.2 |
-| [015](015-real-two-machine-acceptance.md) | 手工 Gate（rc.5） |
+| [015](015-real-two-machine-acceptance.md) | 手工 Gate（rc.9） |
 | [016](016-no-systemd.md) | UX：完全移除 systemd |
 | [017](017-spec-v01-introduction.md) | 规格：单层交互/XDG/顺序地址/介绍 |
 | [018](018-config-path-privilege.md) | UX：配置路径与免 root |
@@ -52,6 +52,10 @@
 | [037](037-simplify-pairing-flow.md) | UX：简化配对流程（严格分阶段） |
 | [038](038-invite-candidate-selection.md) | UX：裸 invite 优先预留并列出候选 |
 | [039](039-peer-hostname-display.md) | UX：记录并显示 peer hostname |
+| [040](040-graceful-offline-notice.md) | UX：优雅退出通告离线并自动关闭会话 |
+| [041](041-peer-local-names.md) | UX：本机 peer 名称与名称寻址 |
+| [042](042-reinvite-active-session.md) | UX：实时断开选择与重新邀请活动会话 |
+| [043](043-release-rc9.md) | 发布 rc.9 |
 
 ## SDK 基线
 

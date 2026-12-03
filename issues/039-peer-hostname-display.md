@@ -57,3 +57,5 @@ rc.7 真机测试中，A 只能看到 `peer 10.77.0.2`。用户希望在 `invite
 - 审查修复：`371d75f`（合并 `3ef80ab`）让 invite 候选与 peers/status 使用同一净化规则，拒绝控制字符/超长 label 回显。
 - 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 492，0 failed / 0 ignored。
 - 残余：恶意已认证 peer 可为其第三方成员伪造显示名（设计允许，仅显示）；写盘失败时内存显示名与磁盘暂时不一致（后续成功写盘会持久化）；hostname 来源为 Linux `/proc`，其他本机平台不发送名称；真实双机 hostname 展示仍归票 015。
+
+> 补充（票 041 起，不改写上方历史）：`Roster.names` 只通告发送方自己的 hostname，不再转发本地 peer 别名（本机别名不得重新广播）。因此第三方成员不再能通过 roster 学到其他 peer 的名称；上方 Resolution 中“广播本机与已知 peer 名称、第三方可经 roster 学到”的表述自票 041 起不再适用。
