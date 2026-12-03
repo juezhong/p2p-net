@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 
 use crate::config::VirtualIp;
 use crate::credential::JoinNonce;
+pub use crate::domain::GoingAwayReason;
 use crate::pairing::{decode_envelope, PairingEnvelope};
 use crate::reservation::{
     validate_addresses, validate_host_address, validate_roster, Reservation, ReservationState,
@@ -112,6 +113,17 @@ pub enum ControlBody {
         #[serde(default = "default_reservation_ttl")]
         ttl: u8,
     },
+    /// Sender is gracefully leaving this authenticated session (ticket 040).
+    ///
+    /// This is a direct, authenticated notice: it is never forwarded through an
+    /// introducer and never carries application data. The receiver closes the
+    /// sender's session instead of waiting for a reconnect.
+    GoingAway {
+        /// Why the sender is leaving. Absent on the wire defaults to
+        /// `shutdown`, so a future/looser sender stays decodable.
+        #[serde(default)]
+        reason: GoingAwayReason,
+    },
 }
 
 fn default_reservation_ttl() -> u8 {
@@ -163,7 +175,9 @@ impl ControlMessage {
             | ControlBody::PairAnswer { session_id, .. }
             | ControlBody::PairCommit { session_id }
             | ControlBody::PairReject { session_id, .. } => Some(session_id),
-            ControlBody::Roster { .. } | ControlBody::AddressReservation { .. } => None,
+            ControlBody::Roster { .. }
+            | ControlBody::AddressReservation { .. }
+            | ControlBody::GoingAway { .. } => None,
         }
     }
 
@@ -174,6 +188,9 @@ impl ControlMessage {
             // A reservation may travel one or more hops while `ttl` lasts;
             // `ttl` is a hop count, not an expiry.
             ControlBody::AddressReservation { ttl, .. } => *ttl > 0,
+            // A graceful leave is a direct, authenticated statement about this
+            // very channel; an introducer must never relay it.
+            ControlBody::GoingAway { .. } => false,
             _ => true,
         }
     }
@@ -542,6 +559,7 @@ impl ControlBody {
             ControlBody::PairCommit { .. } => "pair_commit",
             ControlBody::PairReject { .. } => "pair_reject",
             ControlBody::AddressReservation { .. } => "address_reservation",
+            ControlBody::GoingAway { .. } => "going_away",
         }
     }
 }
@@ -668,6 +686,15 @@ mod tests {
         )
     }
 
+    fn going_away(reason: GoingAwayReason) -> ControlMessage {
+        ControlMessage::new(
+            "m-going-away",
+            ip("10.77.0.2"),
+            ip("10.77.0.1"),
+            ControlBody::GoingAway { reason },
+        )
+    }
+
     fn reservation_message() -> ControlMessage {
         ControlMessage::new(
             "m-reservation",
@@ -718,6 +745,8 @@ mod tests {
                 },
             ),
             reservation_message(),
+            going_away(GoingAwayReason::Shutdown),
+            going_away(GoingAwayReason::Disconnect),
         ];
         for message in messages {
             assert_eq!(
@@ -970,6 +999,56 @@ mod tests {
     fn roster_is_not_forwardable() {
         assert!(!roster_message("10.77.0.1", "10.77.0.2", &["10.77.0.1"]).is_forwardable());
         assert!(offer().is_forwardable());
+    }
+
+    #[test]
+    fn going_away_is_direct_and_carries_no_session_id() {
+        for reason in [GoingAwayReason::Shutdown, GoingAwayReason::Disconnect] {
+            let message = going_away(reason);
+            assert_eq!(message.kind(), "going_away");
+            assert!(
+                !message.is_forwardable(),
+                "an introducer must never relay a graceful leave"
+            );
+            assert!(message.session_id().is_none());
+            let value = serde_json::to_value(&message).expect("json");
+            assert_eq!(value["kind"], "going_away");
+            assert_eq!(value["reason"], reason.as_str());
+        }
+    }
+
+    #[test]
+    fn going_away_without_reason_defaults_to_shutdown() {
+        let json = r#"{
+            "version": 1,
+            "msg_id": "m-going-away-old",
+            "from": "10.77.0.2",
+            "to": "10.77.0.1",
+            "kind": "going_away"
+        }"#;
+        let message: ControlMessage =
+            serde_json::from_str(json).expect("a reason-less going_away decodes");
+        assert_eq!(
+            message.body,
+            ControlBody::GoingAway {
+                reason: GoingAwayReason::Shutdown
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_control_kind_is_rejected_as_malformed_not_panicking() {
+        // This is what an older build does when it receives a newer variant
+        // such as `GoingAway`: decode fails, the caller counts it as malformed
+        // and drops the frame.
+        let body = br#"{"version":1,"msg_id":"m","from":"10.77.0.2","to":"10.77.0.1","kind":"future_kind"}"#;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(body);
+        assert!(matches!(
+            decode_frame(&frame),
+            Err(ControlError::InvalidJson(_))
+        ));
     }
 
     #[test]
