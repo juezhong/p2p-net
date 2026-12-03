@@ -96,7 +96,8 @@ pub(super) struct CommandEntry {
 pub(super) const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         usage: "status",
-        description: "查看引擎与 peer 状态",
+        description:
+            "查看引擎与 peer 状态（丢包按未知地址/对端离线/重连缓冲分开；发送不等于对端已收到）",
     },
     CommandEntry {
         usage: "peers [rename <IP|名称> <新名称>|--clear]",

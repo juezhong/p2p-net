@@ -88,8 +88,6 @@ pub struct LinkStats {
     pub drop_queue_full: u64,
     /// Packets dropped because they exceeded the effective MTU.
     pub drop_too_large: u64,
-    /// Packets dropped because no peer matched the destination.
-    pub drop_unknown_destination: u64,
     /// Packets dropped because they were malformed (<20 bytes or bad IPv4).
     #[serde(default)]
     pub drop_invalid: u64,
