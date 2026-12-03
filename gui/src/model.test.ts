@@ -294,7 +294,7 @@ describe("engine lifecycle screens", () => {
     expect(primaryAction(model).reason).toContain("允许");
   });
 
-  it("running exposes add-member as a placeholder and stop as secondary", () => {
+  it("running exposes add-member and disconnect-all", () => {
     const model = hydrate({
       ...configured,
       engine: engine({
@@ -311,17 +311,22 @@ describe("engine lifecycle screens", () => {
           drop_unknown_address: 0,
           drop_peer_offline: 0,
           drop_invalid: 0,
+          peers: [],
+          reservations: [],
+          overview: "no_members",
         },
       }),
     });
     const primary = primaryAction(model);
     expect(primary.id).toBe("add-member");
-    expect(primary.enabled).toBe(false);
-    expect(primary.reason).toContain("059");
+    expect(primary.enabled).toBe(true);
+    expect(primary.reason).toBe(null);
     expect(secondaryActions(model).map((action) => action.id)).toEqual([
+      "disconnect-all",
       "stop-network",
       "toggle-diagnostics",
     ]);
+    expect(secondaryActions(model)[0]?.enabled).toBe(false);
   });
 
   it("needs-admin offers a retry and keeps the configuration", () => {

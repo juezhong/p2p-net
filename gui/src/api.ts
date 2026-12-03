@@ -9,6 +9,7 @@ import type {
   Diagnostics,
   EngineView,
   JoinOutcome,
+  UiError,
 } from "./model";
 
 /** Payload of `close-confirm-requested`. */
@@ -22,6 +23,13 @@ export interface CloseConfirmPayload {
 export interface EngineEventPayload {
   seq: string;
   event: unknown;
+}
+
+/** Result of one add-member/pairing command. */
+export interface PairingCommandResponse {
+  view: EngineView;
+  error: UiError | null;
+  retryable: boolean;
 }
 
 /** Typed wrappers around the Tauri commands (snake_case argument rename). */
@@ -85,6 +93,54 @@ export const api = {
 
   setWizardDirty(dirty: boolean): Promise<void> {
     return invoke<void>("set_wizard_dirty", { dirty });
+  },
+
+  refreshEngineStatus(): Promise<EngineView> {
+    return invoke<EngineView>("refresh_engine_status");
+  },
+
+  reserveMember(mode: "bare" | "new"): Promise<PairingCommandResponse> {
+    return invoke<PairingCommandResponse>("reserve_member", { mode });
+  },
+
+  ackMemberReceipt(
+    receipt: string,
+    reservation: string,
+  ): Promise<PairingCommandResponse> {
+    return invoke<PairingCommandResponse>("ack_member_receipt", {
+      receipt,
+      reservation,
+    });
+  },
+
+  createMemberInvite(peer: string): Promise<PairingCommandResponse> {
+    return invoke<PairingCommandResponse>("create_member_invite", { peer });
+  },
+
+  joinMemberInvite(invite: string): Promise<PairingCommandResponse> {
+    return invoke<PairingCommandResponse>("join_member_invite", { invite });
+  },
+
+  submitMemberReply(
+    peer: string,
+    reply: string,
+  ): Promise<PairingCommandResponse> {
+    return invoke<PairingCommandResponse>("submit_member_reply", {
+      peer,
+      reply,
+    });
+  },
+
+  cancelMemberPairing(peer: string): Promise<PairingCommandResponse> {
+    return invoke<PairingCommandResponse>("cancel_member_pairing", { peer });
+  },
+
+  disconnectPeer(peer: string): Promise<PairingCommandResponse> {
+    return invoke<PairingCommandResponse>("disconnect_peer", { peer });
+  },
+
+  disconnectAllPeers(): Promise<PairingCommandResponse> {
+    return invoke<PairingCommandResponse>("disconnect_all_peers");
   },
 
   confirmClose(): Promise<void> {
