@@ -1,6 +1,17 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows GUI 仅规格、未实现。更新时间：**2026-12-03**。
+> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows GUI 已有票 057 的配置垂直切片源码（未真机验证），引擎/UAC/配对仍未实现。更新时间：**2026-12-03**。
+
+## 2026-12-03：票 057 Tauri GUI 首个垂直切片（仅有源码；真机未验证）
+
+- 新增独立 `gui/` workspace（不加入根 workspace）：Tauri 2 + TypeScript + Vite，`gui/core` 为 Tauri 无关的配置/数据目录逻辑，`gui/src-tauri` 只做命令壳。
+- 数据目录：默认 `<install>\data`；纯字符串路径校验（绝对、非盘符/文件系统根、非 UNC、非 reparse）与 `DataDirFs` 文件系统探测（创建、试写临时文件）分离；通过后写 `HKCU\Software\p2p-net\DataDir`（REG_SZ）。指针缺失/无效时进入选择页，**不静默回退**；`HKCU` 读写经 `GuiSettings` trait，Linux 测试用内存 fake。
+- 配置向导：创建 `.1` 或粘贴 `p2pjoin1:` 加入，角色无默认；创建写 `config.toml`（网络名 + 可选显示名）；加入由 `ConfigApi::joiner` 写入本机地址/roster，并由 GUI 生成一次性 `p2pack1:` 回执（不落盘）。完成只写配置，不启动、不连接、不信任。
+- 已配置 · 未启动：主操作“启动网络”显式禁用并提示“引擎尚未接入（由票 058 实现）”；次操作“修改配置”“删除配置”（二次确认，保留 `reservations.toml`）与只读诊断覆盖层。修改配置可改 GUI 本机显示名与 `[[peers]] label`。
+- 关闭/单实例：`set_wizard_dirty` + 窗口 `CloseRequested` 只对未提交向导输入二次确认；其余已停止/未配置直接退出；单实例插件只聚焦已有窗口。同步文件 I/O 全部经 `spawn_blocking`。
+- 规格差异：v0.1 `config.toml` 没有“本机显示名”字段（`[[peers]] label` 只描述对端）。因此 GUI 的本机显示名保存在 `HKCU\Software\p2p-net\DisplayName`，058 启动引擎时应作为 `EngineOptions.hostname` 传入；`config.toml` 只持久化对端 label。此差异未改 SPEC/共享 schema。
+- 已验证：前端 `vitest` 18 项；`p2p-net-gui-core` 35 项（路径校验、数据目录指针、配置 API 临时目录集成、回执/删除/诊断）；`cargo check/clippy --target x86_64-pc-windows-gnu --workspace --all-targets` 通过（仅为 GNU 编译检查，未 MSVC 链接、未运行）。
+- 未验证（真机/CI 边界）：HKCU 实际写入与重启记住、Windows 首次启动窗口、单实例/关闭行为、UNC/reparse/只读盘符的真实拒绝、带空格/中文路径、MSVC `cargo build`、`tauri build`/NSIS、UAC/Wintun（058/063）。Linux 宿主无法构建 Tauri（缺 dbus-1/webkit2gtk）。根 workspace 的 Linux 门禁不受影响。
 
 ## 2026-12-03：票 054 Wintun provider 与 Windows TUN 自检（仅有源码，未交付 Windows 功能）
 

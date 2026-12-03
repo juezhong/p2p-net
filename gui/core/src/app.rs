@@ -1,0 +1,1100 @@
+//! Application service behind the Tauri commands (ticket 057).
+//!
+//! Everything here is synchronous and Tauri-free; the command layer wraps each
+//! call in `spawn_blocking`. The service owns the data-directory pointer,
+//! configuration wizard policy and diagnostics (SPEC §18.6–§18.7).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use net_core::config::{NetworkConfig, VirtualIp};
+use net_core::credential::{JoinCredential, JoinNonce};
+use net_core::embedded::{ConfigApi, FileConfigApi};
+use net_core::error::UiError;
+
+use crate::data_dir::{validate_data_dir, DataDirError, DataDirFs};
+use crate::settings::GuiSettings;
+
+/// Configuration file name inside the chosen data directory.
+pub const CONFIG_FILE: &str = "config.toml";
+/// Reservation file name; never deleted with `config.toml` (SPEC §18.7.6).
+pub const RESERVATIONS_FILE: &str = "reservations.toml";
+
+/// Global GUI phase (SPEC §18.7.2), restricted to what ticket 057 can reach.
+pub const PHASE_NEEDS_DATA_DIR: &str = "needs_data_dir";
+/// No `config.toml` yet.
+pub const PHASE_UNCONFIGURED: &str = "unconfigured";
+/// `config.toml` exists and parses.
+pub const PHASE_CONFIGURED: &str = "configured";
+/// `config.toml` exists but cannot be loaded; fail closed.
+pub const PHASE_CONFIG_INVALID: &str = "config_invalid";
+
+/// Stable configuration summary for the configured console and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ConfigSummary {
+    /// `[network] name`.
+    pub network_name: String,
+    /// Local virtual IP (`10.77.0.x`).
+    pub virtual_ip: String,
+    /// `creator` for the initial `.1`, otherwise `joiner`.
+    pub role: &'static str,
+    /// Number of configured peers.
+    pub peer_count: usize,
+    /// Configured TUN MTU.
+    pub mtu: u16,
+    /// Configured TUN name.
+    pub tun_name: String,
+    /// Configured peers and their local labels (edit screen).
+    pub peers: Vec<PeerSummary>,
+}
+
+/// One configured peer for the edit screen.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PeerSummary {
+    /// Peer virtual IP.
+    pub ip: String,
+    /// Optional local display label.
+    pub label: Option<String>,
+}
+
+/// One snapshot the frontend renders.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AppSnapshot {
+    /// One of the `PHASE_*` strings.
+    pub phase: &'static str,
+    /// Confirmed data directory; `None` while a selection/repair is required.
+    pub data_dir: Option<String>,
+    /// `<install>\data` candidate for the data-directory page.
+    pub default_data_dir: String,
+    /// Why the pointer is unusable; the page must ask for a new selection.
+    pub data_dir_error: Option<UiError>,
+    /// Configuration summary when `phase == "configured"`.
+    pub config: Option<ConfigSummary>,
+    /// Load error when `phase == "config_invalid"`.
+    pub config_error: Option<UiError>,
+    /// GUI-local display name (fed to `EngineOptions.hostname` by ticket 058).
+    pub local_display_name: Option<String>,
+    /// GUI version.
+    pub version: String,
+    /// `<install>\logs`.
+    pub log_dir: String,
+}
+
+/// Result of validating a candidate data directory without persisting it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DataDirCheck {
+    /// Path that was checked.
+    pub path: String,
+    /// Whether the path passed every check.
+    pub valid: bool,
+    /// Structured reason when invalid.
+    pub error: Option<UiError>,
+}
+
+/// Result of joining a network: the receipt is returned exactly once.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct JoinOutcome {
+    /// Updated application snapshot.
+    pub snapshot: AppSnapshot,
+    /// One-time `p2pack1:` receipt for the inviter.
+    pub receipt: String,
+}
+
+/// Read-only diagnostics overlay data (SPEC §18.7.6).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Diagnostics {
+    /// GUI version.
+    pub version: String,
+    /// Current phase.
+    pub phase: &'static str,
+    /// Confirmed data directory.
+    pub data_dir: Option<String>,
+    /// `<data>\config.toml`.
+    pub config_path: Option<String>,
+    /// `<data>\reservations.toml`.
+    pub reservations_path: Option<String>,
+    /// Whether `reservations.toml` exists.
+    pub reservations_present: bool,
+    /// `<install>\logs`.
+    pub log_dir: String,
+    /// GUI-local display name.
+    pub local_display_name: Option<String>,
+    /// Configuration summary.
+    pub config: Option<ConfigSummary>,
+    /// Load error, if any.
+    pub config_error: Option<UiError>,
+    /// Data-directory pointer error, if any.
+    pub data_dir_error: Option<UiError>,
+}
+
+/// Data-directory resolution: ready, or a selection/repair is required.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DataDirStatus {
+    Ready(PathBuf),
+    NeedsSelection {
+        candidate: PathBuf,
+        reason: Option<UiError>,
+    },
+}
+
+/// Synchronous application service.
+pub struct AppService {
+    settings: Arc<dyn GuiSettings>,
+    fs: Arc<dyn DataDirFs>,
+    api: Arc<dyn ConfigApi>,
+    default_data_dir: PathBuf,
+    log_dir: PathBuf,
+    version: String,
+}
+
+impl AppService {
+    /// Build the service from explicit paths (tests and the Tauri shell).
+    pub fn new(
+        settings: Arc<dyn GuiSettings>,
+        fs: Arc<dyn DataDirFs>,
+        api: Arc<dyn ConfigApi>,
+        default_data_dir: PathBuf,
+        log_dir: PathBuf,
+        version: impl Into<String>,
+    ) -> Self {
+        Self {
+            settings,
+            fs,
+            api,
+            default_data_dir,
+            log_dir,
+            version: version.into(),
+        }
+    }
+
+    /// Build from the executable location: `<install>\data` and
+    /// `<install>\logs` (SPEC §18.6.2).
+    pub fn for_executable(
+        settings: Arc<dyn GuiSettings>,
+        fs: Arc<dyn DataDirFs>,
+        executable: &Path,
+        version: impl Into<String>,
+    ) -> Self {
+        let install = install_dir_for_executable(executable);
+        Self::new(
+            settings,
+            fs,
+            Arc::new(FileConfigApi::new()),
+            install.join("data"),
+            install.join("logs"),
+            version,
+        )
+    }
+
+    /// Current application snapshot.
+    pub fn snapshot(&self) -> AppSnapshot {
+        let local_display_name = self.read_local_display_name();
+        let log_dir = self.log_dir.to_string_lossy().into_owned();
+        match self.resolve_data_dir() {
+            DataDirStatus::NeedsSelection { reason, .. } => AppSnapshot {
+                phase: PHASE_NEEDS_DATA_DIR,
+                data_dir: None,
+                default_data_dir: self.default_data_dir.to_string_lossy().into_owned(),
+                data_dir_error: reason,
+                config: None,
+                config_error: None,
+                local_display_name,
+                version: self.version.clone(),
+                log_dir,
+            },
+            DataDirStatus::Ready(dir) => {
+                let config_path = dir.join(CONFIG_FILE);
+                let (phase, config, config_error) = if config_path.exists() {
+                    match self.api.load(&config_path) {
+                        Ok(config) => (PHASE_CONFIGURED, Some(summarize(&config)), None),
+                        Err(error) => (PHASE_CONFIG_INVALID, None, Some(error)),
+                    }
+                } else {
+                    (PHASE_UNCONFIGURED, None, None)
+                };
+                AppSnapshot {
+                    phase,
+                    data_dir: Some(dir.to_string_lossy().into_owned()),
+                    default_data_dir: self.default_data_dir.to_string_lossy().into_owned(),
+                    data_dir_error: None,
+                    config,
+                    config_error,
+                    local_display_name,
+                    version: self.version.clone(),
+                    log_dir,
+                }
+            }
+        }
+    }
+
+    /// Validate a candidate without writing the pointer.
+    pub fn validate_candidate(&self, raw: &str) -> DataDirCheck {
+        match validate_data_dir(raw, self.fs.as_ref()) {
+            Ok(path) => DataDirCheck {
+                path: path.to_string_lossy().into_owned(),
+                valid: true,
+                error: None,
+            },
+            Err(error) => DataDirCheck {
+                path: raw.trim().to_string(),
+                valid: false,
+                error: Some(data_dir_error(&error)),
+            },
+        }
+    }
+
+    /// Validate, then persist `HKCU\Software\p2p-net\DataDir`.
+    pub fn confirm_data_dir(&self, raw: &str) -> Result<AppSnapshot, UiError> {
+        let path = validate_data_dir(raw, self.fs.as_ref()).map_err(|error| error.ui())?;
+        self.settings.write_data_dir(&path).map_err(|error| {
+            settings_error("settings.write_failed", "无法保存数据目录设置", error)
+        })?;
+        Ok(self.snapshot())
+    }
+
+    /// Create the initial `.1` configuration.
+    pub fn create_network(
+        &self,
+        network_name: &str,
+        display_name: &str,
+    ) -> Result<AppSnapshot, UiError> {
+        let data_dir = self.confirmed_data_dir()?;
+        let config_path = data_dir.join(CONFIG_FILE);
+        if config_path.exists() {
+            return Err(config_exists());
+        }
+        let name = validate_network_name(network_name)?;
+        let display_name = normalize_display_name(display_name)?;
+        let mut config = self.api.creator();
+        config.name = name;
+        self.api.validate(&config)?;
+        self.write_display_name(&display_name)?;
+        self.api.commit(&config_path, &config)?;
+        Ok(self.snapshot())
+    }
+
+    /// Join with a `p2pjoin1:` credential and return the one-time receipt.
+    pub fn join_network(
+        &self,
+        credential: &str,
+        display_name: &str,
+    ) -> Result<JoinOutcome, UiError> {
+        let data_dir = self.confirmed_data_dir()?;
+        let config_path = data_dir.join(CONFIG_FILE);
+        if config_path.exists() {
+            return Err(config_exists());
+        }
+
+        // Let the shared config API own credential validation and the address
+        // book import; decode again only to build the receipt.
+        let config = self.api.joiner(credential)?;
+        let credential = JoinCredential::decode(credential).map_err(|error| {
+            UiError::new(
+                "config.invalid",
+                "config",
+                "入网凭证无效",
+                Some(error.to_string()),
+            )
+        })?;
+        // Generate the joiner nonce before writing, so a randomness failure
+        // cannot leave a config that cannot be acknowledged.
+        let joiner_nonce = JoinNonce::generate().map_err(|error| {
+            UiError::new(
+                "credential.random_failed",
+                "config",
+                "无法生成入网回执",
+                Some(error.to_string()),
+            )
+        })?;
+        let display_name = normalize_display_name(display_name)?;
+        self.write_display_name(&display_name)?;
+        self.api.commit(&config_path, &config)?;
+        let receipt = credential.receipt(joiner_nonce).encode();
+        Ok(JoinOutcome {
+            snapshot: self.snapshot(),
+            receipt,
+        })
+    }
+
+    /// Rename one configured peer; writes `config.toml`.
+    pub fn rename_peer(&self, peer: &str, label: &str) -> Result<AppSnapshot, UiError> {
+        let data_dir = self.confirmed_data_dir()?;
+        let config_path = data_dir.join(CONFIG_FILE);
+        if !config_path.exists() {
+            return Err(not_configured());
+        }
+        let peer: VirtualIp = peer.trim().parse().map_err(|_| {
+            UiError::new(
+                "config.invalid_peer_address",
+                "config",
+                "成员地址无效",
+                Some(peer.to_string()),
+            )
+        })?;
+        let label = normalize_display_name(label)?;
+        self.api.rename(&config_path, peer, label)?;
+        Ok(self.snapshot())
+    }
+
+    /// Set or clear the GUI-local display name.
+    pub fn set_local_display_name(&self, name: &str) -> Result<AppSnapshot, UiError> {
+        let display_name = normalize_display_name(name)?;
+        self.write_display_name(&display_name)?;
+        Ok(self.snapshot())
+    }
+
+    /// Delete `config.toml`, keeping `reservations.toml`.
+    pub fn delete_config(&self) -> Result<AppSnapshot, UiError> {
+        let data_dir = self.confirmed_data_dir()?;
+        self.api.delete(&data_dir.join(CONFIG_FILE))?;
+        Ok(self.snapshot())
+    }
+
+    /// Read-only diagnostics for the overlay.
+    pub fn diagnostics(&self) -> Diagnostics {
+        let snapshot = self.snapshot();
+        let (config_path, reservations_path, reservations_present) = match self.resolve_data_dir() {
+            DataDirStatus::Ready(dir) => {
+                let config = dir.join(CONFIG_FILE);
+                let reservations = dir.join(RESERVATIONS_FILE);
+                (
+                    Some(config.to_string_lossy().into_owned()),
+                    Some(reservations.to_string_lossy().into_owned()),
+                    reservations.exists(),
+                )
+            }
+            DataDirStatus::NeedsSelection { .. } => (None, None, false),
+        };
+        Diagnostics {
+            version: snapshot.version,
+            phase: snapshot.phase,
+            data_dir: snapshot.data_dir,
+            config_path,
+            reservations_path,
+            reservations_present,
+            log_dir: snapshot.log_dir,
+            local_display_name: snapshot.local_display_name,
+            config: snapshot.config,
+            config_error: snapshot.config_error,
+            data_dir_error: snapshot.data_dir_error,
+        }
+    }
+
+    fn resolve_data_dir(&self) -> DataDirStatus {
+        match self.settings.read_data_dir() {
+            Ok(Some(path)) => match validate_data_dir(&path.to_string_lossy(), self.fs.as_ref()) {
+                Ok(valid) => DataDirStatus::Ready(valid),
+                Err(error) => DataDirStatus::NeedsSelection {
+                    candidate: path,
+                    reason: Some(error.ui()),
+                },
+            },
+            Ok(None) => DataDirStatus::NeedsSelection {
+                candidate: self.default_data_dir.clone(),
+                reason: None,
+            },
+            Err(error) => DataDirStatus::NeedsSelection {
+                candidate: self.default_data_dir.clone(),
+                reason: Some(settings_error(
+                    "settings.read_failed",
+                    "无法读取数据目录设置",
+                    error,
+                )),
+            },
+        }
+    }
+
+    fn confirmed_data_dir(&self) -> Result<PathBuf, UiError> {
+        match self.resolve_data_dir() {
+            DataDirStatus::Ready(dir) => Ok(dir),
+            DataDirStatus::NeedsSelection { .. } => Err(data_dir_required()),
+        }
+    }
+
+    fn read_local_display_name(&self) -> Option<String> {
+        match self.settings.read_display_name() {
+            Ok(Some(name)) => net_core::sys::sanitize_display_name(&name),
+            _ => None,
+        }
+    }
+
+    fn write_display_name(&self, name: &Option<String>) -> Result<(), UiError> {
+        self.settings
+            .write_display_name(name.as_deref())
+            .map_err(|error| settings_error("settings.write_failed", "无法保存显示名设置", error))
+    }
+}
+
+/// `<install>` directory from the executable path.
+pub fn install_dir_for_executable(executable: &Path) -> PathBuf {
+    executable
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Validate and normalize a network name for the creator wizard.
+pub fn validate_network_name(raw: &str) -> Result<String, UiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(UiError::new(
+            "config.invalid_network_name",
+            "config",
+            "网络名不能为空",
+            None,
+        ));
+    }
+    if trimmed.chars().count() > 64 {
+        return Err(UiError::new(
+            "config.invalid_network_name",
+            "config",
+            "网络名最多 64 个字符",
+            None,
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(UiError::new(
+            "config.invalid_network_name",
+            "config",
+            "网络名不能包含控制字符",
+            None,
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate/sanitize an optional display name; empty clears it.
+pub fn normalize_display_name(raw: &str) -> Result<Option<String>, UiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match net_core::sys::sanitize_display_name(trimmed) {
+        Some(name) => Ok(Some(name)),
+        None => Err(UiError::new(
+            "config.invalid_display_name",
+            "config",
+            "显示名不能包含控制字符",
+            None,
+        )),
+    }
+}
+
+fn summarize(config: &NetworkConfig) -> ConfigSummary {
+    let role = if config.virtual_ip.get().octets() == [10, 77, 0, 1] {
+        "creator"
+    } else {
+        "joiner"
+    };
+    ConfigSummary {
+        network_name: config.name.clone(),
+        virtual_ip: config.virtual_ip.to_string(),
+        role,
+        peer_count: config.peers.len(),
+        mtu: config.mtu,
+        tun_name: config.tun_name.clone(),
+        peers: config
+            .peers
+            .iter()
+            .map(|peer| PeerSummary {
+                ip: peer.virtual_ip.to_string(),
+                label: peer.label.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn config_exists() -> UiError {
+    UiError::new(
+        "config.exists",
+        "config",
+        "配置已存在，本版本不覆盖现有配置",
+        None,
+    )
+}
+
+fn not_configured() -> UiError {
+    UiError::new("config.not_configured", "config", "尚未配置网络", None)
+}
+
+fn data_dir_required() -> UiError {
+    UiError::new("data_dir.required", "config", "请先确认数据目录", None)
+}
+
+fn settings_error(
+    code: &'static str,
+    message: &'static str,
+    error: impl std::fmt::Display,
+) -> UiError {
+    UiError::new(code, "config", message, Some(error.to_string()))
+}
+
+fn data_dir_error(error: &DataDirError) -> UiError {
+    error.ui()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_dir::RealDataDirFs;
+    use crate::testing::{FakeFs, FakeSettings};
+    use net_core::config::load_config;
+    use net_core::embedded::ConfigApi;
+    use net_core::reservation::ReserveMode;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct Fixture {
+        root: PathBuf,
+        settings: Arc<FakeSettings>,
+        service: AppService,
+        default_data_dir: PathBuf,
+        log_dir: PathBuf,
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "p2p-net-gui-app-{tag}-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create test root");
+        path
+    }
+
+    fn fixture(tag: &str) -> Fixture {
+        let root = temp_root(tag);
+        let settings = Arc::new(FakeSettings::new());
+        let default_data_dir = root.join("install").join("data");
+        let log_dir = root.join("install").join("logs");
+        let service = AppService::new(
+            settings.clone(),
+            Arc::new(RealDataDirFs),
+            Arc::new(FileConfigApi::new()),
+            default_data_dir.clone(),
+            log_dir.clone(),
+            "0.2.0-test",
+        );
+        Fixture {
+            root,
+            settings,
+            service,
+            default_data_dir,
+            log_dir,
+        }
+    }
+
+    impl Fixture {
+        fn data_dir(&self) -> PathBuf {
+            self.root.join("data")
+        }
+
+        fn config_path(&self) -> PathBuf {
+            self.data_dir().join(CONFIG_FILE)
+        }
+
+        fn reservations_path(&self) -> PathBuf {
+            self.data_dir().join(RESERVATIONS_FILE)
+        }
+
+        fn confirm(&self) -> AppSnapshot {
+            let dir = self.data_dir();
+            self.service
+                .confirm_data_dir(dir.to_str().expect("UTF-8"))
+                .expect("confirm data dir")
+        }
+
+        fn create(&self) -> AppSnapshot {
+            self.confirm();
+            self.service
+                .create_network("home", "Alice")
+                .expect("create network")
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn credential() -> JoinCredential {
+        JoinCredential::new(
+            "10.77.0.1".parse().unwrap(),
+            "10.77.0.3".parse().unwrap(),
+            vec![
+                "10.77.0.1".parse().unwrap(),
+                "10.77.0.2".parse().unwrap(),
+                "10.77.0.3".parse().unwrap(),
+            ],
+            JoinNonce::from_bytes([7; 8]),
+        )
+        .expect("valid credential")
+    }
+
+    fn directory_contains_text(dir: &Path, needle: &str) -> bool {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .any(|entry| {
+                std::fs::read_to_string(entry.path())
+                    .map(|text| text.contains(needle))
+                    .unwrap_or(false)
+            })
+    }
+
+    #[test]
+    fn install_dirs_are_derived_from_the_executable() {
+        let (executable, install, data, logs) = platform_paths();
+        assert_eq!(
+            install_dir_for_executable(Path::new(executable)),
+            PathBuf::from(install)
+        );
+        let service = AppService::for_executable(
+            Arc::new(FakeSettings::new()),
+            Arc::new(RealDataDirFs),
+            Path::new(executable),
+            "0.2.0",
+        );
+        assert_eq!(service.default_data_dir, PathBuf::from(data));
+        assert_eq!(service.log_dir, PathBuf::from(logs));
+    }
+
+    #[cfg(windows)]
+    fn platform_paths() -> (&'static str, &'static str, &'static str, &'static str) {
+        (
+            r"C:\Program Files\p2p-net\p2p-net.exe",
+            r"C:\Program Files\p2p-net",
+            r"C:\Program Files\p2p-net\data",
+            r"C:\Program Files\p2p-net\logs",
+        )
+    }
+
+    #[cfg(not(windows))]
+    fn platform_paths() -> (&'static str, &'static str, &'static str, &'static str) {
+        (
+            "/opt/p2p-net/bin/p2p-net",
+            "/opt/p2p-net/bin",
+            "/opt/p2p-net/bin/data",
+            "/opt/p2p-net/bin/logs",
+        )
+    }
+
+    #[test]
+    fn missing_pointer_requires_selection_and_creates_nothing() {
+        let fixture = fixture("missing-pointer");
+        let snapshot = fixture.service.snapshot();
+        assert_eq!(snapshot.phase, PHASE_NEEDS_DATA_DIR);
+        assert_eq!(snapshot.data_dir, None);
+        assert_eq!(snapshot.data_dir_error, None);
+        assert_eq!(
+            snapshot.default_data_dir,
+            fixture.default_data_dir.to_string_lossy()
+        );
+        assert!(!fixture.default_data_dir.exists(), "no silent default");
+        assert_eq!(fixture.settings.data_dir(), None);
+    }
+
+    #[test]
+    fn invalid_pointer_requires_reselection_without_falling_back() {
+        let root = temp_root("invalid-pointer");
+        let settings = Arc::new(FakeSettings::new().with_data_dir(r"relative\data"));
+        let service = AppService::new(
+            settings.clone(),
+            Arc::new(RealDataDirFs),
+            Arc::new(FileConfigApi::new()),
+            root.join("install").join("data"),
+            root.join("install").join("logs"),
+            "0.2.0-test",
+        );
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.phase, PHASE_NEEDS_DATA_DIR);
+        assert_eq!(snapshot.data_dir, None);
+        let error = snapshot.data_dir_error.expect("reselect reason");
+        assert_eq!(error.code, "data_dir.not_absolute");
+        assert_eq!(
+            settings.data_dir(),
+            Some(PathBuf::from(r"relative\data")),
+            "the invalid pointer is never rewritten"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reparse_pointer_requires_reselection() {
+        let root = temp_root("reparse-pointer");
+        let settings = Arc::new(FakeSettings::new().with_data_dir("/data/p2p-net"));
+        let service = AppService::new(
+            settings,
+            Arc::new(FakeFs::new().with_reparse("/data/p2p-net")),
+            Arc::new(FileConfigApi::new()),
+            root.join("install").join("data"),
+            root.join("install").join("logs"),
+            "0.2.0-test",
+        );
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.phase, PHASE_NEEDS_DATA_DIR);
+        assert_eq!(
+            snapshot.data_dir_error.expect("reason").code,
+            "data_dir.reparse_point"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_read_failure_requires_selection() {
+        let root = temp_root("settings-read-error");
+        let settings =
+            Arc::new(FakeSettings::new().fail_read(std::io::ErrorKind::PermissionDenied));
+        let service = AppService::new(
+            settings,
+            Arc::new(RealDataDirFs),
+            Arc::new(FileConfigApi::new()),
+            root.join("install").join("data"),
+            root.join("install").join("logs"),
+            "0.2.0-test",
+        );
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.phase, PHASE_NEEDS_DATA_DIR);
+        assert_eq!(
+            snapshot.data_dir_error.expect("reason").code,
+            "settings.read_failed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirm_writes_the_pointer_and_reports_unconfigured() {
+        let fixture = fixture("confirm");
+        let snapshot = fixture.confirm();
+        assert_eq!(snapshot.phase, PHASE_UNCONFIGURED);
+        assert_eq!(
+            snapshot.data_dir,
+            Some(fixture.data_dir().to_string_lossy().into_owned())
+        );
+        assert_eq!(fixture.settings.data_dir(), Some(fixture.data_dir()));
+        assert!(fixture.data_dir().is_dir());
+    }
+
+    #[test]
+    fn snapshot_exposes_the_stored_local_display_name() {
+        let root = temp_root("stored-display-name");
+        let settings = Arc::new(FakeSettings::new().with_display_name("Alice"));
+        let service = AppService::new(
+            settings,
+            Arc::new(RealDataDirFs),
+            Arc::new(FileConfigApi::new()),
+            root.join("install").join("data"),
+            root.join("install").join("logs"),
+            "0.2.0-test",
+        );
+        assert_eq!(
+            service.snapshot().local_display_name.as_deref(),
+            Some("Alice")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirm_reports_pointer_write_failure() {
+        let root = temp_root("pointer-write-failure");
+        let settings =
+            Arc::new(FakeSettings::new().fail_write(std::io::ErrorKind::PermissionDenied));
+        let service = AppService::new(
+            settings.clone(),
+            Arc::new(RealDataDirFs),
+            Arc::new(FileConfigApi::new()),
+            root.join("install").join("data"),
+            root.join("install").join("logs"),
+            "0.2.0-test",
+        );
+        let dir = root.join("data");
+        let error = service
+            .confirm_data_dir(dir.to_str().expect("UTF-8"))
+            .expect_err("write failure");
+        assert_eq!(error.code, "settings.write_failed");
+        assert_eq!(settings.data_dir(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirm_rejects_invalid_paths_without_writing_the_pointer() {
+        let fixture = fixture("confirm-invalid");
+        let error = fixture
+            .service
+            .confirm_data_dir(r"relative\data")
+            .expect_err("invalid path");
+        assert_eq!(error.code, "data_dir.not_absolute");
+        assert_eq!(fixture.settings.data_dir(), None);
+    }
+
+    #[test]
+    fn validate_candidate_does_not_persist() {
+        let fixture = fixture("validate-candidate");
+        let dir = fixture.data_dir();
+        let check = fixture
+            .service
+            .validate_candidate(dir.to_str().expect("UTF-8"));
+        assert!(check.valid);
+        assert_eq!(check.error, None);
+        assert!(dir.is_dir(), "validation may create the directory");
+        assert_eq!(fixture.settings.data_dir(), None, "not persisted");
+    }
+
+    #[test]
+    fn create_network_writes_a_parseable_config_without_starting_anything() {
+        let fixture = fixture("create");
+        let snapshot = fixture.create();
+
+        assert_eq!(snapshot.phase, PHASE_CONFIGURED);
+        assert_eq!(snapshot.config_error, None);
+        assert_eq!(snapshot.local_display_name.as_deref(), Some("Alice"));
+        let summary = snapshot.config.expect("summary");
+        assert_eq!(summary.network_name, "home");
+        assert_eq!(summary.virtual_ip, "10.77.0.1");
+        assert_eq!(summary.role, "creator");
+        assert_eq!(summary.peer_count, 0);
+        assert_eq!(summary.mtu, 1160);
+        assert_eq!(summary.tun_name, "p2pnet0");
+
+        let config = load_config(&fixture.config_path()).expect("config parses");
+        assert_eq!(config.name, "home");
+        assert_eq!(config.virtual_ip, "10.77.0.1".parse().unwrap());
+        assert!(config.peers.is_empty());
+        assert!(!fixture.reservations_path().exists());
+        assert_eq!(fixture.settings.display_name().as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn create_network_refuses_to_overwrite_an_existing_config() {
+        let fixture = fixture("create-existing");
+        fixture.create();
+        let before = std::fs::read(fixture.config_path()).expect("read config");
+        let error = fixture
+            .service
+            .create_network("other", "Bob")
+            .expect_err("already configured");
+        assert_eq!(error.code, "config.exists");
+        assert_eq!(
+            std::fs::read(fixture.config_path()).expect("read config"),
+            before
+        );
+    }
+
+    #[test]
+    fn create_requires_a_confirmed_data_directory() {
+        let fixture = fixture("create-no-dir");
+        let error = fixture
+            .service
+            .create_network("home", "Alice")
+            .expect_err("no data dir");
+        assert_eq!(error.code, "data_dir.required");
+        assert!(!fixture.config_path().exists());
+    }
+
+    #[test]
+    fn join_writes_the_assigned_address_and_a_one_time_receipt() {
+        let fixture = fixture("join");
+        fixture.confirm();
+        let credential = credential();
+        let credential_text = credential.encode();
+
+        let outcome = fixture
+            .service
+            .join_network(&credential_text, "Bob")
+            .expect("join");
+        assert_eq!(outcome.snapshot.phase, PHASE_CONFIGURED);
+        assert!(outcome.receipt.starts_with("p2pack1:"));
+        let receipt =
+            net_core::credential::JoinReceipt::decode(&outcome.receipt).expect("receipt decodes");
+        assert!(receipt.matches(&credential));
+        assert_eq!(fixture.settings.display_name().as_deref(), Some("Bob"));
+
+        let config = load_config(&fixture.config_path()).expect("config parses");
+        assert_eq!(config.virtual_ip, "10.77.0.3".parse().unwrap());
+        let peers: Vec<String> = config
+            .peers
+            .iter()
+            .map(|peer| peer.virtual_ip.to_string())
+            .collect();
+        assert_eq!(peers, vec!["10.77.0.1", "10.77.0.2"]);
+
+        assert!(
+            !directory_contains_text(&fixture.data_dir(), "p2pack1:"),
+            "the receipt must never be written to disk"
+        );
+        assert!(
+            !directory_contains_text(&fixture.data_dir(), &credential_text),
+            "the credential must never be written to disk"
+        );
+    }
+
+    #[test]
+    fn join_rejects_an_invalid_credential_without_writing_config() {
+        let fixture = fixture("join-invalid");
+        fixture.confirm();
+        let error = fixture
+            .service
+            .join_network("not-a-credential", "Bob")
+            .expect_err("invalid credential");
+        assert_eq!(error.code, "config.invalid");
+        assert!(!fixture.config_path().exists());
+    }
+
+    #[test]
+    fn rename_peer_persists_a_unicode_label() {
+        let fixture = fixture("rename");
+        fixture.confirm();
+        let outcome = fixture
+            .service
+            .join_network(&credential().encode(), "Bob")
+            .expect("join");
+
+        let snapshot = fixture
+            .service
+            .rename_peer("10.77.0.2", " 老王 ")
+            .expect("rename");
+        assert_eq!(snapshot.phase, PHASE_CONFIGURED);
+        let config = load_config(&fixture.config_path()).expect("config parses");
+        assert_eq!(config.peers[1].label.as_deref(), Some("老王"));
+
+        let error = fixture
+            .service
+            .rename_peer("10.77.0.9", "x")
+            .expect_err("unknown peer");
+        assert_eq!(error.code, "config.invalid");
+        assert_eq!(outcome.snapshot.phase, PHASE_CONFIGURED);
+    }
+
+    #[test]
+    fn rename_peer_requires_a_configured_network() {
+        let fixture = fixture("rename-unconfigured");
+        fixture.confirm();
+        let error = fixture
+            .service
+            .rename_peer("10.77.0.2", "x")
+            .expect_err("not configured");
+        assert_eq!(error.code, "config.not_configured");
+    }
+
+    #[test]
+    fn local_display_name_is_trimmed_rejected_when_invalid_and_clearable() {
+        let fixture = fixture("display-name");
+        fixture.confirm();
+
+        let snapshot = fixture
+            .service
+            .set_local_display_name("  Alice  ")
+            .expect("set name");
+        assert_eq!(snapshot.local_display_name.as_deref(), Some("Alice"));
+        assert_eq!(fixture.settings.display_name().as_deref(), Some("Alice"));
+
+        let error = fixture
+            .service
+            .set_local_display_name("bad\nname")
+            .expect_err("control character");
+        assert_eq!(error.code, "config.invalid_display_name");
+        assert_eq!(fixture.settings.display_name().as_deref(), Some("Alice"));
+
+        let snapshot = fixture
+            .service
+            .set_local_display_name("   ")
+            .expect("clear");
+        assert_eq!(snapshot.local_display_name, None);
+        assert_eq!(fixture.settings.display_name(), None);
+    }
+
+    #[test]
+    fn delete_removes_config_but_keeps_reservations() {
+        let fixture = fixture("delete");
+        fixture.create();
+        let api = FileConfigApi::new();
+        api.reserve_offline(&fixture.config_path(), ReserveMode::Bare)
+            .expect("seed reservation");
+        assert!(fixture.reservations_path().exists());
+
+        let snapshot = fixture.service.delete_config().expect("delete");
+        assert_eq!(snapshot.phase, PHASE_UNCONFIGURED);
+        assert!(!fixture.config_path().exists());
+        assert!(
+            fixture.reservations_path().exists(),
+            "reservations.toml must survive delete"
+        );
+    }
+
+    #[test]
+    fn invalid_config_is_reported_fail_closed_not_as_unconfigured() {
+        let fixture = fixture("invalid-config");
+        fixture.confirm();
+        std::fs::create_dir_all(fixture.data_dir()).expect("data dir");
+        std::fs::write(fixture.config_path(), "not toml").expect("write invalid config");
+
+        let snapshot = fixture.service.snapshot();
+        assert_eq!(snapshot.phase, PHASE_CONFIG_INVALID);
+        assert_eq!(snapshot.config, None);
+        assert_eq!(
+            snapshot.config_error.expect("config error").code,
+            "config.invalid"
+        );
+
+        let snapshot = fixture.service.delete_config().expect("delete invalid");
+        assert_eq!(snapshot.phase, PHASE_UNCONFIGURED);
+    }
+
+    #[test]
+    fn diagnostics_reports_version_paths_and_summary() {
+        let fixture = fixture("diagnostics");
+        fixture.create();
+        let diagnostics = fixture.service.diagnostics();
+        assert_eq!(diagnostics.version, "0.2.0-test");
+        assert_eq!(diagnostics.phase, PHASE_CONFIGURED);
+        assert_eq!(
+            diagnostics.data_dir.as_deref(),
+            Some(fixture.data_dir().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            diagnostics.config_path.as_deref(),
+            Some(fixture.config_path().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            diagnostics.reservations_path.as_deref(),
+            Some(fixture.reservations_path().to_string_lossy().as_ref())
+        );
+        assert!(!diagnostics.reservations_present);
+        assert_eq!(diagnostics.log_dir, fixture.log_dir.to_string_lossy());
+        assert_eq!(diagnostics.config.expect("summary").network_name, "home");
+    }
+
+    #[test]
+    fn network_name_and_display_name_rules_are_explicit() {
+        assert_eq!(validate_network_name("  home  ").unwrap(), "home");
+        for invalid in ["", "   ", "bad\nname"] {
+            assert_eq!(
+                validate_network_name(invalid).expect_err(invalid).code,
+                "config.invalid_network_name"
+            );
+        }
+        assert_eq!(
+            normalize_display_name(" Alice ").unwrap().as_deref(),
+            Some("Alice")
+        );
+        assert_eq!(normalize_display_name("  ").unwrap(), None);
+        assert_eq!(
+            normalize_display_name("bad\nname")
+                .expect_err("control")
+                .code,
+            "config.invalid_display_name"
+        );
+        let long = "a".repeat(80);
+        assert_eq!(
+            normalize_display_name(&long)
+                .unwrap()
+                .unwrap()
+                .chars()
+                .count(),
+            net_core::sys::MAX_DISPLAY_NAME_CHARS
+        );
+    }
+}

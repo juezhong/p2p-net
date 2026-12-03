@@ -1,3 +1,9 @@
 /target
 /.claude/
 /commit-message/
+
+# GUI frontend and its independent Rust workspace.
+/gui/node_modules/
+/gui/dist/
+/gui/target/
+/gui/src-tauri/gen/
