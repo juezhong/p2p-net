@@ -738,6 +738,12 @@ pub(crate) fn status_report(snapshot: &StatusSnapshot) -> String {
         "说明: “发送”表示包已交给本地链路，不代表对端已收到；\
          重连缓冲丢弃是本地重连策略，不代表链路质量。\n",
     );
+    if snapshot.introduction.replays > 0 {
+        println!(
+            "控制消息重放丢弃: {}（introduction.replays）",
+            snapshot.introduction.replays
+        );
+    }
     for peer in &snapshot.peers {
         output.push_str(&peer_state_line(peer));
         output.push('\n');
@@ -958,6 +964,14 @@ mod tests {
                 "drop_invalid": 9
             })
         );
+    }
+
+    #[test]
+    fn status_json_exposes_the_introduction_replay_count() {
+        let mut snapshot = snapshot();
+        snapshot.introduction.replays = 4;
+        let value = serde_json::to_value(&snapshot).expect("serialize status");
+        assert_eq!(value["introduction"]["replays"], 4);
     }
 
     #[test]
