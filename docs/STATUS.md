@@ -1,6 +1,15 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片、票 058 的启动/停止、UAC 与运行面板、票 059 的添加成员/配对与 peer 行，以及票 061 的 NSIS 安装包配置/hook/CI（未构建 setup.exe、未真机验证）；跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
+> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片、票 058 的启动/停止、UAC 与运行面板、票 059 的添加成员/配对与 peer 行、票 061 的 NSIS 安装包配置/hook/CI，以及票 062 的卸载彻底清理与共享 Wintun 驱动保护（未构建 setup.exe、未真机验证）；跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
+
+## 2026-12-03：票 062 卸载彻底清理与共享 Wintun 驱动保护（仅有源码；真机未验证）
+
+- 有源码（`net-core::tun::wintun_policy`）：纯策略新增 `DriverCleanup`/`driver_cleanup_decision`（仅“其他 Wintun 适配器数量为 0”才允许卸载共享驱动）、“其他设备计数排除自己的确定性 GUID”、Wintun SWD/ROOT 实例 ID 的 GUID 解析，以及“确定性 GUID + `P2PNet Tunnel` 描述”双重身份判定；全部在 Linux 单测覆盖。
+- 有源码（`net-core::tun::windows`）：`cleanup_installation(tun_name)` 先加载并校验 `wintun.dll`，再枚举 `SWD\Wintun` 设备（`SetupDiGetClassDevsExW`），只对 GUID 与 `P2PNet Tunnel` 描述都匹配的设备继续；随后用 `Adapter::open(tun_name)` 复核名称+确定性 GUID，探测无活会话，最后 `DIF_REMOVE` 删除设备实例并重新枚举确认消失。仅当其他 Wintun 设备数为 0 时调用 `WintunDeleteDriver`；其他产品（WireGuard/Tailscale 等）存在时保留驱动。绝不“枚举并删除所有 Wintun 适配器”，身份无法确认或删除失败返回可操作错误。
+- 有源码（`net-engine --cleanup --tun-name <name>`）：新增独立模式，不建管道、不启动数据面、不读 `config.toml`；参数校验拒绝引擎模式开关与隐藏 self-test；先取 `Global\p2p-net-<tun_name>` 互斥量，引擎运行则退出码 **12**，其他清理失败退出码 **16**；非 Windows 明确退出 3。输出说明适配器是否删除、保留了多少其他 Wintun 适配器、共享驱动是否卸载，并声明未触碰用户数据与 `HKCU\Software\p2p-net\DataDir`。
+- 有源码（安装器）：`installer-hooks.nsh` 在交互卸载中默认选中“彻底清理（需要管理员）”，用 `ExecShellWait "runas"` 触发**一次 UAC**运行 sidecar；取消 UAC/启动失败用 NSIS 错误标志识别，仍然删除应用文件，并弹出设备管理器/`pnputil` 手动清理说明，**不声称已清理成功**；静默、被动与 `/UPDATE` 卸载跳过该交互（升级/CI 不弹窗）。安装器不解析用户 `config.toml`，使用默认 `P2PNET_TUN_NAME "p2pnet0"`；改过 `[tun] name` 的用户需手动运行 `net-engine --cleanup --tun-name <name>`。`English.nsh`/`SimpChinese.nsh` 两个完整替换语言文件同步新增 4 条清理消息，静态测试校验键集合一致；数据目录、`<install>\data` 与 HKCU 指针仍保留。
+- 测试：net-core 新增清理策略单测（驱动决定、计数、实例 GUID 解析、身份判定）；net-engine 新增 `--cleanup` 参数/互斥/非法 tun 名单测、Linux CLI 错误路径；Windows-only 集成测试断言互斥量被占用时 `--cleanup` 退出 12 且不触碰 Wintun；GUI vitest `installer.test.ts` 19 项（新增默认勾选/单次 UAC/取消不冒称成功/静默跳过/数据保留/语言键一致）。Linux 根门禁与 Windows-GNU 编译/clippy 通过。
+- 未验证（真机/CI 边界）：真实 `SetupDiCallClassInstaller(DIF_REMOVE)` 删除、`WintunDeleteDriver`、其他 Wintun 适配器检测、WireGuard/Tailscale 共存时保留驱动、UAC 取消后安装器行为，全部必须在真实 Win10/11 管理员环境验证（归 063）。**本机无 MSVC/makensis/WebView2，未构建 setup.exe**。`ExecShellWait` 不传递 `--cleanup` 的退出码，安装器只能识别 UAC 取消/启动失败；驱动卸载失败的手动指引以引擎标准错误输出为准（真机验收时记录）。
 
 ## 2026-12-03：票 061 NSIS 安装包（配置/hook/CI；本机未产出 setup.exe）
 
