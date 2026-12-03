@@ -83,6 +83,85 @@ pub fn is_our_adapter(
     actual_name == expected_name && actual_guid == expected_guid
 }
 
+/// Device description Wintun derives for adapters this product creates.
+///
+/// Wintun builds the description as `<TunnelType> Tunnel`, so our frozen
+/// [`WINTUN_TUNNEL_TYPE`] yields `"P2PNet Tunnel"`. WireGuard and Tailscale
+/// adapters carry their own descriptions, which is what lets `--cleanup`
+/// refuse to touch them (SPEC §18.8.5).
+pub const P2PNET_ADAPTER_DESCRIPTION: &str = "P2PNet Tunnel";
+
+/// What the uninstaller should do with the shared Wintun driver package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverCleanup {
+    /// No other Wintun adapters exist, so the driver package can be removed.
+    RemoveDriver,
+    /// Other Wintun adapters still exist; keep the driver for them.
+    KeepSharedDriver {
+        /// Number of Wintun devices that are not p2p-net's.
+        other_adapters: usize,
+    },
+}
+
+/// Decide whether `--cleanup` may uninstall the shared Wintun driver.
+///
+/// Only a system with no other Wintun adapters (WireGuard, Tailscale, ...) is
+/// safe: the driver is shared, and this product must never remove it out from
+/// under another user (SPEC §18.8.5 step 3–4).
+pub fn driver_cleanup_decision(other_wintun_adapters: usize) -> DriverCleanup {
+    if other_wintun_adapters == 0 {
+        DriverCleanup::RemoveDriver
+    } else {
+        DriverCleanup::KeepSharedDriver {
+            other_adapters: other_wintun_adapters,
+        }
+    }
+}
+
+/// Count Wintun devices that are not p2p-net's adapter.
+pub fn count_other_wintun_devices(guids: impl IntoIterator<Item = u128>, our_guid: u128) -> usize {
+    guids.into_iter().filter(|guid| *guid != our_guid).count()
+}
+
+/// Whether an enumerated Wintun device is p2p-net's own adapter.
+///
+/// Cleanup identity is the deterministic GUID plus the frozen tunnel
+/// description; a GUID-only match with someone else's tunnel type is left
+/// untouched (SPEC §18.5.2/§18.8.5).
+pub fn is_our_cleanup_device(actual_guid: u128, expected_guid: u128, description: &str) -> bool {
+    actual_guid == expected_guid && description == P2PNET_ADAPTER_DESCRIPTION
+}
+
+/// Parse the GUID out of a Wintun device instance id.
+///
+/// Windows 8+ uses `SWD\WINTUN\{guid}` and Windows 7 uses
+/// `ROOT\WINTUN\{guid}`; only the braced GUID matters here. Malformed ids
+/// return `None` so callers can fail conservatively.
+pub fn parse_wintun_instance_guid(instance_id: &str) -> Option<u128> {
+    let start = instance_id.rfind('{')?;
+    let rest = instance_id.get(start + 1..)?;
+    let end = rest.find('}')?;
+    parse_hyphenated_guid(&rest[..end])
+}
+
+fn parse_hyphenated_guid(text: &str) -> Option<u128> {
+    const GROUP_LENGTHS: [usize; 5] = [8, 4, 4, 4, 12];
+    let parts: Vec<&str> = text.split('-').collect();
+    if parts.len() != GROUP_LENGTHS.len() {
+        return None;
+    }
+    let mut value = 0u128;
+    for (part, expected_len) in parts.iter().zip(GROUP_LENGTHS) {
+        if part.len() != expected_len {
+            return None;
+        }
+        for byte in part.bytes() {
+            value = (value << 4) | u128::from(hex_value(byte)?);
+        }
+    }
+    Some(value)
+}
+
 /// Whether `ip` belongs to the supported `10.77.0.0/24` virtual network.
 pub fn is_in_virtual_subnet(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
@@ -226,5 +305,99 @@ mod tests {
         let dll = decode_sha256_hex(WINTUN_DLL_SHA256_HEX).expect("dll hash decodes");
         assert_ne!(zip, dll);
         assert_eq!(&zip[..4], &[0x07, 0xc2, 0x56, 0x18]);
+    }
+
+    // -- ticket 062: uninstall cleanup policy ------------------------------
+
+    #[test]
+    fn cleanup_removes_the_driver_only_when_no_other_adapters_remain() {
+        assert_eq!(driver_cleanup_decision(0), DriverCleanup::RemoveDriver);
+        assert_eq!(
+            driver_cleanup_decision(1),
+            DriverCleanup::KeepSharedDriver { other_adapters: 1 }
+        );
+        assert_eq!(
+            driver_cleanup_decision(3),
+            DriverCleanup::KeepSharedDriver { other_adapters: 3 }
+        );
+    }
+
+    #[test]
+    fn cleanup_counts_every_wintun_device_except_ours() {
+        let ours = derive_adapter_guid("p2pnet0");
+        let other_a = derive_adapter_guid("wg0");
+        let other_b = derive_adapter_guid("tailscale0");
+        assert_eq!(count_other_wintun_devices([], ours), 0);
+        assert_eq!(count_other_wintun_devices([ours], ours), 0);
+        assert_eq!(count_other_wintun_devices([ours, other_a], ours), 1);
+        assert_eq!(
+            count_other_wintun_devices([ours, other_a, other_b, other_a], ours),
+            3
+        );
+    }
+
+    #[test]
+    fn cleanup_parses_swd_wintun_instance_guids() {
+        let expected = derive_adapter_guid("p2pnet0");
+        // Wintun's SWD instance id contains the requested GUID in braces.
+        assert_eq!(
+            parse_wintun_instance_guid("SWD\\WINTUN\\{6C92F85F-EFAA-5036-B3DD-921BC3F370D8}"),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_wintun_instance_guid("swd\\wintun\\{6c92f85f-efaa-5036-b3dd-921bc3f370d8}"),
+            Some(expected)
+        );
+        // Win7's ROOT enumerator uses the same suffix shape.
+        assert_eq!(
+            parse_wintun_instance_guid("ROOT\\WINTUN\\{6C92F85F-EFAA-5036-B3DD-921BC3F370D8}"),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn cleanup_rejects_malformed_instance_ids() {
+        for bad in [
+            "",
+            "SWD\\WINTUN\\",
+            "SWD\\WINTUN\\{6C92F85F}",
+            "SWD\\WINTUN\\6C92F85F-EFAA-5036-B3DD-921BC3F370D8",
+            "SWD\\WINTUN\\{6C92F85F-EFAA-5036-B3DD-921BC3F370DZ}",
+            "SWD\\WINTUN\\{6C92F85F-EFAA-5036-B3DD-921BC3F370D88}",
+        ] {
+            assert_eq!(parse_wintun_instance_guid(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn cleanup_identity_requires_guid_and_p2pnet_tunnel_description() {
+        let expected = derive_adapter_guid("p2pnet0");
+        assert!(is_our_cleanup_device(
+            expected,
+            expected,
+            P2PNET_ADAPTER_DESCRIPTION
+        ));
+        assert!(!is_our_cleanup_device(
+            expected ^ 1,
+            expected,
+            P2PNET_ADAPTER_DESCRIPTION
+        ));
+        // A Wintun adapter belonging to WireGuard/Tailscale has its own
+        // tunnel description and must never be removed by our cleanup.
+        assert!(!is_our_cleanup_device(
+            expected,
+            expected,
+            "WireGuard Tunnel"
+        ));
+        assert!(!is_our_cleanup_device(expected, expected, ""));
+    }
+
+    #[test]
+    fn p2pnet_description_matches_the_frozen_tunnel_type() {
+        // Wintun derives the device description as "<TunnelType> Tunnel".
+        assert_eq!(
+            P2PNET_ADAPTER_DESCRIPTION,
+            format!("{WINTUN_TUNNEL_TYPE} Tunnel")
+        );
     }
 }

@@ -252,7 +252,11 @@ impl ConfigFile {
     }
 }
 
-fn validate_tun_name(name: &str) -> Result<(), ConfigError> {
+/// Validate a TUN interface name (1–15 characters, no `/` or whitespace).
+///
+/// Exposed so `net-engine --cleanup --tun-name <name>` applies the same rule
+/// as a loaded `config.toml` (SPEC §8.3/§18.8.5).
+pub fn validate_tun_name(name: &str) -> Result<(), ConfigError> {
     let valid = (1..=MAX_TUN_NAME_LEN).contains(&name.chars().count())
         && !name.contains('/')
         && !name.chars().any(char::is_whitespace);

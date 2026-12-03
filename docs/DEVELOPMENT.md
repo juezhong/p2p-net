@@ -88,7 +88,14 @@ x86_64-pc-windows-msvc`、把引擎按 target triple 放到
   是提权进程，安装器无权限关闭，因此只提示“先在 p2p-net 中停止网络”并中止，
   **绝不强杀**。GUI 运行时按上游 Restart Manager 行为处理。
 - 基础卸载删除应用文件、sidecar、`wintun.dll`、许可证与 `logs`，保留数据目录
-  （默认 `$INSTDIR\data`，卸载器不递归删除）；彻底清理（驱动/适配器）归票 062。
+  （默认 `$INSTDIR\data`，卸载器不递归删除）。
+- 票 062：交互卸载默认选中“彻底清理（需要管理员）”，通过一次 UAC 运行
+  `net-engine.exe --cleanup --tun-name p2pnet0`；取消 UAC 仍删除应用文件，并给
+  设备管理器/`pnputil` 手动清理说明，不声称已清理成功。静默、被动与 `/UPDATE`
+  卸载跳过该交互。`--cleanup` 只删 p2p-net 自己的适配器（确定性 GUID +
+  `P2PNet Tunnel` 描述），仅当系统没有其他 Wintun 适配器时才卸载共享驱动。
+  安装器不解析用户 `config.toml`；改过 `[tun] name` 的用户需手动运行对应
+  `--cleanup --tun-name <name>`。数据目录与 `HKCU\Software\p2p-net\DataDir` 保留。
 - `webviewInstallMode` 为 `downloadBootstrapper`：干净 Win10 缺 WebView2 时联
   网安装；离线失败由安装器报错，发布说明需给出手动安装指引。
 - `nsis/languages/{English,SimpChinese}.nsh` 通过 `customLanguageFiles` 覆盖

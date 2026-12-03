@@ -20,6 +20,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 pub mod args;
+pub mod cleanup;
 #[cfg(windows)]
 pub mod engine;
 pub mod harness;

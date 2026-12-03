@@ -75,6 +75,23 @@ pub struct Cli {
     #[cfg(feature = "test-tun")]
     #[arg(long, hide = true)]
     pub mock_unelevated: bool,
+
+    /// Uninstall thorough cleanup: remove p2p-net's adapter and, only when no
+    /// other Wintun adapters exist, the shared driver (SPEC §18.8.5).
+    #[arg(long)]
+    pub cleanup: bool,
+
+    /// TUN name whose adapter `--cleanup` may remove. Required with
+    /// `--cleanup`; the same 1–15 character rule as `config.toml`.
+    #[arg(long, value_name = "NAME")]
+    pub tun_name: Option<String>,
+}
+
+/// Validated `--cleanup` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupArgs {
+    /// TUN name the cleanup may remove; never a wildcard.
+    pub tun_name: String,
 }
 
 /// Validated engine launch arguments.
@@ -118,6 +135,10 @@ pub enum ArgsError {
     },
     /// A path is structurally unusable.
     Path(PathError),
+    /// `--cleanup` was combined with a switch that belongs to engine mode.
+    Conflicting(&'static str),
+    /// `--tun-name` is empty, too long, or contains `/`/whitespace.
+    BadTunName,
 }
 
 impl fmt::Display for ArgsError {
@@ -132,6 +153,10 @@ impl fmt::Display for ArgsError {
                 "--protocol-version must be exactly {expected} (got {got})"
             ),
             Self::Path(error) => error.fmt(f),
+            Self::Conflicting(flag) => write!(f, "argument {flag} cannot be used in this mode"),
+            Self::BadTunName => {
+                f.write_str("--tun-name must be 1..=15 characters without '/' or whitespace")
+            }
         }
     }
 }
@@ -246,8 +271,50 @@ fn looks_like_unc(text: &str) -> bool {
     text.starts_with(r"\\") || text.starts_with("//")
 }
 
+/// Validate `--tun-name` with the same rule as a loaded `config.toml`.
+pub fn validate_cleanup_tun_name(name: &str) -> Result<(), ArgsError> {
+    net_core::config::validate_tun_name(name).map_err(|_| ArgsError::BadTunName)
+}
+
+/// Turn `--cleanup` into validated arguments.
+///
+/// Cleanup never builds a pipe or data plane, so every engine-mode switch is
+/// rejected rather than silently ignored. The hidden `--self-test-tun` mode is
+/// rejected too; the binary dispatches cleanup before the self-test.
+pub fn cleanup_args(cli: &Cli) -> Result<CleanupArgs, ArgsError> {
+    if cli.self_test_tun {
+        return Err(ArgsError::Conflicting("--self-test-tun"));
+    }
+    let tun_name = cli
+        .tun_name
+        .clone()
+        .ok_or(ArgsError::Missing("--tun-name"))?;
+    validate_cleanup_tun_name(&tun_name)?;
+    for (present, flag) in [
+        (cli.pipe.is_some(), "--pipe"),
+        (cli.nonce.is_some(), "--nonce"),
+        (cli.gui_pid.is_some(), "--gui-pid"),
+        (cli.protocol_version.is_some(), "--protocol-version"),
+        (cli.config.is_some(), "--config"),
+        (cli.data_dir.is_some(), "--data-dir"),
+        (cli.log_dir.is_some(), "--log-dir"),
+        (cli.display_name.is_some(), "--display-name"),
+    ] {
+        if present {
+            return Err(ArgsError::Conflicting(flag));
+        }
+    }
+    Ok(CleanupArgs { tun_name })
+}
+
 /// Turn the parsed CLI into validated engine arguments.
 pub fn engine_args(cli: &Cli) -> Result<EngineArgs, ArgsError> {
+    if cli.cleanup {
+        return Err(ArgsError::Conflicting("--cleanup"));
+    }
+    if cli.tun_name.is_some() {
+        return Err(ArgsError::Conflicting("--tun-name requires --cleanup"));
+    }
     let pipe = cli.pipe.clone().ok_or(ArgsError::Missing("--pipe"))?;
     let nonce = cli.nonce.clone().ok_or(ArgsError::Missing("--nonce"))?;
     let gui_pid = cli.gui_pid.ok_or(ArgsError::Missing("--gui-pid"))?;
@@ -534,5 +601,93 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
+    }
+
+    // -- ticket 062: `--cleanup` argument contract -------------------------
+
+    fn cleanup_cli(extra: &[&str]) -> Cli {
+        let mut args = vec!["net-engine", "--cleanup", "--tun-name", "p2pnet0"];
+        args.extend_from_slice(extra);
+        Cli::try_parse_from(args).expect("cleanup command line")
+    }
+
+    #[test]
+    fn cleanup_requires_a_tun_name() {
+        let cli = Cli::try_parse_from(["net-engine", "--cleanup"]).expect("cleanup flag");
+        assert_eq!(cleanup_args(&cli), Err(ArgsError::Missing("--tun-name")));
+    }
+
+    #[test]
+    fn cleanup_accepts_the_documented_tun_name() {
+        let args = cleanup_args(&cleanup_cli(&[])).expect("valid cleanup");
+        assert_eq!(args.tun_name, "p2pnet0");
+        let max = Cli::try_parse_from(["net-engine", "--cleanup", "--tun-name", "123456789012345"])
+            .expect("15 characters");
+        assert_eq!(
+            cleanup_args(&max).expect("max length").tun_name,
+            "123456789012345"
+        );
+    }
+
+    #[test]
+    fn cleanup_rejects_unusable_tun_names() {
+        for bad in ["", "1234567890123456", "p2p net0", "p2p/net0"] {
+            let cli = Cli::try_parse_from(["net-engine", "--cleanup", "--tun-name", bad])
+                .expect("clap accepts the raw value");
+            assert_eq!(cleanup_args(&cli), Err(ArgsError::BadTunName), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn cleanup_rejects_engine_only_arguments() {
+        let cases: [(&[&str], &'static str); 8] = [
+            (
+                &[
+                    "--pipe",
+                    r"\\.\pipe\p2p-net-0123456789abcdef0123456789abcdef",
+                ],
+                "--pipe",
+            ),
+            (&["--nonce", "0123456789abcdef0123456789abcdef"], "--nonce"),
+            (&["--gui-pid", "42"], "--gui-pid"),
+            (&["--protocol-version", "1"], "--protocol-version"),
+            (&["--config", "/tmp/config.toml"], "--config"),
+            (&["--data-dir", "/tmp/data"], "--data-dir"),
+            (&["--log-dir", "/tmp/logs"], "--log-dir"),
+            (&["--display-name", "host"], "--display-name"),
+        ];
+        for (extra, flag) in cases {
+            assert_eq!(
+                cleanup_args(&cleanup_cli(extra)),
+                Err(ArgsError::Conflicting(flag)),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_rejects_the_hidden_self_test_mode() {
+        let cli = Cli::try_parse_from([
+            "net-engine",
+            "--cleanup",
+            "--tun-name",
+            "p2pnet0",
+            "--self-test-tun",
+        ])
+        .expect("combined flags parse");
+        assert_eq!(
+            cleanup_args(&cli),
+            Err(ArgsError::Conflicting("--self-test-tun"))
+        );
+    }
+
+    #[test]
+    fn engine_mode_rejects_the_cleanup_only_tun_name() {
+        let mut cli = valid_cli();
+        cli.tun_name = Some("p2pnet0".into());
+        assert_eq!(
+            engine_args(&cli),
+            Err(ArgsError::Conflicting("--tun-name requires --cleanup"))
+        );
     }
 }

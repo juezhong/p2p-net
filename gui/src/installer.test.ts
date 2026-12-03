@@ -130,6 +130,48 @@ describe("NSIS hooks: engine block and base uninstall", () => {
     expect(hooks).not.toMatch(/Delete "\$INSTDIR\\data/);
   });
 
+  it("offers default-checked thorough cleanup through one UAC", () => {
+    expect(hooks).toContain('!define P2PNET_TUN_NAME "p2pnet0"');
+    expect(hooks).toContain("$(p2pnetThoroughCleanupPrompt)");
+    expect(hooks).toContain("MB_DEFBUTTON1");
+    expect(hooks).toContain(
+      'ExecShellWait "runas" "$INSTDIR\\net-engine.exe"',
+    );
+    expect(hooks).toContain("--cleanup --tun-name ${P2PNET_TUN_NAME}");
+  });
+
+  it("never claims success when the UAC prompt is cancelled", () => {
+    expect(hooks).toContain("IfErrors p2pnet_cleanup_not_run");
+    expect(hooks).toContain("$(p2pnetCleanupNotRun)");
+    // Both the failure and the "finished" message must point at manual
+    // cleanup rather than pretending the adapter/driver are gone.
+    expect(hooks).toContain("$(p2pnetCleanupFinished)");
+    for (const messages of [englishMessages, chineseMessages]) {
+      expect(messages).toContain("pnputil");
+    }
+    expect(englishMessages).toContain("Device Manager");
+    expect(chineseMessages).toContain("设备管理器");
+  });
+
+  it("skips cleanup for silent, passive and update uninstalls", () => {
+    // Silent/passive/update runs are used by upgrades and CI; they must not
+    // block on an interactive UAC prompt.
+    expect(hooks).toContain("${IfNot} ${Silent}");
+    expect(hooks).toContain("$PassiveMode <> 1");
+    expect(hooks).toContain("$UpdateMode <> 1");
+  });
+
+  it("keeps the data-directory pointer and user data untouched", () => {
+    expect(hooks).not.toMatch(/DeleteRegValue[^\n]*DataDir/i);
+    expect(hooks).not.toMatch(/RMDir \/r "\$INSTDIR\\data"/i);
+    expect(hooks).not.toMatch(/Delete "\$INSTDIR\\data/i);
+    // The template simply never touches HKCU\Software\p2p-net\DataDir, and
+    // only removes $INSTDIR when it is empty, so a populated `data` survives.
+    expect(template).not.toContain("DataDir");
+    expect(template).toContain('RMDir "$INSTDIR"');
+    expect(template).not.toMatch(/RMDir \/r[^\n]*"\$INSTDIR"/i);
+  });
+
   it("installs the Wintun license page without touching machine state", () => {
     expect(hooks).toContain("WINTUNLICENSE");
     expect(template).toContain('MUI_PAGE_LICENSE "${WINTUNLICENSE}"');
@@ -139,5 +181,45 @@ describe("NSIS hooks: engine block and base uninstall", () => {
     expect(hooks).not.toMatch(/System32|HKLM|HKEY_LOCAL_MACHINE/i);
     expect(hooks).not.toMatch(/RequestExecutionLevel\s+admin/i);
     expect(config.bundle.windows.nsis.installMode).toBe("currentUser");
+  });
+});
+
+describe("NSIS custom language files: thorough cleanup strings", () => {
+  const cleanupKeys = [
+    "p2pnetThoroughCleanupPrompt",
+    "p2pnetCleanupFinished",
+    "p2pnetCleanupNotRun",
+    "p2pnetCleanupSkipped",
+  ];
+
+  // The custom language files are complete replacements, so the same keys
+  // must exist in both and their overall key sets must not drift apart.
+  function langKeys(text: string, language: string): string[] {
+    return text
+      .split("\n")
+      .filter(
+        (line) =>
+          line.startsWith("LangString ") &&
+          line.includes("${LANG_" + language + "}"),
+      )
+      .map((line) => line.split(/\s+/)[1])
+      .sort();
+  }
+
+  it("defines every cleanup message in both languages", () => {
+    for (const key of cleanupKeys) {
+      expect(englishMessages).toContain(
+        "LangString " + key + " ${LANG_ENGLISH}",
+      );
+      expect(chineseMessages).toContain(
+        "LangString " + key + " ${LANG_SIMPCHINESE}",
+      );
+    }
+  });
+
+  it("keeps the English and Chinese key sets identical", () => {
+    expect(langKeys(englishMessages, "ENGLISH")).toEqual(
+      langKeys(chineseMessages, "SIMPCHINESE"),
+    );
   });
 });
