@@ -9,7 +9,7 @@
 - `LinkStats` 移除从未使用的每 peer `drop_unknown_destination`，保留每 peer `drop_reconnecting`（重连超过 50 ms 缓冲后的本地丢弃）。未改变数据面转发、队列容量、MTU、重连或发送策略。
 - CLI/文档：`status` 分开打印“未知地址（不在地址簿）”“对端离线（已配置/已知地址，当前无活动会话）”“非法 IPv4 包”，并注明为引擎启动以来累计；每 peer 的队列满/过大/非法与“重连缓冲丢弃（重连超过 50 ms，本地策略，不代表链路质量）”分行展示；离线 peer 说明发往它的包计入“对端离线”累计；明确“发送”只表示已交给本地链路、不代表对端已收到。SPEC §5.2/§5.3/§6.2/§9.4、`--help` 与交互菜单文案同步。
 - 测试：engine 覆盖未知地址、已配置但无会话、已移除 peer 三类计数；健康双向转发时未知地址/对端离线均为 0；重连缓冲丢弃不混入两者。CLI 渲染测试覆盖三类文案、离线原因与旧快照解码；core 增加旧（合并计数）快照解码回归。
-- 自动化（Linux x86_64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **546**（net-core 单元 388、net-cli 单元 129、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 自动化（Linux x86_64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；票 046 单分支唯一用例 546，合入 `feat/v0.1-rc10`（含票 044）后为 **554**（net-core 单元 394、net-cli 单元 131、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
 - 未验证：真实双机上的计数语义与展示、重连后再退出的组合场景仍归票 015；本分支不发布。
 
 ## 2026-12-03：v0.1.0-rc.9 发布（`feat/v0.1-rc9`）
