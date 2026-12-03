@@ -395,7 +395,7 @@ pub(crate) fn peers_report(snapshot: &StatusSnapshot) -> String {
     } else {
         output.push_str(&format!("已持久化 peer: {}\n", snapshot.peers.len()));
         for peer in &snapshot.peers {
-            output.push_str(&peer_line(peer));
+            output.push_str(&peer_state_line(peer));
             output.push('\n');
         }
     }
@@ -487,12 +487,14 @@ fn peer_headline(peer: &PeerStatus) -> String {
     }
 }
 
-fn peer_line(peer: &PeerStatus) -> String {
+/// The headline + session-state text shared by `peers` and `status`.
+///
+/// Ticket 038 keeps “已配置、当前未连接（可 invite 重新配对）” for a configured
+/// idle peer; ticket 039 keeps `peer <IP> (<name>)` in front. `status` appends
+/// its counters after this line, so this helper never includes them.
+fn peer_state_line(peer: &PeerStatus) -> String {
     let headline = peer_headline(peer);
     if peer.state == SessionState::Idle {
-        // Ticket 038: a configured but idle peer can be re-invited; make that
-        // zero-argument path discoverable without implying trust. Ticket 039
-        // keeps the display name in front while always retaining the IP.
         return format!("{headline}: 已配置、当前未连接（可 invite 重新配对）");
     }
     if peer.state != SessionState::Connected {
@@ -502,7 +504,8 @@ fn peer_line(peer: &PeerStatus) -> String {
         );
     }
     format!(
-        "{headline}: 已连接{}（{}）",
+        "{headline}: {}{}（{}）",
+        session_state_zh(peer.state),
         peer_details(peer),
         origin_zh(peer)
     )
@@ -615,22 +618,7 @@ pub(crate) fn print_status(snapshot: &StatusSnapshot) {
         snapshot.drop_unknown_destination, snapshot.drop_invalid
     );
     for peer in &snapshot.peers {
-        let headline = peer_headline(peer);
-        if peer.state == SessionState::Idle {
-            println!("{headline}: 已配置、当前未连接（可 invite 重新配对）");
-        } else if peer.state != SessionState::Connected {
-            println!(
-                "{headline}: 已配置、当前未连接（{}）",
-                session_state_zh(peer.state)
-            );
-        } else {
-            println!(
-                "{headline}: {}{}（{}）",
-                session_state_zh(peer.state),
-                peer_details(peer),
-                origin_zh(peer)
-            );
-        }
+        println!("{}", peer_state_line(peer));
         println!(
             "  发送 {} 包/{} 字节，接收 {} 包/{} 字节",
             peer.stats.sent_packets,

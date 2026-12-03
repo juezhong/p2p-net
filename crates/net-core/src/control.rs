@@ -33,6 +33,22 @@ pub const CONTROL_DIR_MODE: u32 = 0o700;
 /// Permission bits for the control socket itself.
 pub const CONTROL_SOCKET_MODE: u32 = 0o600;
 
+/// Prefix of the internal error produced when a request cannot be decoded.
+///
+/// An older engine that does not know a newer [`Command`] variant fails while
+/// deserializing the request instead of returning a typed error. Clients can
+/// recognise that case and suggest upgrading instead of showing the raw decode
+/// error.
+const INVALID_REQUEST_PREFIX: &str = "invalid control request:";
+
+/// Whether `error` means the engine could not decode the request at all.
+///
+/// This is how an engine answers a [`Command`] variant it does not know (for
+/// example an older engine receiving `QueryInviteCandidates`).
+pub fn is_unsupported_request(error: &NetError) -> bool {
+    matches!(error, NetError::Internal(message) if message.starts_with(INVALID_REQUEST_PREFIX))
+}
+
 /// One command sent by a CLI client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlRequest {
@@ -391,7 +407,7 @@ async fn handle_connection<H: ControlHandler>(stream: UnixStream, handler: Arc<H
         Ok(Some(line)) => match serde_json::from_slice::<ControlRequest>(&line) {
             Ok(request) => handler.handle(request).await,
             Err(err) => ControlResponse::failure(NetError::Internal(format!(
-                "invalid control request: {err}"
+                "{INVALID_REQUEST_PREFIX} {err}"
             ))),
         },
         Ok(None) => return,
@@ -551,6 +567,19 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_request_detection_covers_only_decode_failures() {
+        assert!(is_unsupported_request(&NetError::Internal(
+            "invalid control request: unknown variant `query_invite_candidates`".to_string()
+        )));
+        assert!(!is_unsupported_request(&NetError::Internal(
+            "engine actor stopped".to_string()
+        )));
+        assert!(!is_unsupported_request(&NetError::Config(
+            crate::error::ConfigError::Reservation("no candidates".to_string())
+        )));
+    }
+
+    #[test]
     fn invite_candidate_responses_are_additive_and_optional() {
         let response = ControlResponse {
             ok: true,
@@ -562,7 +591,6 @@ mod tests {
                 kind: InviteCandidateKind::Reservation,
                 reservation: Some(ReservationState::Acknowledged),
                 session: SessionState::Idle,
-                connected: false,
                 label: Some("fedora-vm".to_string()),
             }]),
         };
