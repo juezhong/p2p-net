@@ -11,6 +11,8 @@ import confRaw from "../src-tauri/tauri.conf.json?raw";
 import bundleRaw from "../src-tauri/tauri.bundle.conf.json?raw";
 import template from "../src-tauri/nsis/installer.nsi?raw";
 import hooks from "../src-tauri/nsis/installer-hooks.nsh?raw";
+import englishMessages from "../src-tauri/nsis/languages/English.nsh?raw";
+import chineseMessages from "../src-tauri/nsis/languages/SimpChinese.nsh?raw";
 
 const config = JSON.parse(confRaw) as Record<string, any>;
 const bundleConfig = JSON.parse(bundleRaw) as Record<string, any>;
@@ -46,6 +48,22 @@ describe("Tauri NSIS bundle configuration", () => {
     });
     expect(config.bundle.externalBin).toBeUndefined();
     expect(config.bundle.resources).toBeUndefined();
+  });
+
+  it("gives explicit WebView2 offline guidance and engine-stop wording", () => {
+    const nsis = config.bundle.windows.nsis;
+    expect(nsis.customLanguageFiles).toEqual({
+      SimpChinese: "nsis/languages/SimpChinese.nsh",
+      English: "nsis/languages/English.nsh",
+    });
+    for (const messages of [englishMessages, chineseMessages]) {
+      expect(messages).toContain(
+        "https://developer.microsoft.com/microsoft-edge/webview2/",
+      );
+      expect(messages).toContain("net-engine.exe");
+      expect(messages).toContain("webview2AbortError");
+      expect(messages).toContain("noPermissionToCloseApp");
+    }
   });
 
   it("points at our patched template and hooks", () => {

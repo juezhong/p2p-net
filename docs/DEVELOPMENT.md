@@ -91,6 +91,10 @@ x86_64-pc-windows-msvc`、把引擎按 target triple 放到
   （默认 `$INSTDIR\data`，卸载器不递归删除）；彻底清理（驱动/适配器）归票 062。
 - `webviewInstallMode` 为 `downloadBootstrapper`：干净 Win10 缺 WebView2 时联
   网安装；离线失败由安装器报错，发布说明需给出手动安装指引。
+- `nsis/languages/{English,SimpChinese}.nsh` 通过 `customLanguageFiles` 覆盖
+  Tauri CLI v2.13.0 的内置消息：WebView2 安装失败时给出 Evergreen Runtime 的
+  手动安装 URL，引擎仍在运行时提示“先在 p2p-net 中停止网络”。这两个文件是
+  完整替换，升级 Tauri 时必须重新对照上游语言文件复核。
 
 ### 4. 未签名与发布
 

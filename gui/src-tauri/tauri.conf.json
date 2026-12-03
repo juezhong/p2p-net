@@ -45,6 +45,10 @@
       "nsis": {
         "installMode": "currentUser",
         "languages": ["SimpChinese", "English"],
+        "customLanguageFiles": {
+          "SimpChinese": "nsis/languages/SimpChinese.nsh",
+          "English": "nsis/languages/English.nsh"
+        },
         "template": "nsis/installer.nsi",
         "installerHooks": "nsis/installer-hooks.nsh",
         "compression": "lzma"
