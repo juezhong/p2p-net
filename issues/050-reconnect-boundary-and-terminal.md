@@ -1,7 +1,7 @@
 ---
 id: 050
 title: 明确 Reconnecting 的能力边界与终止出口
-status: open
+status: closed
 blocked_by: []
 blocks: []
 assignee: Claude Code
@@ -67,3 +67,12 @@ rc.10 真机验收中用户提出两个问题：
 - 用户 2026-12-03 明确表示“如果重连其实不可行，放弃也没关系”；因此方案 B 是可接受的最低复杂度选项。推荐方案 A，因为它保留路径抖动自愈，同时用终止窗口消除“无限重连中”的误导。
 - 与票 049 的关系：049 让“发现断链”变快；本票决定“发现后重试多久、何时终止”。两票的真机验证应一起做。
 - 任何终止窗口都是本地会话管理策略，不是配对/连接阶段的超时；仍遵守“手工配对无应用层超时”的既有约束。
+
+## Resolution
+
+- 分支与合并：`feat/050-reconnect-terminal`（SPEC `31e1c39`、core `8134f84`、CLI `5caff47`、合并 049 `62ba1e3`、STATUS `0693a87`）；合并 `feat/v0.1-rc11` 为 `cf13ecd`。两轴评审修复 `feat/rc11-review-fixes`（`93e5a8f`、`ef94cc7`、`df80cd0`、`92c6bcf`、`a4237d8`、`a654684`）合并为 `9f745c2`。
+- 行为：bootstrap QUIC 非优雅丢失后永久记录；SDK 处于 `Reconnecting` 时布防 60s 可重新布防的 deadline；更新的 `Connected` generation 只解除当前窗口，之后再次 `Reconnecting` 会重新布防；到期时非 `Connected` 产生 `LinkState::ReconnectExhausted` → `SessionState::Failed` + `TransportError::ReconnectExhausted`，不伪造 `PeerLeft`、不自动重配，地址/预留/配置不变。优雅关闭码 0 仍立即 `RemoteLeft`。
+- 可操作状态：`PeerStatus.last_failure` 仅由 `ReconnectExhausted` 的 `Event::PeerFailure` 写入（serde default，旧 JSON 可解码），新配对/新 `Connected`/本地 `disconnect` 清除；CLI 显示“重连已终止：对端不可达或可能已重启，可直接 invite 重新配对（必要时先 disconnect 清理）”。`Failed` peer 仍可直接裸 `invite`。
+- 测试：窗口状态机 7 个单测（含重新布防、同 generation 不误解恢复、Connected 到期解除、Connecting/Reconnecting 到期终止）；仅 `ReconnectExhausted` 发 `PeerFailure`；status JSON 兼容与 CLI 文案。`netns_actor` 实测 111.65s：SIGKILL 后 31.99s `Reconnecting`、再 66.06s `Failed(reconnect_exhausted)`；重启 B 不配对观察 4s 保持 Failed（无虚假 `Connected`/`PeerLeft`）；重新 `invite`/`join` 后 Connected；两次 `SIGTERM` 约 2.1s 自动离线。
+- 验证：集成分支 `9f745c2` 上 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **586**，0 failed / 0 ignored。
+- 残余：真实双机的“杀引擎→重启不配对→再配对”与 60s 窗口时延归票 015；`GoingAway` 丢失时 quinn 隐式码 0 关闭仍可能被判优雅离开（票 045 已知限制，未改）。
