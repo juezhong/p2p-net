@@ -852,9 +852,11 @@ mod windows_impl {
     async fn stop(client: &mut Client, child: Option<Child>) -> HResult<()> {
         client.stop().await?;
         if let Some(mut child) = child {
-            let status = tokio::task::spawn_blocking(move || child.wait())
-                .await
-                .map_err(|error| HarnessError::Message(format!("wait task: {error}")))??;
+            let status = tokio::task::spawn_blocking(move || {
+                wait_child(&mut child, Duration::from_secs(30))
+            })
+            .await
+            .map_err(|error| HarnessError::Message(format!("wait task: {error}")))??;
             println!(
                 "[harness] engine exited with {}",
                 status
@@ -868,6 +870,25 @@ mod windows_impl {
         }
         println!("[harness] stopped");
         Ok(())
+    }
+
+    /// Wait for the engine to exit, killing it only after `timeout`.
+    fn wait_child(child: &mut Child, timeout: Duration) -> HResult<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return message(format!(
+                    "engine did not exit within {} s after stop",
+                    timeout.as_secs()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn show_event(event: &Event) {
