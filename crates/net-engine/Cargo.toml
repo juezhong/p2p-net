@@ -10,6 +10,15 @@ description = "Privileged p2p-net engine process for the Windows v0.2 GUI"
 name = "net-engine"
 path = "src/main.rs"
 
+# Non-published end-to-end test harness for ticket 056. It is deliberately
+# hidden behind `test-tun` and is never part of a release: it drives a real
+# engine over the real named pipe and prints one-time pairing texts so a human
+# can pair it with a real Linux v0.1.0 peer.
+[[bin]]
+name = "headless-e2e"
+path = "src/bin/headless_e2e.rs"
+required-features = ["test-tun"]
+
 [features]
 # Test-only seam: exposes the in-memory `MockTunProvider` and the hidden
 # `--mock-tun`/`--mock-unelevated` switches so Windows CI can exercise the

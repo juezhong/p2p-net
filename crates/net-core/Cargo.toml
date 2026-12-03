@@ -43,7 +43,9 @@ tun.workspace = true
 wintun-bindings.workspace = true
 # Runtime SHA256 check of the shipped wintun.dll.
 sha2.workspace = true
-windows-sys.workspace = true
+# `Win32_Security` adds the non-mutating Administrators-membership check used
+# as the route-permission preflight proxy (ticket 056).
+windows-sys = { workspace = true, features = ["Win32_Security"] }
 
 [dev-dependencies]
 # Deterministic `tokio::time::pause`/`advance` for the reconnect-buffer tests

@@ -1,6 +1,79 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows GUI 已有票 057 的配置垂直切片源码（未真机验证），引擎/UAC/配对仍未实现。更新时间：**2026-12-03**。
+> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–055 的 Engine/Wintun/IPC 源码、票 056 的首个端到端 harness 源码与票 057 的配置 GUI 切片（均未真机验证）；UAC/Wintun/跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
+
+## 2026-12-03：票 056 首个 Windows 端到端源码与 headless harness（真机未执行）
+
+- 有源码（非发布）：`net-engine` 增加一个隐藏于 `test-tun` 的白盒 harness `headless-e2e`（`src/bin/headless_e2e.rs`，Cargo `required-features = ["test-tun"]`）。它复用真实命名管道协议、`net_core::embedded` 纯配置 API 与真实 `net-engine.exe`：创建/加入配置、离线或在线 `reserve`/`ReserveAck`、`QueryInviteCandidates`、`Pair(CreateInvite|JoinInvite|SubmitReply)`、打印一次性 `p2pjoin1:`/`p2pack1:`/`p2pnet1:` 文本与 peer 事件、`stop`。它**不是**用户界面，不进入发布资产。
+- 复用边界：为让 harness 与进程级测试复用生产代码，`net-engine` 拆出 `lib.rs`（参数、协议、session、preflight），二进制只负责分发；`protocol` 新增客户端编码与 `ServerMessage` 解码（类型化 `hello_ack`/`response`/`event`/`fatal`），全部有 Linux 单测。
+- UAC 后 preflight 扩展（SPEC §18.3.3/§18.5）：`WintunProvider::preflight` 现在校验 `wintun.dll` SHA256 后强制加载 DLL（触发 `verify_binary_signature` 的 Authenticode 检查）、探测残留适配器归属/活会话（名称+确定性 GUID，占用即 `tun.device_busy`）、并以当前有效令牌的 Administrators 成员资格作为路由权限的非破坏性代理；引擎 preflight 增加日志目录可写检查（数据/配置目录保留），失败仍以 `fatal` + 退出 11 上报。
+- 顺带修复：日志目录此前不在 UAC 后 preflight 中；`headless-e2e --smoke` 可在无 Linux 对端时用 mock TUN 走到在线 `Reserve`→`ReserveAck`→`CreateInvite`，仅用于 Windows CI/冒烟，不作为配对证据。
+- 自动化（Linux 本机真实执行）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿（0 failed；net-core 454 单测、net-engine 57 单元 + 9 CLI、net-cli 137 单元 + 集成；netns 等既有集成保持不变）。
+- Windows 代理编译（仅编译，未运行）：`cargo clippy -p net-engine --target x86_64-pc-windows-gnu --features test-tun --all-targets -- -D warnings` 与 `cargo clippy -p net-core --target x86_64-pc-windows-gnu -- -D warnings` 通过。MSVC/真实运行仍由 `windows-check` CI 与真机覆盖；本机不能触发 UAC、Wintun 驱动或真实 socket。
+- **真机未执行（不得勾选，CI/mock 不是验收）**：真实 Win10 22H2/19045 x64 与 Win11 x64、真实 UAC/over-the-shoulder、真实 Wintun 驱动/适配器/地址/DAD/MTU/路由、真实命名管道 ACL/Medium 标签、真实 `p2p-sdk` Windows UDP/QUIC、与真实 Linux v0.1.0 的双向配对与 ping/TCP/UDP、崩溃/`taskkill /F` 残留清理、默认路由/DNS 不变，全部未验证。最终 21 项归票 063。
+
+### 票 056 真机证据模板（空模板；每次运行复制一份，结果只能填 通过/部分通过/未验证）
+
+- 日期：
+- Windows build（`winver` / `Get-ComputerInfo | Select WindowsProductName,WindowsVersion,OsBuildNumber`）：
+- 硬件/网络类型：LAN 直连 / 家庭 NAT（至少各一次）；对端 Linux 主机与 v0.1.0 资产名/SHA256：
+- 角色方向：Windows 创建 → Linux 加入；Linux 创建 → Windows 加入（各一次）
+- 前提：Windows **管理员终端**（harness 继承提权令牌再拉起引擎；否则引擎按设计退出 10）；官方 AMD64 `wintun.dll` 0.14.1（SHA256 `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`）必须与 `--engine` 指定的 `net-engine.exe` 同目录，否则 UAC 后 preflight 以 `tun.*` 失败。
+- 命令（Windows 管理员终端，源码构建）：
+  ```powershell
+  cargo build -p net-engine --features test-tun
+  # Windows 创建方（离线预留；harness 启动真实 net-engine.exe，默认走 Wintun）
+  .\target\debug\headless-e2e.exe --role create `
+    --config "C:\p2pnet\data\config.toml" `
+    --data-dir "C:\p2pnet\data" --log-dir "C:\p2pnet\logs" `
+    --engine "C:\p2pnet\net-engine.exe" --reserve offline --duration 300
+  # Windows 加入方（先创建配置，再启动引擎；--invite 为 Linux 创建方的连接 INVITE）
+  .\target\debug\headless-e2e.exe --role join `
+    --config "C:\p2pnet\data\config.toml" `
+    --data-dir "C:\p2pnet\data" --log-dir "C:\p2pnet\logs" `
+    --engine "C:\p2pnet\net-engine.exe" --join-credential "p2pjoin1:..." `
+    --invite "p2pnet1:..." --duration 300
+  # 真实 UAC 路径：先运行 harness --no-spawn（打印 PID/pipe/nonce），
+  # 再用 UAC（ShellExecute runas 或管理员终端）启动 net-engine.exe --gui-pid <该 PID>
+  .\target\debug\headless-e2e.exe --role create --no-spawn `
+    --config "C:\p2pnet\data\config.toml" --reserve offline `
+    --pipe '\\.\pipe\p2p-net-<32 hex>' --nonce <32 hex> --duration 300
+  # Linux 对端（已发布 v0.1.0）
+  p2p-net config init
+  sudo p2p-net
+  ping 10.77.0.2
+  nc -vz 10.77.0.2 12345
+  # 清理复查
+  Get-NetAdapter | Where-Object InterfaceDescription -like '*Wintun*'
+  Get-NetRoute -AddressFamily IPv4 | Where-Object DestinationPrefix -eq '10.77.0.0/24'
+  Get-DnsClientServerAddress
+  ```
+- 脱敏日志：`<log-dir>\engine-*.log`（复制前确认不含 INVITE/REPLY、`p2pjoin1:`/`p2pack1:`、nonce、密钥、公网 IP/端口）
+- 结果：**未验证**（本模板为空；以下 §18.11.2 项均未勾选）
+
+### §18.11.2 真机验收清单（本票不勾选；最终由票 063 签署）
+
+- [ ] 1. 安装与首次启动
+- [ ] 2. 配置互操作（双向创建/加入，`p2pjoin1:`→`p2pack1:`→INVITE→REPLY，ping/TCP/UDP）
+- [ ] 3. 跨平台预留（双向 reserve → config init → 回执 → reserve ack → 连接）
+- [ ] 4. 文件互通（config.toml / reservations.toml 可解析）
+- [ ] 5. 编码与路径（空格/中文、hostname、BOM/CRLF）
+- [ ] 6. 文件权限（提权写后中完整性 GUI 可读写，其他用户不可）
+- [ ] 7. 初始 `.1` 离线预留与启动后补播
+- [ ] 8. UAC 与 preflight（取消/失败文案、配置不变、不自动重试）
+- [ ] 9. 停止/退出清理（适配器、`10.77.0.0/24` 路由、默认路由/DNS）
+- [ ] 10. 崩溃与残留（`taskkill /F`、GUI 崩溃、下次启动限定清理）
+- [ ] 11. MTU 与包路径（读回 1160、超 MTU 不黑洞、TCP/UDP）
+- [ ] 12. 重连边界（约 30 s Reconnecting、60 s Failed、手动重配恢复）
+- [ ] 13. 单实例（第二个 GUI 聚焦、退出期提示）
+- [ ] 14. 无直连路径（明确 `NoDirectPath`，无中继/TURN/代理）
+- [ ] 15. 关闭行为（二次确认、无托盘/自启/后台）
+- [ ] 16. 诊断脱敏（诊断包不含一次性文本/凭证/nonce/公网地址）
+- [ ] 17. 引擎运行时安装/卸载被拒并提示
+- [ ] 18. 彻底清理（仅删自己的适配器；共享驱动保留；取消 UAC 说明）
+- [ ] 19. 干净 Win10 的 WebView2 联网安装/离线失败提示
+- [ ] 20. 未签名 SmartScreen 提示与 `SHA256SUMS` 校验
+- [ ] 21. Windows 防火墙首次提示/规则行为
 
 ## 2026-12-03：票 057 Tauri GUI 首个垂直切片（仅有源码；真机未验证）
 

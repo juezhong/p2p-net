@@ -21,6 +21,37 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 /// Maximum accepted line length in bytes, excluding the terminating `\n`.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 
+/// The GUI's `stop` frame (SPEC §18.3.2).
+pub const STOP_FRAME: &str = "{\"type\":\"stop\"}\n";
+
+/// Encode the client `hello` frame as one JSON line (without `\n`).
+pub fn encode_hello(nonce: &str, gui_pid: u32, protocol_version: u32) -> String {
+    #[derive(Serialize)]
+    struct HelloOut<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        nonce: &'a str,
+        gui_pid: u32,
+        protocol_version: u32,
+    }
+    serde_json::to_string(&HelloOut {
+        kind: "hello",
+        nonce,
+        gui_pid,
+        protocol_version,
+    })
+    .expect("hello frame is always serializable")
+}
+
+/// Encode one business command as a `{"command": …}` request line (no `\n`).
+pub fn encode_command(command: &Command) -> Result<String, FrameError> {
+    #[derive(Serialize)]
+    struct RequestOut<'a> {
+        command: &'a Command,
+    }
+    serde_json::to_string(&RequestOut { command }).map_err(FrameError::Json)
+}
+
 /// A frame sent by the engine to the GUI.
 #[allow(clippy::large_enum_variant)] // wire frames are serialized, not queued
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +122,87 @@ pub struct Hello {
 pub struct CommandRequest {
     /// Command to execute.
     pub command: Command,
+}
+
+/// Borrowed-by-value view of the engine's `UiError` frame field.
+///
+/// `net_core::error::UiError` uses `&'static str` for its contract fields, so
+/// it cannot be deserialized. The harness only displays the values; this view
+/// keeps the exact wire shape without adding a synthetic error type to core.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UiErrorView {
+    /// Stable machine-readable code.
+    pub code: String,
+    /// Coarse category.
+    pub category: String,
+    /// Display text.
+    pub message_zh: String,
+    /// Optional folded detail (already redacted).
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+impl fmt::Display for UiErrorView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message_zh)?;
+        if let Some(detail) = &self.detail {
+            write!(f, "（{detail}）")?;
+        }
+        Ok(())
+    }
+}
+
+/// A parsed engine → client frame.
+///
+/// This is the client-side counterpart of [`ServerFrame`]; the GUI/harness
+/// decode through the same `type` discriminant and payloads.
+#[allow(clippy::large_enum_variant)] // decoded wire frames are short-lived
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMessage {
+    /// Handshake response.
+    HelloAck {
+        /// Negotiated protocol version.
+        protocol_version: u32,
+        /// Engine package version.
+        engine_version: String,
+        /// 32-hex engine instance id.
+        instance_id: String,
+    },
+    /// One command result (never contains events).
+    Response {
+        /// `true` when the command succeeded.
+        ok: bool,
+        /// Stable UI error, if the command failed.
+        #[serde(default)]
+        error: Option<UiErrorView>,
+        /// Status snapshot, only for `QueryStatus`.
+        #[serde(default)]
+        snapshot: Option<EngineSnapshot>,
+        /// Invite candidates, only for `QueryInviteCandidates`.
+        #[serde(default)]
+        invite_candidates: Option<Vec<InviteCandidate>>,
+        /// Sequence of the last event produced by the command.
+        #[serde(default)]
+        event_seq: Option<Seq>,
+    },
+    /// One sequenced event.
+    Event {
+        /// Decimal-string sequence number.
+        seq: Seq,
+        /// Event payload.
+        event: Event,
+    },
+    /// Fatal engine-side error.
+    Fatal {
+        /// Stable UI error.
+        error: UiErrorView,
+    },
+}
+
+/// Decode one engine line into a [`ServerMessage`].
+pub fn parse_server_line(line: &[u8]) -> Result<ServerMessage, FrameError> {
+    serde_json::from_slice(line).map_err(FrameError::Json)
 }
 
 /// Framing/decoding failure.
@@ -198,6 +310,8 @@ mod tests {
     use super::*;
     use net_core::error::UiError;
     use tokio::io::BufReader;
+
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
     async fn read_after(chunks: &[&[u8]]) -> Result<Option<Vec<u8>>, FrameError> {
         let (mut writer, reader) = tokio::io::duplex(MAX_LINE_BYTES + 16);
@@ -340,5 +454,108 @@ mod tests {
         .expect("fatal");
         assert_eq!(fatal["type"], "fatal");
         assert_eq!(fatal["error"]["code"], "ipc.pipe");
+    }
+
+    #[test]
+    fn client_frame_encoders_match_the_wire_shape() {
+        let hello = encode_hello(NONCE, 4242, 1);
+        let value: Value = serde_json::from_str(&hello).expect("hello JSON");
+        assert_eq!(value["type"], "hello");
+        assert_eq!(value["nonce"], NONCE);
+        assert_eq!(value["gui_pid"], 4242);
+        assert_eq!(value["protocol_version"], 1);
+        assert_eq!(
+            parse_client_line(hello.as_bytes()).expect("parsed hello"),
+            ClientFrame::Hello(Hello {
+                nonce: NONCE.into(),
+                gui_pid: 4242,
+                protocol_version: 1,
+            })
+        );
+
+        let request = encode_command(&Command::QueryStatus).expect("request");
+        assert_eq!(request, r#"{"command":{"type":"query_status"}}"#);
+        assert!(matches!(
+            parse_client_line(request.as_bytes()).expect("parsed request"),
+            ClientFrame::Request(CommandRequest {
+                command: Command::QueryStatus
+            })
+        ));
+        assert_eq!(STOP_FRAME, "{\"type\":\"stop\"}\n");
+        assert_eq!(
+            parse_client_line(STOP_FRAME.trim_end().as_bytes()).expect("stop"),
+            ClientFrame::Stop
+        );
+    }
+
+    #[test]
+    fn server_lines_parse_into_typed_messages() {
+        let ack = serde_json::to_vec(&ServerFrame::HelloAck {
+            protocol_version: 1,
+            engine_version: "0.1.0".into(),
+            instance_id: "b".repeat(32),
+        })
+        .expect("ack");
+        assert_eq!(
+            parse_server_line(&ack).expect("hello_ack"),
+            ServerMessage::HelloAck {
+                protocol_version: 1,
+                engine_version: "0.1.0".into(),
+                instance_id: "b".repeat(32),
+            }
+        );
+
+        let response = serde_json::to_vec(&ServerFrame::Response {
+            ok: false,
+            error: Some(UiError::new("tun.permission", "tun", "权限不足", None)),
+            snapshot: None,
+            invite_candidates: None,
+            event_seq: Some(Seq::new(9)),
+        })
+        .expect("response");
+        let parsed = parse_server_line(&response).expect("response");
+        let ServerMessage::Response {
+            ok,
+            error,
+            event_seq,
+            ..
+        } = parsed
+        else {
+            panic!("expected response, got {parsed:?}");
+        };
+        assert!(!ok);
+        assert_eq!(error.expect("error").code, "tun.permission");
+        assert_eq!(event_seq, Some(Seq::new(9)));
+
+        let event = serde_json::to_vec(&ServerFrame::Event {
+            seq: Seq::new(11),
+            event: Event::EngineState(net_core::domain::EngineState::Running),
+        })
+        .expect("event");
+        assert_eq!(
+            parse_server_line(&event).expect("event"),
+            ServerMessage::Event {
+                seq: Seq::new(11),
+                event: Event::EngineState(net_core::domain::EngineState::Running),
+            }
+        );
+
+        let fatal = serde_json::to_vec(&ServerFrame::Fatal {
+            error: UiError::new("ipc.pipe", "ipc", "管道错误", Some("broken".into())),
+        })
+        .expect("fatal");
+        let parsed = parse_server_line(&fatal).expect("fatal");
+        let ServerMessage::Fatal { error } = parsed else {
+            panic!("expected fatal, got {parsed:?}");
+        };
+        assert_eq!(error.code, "ipc.pipe");
+        assert_eq!(error.detail.as_deref(), Some("broken"));
+    }
+
+    #[test]
+    fn server_lines_reject_malformed_or_unknown_frames() {
+        assert!(parse_server_line(b"not json").is_err());
+        assert!(parse_server_line(br#"{"type":"mystery"}"#).is_err());
+        assert!(parse_server_line(br#"{"type":"hello_ack"}"#).is_err());
     }
 }
