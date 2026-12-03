@@ -2,6 +2,15 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
 
+## 2026-12-03：票 041 本机 peer 名称与名称寻址（`feat/041-peer-names`，未发布）
+
+- 基线：`feat/v0.1-rc9` @ `ffab7c7`；实现分支 `feat/041-peer-names`，提交 `40de0a8`（core）、`87e7f2c`（CLI）。未推送、未创建 tag/Release；真实双机验收归票 015。
+- 本机名称：新增 `Command::RenamePeer { peer, label }` 与 `peers rename <IP|名称> <新名称>` / `--clear`（交互菜单 + 非交互 CLI）。仅允许已配置 peer；`sys::sanitize_display_name` 去首尾空白、拒绝空/控制字符、截断 64 字符，并额外拒绝 IP 形名称；经 `write_peers_atomic` 原子写回 `[[peers]] label`（0600、属主规则沿用），写盘失败报错且内存不变。名称只在本机显示/输入寻址，允许重名，不是身份；改名不广播、不改变对端视图、不进入凭证/INVITE/REPLY。
+- 名称寻址：`invite`/`disconnect`/`pair` 目标先按 `VirtualIp`、再按引擎实时 `QueryStatus` 快照的 `display_name` 精确解析；零匹配提示用 `peers`，重名列出全部匹配 IP，绝不静默选第一个；发给 actor 的仍是虚拟 IP。裸 `disconnect` 改为从实时快照选择，不再依赖 CLI 启动配置；候选/选择统一显示 `10.77.0.2 (老王)`，IP 始终保留。`reserve cancel`/`reserve forget` 仍只接受 IP。
+- Roster：只通告本机 hostname，不再转发本地 peer 别名（改名不改变对端视图）；接收方仍只在 `label` 为空时学习 hostname。
+- 自动化（Linux x86_64，先 `source env.sh`；使用独立 `CARGO_TARGET_DIR` 避免与并发 worktree 共享目标目录）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **506**（net-core 单元 361、net-cli 单元 116、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 未验证：真实双机上的改名持久化、跨重启、重名歧义与名称寻址归票 015；`reserve cancel`/`reserve forget` 不支持名称；裸 `invite`/`disconnect` 的候选过滤与显式选择语义仍归票 042。
+
 ## 2026-12-03：v0.1.0-rc.8 发布（`feat/v0.1-rc6`）
 
 - tag `v0.1.0-rc.8` → `286db11`；`feat/v0.1-rc6` 已推送。Release run `47023160241` 成功（gnu/musl build + publish）。

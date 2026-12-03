@@ -48,7 +48,7 @@
 | 虚拟网络 | 一组共享同一虚拟 IPv4 前缀、可互相直达的节点。v0.1 一个进程只服务一个虚拟网络。 |
 | 虚拟 IP | 分配给某节点 TUN 接口的私有 IPv4 地址，如 `10.77.0.1`。同时作为 v0.1 的 peer 标识。 |
 | Peer | 另一个已配对节点；由虚拟 IP 唯一标识。 |
-| 显示名（display name） | 仅用于 `status`/`peers`/邀请候选列表展示的对端名称（如 OS hostname 或 `[[peers]] label`）；通过已认证控制面交换，允许重名，**不是身份**，不参与信任、路由、地址分配或成员判定。 |
+| 显示名（display name / 本机名称） | 仅用于本机 `status`/`peers`/邀请候选展示及命令输入寻址的 peer 别名（如 OS hostname，或用户用 `peers rename` 写入的 `[[peers]] label`）；允许重名，**不是身份**，不参与信任、路由、地址分配或成员判定。改名只写本机配置，不广播、不改变对端视图、不进入凭证/INVITE/REPLY。 |
 | 会话 | 本端与某个 peer 之间的一条 SDK 认证 QUIC 连接及其托管生命周期。 |
 | 链路（Link） | `net-core` 对“可收发 IP 包的数据通道”的抽象；v0.1 唯一实现是 QUIC DATAGRAM。 |
 | DATAGRAM | RFC 9221 的不可靠 QUIC 数据报；不重传、不保证顺序、受拥塞控制。 |
@@ -420,7 +420,7 @@ ip route add 10.77.0.0/24 dev p2pnet0
 
 - 默认 `10.77.0.0/24`；v0.1 只支持 /24（校验拒绝其他前缀）。`.0`/`.255` 拒绝。`.1` 固定为创建方；`.2`–`.254` 共 **253 个**可加入地址；地址簿含自身最多 254 个（`.1`–`.254`）。
 - 初始创建者固定使用 `10.77.0.1`。地址簿 = 本机虚拟 IP + 配置中的全部 `[[peers]]`（含当前离线成员）。
-- **显示名与地址簿分离（票 039）**：peer 的 OS hostname/`label` 只用于展示，写入配置后也不改变地址分配、成员判定或信任；名称允许重名，不能作为 peer 身份。地址簿与分配仍只使用虚拟 IP。
+- **显示名与地址簿分离（票 039/041）**：peer 的 OS hostname/`label` 只用于展示与命令输入寻址，写入配置后也不改变地址分配、成员判定或信任；名称允许重名，不能作为 peer 身份。地址簿与分配仍只使用虚拟 IP。用户可用 `peers rename <IP|名称> <新名称>` / `peers rename <IP|名称> --clear` 显式设置本机 `[[peers]] label`（原子写、0600，属主规则与配置写入相同）；名称去首尾空白、拒绝空/控制字符与“看起来像 IP”的名称、截断 64 字符。改名只写本机配置，不广播、不改变对端视图，也不进入凭证/INVITE/REPLY；自动学到的 hostname 只在 label 为空时写入，绝不覆盖显式名称。`invite`/`disconnect`/`pair` 的目标先按虚拟 IP、再按**引擎实时状态快照**的 `display_name` 精确解析；零匹配给出可操作错误，多重匹配列出全部 IP 并要求改用 IP，绝不静默选第一个。`reserve cancel`/`reserve forget` 仍只接受虚拟 IP。
 - **任意已同步节点都可以邀请**：`.1` 只是第一个邀请方。已有 peer 的节点（包括重新上线的 `.1`）必须至少连接到一个 peer 并完成 roster 合并后才能**在 `reserve` 中分配新地址**，避免用过期地址簿分配；只有尚无 peer 的初始 `.1` 可直接为第一个成员预留地址。
 - 分配**新地址**（仅 config 阶段 `reserve`）：邀请方从地址簿取最大末位 `+1`，从 `.2` 开始（`.1` 已属自身），`.254` 为最后可加入地址；超过 `.254` 返回明确的地址耗尽错误，不分配、不生成凭证。**连接阶段 `invite` 不分配地址**（票 034）。
 - 地址分配**单调递增且永不复用离线地址**：某地址离线或缺席仍保留，后续新节点取当前最大末位 `+1`；重启/重入必须沿用自己配置中的地址，不重新分配。
@@ -520,7 +520,7 @@ level = "info"        # error|warn|info|debug
    - **先写盘、后报成功**：成功回调必须先完成地址簿写盘，只有写盘成功才向 CLI 返回成功、打印“配对成功/地址簿已从 INVITE 导入”并广播 roster。写盘失败时命令以配置/I/O 错误失败（退出码 2），文案明确“peer 已连接，但地址簿未保存”，CLI 不得打印成功或导入。
    - 写盘失败但连接仍可用时，该 peer 保持已连接并在 `status`/`peers` 的“已连接但未持久化”一栏显式列出；随后的成功 merge 必须把它一并写盘，绝不能从过期 `self.config` 重建 peer 表而把它丢掉。临时预留继续占用该地址，直到写盘成功或显式取消预留。
 
-- **显示名（票 039）**：连接建立后，每端在已认证控制面的 `Roster` 中携带本机 OS hostname 与已知 peer 显示名；接收方只在该 peer 的 `label` 为空时持久化，**绝不覆盖用户手写 label**。hostname 去首尾空白、拒绝空值/控制字符、截断到 64 字符；非法值忽略。名称只用于显示，不进入 `p2pjoin1:`/`p2pack1:`/INVITE/REPLY，也不参与信任、路由、地址分配或成员判定；写盘失败只记录告警，不影响连接或 roster 合并。
+- **显示名（票 039/041）**：连接建立后，每端在已认证控制面的 `Roster` 中携带本机 OS hostname；接收方只在该 peer 的 `label` 为空时持久化，**绝不覆盖用户手写 label**。用户用 `peers rename` 设置的本地别名不会重新广播，改名只影响本机显示（票 041）。hostname 去首尾空白、拒绝空值/控制字符、截断到 64 字符；非法值忽略。名称只用于展示与命令输入寻址，不进入 `p2pjoin1:`/`p2pack1:`/INVITE/REPLY，也不参与信任、路由、地址分配或成员判定；写盘失败只记录告警，不影响连接或 roster 合并。
 - 配对文本含候选与临时凭据，只通过用户选择的带外渠道传递；**不进入配置、不写入日志**。`config init` 只粘贴短入网凭证，不粘贴、不保存 SDK INVITE；INVITE 只在连接阶段使用，且没有任何 `pending-*` 文件。
 - **配置阶段短凭证格式（v0.1）**：`p2pjoin1:<base64url(payload)>`，payload 为 version=1、net=0、邀请方末段、分配地址末段、roster（1–9 个末段，去重、含邀请方与分配地址；地址簿最多 8 个 peer 加邀请方自身）、8 字节 nonce；固定 `10.77.0` 前缀不写入。加入方校验版本/网络、`assigned` 在 `.2`–`.254` 且不等于邀请方、roster 同 /24 去重且含邀请方与 `assigned`。**回执**：`p2pack1:<base64url(payload)>`，payload 为 version、邀请方末段、分配地址末段、凭证 nonce、8 字节 joiner nonce；邀请方校验 nonce/地址后才推进预留。凭证/回执不含 SDK INVITE、证书、候选地址或过期时间，只通过可信带外渠道交换。
 - **预留命令与传播（票 033）**：
@@ -596,7 +596,7 @@ level = "info"        # error|warn|info|debug
 
 | 消息 | 字段 | 语义 |
 | --- | --- | --- |
-| `Roster` | `members: [VirtualIp], epoch, names?: {VirtualIp: String}` | 发送方地址簿；接收方按 §9.3 合并，并可继续介绍。`names` 为可选的**仅显示**名称映射（票 039），旧消息无此字段仍可解码；名称可重名，不参与信任/路由/地址分配，接收方只在 peer `label` 为空时持久化。 |
+| `Roster` | `members: [VirtualIp], epoch, names?: {VirtualIp: String}` | 发送方地址簿；接收方按 §9.3 合并，并可继续介绍。`names` 为可选的**仅显示**名称映射（票 039），只携带发送方本机 hostname；用户设置的本地别名不会重新转发（票 041）。旧消息无此字段仍可解码；名称可重名，不参与信任/路由/地址分配，接收方只在 peer `label` 为空时持久化。 |
 | `PairOffer` | `from, to, session_id, invite, roster` | 创建方发给目标；通常经介绍人单跳转发。 |
 | `PairAnswer` | `from, to, session_id, reply` | 加入方回复，沿介绍人回传。 |
 | `PairCommit` | `from, to, session_id` | 创建方已接受 REPLY，通知目标可以自动确认并连接；用于消除创建方尚未 Ready 的时序竞争。 |
@@ -689,23 +689,25 @@ p2p-net config show [--config PATH]
 p2p-net config check [--config PATH]
 p2p-net config set-address ADDR [--config PATH]
 p2p-net run [--config PATH] [--tun-name NAME] [--mtu N] [--dry-run]
-p2p-net pair <PEER_IP> --create
-p2p-net pair <PEER_IP> --join <INVITE>
-p2p-net pair <PEER_IP> --reply <REPLY>
-p2p-net pair <PEER_IP> --confirm | --reject
+p2p-net pair <PEER_IP|名称> --create
+p2p-net pair <PEER_IP|名称> --join <INVITE>
+p2p-net pair <PEER_IP|名称> --reply <REPLY>
+p2p-net pair <PEER_IP|名称> --confirm | --reject
 p2p-net reserve
 p2p-net reserve new
 p2p-net reserve ack [<RECEIPT>]
 p2p-net reserve list
 p2p-net reserve cancel <PEER_IP>
 p2p-net reserve forget <INVITER_IP> <PEER_IP> [--yes]
-p2p-net peers
+p2p-net peers [rename <PEER_IP|名称> <新名称> | rename <PEER_IP|名称> --clear]
 p2p-net status [--json]
-p2p-net disconnect <PEER_IP> | --all
+p2p-net disconnect <PEER_IP|名称> | --all
 p2p-net doctor [--config PATH]
 ```
 
-- 脚本 `pair <PEER_IP> --create` 只用于已有配置 peer 的重新配对；为新成员分配地址请使用 config 阶段 `reserve`，连接阶段 `invite`/`invite <IP>` 只复用配置地址或活跃预留。裸 `invite` 优先复用活跃 `Acknowledged` 预留，没有预留时列出已配置成员；候选只有一个时直接复用，多个时要求显式选择，始终不分配新地址（票 038）。未配置/未预留的显式地址返回配置类错误（退出码 2）。
+- 脚本 `pair <PEER_IP|名称> --create` 只用于已有配置 peer 的重新配对；为新成员分配地址请使用 config 阶段 `reserve`，连接阶段 `invite`/`invite <IP|名称>` 只复用配置地址或活跃预留。裸 `invite` 优先复用活跃 `Acknowledged` 预留，没有预留时列出已配置成员；候选只有一个时直接复用，多个时要求显式选择，始终不分配新地址（票 038）。未配置/未预留的显式地址返回配置类错误（退出码 2）。
+- 名称寻址（票 041）：`pair`/`disconnect` 及菜单 `invite`/`disconnect` 的目标可以是虚拟 IP 或本机唯一显示名。解析先按 `VirtualIp`，失败再在**引擎实时 `QueryStatus` 快照**的 `display_name` 中精确保匹配（trim 后）；不得使用 CLI 启动时的旧 `NetworkConfig`。零匹配提示用 `peers` 查看名称，多个同名列出全部匹配 IP 并要求改用 IP，绝不静默选第一个。发给 actor 的仍是虚拟 IP，actor 继续做最终校验。`reserve cancel`/`reserve forget` 只接受预留地址，不支持名称。
+- `peers rename <PEER_IP|名称> <新名称>` / `peers rename <PEER_IP|名称> --clear`：仅已配置 peer；经 `sys::sanitize_display_name` 净化（trim、拒绝空/控制字符、截断 64 字符）并拒绝 IP 形名称；原子写回 `config.toml` 的 `[[peers]] label`（0600、属主规则同配置），写盘失败报错且内存不变。名称只在本机显示和输入寻址，允许重名；不广播、不改变对端视图，也不进入凭证/INVITE/REPLY 或信任/路由/地址/成员判定。`--clear` 后对端下一次 roster 可能重新填入 hostname。
 - `reserve` 系列是**配置阶段地址预留**，不是连接阶段的 SDK `invite`：裸 `reserve` 在**没有活跃本地预留**时分配地址、生成短 `p2pjoin1:` 凭证、写盘并广播，只打印凭证与加入方步骤；已有活跃本地预留时不静默再分配，而是列出并提示 `reserve list`/`reserve ack`/`reserve cancel <IP>`/显式 `reserve new`。`reserve new` 显式为另一个加入方新建；`reserve ack [<RECEIPT>]` 交互粘贴或内联粘贴 `p2pack1:` 回执（内联保留原始大小写），引擎模式下确认成功后**直接生成并以分隔标题打印该预留地址的连接 INVITE**（票 037），不再要求单独执行 `invite`；`reserve list` 列出本机/远程活跃预留；`reserve cancel` 显式释放；`reserve forget` 在本机删除孤儿远程预留（需确认，`--yes` 跳过，不广播）。无引擎的配置管理模式中，**初始 `.1` 且 peer 表为空**可直接离线执行 `reserve`/`reserve new`/`reserve ack`/`reserve list`（写入并标记 `pending_broadcast`，不需要 root；启动引擎后补播）；离线 `reserve ack` 不生成连接 INVITE，只提示启动引擎后用 `invite <IP>`。`reserve cancel`/`forget` 以及已有 peer 后的 `reserve`/`reserve ack` 需要运行中的引擎并完成 roster 与预留快照同步。交互菜单另提供 `wizard`（邀请新成员）向导，串联 `reserve` → 回执 → `reserve ack` → 连接 INVITE，每步可取消，多个预留必须显式选择。
 
 #### 11.1 首次使用顺序
@@ -737,7 +739,7 @@ p2p-net doctor [--config PATH]
 - 其余子命令通过本地 Unix socket 控制已运行的 `run`；socket 不存在时报“先运行 p2p-net run”（退出码 3）。
 - `status` 快照包含 `config_path`（引擎实际加载的配置绝对路径；无写路径时省略，兼容旧输出）。附着已有引擎时，CLI 将它与本次请求的路径规范化后比较；不一致时明确警告两个路径并禁用 `invite`/`join`，不得用请求配置做地址预检而混用引擎的地址簿。
 - `pair` 的交互文本只打印一次；支持从 stdin 读取，避免进入 shell 历史。
-- `status` 默认人类可读，`--json` 输出事件/状态快照；介绍建立的 peer 标注介绍人，手工配对标注 manual。`peers`/`status` 在已知显示名时渲染为 `10.77.0.2 (fedora-vm)`，并始终保留虚拟 IP；没有名称时只显示 IP。`StatusSnapshot::PeerStatus` 的 `display_name` 为可选字段，旧 JSON（无该字段）仍可反序列化。名称仅用于展示，断言/路由/信任逻辑不得依赖它（票 039）。
+- `status` 默认人类可读，`--json` 输出事件/状态快照；介绍建立的 peer 标注介绍人，手工配对标注 manual。`peers`/`status` 在已知显示名时渲染为 `10.77.0.2 (fedora-vm)`，并始终保留虚拟 IP；没有名称时只显示 IP。`StatusSnapshot::PeerStatus` 的 `display_name` 为可选字段，旧 JSON（无该字段）仍可反序列化。名称仅用于本机展示与命令输入寻址（`invite`/`disconnect`/`pair` 先 IP 后名称，名称取自引擎实时快照），断言/路由/信任逻辑不得依赖它；改名用 `peers rename`，只写本机 `[[peers]] label`，不广播（票 039/041）。
 - 本地 socket 不是网络服务：不监听 TCP、不跨用户、不转发业务数据。
 - 无子命令运行 `p2p-net` 进入交互模式（面向日常使用）；上面的子命令仍供脚本使用，行为不变：
   - 控制 socket 已可达：附着到已运行的 `run`，不重复启动引擎；直接进入命令菜单。
@@ -746,13 +748,15 @@ p2p-net doctor [--config PATH]
 
 #### 11.4 命令菜单
 
-- 命令：`status`、`peers`、`invite`、`join`、`wizard`（`邀请新成员`）、`reserve`、`disconnect`、`doctor`、`config`、`help`、`quit`。
+- 命令：`status`、`peers`（含 `peers rename`）、`invite`、`join`、`wizard`（`邀请新成员`）、`reserve`、`disconnect`、`doctor`、`config`、`help`、`quit`。
+- `peers` 形式：裸 `peers` 列出地址簿与会话；`peers rename <IP|名称> <新名称>` 设置本机显示名，`peers rename <IP|名称> --clear` 清除。目标可用虚拟 IP 或本机唯一显示名（按引擎实时快照解析），名称本地持久化、允许重名、不是身份，不广播也不改变对端视图；空/控制字符/IP 形名称拒绝，超长截断。`peers --help`/菜单帮助列出该形式。
 - `reserve` 子形式：`reserve`（无活跃本地预留时生成凭证；有则列出并拒绝再分配）、`reserve new`（显式为另一个加入方新建）、`reserve ack`（交互粘贴回执）、`reserve ack <回执>`（内联粘贴，保留回执原始大小写）、`reserve list`（列出本机/远程活跃预留及状态）、`reserve cancel <IP>`（显式释放）、`reserve forget <邀请方> <IP> [--yes]`（确认后仅删除本机远程孤儿预留，`--yes` 跳过确认）。帮助逐条列出上述形式，不使用含糊的 `[ack|cancel|forget]`。
 - 配置管理模式头部/帮助直接显示 `path | show | init | set-address <ADDR> | doctor | help | quit`，同时保留 `config path/show/init/set-address` 别名；引擎模式也接受 `path`/`show` 直观别名。粘贴以 `p2pack1:` 开头的回执时提示 `reserve ack <回执>`，粘贴 `p2pjoin1:` 凭证时提示运行 `config init` 并选择加入方，输入裸 `ack` 时提示 `reserve ack`；完整凭证/回执仍脱敏。
 - 分阶段文案：`invite`/`join` 只输出连接阶段内容，不出现短凭证、`config init`、`reserve`；`reserve`/`config init` 只输出配置阶段内容，不出现 `invite`/`join`/连接 INVITE。**唯一例外**：无引擎的 config 模式 `reserve ack` 无法生成 SDK INVITE，必须提示后续步骤，允许在配置阶段结果之后以明确分隔的“下一步（启动引擎后，连接阶段）”行指向 `invite <IP>`；该行不得包含连接 INVITE 文本、短凭证、回执，也不得声称已连接或已配对。引擎模式 `reserve ack` 成功后的连接阶段 INVITE 仍必须与配置阶段结果明确分隔。
 - 启动时打印一次完整命令菜单；之后提示符为 `p2p-net> `，不再重复打印整屏；`help` 重新打印。
 - 不再显示数字选择；数字不作为主界面（解析层可保留兼容别名或直接拒绝，以实现为准）。
-- `invite` 说明为“连接阶段生成邀请（优先复用活跃预留，不分配）”：`invite <IP>` 只对已有配置 peer 或本机活跃预留（`Offered`/`Acknowledged`）复用地址。裸 `invite` 通过只读 `QueryInviteCandidates` 取得候选：优先本机活跃 `Acknowledged` 预留（有则绝不混入已配置 peer），没有时才列出全部已配置成员（含已连接）；恰好一个直接复用并打印 `复用 .n（半确认预留）` 或 `复用 .n（已配置成员）`，多个编号列出地址、显示名（来自 `PeerConfig.label`，为空时只显示 IP）与类型/状态并要求显式选择，空行取消且不建会话；选中已连接 peer 时要求二次确认，拒绝/取消不建会话。最终以 `Pair { peer, CreateInvite }` 交 actor 复核，不使用 CLI 快照直接建会话，也绝不分配新地址。输出只含连接阶段可复制粘贴的 INVITE 文本与一句“让对方 `join`”，不打印 `已分配地址`/`给你的地址`/`已用`，不出现 config 阶段内容。配置阶段的短入网凭证由 `reserve` 生成，不在菜单 `invite` 中输出。`status`/`peers` 把已持久化 peer、本机半预留/半确认、远程半预留/半确认分开展示，后两者标注“未上线”，写盘失败标注“未持久化”；已连接但地址簿写盘失败的 peer 另列“已连接但未持久化”，不得隐藏。预留文件损坏时 `status` 显示错误并说明新地址分配已被阻止。
+- `invite` 说明为“连接阶段生成邀请（优先复用活跃预留，不分配）”：`invite <IP|名称>` 只对已有配置 peer 或本机活跃预留（`Offered`/`Acknowledged`）复用地址；名称为本机唯一显示名，按引擎实时快照解析（票 041）。裸 `invite` 通过只读 `QueryInviteCandidates` 取得候选：优先本机活跃 `Acknowledged` 预留（有则绝不混入已配置 peer），没有时才列出全部已配置成员（含已连接）；恰好一个直接复用并打印 `复用 10.77.0.2 (老王)（半确认预留）` 或 `复用 10.77.0.2 (老王)（已配置成员）`，多个编号列出地址、显示名（来自 `PeerConfig.label`，为空时只显示 IP）与类型/状态并要求显式选择，空行取消且不建会话；选中已连接 peer 时要求二次确认，拒绝/取消不建会话。最终以 `Pair { peer, CreateInvite }` 交 actor 复核，不使用 CLI 快照直接建会话，也绝不分配新地址。输出只含连接阶段可复制粘贴的 INVITE 文本与一句“让对方 `join`”，不打印 `已分配地址`/`给你的地址`/`已用`，不出现 config 阶段内容。配置阶段的短入网凭证由 `reserve` 生成，不在菜单 `invite` 中输出。`status`/`peers` 把已持久化 peer、本机半预留/半确认、远程半预留/半确认分开展示，后两者标注“未上线”，写盘失败标注“未持久化”；已连接但地址簿写盘失败的 peer 另列“已连接但未持久化”，不得隐藏。预留文件损坏时 `status` 显示错误并说明新地址分配已被阻止。
+- `disconnect` 说明：`disconnect <IP|名称>` 关闭一个 peer（名称为本机唯一显示名，按引擎实时快照解析）；裸 `disconnect` 从引擎实时快照列出已配置 peer 供选择（显示 `IP (名称)` 与会话状态）；`disconnect --all` 关闭全部会话但保留 TUN。列表中的 IP 始终保留。
 - `join` 说明为“加入网络（连接阶段，粘贴 INVITE）”：配置阶段已在 `config init` 用短入网凭证完成；这里粘贴一次 INVITE，使用 v2 信封，但**不从中改号**：校验邀请方 `ip` 与已知 peer/地址簿一致、roster 含邀请方与本机后显示 REPLY，随后自动确认并连接（不显示/不要求 `[y/N]` 比较码），连接前打印安全提示。本机 peer 表非空时邀请方必须已在表中；peer 表为空时只有 legacy 规则派生的本机地址被接受，否则返回可操作错误，要求先用 `config init` 粘贴 `p2pjoin1:` 短入网凭证（或使用与 legacy 规则一致的旧版 INVITE），不接受仅用 `--address` 登记地址后直接 join 任意邀请方。旧版 `assigned_ip` 不匹配时提示邀请方用同一预留地址重新 `invite`，不提示改本机地址或 `config set-address`。**只有自动确认、连接成功且地址簿写盘成功后**才提示“地址簿已从 INVITE 导入”；写盘失败时不提示。`join` 不输出 config 凭证/回执/`config init` 等内容。
 - 升级兼容：新 CLI 的裸 `invite` 先使用只读 `Command::QueryInviteCandidates` 获取候选，再以 `Command::Pair { action: CreateInvite }` 启动；旧引擎不认识候选查询命令。升级后必须先停止旧引擎（`quit` 不会停止附着的引擎，需要另行结束其进程）再启动新引擎；不承诺新 CLI 与旧引擎跨版本互通。`Command::CreateNewInvite` 保留兼容，仍由 actor 按同一两级候选规则解析。
 - UI 统一称呼为**邀请方**与**加入方**。

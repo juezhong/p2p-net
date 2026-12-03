@@ -56,7 +56,7 @@
 
 4. 任意已完成一次地址簿同步的节点都可以继续邀请：例如 B 与 A 连通后，B 也可用 `reserve` 给 C 分配下一个地址（`.3`）。`.1` 只是最初的网络创建者，不是常驻中心，也不转发数据。
 
-5. 菜单命令：`status`、`peers`、`invite`、`join`、`wizard`、`reserve`、`disconnect`、`doctor`、`config`、`help`、`quit`。菜单只在启动时打印一次，提示符为 `p2p-net> `。
+5. 菜单命令：`status`、`peers`（含 `peers rename`）、`invite`、`join`、`wizard`、`reserve`、`disconnect`、`doctor`、`config`、`help`、`quit`。菜单只在启动时打印一次，提示符为 `p2p-net> `。`invite`/`disconnect` 的目标可用虚拟 IP 或本机唯一显示名。
 
 **地址预留（`reserve`）与连接阶段 `invite` 的区别**：`reserve` 是配置阶段的短凭证/回执流程，写入 0600 的 `reservations.toml`（与 `config.toml` 同目录），`Offered`/`Acknowledged` 都只让分配器跳过该地址，不创建成员；`invite`/`join` 是连接阶段的 SDK INVITE/REPLY。预留在 owner 重启/下线后仍保留：owner 重启会重新广播，成员重启从文件恢复；取消只通过显式 `reserve cancel <IP>`（owner，写 `Released` 后广播）、删除配置/预留文件，或成员显式 `reserve forget <邀请方> <IP>`（需确认，仅本机）。**没有自动过期、租约或 120 秒回收。** 预留文件损坏时会报错并阻止新地址分配，直到修复或删除。并发同址冲突按 `(inviter_ip, nonce, epoch)` 确定性裁决，败方释放并提示加入方重新配置；广播不能解决网络分区。
 
@@ -144,7 +144,7 @@ ip = "10.77.0.2"
 label = "desktop"
 ```
 
-`label` 是可选的手写显示名。连接建立后引擎还会通过已认证控制面交换对端 OS hostname，并仅在 `label` 为空时写入该 peer；用户手写的 `label` 不会被覆盖。显示名只用于 `peers`/`status` 展示（如 `10.77.0.2 (fedora-vm)`），允许重名，**不是身份**，不参与信任、路由、地址分配或成员判定。
+`label` 是可选的本机显示名，可用 `p2p-net peers rename <IP|名称> <新名称>` 设置（`--clear` 清除），直接手写也可以。连接建立后引擎还会通过已认证控制面交换对端 OS hostname，并仅在 `label` 为空时写入该 peer；用户设置/手写的 `label` 不会被覆盖。显示名只用于本机 `peers`/`status` 展示与命令输入寻址（如 `10.77.0.2 (fedora-vm)`），允许重名，**不是身份**，不参与信任、路由、地址分配或成员判定。改名只写本机配置，不广播、不改变对端视图；`invite`/`disconnect`/`pair` 的目标可以写 IP，也可以写本机唯一显示名（如 `disconnect 老王`）；同名多个时必须改用 IP。
 
 ## 运行与配对
 
@@ -166,10 +166,12 @@ sudo p2p-net run                 # 默认读取调用者（SUDO_UID）的 XDG �
 # 或显式指定：sudo p2p-net run --config ~/.config/p2p-net/config.toml
 p2p-net peers                  # 配置地址簿与当前会话；已配置但未连接会标注可用 invite 重新配对
                                # 已知显示名时显示为 10.77.0.2 (fedora-vm)，IP 始终保留
+p2p-net peers rename 10.77.0.2 老王   # 设置本机显示名（仅本机、可持久化；不是身份）
+p2p-net peers rename 老王 --clear      # 清除本机显示名，之后可能重新学回 hostname
 p2p-net status                 # 人类可读状态
 p2p-net status --json          # 稳定的 StatusSnapshot 字段，供脚本使用
 p2p-net doctor                 # TUN、CapEff、同名接口、配置、控制 socket、DATAGRAM
-p2p-net disconnect 10.77.0.2   # 只断开该 peer
+p2p-net disconnect 10.77.0.2   # 只断开该 peer（也可用本机名称：disconnect 老王）
 p2p-net disconnect --all       # 断开全部会话，TUN 与 run 保持运行
 p2p-net reserve                # 配置阶段：分配地址、生成 p2pjoin1: 凭证、写盘并广播
                                # 初始 .1 且无 peer 时可在配置管理模式离线执行（标记待广播，无需 root）
@@ -186,8 +188,9 @@ p2p-net reserve forget 10.77.0.1 10.77.0.3  # 成员本机删除孤儿远程预�
 # A：为新成员分配地址用配置阶段的 reserve；reserve ack 成功后会自动打印连接 INVITE，
 # 也可稍后用 invite <预留地址> 或裸 invite 重新生成（只复用地址，不重新分配）。
 # 裸 invite 先复用活跃半确认预留，没有预留时列出已配置成员；多个候选需显式选择。
-# 脚本 `pair <PEER> --create` 只用于已有配置 peer 的重新配对。
+# 脚本 `pair <PEER|本机名称> --create` 只用于已有配置 peer 的重新配对。
 p2p-net pair 10.77.0.2 --create
+# 也可以写本机唯一显示名：p2p-net pair 老王 --create
 # B：把 A 的 INVITE 粘贴给 --join
 p2p-net pair 10.77.0.1 --join '<INVITE>'
 # A：把 B 的 REPLY 粘贴给 --reply
