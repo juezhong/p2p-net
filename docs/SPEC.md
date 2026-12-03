@@ -596,10 +596,11 @@ level = "info"        # error|warn|info|debug
   - 窗口到期且 peer 仍处于 `Reconnecting`、没有新的 `Connected` generation，则把该 peer 置为 `Failed` 并停止重试，错误为 `Transport(ReconnectExhausted)`（退出码 6，文案提示对端不可达或可能已重启、需要重新配对）；
   - bootstrap QUIC 以应用关闭码 0 正常结束仍按票 045 立即 `Closed`（`remote_left = remote_closed`），不等待窗口。
   终止窗口只读取 bootstrap 关闭原因并计时，不新增保活、心跳或配对超时；它是本地会话管理策略，不是连接/配对阶段的应用层超时。终止时**不得**伪造 `GoingAway`/`PeerLeft`，不得声称对端离线，不改变地址簿/预留/配置，也不自动重新配对。`Failed` peer 仍是裸 `invite` 候选；用户手动 `disconnect` 后重新 `invite`/`join` 即可恢复。
-- **优雅离开与故障的区分（票 040/045）**：对端正常退出或显式断开时，本端在已认证控制流上收到 `GoingAway`，立即 `Closed` 并停止重连；对端崩溃、拔网或丢包仍没有该消息，继续按 `Reconnecting` 处理。没有新增保活、心跳或应用层超时；发送端的退出清理等待上限（每 peer 500 ms、整体约 2 s）只用于递送通告，不是连接/配对超时。
+- **非优雅断链的检测上限（票 049）**：对端崩溃（如 `SIGKILL`）或拔网不发关闭帧，本端只能在 QUIC 空闲超时到期后判定链路断开。`transport_tuning()` 把 SDK 默认的 `max_idle_timeout` 从 120 s 调为 **30 s**，并显式设置 `keep_alive_interval = 10 s`（SDK 校验要求 idle ≥ 30 s 且 ≥ 3×keepalive）；该配置同时作用于 bootstrap QUIC 与 managed link。因此非优雅断链通常在最后一次收到对端数据约 30 s 后被检测并进入 `Reconnecting`，**不是立即检测，也不是应用层配对/连接超时**。链路很卡但仍在传输时可能被本地策略更早判为 `Reconnecting`；这仅改变本地“发现断链”的时机，不改变数据面转发、队列或重连缓冲语义。票 050 的 60 秒终止窗口从 bootstrap QUIC 的非优雅关闭时刻起算，与 049 的检测时延叠加后，`SIGKILL` 到终态通常约 90 秒。
+- **优雅离开与故障的区分（票 040/045/049/050）**：对端正常退出或显式断开时，本端在已认证控制流上收到 `GoingAway`，立即 `Closed` 并停止重连；该路径不等 idle timeout，也不受票 049 的 30 s 空闲判定影响。对端崩溃、拔网或丢包没有该消息，先在约 30 s 后进入 `Reconnecting`；若票 050 的终止窗口到期仍无新的 `Connected` generation，则转 `Failed`。不新增应用层心跳或配对/连接超时；保活与空闲判定由 SDK 传输层 `TransportTuning` 配置（见上一条）。发送端的退出清理等待上限（每 peer 500 ms、整体约 2 s）只用于递送通告，不是连接/配对超时。
 - **有界 flush（票 045）**：`GoingAway` 仍为 best-effort。所有写入完成后，发送端在既有整体预算内保留至多 150 ms 的 flush 窗口，再关闭 managed link 与 endpoint；SDK 公开 API 没有“关闭帧已发出”的 future，因此在 `AuthenticatedQuicLink::shutdown` 返回后再保留至多 100 ms，让 quinn 驱动有机会发出 `GoingAway` 流数据与 CONNECTION_CLOSE。这是投递窗口，不是应用层超时，也不改变“配对/连接无应用层超时”的约定；停止总时长增加有界且很小。
 - **关闭码兜底（票 045）**：若 `GoingAway` 丢失，接收端在 SDK 会话的 **bootstrap QUIC** 以应用关闭码 0 结束时，视为对端优雅离开：关闭该 peer 会话、设置 `remote_left = remote_closed`（通用原因，见下）、广播 `PeerLeft`，不进入重连。不能使用 managed link 自身的 `Connection::close_reason()`：SDK worker 在发布 `Reconnecting` 前会先本地 `shutdown` 该连接，把远端关闭原因覆盖为 `LocallyClosed`（loopback 测试已确认）。bootstrap QUIC 不会在本端被本地关闭，因此其关闭原因可可靠区分“对端主动结束会话”（码 0）与超时/传输错误/重置（保持 `Reconnecting`）。该判定只读取关闭原因，不引入新的超时或心跳；崩溃、拔网仍按 `Reconnecting`。
-  - **已知限制**：quinn 的 `ConnectionRef::drop` 隐式关闭同样使用应用关闭码 0 与空 reason，因此干净 drop 或 panic unwind 也可能被判为优雅离开。`SIGKILL`、拔网没有关闭帧，仍为 `Reconnecting`；把“有码 0 关闭帧的干净关闭”按离线处理是有意取舍，避免重新引入 120 秒假 `Connected` 窗口，不额外叠加脆弱的时序启发式。
+  - **已知限制**：quinn 的 `ConnectionRef::drop` 隐式关闭同样使用应用关闭码 0 与空 reason，因此干净 drop 或 panic unwind 也可能被判为优雅离开。`SIGKILL`、拔网没有关闭帧，仍为 `Reconnecting`；把“有码 0 关闭帧的干净关闭”按离线处理是有意取舍，避免重新引入长时间假 `Connected` 窗口（票 049 已把该窗口收紧到约 30 s），不额外叠加脆弱的时序启发式。
   - **原因语义**：关闭码本身无法区分 `shutdown` 与 `disconnect`，因此兜底路径使用仅本地产生的 `remote_closed`，CLI 显示“对端已关闭本连接（未收到原因）”，不得把 disconnect 误报成 shutdown。该原因不写入控制线，只出现在本地事件/状态快照。
 
 ### 9.5 断开语义
@@ -831,7 +832,7 @@ p2p-net doctor [--config PATH]
 1. LAN 直连配对 → 双向 ping → TCP（iperf3）→ UDP。
 2. 至少一种 NAT（家庭路由）下配对成功。
 3. 防火墙阻断时 `NoDirectPath`，无中继回退。
-4. 拔网/切网后进入 `Reconnecting`，恢复后 `Connected`；失败时明确 `Failed`。
+4. 拔网/切网后进入 `Reconnecting`，恢复后 `Connected`；失败时明确 `Failed`。非优雅断链（拔网/崩溃）由 QUIC idle timeout 检测，当前约 30 s；优雅 `quit`/`disconnect` 仍在秒级自动离线。
 5. 发送大于有效 MTU 的包：被丢弃/ICMP 处理，不崩溃、不黑洞。
 6. 默认路由与 DNS 未变；退出后 `ip link`/`ip route` 无残留。
 7. 同时 3 台 full mesh 互通：A-B、A-C 手工配对后，B-C 由介绍配对自动建链并 `ping` 通；断开 A 后 B-C 数据仍直连可用。

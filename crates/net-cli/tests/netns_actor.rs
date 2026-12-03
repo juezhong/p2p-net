@@ -20,8 +20,12 @@
 //!   (ticket 050).
 //!
 //! Missing tools or a denied user namespace is an explicit SKIP, never a fake
-//! pass. Crash semantics (`Reconnecting`, never `PeerLeft`) are also covered at
-//! the engine level (`engine::path_loss_without_a_graceful_close_still_reconnects`).
+//! pass. A `SIGKILL`ed peer sends no close frame, so ticket 049 tunes the QUIC
+//! idle timeout to 30 s: this test asserts that the survivor enters
+//! `Reconnecting` within [`CRASH_DETECTION_BUDGET`], never `PeerLeft`, while
+//! still proving it is not misclassified during the first 3 s. Crash semantics
+//! are also covered at the engine level
+//! (`engine::path_loss_without_a_graceful_close_still_reconnects`).
 
 #![cfg(target_os = "linux")]
 
@@ -67,12 +71,15 @@ const OFFLINE_BUDGET: Duration = Duration::from_secs(5);
 const POST_LEAVE_WINDOW: Duration = Duration::from_secs(2);
 /// How long a crashed peer must not be misclassified as gracefully leaving.
 const CRASH_WINDOW: Duration = Duration::from_secs(3);
-/// After `SIGKILL`, wait at most this long for A to enter `Reconnecting`.
-/// The rc.10 default is the SDK's 120 s idle timeout; ticket 049 reduces the
-/// detection latency (30 s), so this budget covers both.
-const CRASH_DETECT_BUDGET: Duration = Duration::from_secs(150);
-/// After `Reconnecting` is observed, the local 60 s terminal window must end
-/// in `Failed` (allow slack for polling and status propagation).
+/// Ticket 049: the survivor must reach `Reconnecting` within this budget.
+/// The QUIC idle timeout is 30 s (10 s keepalive); the rest is slack for the
+/// SDK worker to publish the phase change and for status polling.
+const CRASH_DETECTION_BUDGET: Duration = Duration::from_secs(40);
+/// After `Reconnecting` is observed, it must stay a transport failure (never
+/// `PeerLeft`) for at least this long and at least [`CRASH_WINDOW`] overall.
+const POST_RECONNECT_WINDOW: Duration = Duration::from_secs(2);
+/// Ticket 050: after `Reconnecting`, the local 60 s terminal window must end in
+/// `Failed(reconnect_exhausted)` (allow slack for polling and propagation).
 const TERMINAL_WINDOW_BUDGET: Duration = Duration::from_secs(90);
 /// Budget for an engine process to exit after a signal.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -691,106 +698,111 @@ fn crash_stop_b(
         return Err("SIGKILL should not be reported as a clean exit".to_string());
     }
     // A crashed peer sends no CONNECTION_CLOSE. The actor must not fabricate a
-    // graceful `PeerLeft`/`Closed`; the SDK eventually reports `Reconnecting`.
-    let sanity_deadline = started + CRASH_WINDOW;
+    // graceful `PeerLeft`/`Closed`; the SDK reports `Reconnecting` once the
+    // QUIC idle timeout expires. Poll for the whole detection budget so the
+    // 3 s "not misclassified" guarantee is preserved and ticket 049's upper
+    // bound is measured, not assumed.
+    let runtime_a = dir.join("runtime-a");
+    let detection_deadline = started + CRASH_DETECTION_BUDGET;
     let mut last: String;
-    loop {
-        match query_peer(&dir.join("runtime-a"), VIRTUAL_IP_B) {
+    let observed = loop {
+        match query_peer(&runtime_a, VIRTUAL_IP_B) {
             Ok(view) => {
                 if view.state == "closed" || view.remote_left.is_some() {
                     return Err(format!(
                         "A misclassified a crashed peer as a graceful leave: {view:?}"
                     ));
                 }
+                if view.state == "reconnecting" {
+                    break started.elapsed();
+                }
                 last = format!("{view:?}");
             }
             Err(err) => last = format!("status error: {err}"),
         }
-        if Instant::now() >= sanity_deadline {
+        if Instant::now() >= detection_deadline {
+            return Err(format!(
+                "A did not enter `Reconnecting` within {CRASH_DETECTION_BUDGET:?} \
+                 of B's SIGKILL (last: {last})"
+            ));
+        }
+        std::thread::sleep(STATUS_POLL);
+    };
+    eprintln!(
+        "netns actor: after B's SIGKILL, A entered Reconnecting after {observed:?} \
+         (budget={CRASH_DETECTION_BUDGET:?}, no false PeerLeft/Closed)"
+    );
+
+    // Once the crash is detected the peer must remain a transport failure:
+    // reconnection may retry, but it must never become a graceful `PeerLeft`.
+    // Also keep the original 3 s window covered even when detection is early.
+    let watch_until = (started + CRASH_WINDOW).max(Instant::now() + POST_RECONNECT_WINDOW);
+    loop {
+        if let Ok(view) = query_peer(&runtime_a, VIRTUAL_IP_B) {
+            if view.state == "closed" || view.remote_left.is_some() {
+                return Err(format!(
+                    "A turned a crashed peer into a graceful leave after Reconnecting: {view:?}"
+                ));
+            }
+            if view.state == "failed" {
+                return Err(format!(
+                    "A failed before the 60 s terminal window was observable: {view:?}"
+                ));
+            }
+        }
+        if Instant::now() >= watch_until {
             break;
         }
         std::thread::sleep(STATUS_POLL);
     }
-    eprintln!(
-        "netns actor: after B's SIGKILL, A stayed {last} for {CRASH_WINDOW:?} \
-         (no false PeerLeft/Closed)"
-    );
 
-    // Ticket 050: Reconnecting -> terminal Failed after the local window.
-    let (detect, terminal) = wait_for_reconnect_terminal(dir, deadline)?;
+    // Ticket 050: the local terminal window must end in `Failed`, proving the
+    // session stopped retrying instead of showing "reconnecting" forever.
+    let terminal_elapsed = wait_for_terminal_after_reconnecting(dir, deadline)?;
     eprintln!(
-        "netns actor: SIGKILL -> Reconnecting after {detect:?}, then terminal \
-         Failed after {terminal:?} (no PeerLeft; re-invitable)"
+        "netns actor: terminal Failed(reconnect_exhausted) after {terminal_elapsed:?} \
+         in Reconnecting (no PeerLeft; re-invitable)"
     );
 
     // The kernel removes a non-persistent TUN when the process dies.
     wait_for_tun_gone(holder_pid)
 }
 
-/// Wait for A to report `Reconnecting` and then the terminal `Failed` state
-/// carrying `ReconnectExhausted`, proving the session stopped retrying instead
-/// of showing "reconnecting" forever.
+/// After `Reconnecting` has been observed, wait for the local terminal window
+/// to end in `Failed(reconnect_exhausted)` and prove the peer is still a
+/// bare-`invite` candidate. Never accepts a fabricated graceful leave.
 ///
-/// Returns `(time to Reconnecting, time from Reconnecting to Failed)` measured
-/// from the first status poll. Never accepts a fabricated graceful leave.
-fn wait_for_reconnect_terminal(
-    dir: &Path,
-    deadline: Instant,
-) -> Result<(Duration, Duration), String> {
+/// Returns the time spent in `Reconnecting` before the terminal transition.
+fn wait_for_terminal_after_reconnecting(dir: &Path, deadline: Instant) -> Result<Duration, String> {
     let runtime = dir.join("runtime-a");
     let started = Instant::now();
-    let reconnecting_at = loop {
-        match query_peer(&runtime, VIRTUAL_IP_B) {
-            Ok(view) => {
-                if view.state == "closed" || view.remote_left.is_some() {
-                    return Err(format!(
-                        "A fabricated a graceful leave for the crashed peer: {view:?}"
-                    ));
-                }
-                if view.state == "reconnecting" {
-                    break Instant::now();
-                }
-            }
-            Err(_) => {}
-        }
-        if Instant::now() >= deadline.min(started + CRASH_DETECT_BUDGET) {
-            return Err(format!(
-                "A did not enter `Reconnecting` within {CRASH_DETECT_BUDGET:?} of the SIGKILL"
-            ));
-        }
-        std::thread::sleep(STATUS_POLL);
-    };
-
     loop {
-        match query_peer(&runtime, VIRTUAL_IP_B) {
-            Ok(view) => {
-                if view.state == "closed" || view.remote_left.is_some() {
+        if let Ok(view) = query_peer(&runtime, VIRTUAL_IP_B) {
+            if view.state == "closed" || view.remote_left.is_some() {
+                return Err(format!(
+                    "A fabricated a graceful leave after reconnecting: {view:?}"
+                ));
+            }
+            if view.state == "failed" {
+                if view.last_failure.as_deref() != Some("reconnect_exhausted") {
                     return Err(format!(
-                        "A fabricated a graceful leave after reconnecting: {view:?}"
+                        "A entered a terminal state for the wrong reason: {view:?}"
                     ));
                 }
-                if view.state == "failed" {
-                    if view.last_failure.as_deref() != Some("reconnect_exhausted") {
-                        return Err(format!(
-                            "A entered a terminal state for the wrong reason: {view:?}"
-                        ));
-                    }
-                    // The failed peer must be offered for manual re-pairing.
-                    let candidates = query_invite_candidates(&runtime)?;
-                    if !candidates
-                        .iter()
-                        .any(|candidate| candidate.peer == VIRTUAL_IP_B.parse().unwrap())
-                    {
-                        return Err(format!(
-                            "failed peer {VIRTUAL_IP_B} is not a bare invite candidate: {candidates:?}"
-                        ));
-                    }
-                    return Ok((reconnecting_at - started, Instant::now() - reconnecting_at));
+                // The failed peer must be offered for manual re-pairing.
+                let candidates = query_invite_candidates(&runtime)?;
+                let peer: net_core::config::VirtualIp = VIRTUAL_IP_B
+                    .parse()
+                    .map_err(|_| "invalid test VIRTUAL_IP_B".to_string())?;
+                if !candidates.iter().any(|candidate| candidate.peer == peer) {
+                    return Err(format!(
+                        "failed peer {VIRTUAL_IP_B} is not a bare invite candidate: {candidates:?}"
+                    ));
                 }
+                return Ok(started.elapsed());
             }
-            Err(_) => {}
         }
-        if Instant::now() >= deadline.min(reconnecting_at + TERMINAL_WINDOW_BUDGET) {
+        if Instant::now() >= deadline.min(started + TERMINAL_WINDOW_BUDGET) {
             return Err(format!(
                 "A did not leave `Reconnecting` for a terminal state within \
                  {TERMINAL_WINDOW_BUDGET:?}"
