@@ -2,6 +2,16 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
 
+## 2026-12-03：票 042 断开/邀请显式候选选择（`feat/042-explicit-selection`，未发布）
+
+- 基线：集成分支 `feat/v0.1-rc9` @ `aa00bde`（含票 040/041）；实现分支 `feat/042-explicit-selection`，提交 `526c4ae`（core）、`aa04736`（CLI）。未推送、未创建 tag/Release；真实双机验收归票 015。
+- 裸 `invite`（票 042 修订票 038）：`QueryInviteCandidates`/CLI 始终编号列出候选（序号 + IP + 名称 + 类型/状态），即使只有一个也要求显式序号；空行取消且不建会话，非法序号不选任何项。候选只含可新连接项：未处于活动会话的本机 `Acknowledged` 预留优先，其次 `Idle`/`Closed`/`Failed` 的已配置成员；`Pairing`/`Connecting`/`Connected`/`Reconnecting` 与同址活动预留均排除。所有目标都在活动会话时返回可操作错误，提示先裸 `disconnect`；真正零候选仍提示 `reserve`/`reserve ack` 或写入配置。选择后打印“已选择 IP (名称)，复用该地址（类型）”。
+- 裸 `disconnect`：改用引擎实时 `QueryStatus`，只列 `Connecting`/`Connected`/`Reconnecting`/`Failed` 的活动会话，统一“序号 + IP + 名称 + 状态”；单个也需显式序号，空行取消、非法序号不断开，零活动会话提示“当前没有可断开的活动会话”且不再提示 `config init`。`disconnect <IP|名称>` 与 `--all` 不变。
+- 删除票 038 的 `confirm_connected_candidate`/`confirm_reconnect` 二次确认与单候选自动复用测试/文案。显式 `invite <IP|名称>` 指向活动会话仍由 actor 返回 `AlreadyConnected`；CLI 追加精确的 `disconnect <IP>`（有名称时含 `disconnect <名称>`）提示，但不自动断开、不建新会话。`Command::CreateNewInvite` 兼容路径保留覆盖进行中 `Pairing` 的旧语义，新 CLI 不使用。
+- 自动化（Linux x86_64，先 `source ../env.sh`；使用独立 `CARGO_TARGET_DIR`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **534**（net-core 单元 381、net-cli 单元 124、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 文档：SPEC §6.2/§8.1/§9.1/§9.5/§9.7/§11/§11.4/§12.1 与 README 重连/断开示例同步；菜单帮助说明 `invite`/`disconnect` 均为列表选择、不设默认。票 038 的单候选自动复用与已连接二次确认段落由本票明确取代。
+- 未验证：真实双机/三机上的活动会话清理、`Reconnecting` 后显式断开、候选过滤与显式选择交互归票 015；本分支不发布（发布归票 043）。
+
 ## 2026-12-03：票 041 本机 peer 名称与名称寻址（`feat/041-peer-names`，未发布）
 
 - 基线：`feat/v0.1-rc9` @ `ffab7c7`；实现分支 `feat/041-peer-names`，提交 `40de0a8`（core）、`87e7f2c`（CLI），并合入 `feat/v0.1-rc9` @ `5eaeb5d`（含票 040）。未推送、未创建 tag/Release；真实双机验收归票 015。
