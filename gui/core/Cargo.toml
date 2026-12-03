@@ -7,11 +7,28 @@ license.workspace = true
 description = "Tauri-independent configuration and data-directory logic for the p2p-net GUI"
 
 [dependencies]
-# Pure net-core config/credential surface (ticket 053). No runtime engine, no
-# `control-socket`, no `quinn`/`p2p_sdk` types.
+# Pure net-core config/credential surface (ticket 053) plus the shared pipe
+# frames (ticket 058). No runtime engine, no `control-socket`, no
+# `quinn`/`p2p_sdk` types.
 net-core.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg.workspace = true
+# `ShellExecuteExW` launch, `CreateProcessW` version probe, WebView2 registry
+# probe, BCryptGenRandom nonce and the named-pipe client (SPEC §18.2–§18.3).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

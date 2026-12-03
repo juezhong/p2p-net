@@ -6,6 +6,10 @@
 
 pub mod app;
 pub mod data_dir;
+pub mod engine;
+pub mod gui_log;
+pub mod ipc_client;
+pub mod platform;
 pub mod settings;
 
 #[cfg(test)]

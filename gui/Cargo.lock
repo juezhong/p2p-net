@@ -2941,6 +2941,7 @@ dependencies = [
 name = "p2p-net-gui"
 version = "0.2.0"
 dependencies = [
+ "async-trait",
  "net-core",
  "p2p-net-gui-core",
  "serde",
@@ -2949,15 +2950,19 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
+ "tokio",
 ]
 
 [[package]]
 name = "p2p-net-gui-core"
 version = "0.2.0"
 dependencies = [
+ "async-trait",
  "net-core",
  "serde",
  "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
  "winreg",
 ]
 
