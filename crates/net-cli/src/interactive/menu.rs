@@ -12,8 +12,17 @@ use net_core::config::VirtualIp;
 pub(super) enum MenuAction {
     Status,
     Peers,
+    /// `peers rename <IP|名称> <新名称>` / `peers rename <IP|名称> --clear`.
+    ///
+    /// The target and name stay as text because a name is resolved against the
+    /// engine's live snapshot, not a startup config (ticket 041).
+    PeersRename {
+        target: String,
+        label: Option<String>,
+    },
     Invite {
-        peer: Option<VirtualIp>,
+        /// Target text: a virtual IP or a local unique display name.
+        target: Option<String>,
     },
     Join,
     /// "邀请新成员" wizard: chains config-stage reserve/receipt/ack with the
@@ -59,8 +68,8 @@ pub(super) enum ReserveAction {
 pub(super) enum DisconnectTarget {
     /// Bare `disconnect`: ask which configured peer to close.
     Select,
-    /// `disconnect <IP>`: close exactly this peer.
-    Peer(VirtualIp),
+    /// `disconnect <IP|名称>`: close exactly this target (resolved live).
+    Peer(String),
     /// `disconnect --all`: close every session but keep the engine and TUN.
     All,
 }
@@ -90,12 +99,13 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
         description: "查看引擎与 peer 状态",
     },
     CommandEntry {
-        usage: "peers",
-        description: "列出已配置 peer 与地址簿",
+        usage: "peers [rename <IP|名称> <新名称>|--clear]",
+        description: "列出已配置 peer 与地址簿；rename 只改本机显示名，不改变身份或对端",
     },
     CommandEntry {
-        usage: "invite [IP]",
-        description: "优先复用活跃预留；没有预留时列出已配置成员；不分配新地址",
+        usage: "invite [IP|名称]",
+        description:
+            "裸 invite 始终列出候选并显式选择；invite <IP|名称> 复用该地址；活动会话需先 disconnect",
     },
     CommandEntry {
         usage: "join",
@@ -126,8 +136,8 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
         description: "本机删除一条孤儿远程预留（需确认；--yes 跳过）",
     },
     CommandEntry {
-        usage: "disconnect <IP> | --all",
-        description: "断开一个 peer 或全部 peer",
+        usage: "disconnect [<IP|名称> | --all]",
+        description: "裸 disconnect 从活动会话列表显式选择；也可指定 peer 或断开全部",
     },
     CommandEntry {
         usage: "doctor",
@@ -172,21 +182,21 @@ pub(super) fn parse_menu(input: &str) -> Option<MenuAction> {
     let rest: Vec<&str> = rest_lower.iter().map(String::as_str).collect();
     match head.to_lowercase().as_str() {
         "status" | "s" | "1" | "状态" => rest.is_empty().then_some(MenuAction::Status),
-        "peers" | "peer" | "p" | "2" => rest.is_empty().then_some(MenuAction::Peers),
-        "invite" | "create" | "c" | "3" | "创建" | "创建邀请" => match rest.as_slice() {
-            [] => Some(MenuAction::Invite { peer: None }),
-            [ip] => ip
-                .parse()
-                .ok()
-                .map(|peer| MenuAction::Invite { peer: Some(peer) }),
-            _ => None,
-        },
+        "peers" | "peer" | "p" | "2" => parse_peers(&rest_original),
+        "invite" | "create" | "c" | "3" | "创建" | "创建邀请" => {
+            match rest_original.as_slice() {
+                [] => Some(MenuAction::Invite { target: None }),
+                tokens => Some(MenuAction::Invite {
+                    target: Some(tokens.join(" ")),
+                }),
+            }
+        }
         "join" | "j" | "4" | "加入" | "加入邀请" => {
             rest.is_empty().then_some(MenuAction::Join)
         }
         "wizard" | "邀请新成员" => rest.is_empty().then_some(MenuAction::Wizard),
         "reserve" => parse_reserve(&rest_original),
-        "disconnect" | "d" | "5" | "断开" | "断开peer" => parse_disconnect(&rest),
+        "disconnect" | "d" | "5" | "断开" | "断开peer" => parse_disconnect(&rest_original),
         "disconnect-all" | "disconnect_all" | "a" | "all" | "6" | "全部断开" => {
             rest.is_empty().then_some(MenuAction::Disconnect {
                 target: DisconnectTarget::All,
@@ -223,12 +233,34 @@ fn is_keyword(token: &str, keyword: &str) -> bool {
     token.eq_ignore_ascii_case(keyword)
 }
 
+fn parse_peers(rest: &[&str]) -> Option<MenuAction> {
+    match rest {
+        [] => Some(MenuAction::Peers),
+        [rename, args @ ..] if is_keyword(rename, "rename") => parse_peers_rename(args),
+        _ => None,
+    }
+}
+
+/// Parse `peers rename <IP|名称> <新名称>` or `... --clear`.
+fn parse_peers_rename(args: &[&str]) -> Option<MenuAction> {
+    let (target, value) = args.split_first()?;
+    let label = match value {
+        [] => return None,
+        [clear] if is_keyword(clear, "--clear") => None,
+        tokens if tokens.iter().any(|token| is_keyword(token, "--clear")) => return None,
+        tokens => Some(tokens.join(" ")),
+    };
+    Some(MenuAction::PeersRename {
+        target: (*target).to_string(),
+        label,
+    })
+}
+
 fn parse_disconnect(rest: &[&str]) -> Option<MenuAction> {
     let target = match rest {
         [] => DisconnectTarget::Select,
-        ["--all"] | ["all"] => DisconnectTarget::All,
-        [ip] => DisconnectTarget::Peer(ip.parse().ok()?),
-        _ => return None,
+        [all] if is_keyword(all, "--all") || is_keyword(all, "all") => DisconnectTarget::All,
+        tokens => DisconnectTarget::Peer(tokens.join(" ")),
     };
     Some(MenuAction::Disconnect { target })
 }
@@ -316,7 +348,10 @@ pub(super) fn help_text() -> String {
         text.push_str(&format!("  {:<32} {}\n", entry.usage, entry.description));
     }
     text.push_str(
-        "提示：`invite` 为连接阶段，复用配置中的地址或已确认的地址预留，不分配新地址；`invite <IP>` 显式选择地址；`join` 粘贴一次 INVITE。\n",
+        "提示：裸 `invite` 为连接阶段，始终列出候选（IP + 名称 + 类型/状态）并要求显式选择，不自动复用、不设默认，空行取消；`invite <IP|名称>` 显式复用该地址；活动会话不在候选内，需先 `disconnect`。`join` 粘贴一次 INVITE。\n",
+    );
+    text.push_str(
+        "裸 `disconnect` 同样始终列出当前活动会话（连接中/已连接/重连中/失败）并要求显式选择，单个也要选；空行取消，`disconnect --all` 断开全部。\n",
     );
     text.push_str(
         "配置阶段地址预留：`reserve` 新建（本机已有活跃本地预留时不重复分配）；`reserve new` 显式为另一个加入方新建；`reserve ack` 交互粘贴回执，`reserve ack <回执>` 内联粘贴并保留回执原始大小写；`reserve list` 查看；`reserve cancel <IP>` 显式释放；`reserve forget <邀请方> <IP> [--yes]` 仅删除本机远程孤儿预留。\n",
@@ -345,7 +380,6 @@ mod tests {
 
     #[test]
     fn parser_accepts_every_command_with_and_without_arguments() {
-        let peer = ip("10.77.0.5");
         let cases = [
             ("", MenuAction::Status),
             ("status", MenuAction::Status),
@@ -356,12 +390,49 @@ mod tests {
             ("peer", MenuAction::Peers),
             ("p", MenuAction::Peers),
             ("2", MenuAction::Peers),
-            ("invite", MenuAction::Invite { peer: None }),
-            ("create", MenuAction::Invite { peer: None }),
-            ("c", MenuAction::Invite { peer: None }),
-            ("3", MenuAction::Invite { peer: None }),
-            ("invite 10.77.0.5", MenuAction::Invite { peer: Some(peer) }),
-            ("INVITE 10.77.0.5", MenuAction::Invite { peer: Some(peer) }),
+            (
+                "peers rename 10.77.0.2 老王",
+                MenuAction::PeersRename {
+                    target: "10.77.0.2".to_string(),
+                    label: Some("老王".to_string()),
+                },
+            ),
+            (
+                "PEERS RENAME 老王 老李",
+                MenuAction::PeersRename {
+                    target: "老王".to_string(),
+                    label: Some("老李".to_string()),
+                },
+            ),
+            (
+                "peers rename 10.77.0.2 --clear",
+                MenuAction::PeersRename {
+                    target: "10.77.0.2".to_string(),
+                    label: None,
+                },
+            ),
+            ("invite", MenuAction::Invite { target: None }),
+            ("create", MenuAction::Invite { target: None }),
+            ("c", MenuAction::Invite { target: None }),
+            ("3", MenuAction::Invite { target: None }),
+            (
+                "invite 10.77.0.5",
+                MenuAction::Invite {
+                    target: Some("10.77.0.5".to_string()),
+                },
+            ),
+            (
+                "INVITE 老王",
+                MenuAction::Invite {
+                    target: Some("老王".to_string()),
+                },
+            ),
+            (
+                "invite 10.77.0.5 extra",
+                MenuAction::Invite {
+                    target: Some("10.77.0.5 extra".to_string()),
+                },
+            ),
             ("join", MenuAction::Join),
             ("j", MenuAction::Join),
             ("4", MenuAction::Join),
@@ -456,7 +527,13 @@ mod tests {
             (
                 "disconnect 10.77.0.5",
                 MenuAction::Disconnect {
-                    target: DisconnectTarget::Peer(peer),
+                    target: DisconnectTarget::Peer("10.77.0.5".to_string()),
+                },
+            ),
+            (
+                "disconnect 老王",
+                MenuAction::Disconnect {
+                    target: DisconnectTarget::Peer("老王".to_string()),
                 },
             ),
             (
@@ -558,8 +635,6 @@ mod tests {
             "0",
             "10",
             "status please",
-            "invite nope",
-            "invite 10.77.0.5 extra",
             "join now",
             "reserve now",
             "reserve new extra",
@@ -569,8 +644,10 @@ mod tests {
             "reserve cancel nope",
             "reserve forget 10.77.0.1",
             "reserve forget 10.77.0.1 10.77.0.5 maybe",
-            "disconnect nope",
-            "disconnect 10.77.0.5 extra",
+            "peers rename",
+            "peers rename 10.77.0.2",
+            "peers rename 10.77.0.2 --clear extra",
+            "peers drop 10.77.0.2",
             "config frob",
             "doctor please",
             "frobnicate",
@@ -621,15 +698,18 @@ mod tests {
             );
         }
         for needle in [
-            "invite [IP]",
+            "invite [IP|名称]",
+            "peers [rename <IP|名称> <新名称>|--clear]",
             "reserve | reserve new",
             "reserve ack | reserve ack <回执>",
             "reserve list",
             "reserve cancel <IP>",
             "reserve forget <邀请方> <IP> [--yes]",
             "config [path|show|init] | path | show",
-            "disconnect <IP>",
+            "disconnect [<IP|名称> | --all]",
             "--all",
+            "始终列出候选",
+            "显式选择",
         ] {
             assert!(help.contains(needle), "help missing {needle:?}:\n{help}");
         }

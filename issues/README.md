@@ -52,6 +52,10 @@
 | [037](037-simplify-pairing-flow.md) | UX：简化配对流程（严格分阶段） |
 | [038](038-invite-candidate-selection.md) | UX：裸 invite 优先预留并列出候选 |
 | [039](039-peer-hostname-display.md) | UX：记录并显示 peer hostname |
+| [040](040-graceful-offline-notice.md) | UX：优雅退出通告离线并自动关闭会话 |
+| [041](041-peer-local-names.md) | UX：本机 peer 名称与名称寻址 |
+| [042](042-reinvite-active-session.md) | UX：实时断开选择与重新邀请活动会话 |
+| [043](043-release-rc9.md) | 发布 rc.9 |
 
 ## SDK 基线
 

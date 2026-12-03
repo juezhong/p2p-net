@@ -13,7 +13,10 @@ use net_core::domain::{Command, Event, PairAction, PairingPrompt, SessionState};
 use net_core::error::NetError;
 use net_core::reservation::{ReservationState, ReserveMode};
 
-use crate::labels::{engine_state_zh, reservation_line_zh, reservation_state_zh, session_state_zh};
+use crate::labels::{
+    engine_state_zh, going_away_state_text_zh, reservation_line_zh, reservation_state_zh,
+    session_state_zh,
+};
 
 /// Message used whenever the control socket cannot be reached (SPEC §11).
 const RUN_FIRST: &str = "先运行 p2p-net run";
@@ -38,7 +41,14 @@ pub(crate) enum ClientError {
 }
 
 /// Send one pairing step to the running engine.
-pub fn pair(peer: VirtualIp, action: PairAction) -> ExitCode {
+///
+/// `<target>` is a virtual IP or a local unique display name. IP parsing wins;
+/// a name is resolved against the engine's live status snapshot (ticket 041).
+pub fn pair(target: &str, action: PairAction) -> ExitCode {
+    let peer = match resolve_target_or_exit(target) {
+        Ok(peer) => peer,
+        Err(code) => return code,
+    };
     match send(Command::Pair { peer, action }) {
         Ok(response) => report_pair(&response),
         Err(error) => report_client_error(error),
@@ -85,12 +95,17 @@ pub fn status(json: bool) -> ExitCode {
 
 /// Close one peer session, or every session with `--all`, leaving the TUN and
 /// the `run` process alive (SPEC §9.3, §9.5).
-pub fn disconnect(peer: Option<VirtualIp>, all: bool) -> ExitCode {
+///
+/// A single target may be a virtual IP or a local unique display name.
+pub fn disconnect(peer: Option<String>, all: bool) -> ExitCode {
     let command = match (all, peer) {
         (true, _) => Command::DisconnectAll,
-        (false, Some(peer)) => Command::Disconnect { peer },
+        (false, Some(target)) => match resolve_target_or_exit(&target) {
+            Ok(peer) => Command::Disconnect { peer },
+            Err(code) => return code,
+        },
         (false, None) => {
-            eprintln!("disconnect: 必须且只能指定 <PEER_IP> 或 --all 之一");
+            eprintln!("disconnect: 必须且只能指定 <PEER_IP|名称> 或 --all 之一");
             return ExitCode::from(2);
         }
     };
@@ -115,6 +130,84 @@ pub fn disconnect(peer: Option<VirtualIp>, all: bool) -> ExitCode {
         }
         Err(error) => report_client_error(error),
     }
+}
+
+/// Resolve `<IP|名称>` against the engine's live snapshot.
+///
+/// Shared by the subcommands here and the interactive menu. IP parsing is a
+/// pure local check; only a name needs the engine round trip. Resolution never
+/// reads the CLI's startup config (ticket 041/042).
+pub(crate) fn resolve_target(target: &str) -> Result<VirtualIp, String> {
+    if let Some(peer) = crate::names::parse_virtual_ip(target) {
+        return Ok(peer);
+    }
+    let response = send(Command::QueryStatus).map_err(client_error_message)?;
+    if let Some(error) = &response.error {
+        return Err(format!("引擎返回错误：{error}"));
+    }
+    let snapshot = response
+        .status
+        .as_ref()
+        .ok_or_else(|| "引擎没有返回状态快照".to_string())?;
+    crate::names::resolve_peer_target(snapshot, target)
+}
+
+fn client_error_message(error: ClientError) -> String {
+    match error {
+        ClientError::Unavailable(detail) => format!("{RUN_FIRST} ({detail})"),
+        ClientError::Protocol(detail) => format!("控制协议错误: {detail}"),
+    }
+}
+
+/// Map a shared resolution failure to the subcommand exit code.
+fn resolve_target_or_exit(target: &str) -> Result<VirtualIp, ExitCode> {
+    resolve_target(target).map_err(|message| {
+        eprintln!("{message}");
+        if message.starts_with(RUN_FIRST) {
+            ExitCode::from(3)
+        } else if message.starts_with("控制协议错误") {
+            ExitCode::from(7)
+        } else {
+            ExitCode::from(2)
+        }
+    })
+}
+
+/// `peers rename <IP|名称> <新名称>` / `... --clear`: persist a local alias.
+pub fn rename_peer(target: &str, label: Option<String>) -> ExitCode {
+    let peer = match resolve_target_or_exit(target) {
+        Ok(peer) => peer,
+        Err(code) => return code,
+    };
+    let requested = label.clone();
+    match send(Command::RenamePeer { peer, label }) {
+        Ok(response) => {
+            if let Some(error) = &response.error {
+                eprintln!("{}: {error}", error.category());
+                return exit_code(error);
+            }
+            print_rename_outcome(peer, requested.as_deref());
+            ExitCode::SUCCESS
+        }
+        Err(error) => report_client_error(error),
+    }
+}
+
+/// Human text for a successful `peers rename`, shared by the subcommand and
+/// the interactive menu so both report the same sanitized name.
+pub(crate) fn rename_outcome_text(peer: VirtualIp, requested: Option<&str>) -> String {
+    match requested {
+        Some(raw) => {
+            let name =
+                net_core::sys::sanitize_display_name(raw).unwrap_or_else(|| raw.trim().to_string());
+            format!("peer {peer}: 本机名称已设为 {name}（仅本机显示，不是身份）")
+        }
+        None => format!("peer {peer}: 已清除本机名称；对端下一次 roster 可能重新填入 hostname"),
+    }
+}
+
+pub(crate) fn print_rename_outcome(peer: VirtualIp, requested: Option<&str>) {
+    println!("{}", rename_outcome_text(peer, requested));
 }
 
 /// `reserve` / `reserve new`: allocate an address, print only the short
@@ -494,6 +587,14 @@ fn peer_headline(peer: &PeerStatus) -> String {
 /// its counters after this line, so this helper never includes them.
 fn peer_state_line(peer: &PeerStatus) -> String {
     let headline = peer_headline(peer);
+    // Ticket 040: a graceful leave closes the session but keeps the peer
+    // configured, so the line says why and that a bare invite can retry.
+    if let Some(reason) = peer.remote_left {
+        return format!(
+            "{headline}: 已配置、当前未连接（{}）",
+            going_away_state_text_zh(reason)
+        );
+    }
     if peer.state == SessionState::Idle {
         return format!("{headline}: 已配置、当前未连接（可 invite 重新配对）");
     }
@@ -678,6 +779,7 @@ mod tests {
                     introduced_by: None,
                     control_available: false,
                     display_name: None,
+                    remote_left: None,
                 },
                 PeerStatus {
                     peer: vip("10.77.0.3"),
@@ -689,6 +791,7 @@ mod tests {
                     introduced_by: None,
                     control_available: false,
                     display_name: None,
+                    remote_left: None,
                 },
             ],
             unpersisted_peers: Vec::new(),
@@ -699,6 +802,24 @@ mod tests {
             drop_invalid: 9,
             introduction: net_core::actor::IntroductionStatus::default(),
         }
+    }
+
+    #[test]
+    fn rename_outcomes_are_rendered_by_one_shared_helper() {
+        let set = rename_outcome_text(vip("10.77.0.2"), Some("  老王  "));
+        assert_eq!(
+            set,
+            "peer 10.77.0.2: 本机名称已设为 老王（仅本机显示，不是身份）"
+        );
+        // An invalid label is sanitized/fallback-rendered, never echoed raw.
+        let fallback = rename_outcome_text(vip("10.77.0.2"), Some("x\n"));
+        assert_eq!(
+            fallback,
+            "peer 10.77.0.2: 本机名称已设为 x（仅本机显示，不是身份）"
+        );
+        let cleared = rename_outcome_text(vip("10.77.0.3"), None);
+        assert!(cleared.contains("已清除本机名称"), "{cleared}");
+        assert!(cleared.contains("roster"), "{cleared}");
     }
 
     #[test]
@@ -713,6 +834,29 @@ mod tests {
         assert!(
             report.contains("peer 10.77.0.3: 已配置、当前未连接"),
             "a peer without a name keeps the plain IP form and ticket 038 wording: {report}"
+        );
+    }
+
+    #[test]
+    fn peers_report_explains_a_remote_graceful_leave() {
+        use net_core::domain::GoingAwayReason;
+
+        let mut snapshot = snapshot();
+        snapshot.peers[1].state = SessionState::Closed;
+        snapshot.peers[1].remote_left = Some(GoingAwayReason::Shutdown);
+        let report = peers_report(&snapshot);
+        assert!(
+            report.contains("peer 10.77.0.3: 已配置、当前未连接（对端已离线，可 invite 重新配对）"),
+            "a normal exit must render its own reason: {report}"
+        );
+
+        snapshot.peers[1].remote_left = Some(GoingAwayReason::Disconnect);
+        let report = peers_report(&snapshot);
+        assert!(
+            report.contains(
+                "peer 10.77.0.3: 已配置、当前未连接（对端已断开本连接，可 invite 重新配对）"
+            ),
+            "an explicit disconnect must render its own reason: {report}"
         );
     }
 

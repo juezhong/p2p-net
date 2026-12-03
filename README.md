@@ -52,11 +52,11 @@
 
    引擎始终使用 `config init` 写入的本机地址，并校验 INVITE 的地址簿包含邀请方与本机；通过后显示 REPLY，随后自动确认并连接（不显示、也不要求 6 位比较码）；**只有连接成功后**才把 INVITE 的地址簿导入并提示“地址簿已从 INVITE 导入”。地址不匹配时提示请邀请方使用同一预留地址重新生成 INVITE，不会建议改本机地址。
 
-3. 邀请方对加入方的 REPLY 执行 `pair <预留地址> --reply`（交互菜单会提示粘贴 REPLY），等待没有超时，可直接回车取消。连接前会打印一行安全提示。**只有配对成功才写入 peer 表并广播完整地址簿**；配对取消/失败/进程退出不写配置，也不自动释放预留。`status`/`peers` 把“已持久化 peer”“本机半预留/半确认”“远程半预留/半确认”分开展示，并标注未上线/未持久化。若稍后需要重新生成 INVITE，仍可用 `invite <预留地址>` 或裸 `invite`（优先复用活跃半确认预留；没有预留时列出已配置成员），只复用地址，不重新分配。
+3. 邀请方对加入方的 REPLY 执行 `pair <预留地址> --reply`（交互菜单会提示粘贴 REPLY），等待没有超时，可直接回车取消。连接前会打印一行安全提示。**只有配对成功才写入 peer 表并广播完整地址簿**；配对取消/失败/进程退出不写配置，也不自动释放预留。`status`/`peers` 把“已持久化 peer”“本机半预留/半确认”“远程半预留/半确认”分开展示，并标注未上线/未持久化。若稍后需要重新生成 INVITE，仍可用 `invite <预留地址>` 或裸 `invite`（优先列出地址未处于活动会话的活跃半确认预留；没有可用预留时列出可新连接的已配置成员，并始终要求显式选择），只复用地址，不重新分配。
 
 4. 任意已完成一次地址簿同步的节点都可以继续邀请：例如 B 与 A 连通后，B 也可用 `reserve` 给 C 分配下一个地址（`.3`）。`.1` 只是最初的网络创建者，不是常驻中心，也不转发数据。
 
-5. 菜单命令：`status`、`peers`、`invite`、`join`、`wizard`、`reserve`、`disconnect`、`doctor`、`config`、`help`、`quit`。菜单只在启动时打印一次，提示符为 `p2p-net> `。
+5. 菜单命令：`status`、`peers`（含 `peers rename`）、`invite`、`join`、`wizard`、`reserve`、`disconnect`、`doctor`、`config`、`help`、`quit`。菜单只在启动时打印一次，提示符为 `p2p-net> `。`invite`/`disconnect` 的目标可用虚拟 IP 或本机唯一显示名。
 
 **地址预留（`reserve`）与连接阶段 `invite` 的区别**：`reserve` 是配置阶段的短凭证/回执流程，写入 0600 的 `reservations.toml`（与 `config.toml` 同目录），`Offered`/`Acknowledged` 都只让分配器跳过该地址，不创建成员；`invite`/`join` 是连接阶段的 SDK INVITE/REPLY。预留在 owner 重启/下线后仍保留：owner 重启会重新广播，成员重启从文件恢复；取消只通过显式 `reserve cancel <IP>`（owner，写 `Released` 后广播）、删除配置/预留文件，或成员显式 `reserve forget <邀请方> <IP>`（需确认，仅本机）。**没有自动过期、租约或 120 秒回收。** 预留文件损坏时会报错并阻止新地址分配，直到修复或删除。并发同址冲突按 `(inviter_ip, nonce, epoch)` 确定性裁决，败方释放并提示加入方重新配置；广播不能解决网络分区。
 
@@ -64,7 +64,7 @@
 
 地址规则：邀请方从“持久 peer + 本地预留 + 远程预留”中取最大末位 `+1`，从 `.2` 开始，`.254` 为最后可加入地址，已持久化地址单调递增且永不复用离线地址；加入方不得自行推导地址。地址簿 = 本机 + 全部已知 peer（含离线成员）。`.1` 固定且永不复用。目标 2–5 台、硬上限 8 个 peer，可加入地址用尽后明确报错。已有 peer 的节点必须先连接到一个 peer 并收到其 roster、完成预留快照交换，才能分配新地址；只有控制连接但尚未收到 roster 时会拒绝分配。初始 `.1` 无 peer 时可直接邀请第一个成员。预留跨进程持久化，配对取消/拒绝/失败/引擎退出不释放；只有显式 `reserve cancel`/`reserve forget` 或删除配置/预留文件才释放。介绍配对同样只在成功后持久化 roster。旧版 INVITE 仅做解码兼容；`join` 时本机已配置地址必须等于旧规则推导值，不匹配会报错，不会自动修改本机地址。
 
-重新配对已有成员时可直接执行裸 `invite`：有活跃半确认预留时只在预留中选择，没有预留时列出全部已配置成员（含已连接；选已连接成员会要求二次确认），恰好一个直接复用并打印 `复用 .n（半确认预留/已配置成员）`，多个则编号列出地址、显示名和类型/状态，空行取消且不建会话。也可用 `invite <已有IP>` 显式复用已有配置 peer 或当前活动预留地址；两种方式都复用原地址，不分配新地址。对未配置的地址（如地址簿只有 `.1`–`.3` 时输入 `.9`）会报配置类错误并提示新成员改用配置阶段 `reserve`。全部节点退出后，2、3 可在没有 1 的情况下互相 `invite <已有IP>` + `join` 重组原网络；1 返回后可和任一成员重新配对。
+重新配对已有成员时可执行裸 `invite`：优先列出地址未处于活动会话的本机活跃半确认预留；没有可用预留时才列出会话状态为 `Idle`/`Closed`/`Failed` 的已配置成员。**始终**编号列出（序号 + IP + 显示名 + 类型/状态）并要求显式选择，即使只有一个候选也不自动复用、不设默认；空行取消且不建会话。`Pairing`/`Connecting`/`Connected`/`Reconnecting` 的活动会话不在候选内，须先用裸 `disconnect` 从活动会话列表显式清理。也可用 `invite <已有IP>` 显式复用已有配置 peer 或当前活动预留地址；目标已有活动会话时返回 `AlreadyConnected` 并提示精确的 `disconnect` 命令，但不会自动断开。两种方式都复用原地址，不分配新地址。对未配置的地址（如地址簿只有 `.1`–`.3` 时输入 `.9`）会报配置类错误并提示新成员改用配置阶段 `reserve`。全部节点退出后，2、3 可在没有 1 的情况下互相 `invite <已有IP>` + `join` 重组原网络；1 返回后可和任一成员重新配对。
 
 加入方也可用 `p2p-net config init --address 10.77.0.3` 非交互登记地址（仅地址与空 peer 表）；在尚未加入（peer 表为空）时可用 `p2p-net config set-address 10.77.0.3` 纠正地址。已有 peer 时拒绝修改。使用短入网凭证写入 peer 表后，地址以凭证为准。
 
@@ -144,7 +144,7 @@ ip = "10.77.0.2"
 label = "desktop"
 ```
 
-`label` 是可选的手写显示名。连接建立后引擎还会通过已认证控制面交换对端 OS hostname，并仅在 `label` 为空时写入该 peer；用户手写的 `label` 不会被覆盖。显示名只用于 `peers`/`status` 展示（如 `10.77.0.2 (fedora-vm)`），允许重名，**不是身份**，不参与信任、路由、地址分配或成员判定。
+`label` 是可选的本机显示名，可用 `p2p-net peers rename <IP|名称> <新名称>` 设置（`--clear` 清除），直接手写也可以。连接建立后引擎还会通过已认证控制面交换对端 OS hostname，并仅在 `label` 为空时写入该 peer；用户设置/手写的 `label` 不会被覆盖。显示名只用于本机 `peers`/`status` 展示与命令输入寻址（如 `10.77.0.2 (fedora-vm)`），允许重名，**不是身份**，不参与信任、路由、地址分配或成员判定。改名只写本机配置，不广播、不改变对端视图；`invite`/`disconnect`/`pair` 的目标可以写 IP，也可以写本机唯一显示名（如 `disconnect 老王`）；同名多个时必须改用 IP。
 
 ## 运行与配对
 
@@ -157,7 +157,9 @@ p2p-net config init     # 唯一角色选择点：邀请方或加入方（只写
 sudo p2p-net            # 启动引擎，直接进入命令菜单（不生成 INVITE、不分配地址）
 ```
 
-之后在菜单用 `invite` 生成邀请（优先复用活跃预留，没有预留时列出已配置成员，不分配新地址），或 `join` 粘贴一次 INVITE。交互式界面可完成配对、查看 peer 与状态；`quit`/`q` 退出时，若引擎由本次启动，会先让引擎走清理路径再退出。
+之后在菜单用 `invite` 生成邀请（始终列出可新连接的候选并要求显式选择；活动会话先 `disconnect`，不分配新地址），或 `join` 粘贴一次 INVITE。交互式界面可完成配对、查看 peer 与状态；`quit`/`q` 退出时，若引擎由本次启动，会先让引擎走清理路径再退出。
+
+优雅离开：引擎正常停止（`quit`/`SIGINT`/`SIGTERM`）或显式 `disconnect`/`disconnect --all` 时，会在关闭链路前向每个已连接 peer 的已认证控制流各发一条 `GoingAway`（原因 `shutdown`/`disconnect`）。发送是尽力而为，单条上限 500 ms、整体约 2 s，失败只记日志，绝不阻止退出；这不是配对/连接超时。对端收到后立即关闭该会话并停止重连（核心行为，不依赖 UI）。前台 `run` 的事件流会立即打印 `PeerLeft` 文案；交互菜单不订阅事件流，在下一次 `status`/`peers`/空行刷新时显示“对端已离线，可 invite 重新配对”或“对端已断开本连接，可 invite 重新配对”，可裸 `invite` 并在候选列表中显式选择重新配对，无需先手动 `disconnect`。对端崩溃/断网仍按 `Reconnecting` 处理；rc.8 及更早版本会忽略该消息，自动关闭只在双方均为本版本之后生效。
 
 也可以前台运行引擎；其余子命令都通过本地控制 socket 控制这个进程：
 
@@ -166,10 +168,12 @@ sudo p2p-net run                 # 默认读取调用者（SUDO_UID）的 XDG �
 # 或显式指定：sudo p2p-net run --config ~/.config/p2p-net/config.toml
 p2p-net peers                  # 配置地址簿与当前会话；已配置但未连接会标注可用 invite 重新配对
                                # 已知显示名时显示为 10.77.0.2 (fedora-vm)，IP 始终保留
+p2p-net peers rename 10.77.0.2 老王   # 设置本机显示名（仅本机、可持久化；不是身份）
+p2p-net peers rename 老王 --clear      # 清除本机显示名，之后可能重新学回 hostname
 p2p-net status                 # 人类可读状态
 p2p-net status --json          # 稳定的 StatusSnapshot 字段，供脚本使用
 p2p-net doctor                 # TUN、CapEff、同名接口、配置、控制 socket、DATAGRAM
-p2p-net disconnect 10.77.0.2   # 只断开该 peer
+p2p-net disconnect 10.77.0.2   # 只断开该 peer（也可用本机名称：disconnect 老王）
 p2p-net disconnect --all       # 断开全部会话，TUN 与 run 保持运行
 p2p-net reserve                # 配置阶段：分配地址、生成 p2pjoin1: 凭证、写盘并广播
                                # 初始 .1 且无 peer 时可在配置管理模式离线执行（标记待广播，无需 root）
@@ -185,9 +189,10 @@ p2p-net reserve forget 10.77.0.1 10.77.0.3  # 成员本机删除孤儿远程预�
 ```bash
 # A：为新成员分配地址用配置阶段的 reserve；reserve ack 成功后会自动打印连接 INVITE，
 # 也可稍后用 invite <预留地址> 或裸 invite 重新生成（只复用地址，不重新分配）。
-# 裸 invite 先复用活跃半确认预留，没有预留时列出已配置成员；多个候选需显式选择。
-# 脚本 `pair <PEER> --create` 只用于已有配置 peer 的重新配对。
+# 裸 invite 始终列出可新连接的候选并要求显式选择；活动会话先 disconnect。
+# 脚本 `pair <PEER|本机名称> --create` 只用于已有配置 peer 的重新配对。
 p2p-net pair 10.77.0.2 --create
+# 也可以写本机唯一显示名：p2p-net pair 老王 --create
 # B：把 A 的 INVITE 粘贴给 --join
 p2p-net pair 10.77.0.1 --join '<INVITE>'
 # A：把 B 的 REPLY 粘贴给 --reply
@@ -213,6 +218,7 @@ p2p-net pair 10.77.0.2 --confirm
 - **“先运行 p2p-net run”**：控制 socket 不可达。确认 `run` 正在运行，且客户端与守护进程使用相同的 `XDG_RUNTIME_DIR`。
 - **`doctor` 提示“需已连接 peer 才能验证 DATAGRAM”**：这是提示而非失败；先完成配对，再运行 `doctor` 查看有效 MTU 与 DATAGRAM 支持。
 - **无直连路径**：本版本明确禁止中继/TURN/HTTP 代理，会返回 `NoDirectPath`（退出码 4），不会静默回退。
+- **对端正常退出后仍显示重连中**：故障/断网仍显示 `Reconnecting` 是预期行为；正常退出或显式断开从 rc.9 起会先发 `GoingAway`，收到的一端自动关闭会话。请确认双方均为 rc.9 或更新版本，旧版本会忽略该消息。
 - **路由冲突**：虚拟子网路由已存在但不指向本 TUN。先检查 `ip route show 10.77.0.0/24`，不要删除默认路由或修改 DNS。
 - **日志中看不到地址**：这是默认脱敏；使用 `run --verbose`，但配对文本与密钥仍不会出现。
 

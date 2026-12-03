@@ -17,7 +17,7 @@ use net_core::error::NetError;
 use net_core::redact::Redaction;
 use net_core::tun::{self, TunDevice};
 
-use crate::labels::{engine_state_zh, session_state_zh};
+use crate::labels::{engine_state_zh, peer_left_event_zh, session_state_zh};
 use crate::logging;
 
 /// Options accepted by `p2p-net run`.
@@ -227,6 +227,11 @@ fn print_event(event: &Event, redaction: &Redaction) {
         Event::EngineState(state) => println!("引擎: {}", engine_state_zh(*state)),
         Event::PeerState { peer, state } => {
             println!("peer {peer}: {}", session_state_zh(*state));
+        }
+        // Ticket 040: make the automatic close visible with its reason rather
+        // than only the generic "已关闭" peer-state line.
+        Event::PeerLeft { peer, reason } => {
+            println!("peer {peer}: {}", peer_left_event_zh(*reason));
         }
         Event::Error(error) => {
             // Error text may contain a remote endpoint; redact it unless the

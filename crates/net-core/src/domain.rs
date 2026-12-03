@@ -30,6 +30,54 @@ pub enum SessionState {
     Closed,
 }
 
+impl SessionState {
+    /// Whether this state still owns an active session that must be
+    /// disconnected explicitly (ticket 042).
+    ///
+    /// This is the bare-`disconnect` list and the `Disconnect`/`DisconnectAll`
+    /// guard. `Failed` is terminal but still owns a session record, so it is
+    /// included; `Pairing` is not an active connected session.
+    pub fn is_active_session(self) -> bool {
+        matches!(
+            self,
+            SessionState::Connecting
+                | SessionState::Connected
+                | SessionState::Reconnecting
+                | SessionState::Failed
+        )
+    }
+
+    /// Whether a bare `invite` may start a fresh session for this address
+    /// (ticket 042).
+    ///
+    /// Only `Idle`, `Closed` and `Failed` are re-invitable. `Pairing` is
+    /// already in progress and the remaining states own an active session.
+    pub fn is_invite_available(self) -> bool {
+        matches!(
+            self,
+            SessionState::Idle | SessionState::Closed | SessionState::Failed
+        )
+    }
+
+    /// Whether `Disconnect` can act on this state (SPEC §6.4).
+    ///
+    /// Same set as [`Self::is_active_session`]: a `Failed` peer must be
+    /// disconnectable to reach `Closed`; `Idle` has nothing to disconnect.
+    pub fn is_disconnectable(self) -> bool {
+        self.is_active_session()
+    }
+
+    /// Whether the legacy `Command::CreateNewInvite` compatibility path may
+    /// resolve this state.
+    ///
+    /// The old path predates the read-only candidate query and keeps its
+    /// "regenerate an in-progress INVITE" semantics, so it additionally allows
+    /// `Pairing`. The current CLI never uses this classification (ticket 042).
+    pub fn is_legacy_invite_available(self) -> bool {
+        self.is_invite_available() || self == SessionState::Pairing
+    }
+}
+
 /// How a peer session was established (ticket 021, SPEC §9.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +88,30 @@ pub enum PairingOrigin {
     /// An already authenticated peer introduced the two sides; the
     /// comparison code was auto-accepted, so security rests on the introducer.
     Introduced,
+}
+
+/// Why a peer gracefully left an authenticated session (ticket 040).
+///
+/// Carried by `ControlBody::GoingAway`. It is a best-effort notification, not
+/// an authentication signal: receiving it only closes the sender's session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoingAwayReason {
+    /// The sender's engine is shutting down normally.
+    #[default]
+    Shutdown,
+    /// The user explicitly disconnected this peer.
+    Disconnect,
+}
+
+impl GoingAwayReason {
+    /// Stable lowercase name used by logs and JSON output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GoingAwayReason::Shutdown => "shutdown",
+            GoingAwayReason::Disconnect => "disconnect",
+        }
+    }
 }
 
 /// Whole-engine state.
@@ -122,6 +194,19 @@ pub enum Command {
         inviter: VirtualIp,
         /// Assigned address to forget.
         peer: VirtualIp,
+    },
+    /// Set or clear the local display name of a configured peer (ticket 041).
+    ///
+    /// The name is a local alias only: it is persisted as `[[peers]] label`,
+    /// never broadcast, and never used for identity, trust, routing, address
+    /// allocation or membership. `label: None` clears it so a later roster may
+    /// learn the peer's hostname again.
+    RenamePeer {
+        /// Configured peer to rename.
+        peer: VirtualIp,
+        /// New sanitized name, or `None` to clear the label.
+        #[serde(default)]
+        label: Option<String>,
     },
     /// Close one peer session, leaving the TUN and other peers untouched.
     Disconnect {
@@ -301,6 +386,17 @@ pub enum Event {
         assigned: VirtualIp,
         /// `p2pjoin1:` text.
         credential: String,
+    },
+    /// A peer gracefully left and its session was closed automatically
+    /// (ticket 040).
+    ///
+    /// Emitted only for a valid authenticated `GoingAway`; a crashed or
+    /// unreachable peer still follows the `Reconnecting` path.
+    PeerLeft {
+        /// Peer that left.
+        peer: VirtualIp,
+        /// Why it left.
+        reason: GoingAwayReason,
     },
     /// A reservation changed state or was merged from a peer.
     ReservationState {
@@ -494,6 +590,43 @@ mod tests {
     }
 
     #[test]
+    fn going_away_reason_defaults_to_shutdown_and_serializes_snake_case() {
+        assert_eq!(GoingAwayReason::default(), GoingAwayReason::Shutdown);
+        assert_eq!(
+            serde_json::to_value(GoingAwayReason::Shutdown).unwrap(),
+            json!("shutdown")
+        );
+        assert_eq!(
+            serde_json::to_value(GoingAwayReason::Disconnect).unwrap(),
+            json!("disconnect")
+        );
+        assert_eq!(GoingAwayReason::Shutdown.as_str(), "shutdown");
+        assert_eq!(GoingAwayReason::Disconnect.as_str(), "disconnect");
+    }
+
+    #[test]
+    fn peer_left_event_json_is_stable_and_roundtrips() {
+        for (reason, expected) in [
+            (GoingAwayReason::Shutdown, "shutdown"),
+            (GoingAwayReason::Disconnect, "disconnect"),
+        ] {
+            let event = Event::PeerLeft {
+                peer: ip("10.77.0.2"),
+                reason,
+            };
+            let value = serde_json::to_value(&event).unwrap();
+            assert_eq!(
+                value,
+                json!({"PeerLeft": {"peer": "10.77.0.2", "reason": expected}})
+            );
+            assert_eq!(
+                serde_json::from_value::<Event>(value).expect("peer-left event decodes"),
+                event
+            );
+        }
+    }
+
+    #[test]
     fn pairing_origin_defaults_to_manual_and_serializes_snake_case() {
         assert_eq!(PairingOrigin::default(), PairingOrigin::Manual);
         assert_eq!(
@@ -581,12 +714,49 @@ mod tests {
     }
 
     #[test]
+    fn rename_peer_command_is_stable_and_roundtrips() {
+        let command = Command::RenamePeer {
+            peer: ip("10.77.0.2"),
+            label: Some("老王".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_value(&command).unwrap(),
+            json!({
+                "type": "rename_peer",
+                "peer": "10.77.0.2",
+                "label": "老王"
+            })
+        );
+        let json = serde_json::to_string(&command).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), command);
+
+        // `--clear` is an omitted/null label and stays decodable.
+        let clear = Command::RenamePeer {
+            peer: ip("10.77.0.2"),
+            label: None,
+        };
+        let json = serde_json::to_string(&clear).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), clear);
+        let without_label: Command =
+            serde_json::from_value(json!({"type": "rename_peer", "peer": "10.77.0.2"})).unwrap();
+        assert_eq!(without_label, clear);
+    }
+
+    #[test]
     fn commands_roundtrip() {
         let commands = vec![
             Command::Start,
             Command::Stop,
             Command::CancelPairing {
                 peer: ip("10.77.0.2"),
+            },
+            Command::RenamePeer {
+                peer: ip("10.77.0.2"),
+                label: Some("老王".to_string()),
+            },
+            Command::RenamePeer {
+                peer: ip("10.77.0.2"),
+                label: None,
             },
             Command::Disconnect {
                 peer: ip("10.77.0.2"),
@@ -621,5 +791,52 @@ mod tests {
                 "roundtrip failed for {json}"
             );
         }
+    }
+
+    #[test]
+    fn session_state_availability_classification_is_single_sourced() {
+        use SessionState::*;
+        let all = [
+            Idle,
+            Pairing,
+            Connecting,
+            Connected,
+            Reconnecting,
+            Failed,
+            Closed,
+        ];
+
+        // Bare `disconnect` and the actor's Disconnect guard.
+        let active: Vec<SessionState> = all
+            .iter()
+            .copied()
+            .filter(|s| s.is_active_session())
+            .collect();
+        assert_eq!(active, vec![Connecting, Connected, Reconnecting, Failed]);
+        for state in [Connecting, Connected, Reconnecting, Failed] {
+            assert!(state.is_disconnectable(), "{state:?} is disconnectable");
+        }
+        for state in [Idle, Pairing, Closed] {
+            assert!(
+                !state.is_disconnectable(),
+                "{state:?} is not disconnectable"
+            );
+        }
+
+        // Bare `invite` candidates exclude Pairing and active sessions.
+        let invitable: Vec<SessionState> = all
+            .iter()
+            .copied()
+            .filter(|s| s.is_invite_available())
+            .collect();
+        assert_eq!(invitable, vec![Idle, Failed, Closed]);
+
+        // The retained legacy compatibility path may supersede `Pairing`.
+        let legacy: Vec<SessionState> = all
+            .iter()
+            .copied()
+            .filter(|s| s.is_legacy_invite_available())
+            .collect();
+        assert_eq!(legacy, vec![Idle, Pairing, Failed, Closed]);
     }
 }
