@@ -61,6 +61,11 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub log_dir: Option<PathBuf>,
 
+    /// GUI-local display name; becomes `EngineOptions.hostname` (ticket 057
+    /// stores it in HKCU, which an elevated engine cannot reliably read).
+    #[arg(long, value_name = "NAME")]
+    pub display_name: Option<String>,
+
     /// Test only: run with the in-memory mock TUN instead of Wintun.
     #[cfg(feature = "test-tun")]
     #[arg(long, hide = true)]
@@ -89,6 +94,8 @@ pub struct EngineArgs {
     pub data_dir: PathBuf,
     /// Log directory.
     pub log_dir: PathBuf,
+    /// Optional GUI-local display name overriding the OS hostname.
+    pub display_name: Option<String>,
 }
 
 /// Argument or path problem found before touching the runtime.
@@ -272,6 +279,7 @@ pub fn engine_args(cli: &Cli) -> Result<EngineArgs, ArgsError> {
         config,
         data_dir,
         log_dir,
+        display_name: cli.display_name.clone(),
     })
 }
 
@@ -484,6 +492,7 @@ mod tests {
             config: file.clone(),
             data_dir: dir.clone(),
             log_dir: dir.clone(),
+            display_name: None,
         };
         assert_eq!(validate_existing_paths(&args), Ok(()));
 
