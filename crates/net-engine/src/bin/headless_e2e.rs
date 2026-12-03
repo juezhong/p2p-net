@@ -37,7 +37,7 @@ mod windows_impl {
     use std::time::{Duration, Instant};
 
     use clap::{Parser, ValueEnum};
-    use net_core::config::NetworkConfig;
+    use net_core::config::{NetworkConfig, VirtualIp};
     use net_core::domain::{Command, Event, InviteCandidate, PairAction, PairingPrompt};
     use net_core::embedded::EngineSnapshot;
     use net_core::reservation::OfferedReservation;
@@ -240,12 +240,17 @@ mod windows_impl {
         if let Some(snapshot) = baseline.snapshot.as_ref() {
             print_status(snapshot);
         }
-        if args.role == Role::Create && args.reserve == ReserveArg::Online {
-            online_reserve(&mut client, args.ack_receipt.as_deref(), args.smoke).await?;
-        }
+        let smoke_peer = if args.role == Role::Create && args.reserve == ReserveArg::Online {
+            online_reserve(&mut client, args.ack_receipt.as_deref(), args.smoke).await?
+        } else {
+            None
+        };
 
         if args.smoke {
-            smoke(&mut client, &config).await?;
+            let peer = smoke_peer.ok_or_else(|| {
+                HarnessError::Message("smoke requires an acknowledged online reservation".into())
+            })?;
+            smoke(&mut client, peer).await?;
             stop(&mut client, child).await?;
             return Ok(());
         }
@@ -330,32 +335,32 @@ mod windows_impl {
         client: &mut Client,
         receipt: Option<&str>,
         smoke: bool,
-    ) -> HResult<()> {
+    ) -> HResult<Option<VirtualIp>> {
         let outcome = client.send_command(&Command::Reserve).await?;
-        let credential = outcome
+        let event = outcome
             .events
             .iter()
             .find_map(harness::join_credential)
-            .map(|event| event.credential.to_string());
-        let Some(credential) = credential else {
-            return message("online Reserve produced no JoinCredential event");
-        };
+            .ok_or_else(|| {
+                HarnessError::Message("online Reserve produced no JoinCredential event".into())
+            })?;
+        let assigned = event.assigned;
+        let credential = event.credential.to_string();
         println!(
             "\n=== JOIN CREDENTIAL (p2pjoin1:, copy once) ===\n{credential}\n=== END CREDENTIAL ==="
         );
         let receipt = choose_receipt(receipt, &credential, smoke)?;
         let Some(receipt) = receipt else {
-            return Ok(());
+            return Ok(Some(assigned));
         };
         client
             .send_command(&Command::ReserveAck { receipt })
             .await?;
         println!("[harness] online reserve ack accepted");
-        Ok(())
+        Ok(Some(assigned))
     }
 
-    async fn smoke(client: &mut Client, config: &NetworkConfig) -> HResult<()> {
-        let peer = pick_peer(client, config, None).await?;
+    async fn smoke(client: &mut Client, peer: VirtualIp) -> HResult<()> {
         let outcome = client
             .send_command(&Command::Pair {
                 peer,
