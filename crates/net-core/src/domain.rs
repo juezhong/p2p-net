@@ -167,8 +167,6 @@ pub struct InviteCandidate {
     pub reservation: Option<ReservationState>,
     /// Current session state for this address.
     pub session: SessionState,
-    /// Whether the address currently has a `Connected` session.
-    pub connected: bool,
     /// Display name from `PeerConfig.label`; omitted when empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -552,7 +550,6 @@ mod tests {
             kind: InviteCandidateKind::Reservation,
             reservation: Some(ReservationState::Acknowledged),
             session: SessionState::Idle,
-            connected: false,
             label: Some("fedora-vm".to_string()),
         };
         assert_eq!(
@@ -562,7 +559,6 @@ mod tests {
                 "kind": "reservation",
                 "reservation": "acknowledged",
                 "session": "idle",
-                "connected": false,
                 "label": "fedora-vm"
             })
         );
@@ -572,7 +568,6 @@ mod tests {
             kind: InviteCandidateKind::ConfiguredPeer,
             reservation: None,
             session: SessionState::Connected,
-            connected: true,
             label: None,
         };
         assert_eq!(
@@ -580,8 +575,7 @@ mod tests {
             json!({
                 "peer": "10.77.0.3",
                 "kind": "configured_peer",
-                "session": "connected",
-                "connected": true
+                "session": "connected"
             })
         );
     }

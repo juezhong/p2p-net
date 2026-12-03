@@ -192,15 +192,6 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Normalize a configured display label. Empty/whitespace labels render as the
-/// address only (ticket 038).
-fn normalized_label(label: Option<&str>) -> Option<String> {
-    label
-        .map(str::trim)
-        .filter(|label| !label.is_empty())
-        .map(ToString::to_string)
-}
-
 /// One config-stage address reservation shown by `status`/`peers`
 /// (ticket 033).
 ///
@@ -1705,7 +1696,7 @@ impl Actor {
             [] => Err(ConfigError::Reservation(self.no_invite_candidates_message()).into()),
             [only] => Ok(only.peer),
             many => {
-                let reservations = many
+                let all_reservations = many
                     .iter()
                     .all(|candidate| candidate.kind == InviteCandidateKind::Reservation);
                 let list = many
@@ -1722,7 +1713,7 @@ impl Actor {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                let scope = if reservations {
+                let scope = if all_reservations {
                     "本机有多个活跃预留"
                 } else {
                     "本机有多个已配置成员"
@@ -1736,36 +1727,38 @@ impl Actor {
     }
 
     fn reservation_candidate(&self, entry: &Reservation) -> InviteCandidate {
-        let session = self.sessions.state(entry.assigned);
         InviteCandidate {
             peer: entry.assigned,
             kind: InviteCandidateKind::Reservation,
             reservation: Some(entry.state),
-            session,
-            connected: session == SessionState::Connected,
+            session: self.sessions.state(entry.assigned),
             label: self.peer_label(entry.assigned),
         }
     }
 
     fn configured_candidate(&self, peer: &PeerConfig) -> InviteCandidate {
-        let session = self.sessions.state(peer.virtual_ip);
         InviteCandidate {
             peer: peer.virtual_ip,
             kind: InviteCandidateKind::ConfiguredPeer,
             reservation: None,
-            session,
-            connected: session == SessionState::Connected,
-            label: normalized_label(peer.label.as_deref()),
+            session: self.sessions.state(peer.virtual_ip),
+            // Ticket 038/039: the candidate label must be sanitized exactly like
+            // `PeerStatus.display_name`, so an unsafe configured label never
+            // reaches the invite list.
+            label: crate::sys::sanitize_display_name(peer.label.as_deref().unwrap_or("")),
         }
     }
 
-    /// Display name from the configured peer entry, if non-empty.
+    /// Display name from the configured peer entry, sanitized like
+    /// `PeerStatus.display_name`.
     fn peer_label(&self, peer: VirtualIp) -> Option<String> {
         self.config
             .peers
             .iter()
             .find(|entry| entry.virtual_ip == peer)
-            .and_then(|entry| normalized_label(entry.label.as_deref()))
+            .and_then(|entry| {
+                crate::sys::sanitize_display_name(entry.label.as_deref().unwrap_or(""))
+            })
     }
 
     /// Zero-candidate error that names both supported paths (ticket 038).
@@ -4546,7 +4539,6 @@ level = "debug"
             Some(ReservationState::Acknowledged)
         );
         assert_eq!(candidates[0].session, SessionState::Idle);
-        assert!(!candidates[0].connected);
         assert_eq!(
             candidates[0].label, None,
             "the reserved address has no configured label"
@@ -4600,7 +4592,27 @@ level = "debug"
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].kind, InviteCandidateKind::ConfiguredPeer);
         assert_eq!(candidates[0].session, SessionState::Connected);
-        assert!(candidates[0].connected);
+    }
+
+    #[test]
+    fn invite_candidates_do_not_echo_a_control_character_label() {
+        let mut config = test_config("10.77.0.1", &["10.77.0.2"]);
+        config.peers[0].label = Some("bad\nname".to_string());
+        let (actor, _events) = bare_actor(config);
+
+        let candidates = actor.invite_candidates().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0].label, None,
+            "a label with a control character must never reach the invite list"
+        );
+
+        // A safe label is still trimmed and shown.
+        let mut config = test_config("10.77.0.1", &["10.77.0.3"]);
+        config.peers[0].label = Some("  fedora-vm  ".to_string());
+        let (actor, _events) = bare_actor(config);
+        let candidates = actor.invite_candidates().unwrap();
+        assert_eq!(candidates[0].label.as_deref(), Some("fedora-vm"));
     }
 
     #[test]
@@ -4614,7 +4626,6 @@ level = "debug"
         assert_eq!(candidates[0].kind, InviteCandidateKind::ConfiguredPeer);
         assert_eq!(candidates[0].reservation, None);
         assert_eq!(candidates[0].session, SessionState::Idle);
-        assert!(!candidates[0].connected);
         assert_eq!(actor.reuse_invite_address(None).unwrap(), ip("10.77.0.2"));
     }
 
@@ -4697,7 +4708,6 @@ level = "debug"
         assert_eq!(candidates[0].kind, InviteCandidateKind::ConfiguredPeer);
         assert_eq!(candidates[0].label.as_deref(), Some("fedora-vm"));
         assert_eq!(candidates[0].session, SessionState::Idle);
-        assert!(!candidates[0].connected);
 
         assert_eq!(
             std::fs::read(&path).expect("config after query"),

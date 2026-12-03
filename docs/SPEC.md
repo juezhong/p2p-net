@@ -260,8 +260,7 @@ pub struct InviteCandidate {
     pub peer: VirtualIp,                       // 可复用地址
     pub kind: InviteCandidateKind,             // reservation | configured_peer
     pub reservation: Option<ReservationState>, // kind=reservation 时的状态
-    pub session: SessionState,                 // 当前会话状态
-    pub connected: bool,                       // 是否已连接
+    pub session: SessionState,                 // 当前会话状态（已连接即 Connected）
     pub label: Option<String>,                 // 来自 PeerConfig.label；空则省略
 }
 
