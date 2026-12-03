@@ -1199,7 +1199,7 @@ pub struct UiError {
 
 #### 18.5.1 后端选型
 
-- 选 **Wintun**；只分发 wintun.net 的官方 **AMD64 已签名** `wintun.dll`，版本 **0.14.1**，SHA256 `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`（实现时以官方 ZIP 复核并写入构建校验）。不自行编译驱动、不修改 DLL、不把 Wintun/WireGuard 名称用于背书。
+- 选 **Wintun**；只分发 wintun.net 的官方 **AMD64 已签名** `wintun.dll`，版本 **0.14.1**。构建/打包先校验官方 ZIP `wintun-0.14.1.zip` 的 SHA256 `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`，再校验解出的 AMD64 `wintun.dll` 的 SHA256 `e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce`；运行时校验安装目录中的 DLL 为后者。不自行编译驱动、不修改 DLL、不把 Wintun/WireGuard 名称用于背书。
 - Rust 侧用 **`wintun-bindings` 0.7.x**（实现时锁定精确版本）管理 adapter/session/ring，用 **`windows-sys`** 的 IP Helper 调用地址/MTU/路由。**不使用 `tun` 0.7 的 Windows 后端**（它会经 `netsh` 配置地址、无路由 API、MTU 读写不可信、`open` 优先复用残留适配器）。
 - 不采用 WFP/ALE 拦截（它不提供 raw IP 包接口，不能替代 Wintun）；不复制 GPL-3.0 的 Clash Verge Rev 代码。只做 Wintun L3。
 - 安装包附带完整的 Prebuilt Binaries License 与第三方 notice；构建/打包时校验 DLL 的 SHA256，运行时用 `verify_binary_signature` 校验 Authenticode 签名者为 WireGuard LLC（若该 feature 不可用，则构建期校验为强制）。

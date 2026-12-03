@@ -1,0 +1,19 @@
+p2p-net v0.2 third-party notices
+================================
+
+Wintun
+------
+
+This installer bundles the official Wintun 0.14.1 AMD64 prebuilt binary
+(`wintun.dll`), obtained from https://www.wintun.net/builds/wintun-0.14.1.zip
+and verified against the published SHA256 before packaging.
+
+Wintun is Copyright (c) 2018-2021 WireGuard LLC. All Rights Reserved.
+It is distributed under the Wintun Prebuilt Binaries License, reproduced in
+full in `wintun-LICENSE.txt` next to this file.
+
+p2p-net
+-------
+
+p2p-net is licensed under the GNU General Public License version 2 only
+(GPL-2.0-only). The installer shows the license text before installation.
