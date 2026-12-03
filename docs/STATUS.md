@@ -11,6 +11,13 @@
 - 实现票：052–064 已按 tracer-bullet 拆分并进入 `issues/`（052–056 平台/引擎/首个端到端，057–060 GUI，061–062 安装/卸载，063 真机验收，064 发布）；Android 未拆。
 - 验收归属：SPEC §18.11；只接受真实 Windows 10/11 x64 与真实 Linux v0.1.0 的配对证据；CI/netns/loopback/虚拟机/WSL/mock 不替代。Android v0.3 不在本次范围。
 
+## 2026-12-03：票 052 net-core 平台面拆分（仅有源码，未交付 Windows 功能）
+
+- 有源码：`sys` 按平台拆分（Windows hostname=`GetComputerNameExW`、随机数=`BCryptGenRandom`）；`tun` 拆为 `mod/linux/windows`，Windows 为明确失败的占位；`control` 改为 `cfg(unix)` + `control-socket` feature 双重门控，仅 `net-cli` 启用；`config_path` 仅 Unix；`libc`/`tun` 改为目标条件依赖。
+- Linux 行为不变：配置格式、0600/0700 与 sudo 属主语义、CLI 命令/输出/退出码、control socket、TUN/路由清理均未改。自动化全绿：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；**587** 唯一用例（net-core 单元 419、net-cli 单元 137，其余集成 31），0 failed / 0 ignored。
+- Windows 编译：Linux 本机用 `x86_64-pc-windows-gnu` 代理 `cargo check -p net-core` 通过（CARGO_TARGET_DIR 隔离）。本机 `x86_64-pc-windows-msvc` 因 `ring v0.17.14` 构建脚本找不到 `lib.exe` 而无法执行，属环境限制；`.github/workflows/ci.yml` 新增 `windows-check`（windows-latest，MSVC）作为真实门禁。
+- 未交付/未验证：Windows TUN 仍是占位（票 054）、`net-cli` 仍是 Unix-only（Windows 检查失败于 `std::os::unix`/`tokio::signal::unix` 与被门控的 `net_core::control`/`config_path`）；本票没有任何 Windows 真机、Wintun、UAC 或数据面证据。
+
 ## 2026-12-03：v0.1.0 正式发布（仅 Linux x86_64）
 
 - `feat/v0.1-rc11` 已合并 `main`（merge `0b122b6`）；`v0.1.0-rc.11`（prerelease）与 `v0.1.0`（正式）指向同一 commit。正式版仅支持 Linux x86_64；Android/Windows/macOS 未发布。
