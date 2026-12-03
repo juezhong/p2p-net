@@ -1237,12 +1237,24 @@ dependencies = [
  "quinn",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2",
  "thiserror",
  "tokio",
  "toml",
  "tracing",
  "tun",
  "windows-sys 0.61.2",
+ "wintun-bindings",
+]
+
+[[package]]
+name = "net-engine"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "net-core",
+ "tokio",
 ]
 
 [[package]]

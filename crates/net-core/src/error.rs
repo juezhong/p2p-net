@@ -131,6 +131,17 @@ pub enum TunError {
     /// The interface name already exists and is owned by something else.
     #[error("TUN interface is busy or already exists")]
     DeviceBusy,
+    /// The adapter address did not reach `Preferred` within 5 seconds (Windows).
+    #[error("TUN address did not become preferred within 5 seconds")]
+    AddressNotReady,
+    /// `GetIpInterfaceEntry` did not read back the MTU just written (Windows).
+    #[error("TUN MTU mismatch: expected {expected}, read back {actual}")]
+    MtuMismatch {
+        /// MTU written with `SetIpInterfaceEntry`.
+        expected: u32,
+        /// MTU returned by `GetIpInterfaceEntry`.
+        actual: u32,
+    },
     /// Any other I/O failure.
     #[error("TUN I/O error: {0}")]
     Io(String),
@@ -403,6 +414,12 @@ impl NetError {
                     ("tun.permission", "tun", "缺少管理员权限，无法创建虚拟网卡")
                 }
                 TunError::DeviceBusy => ("tun.device_busy", "tun", "虚拟网卡已被占用"),
+                TunError::AddressNotReady => {
+                    ("tun.address_not_ready", "tun", "虚拟网卡地址尚未就绪")
+                }
+                TunError::MtuMismatch { .. } => {
+                    ("tun.mtu_mismatch", "tun", "虚拟网卡 MTU 读回不一致")
+                }
                 TunError::Io(_) => ("tun.io", "tun", "虚拟网卡读写出错"),
             },
             NetError::Route(error) => match error {
@@ -489,6 +506,14 @@ mod tests {
             (NetError::Config(ConfigError::MtuOutOfRange(500)), 2),
             (NetError::Tun(TunError::Permission), 3),
             (NetError::Tun(TunError::DeviceBusy), 3),
+            (NetError::Tun(TunError::AddressNotReady), 3),
+            (
+                NetError::Tun(TunError::MtuMismatch {
+                    expected: 1160,
+                    actual: 1500,
+                }),
+                3,
+            ),
             (NetError::Route(RouteError::AddFailed("x".into())), 3),
             (NetError::Route(RouteError::Conflict("x".into())), 3),
             (NetError::Route(RouteError::RemoveFailed("x".into())), 3),
@@ -601,6 +626,19 @@ mod tests {
             (
                 NetError::Tun(TunError::DeviceBusy),
                 "tun.device_busy",
+                "tun",
+            ),
+            (
+                NetError::Tun(TunError::AddressNotReady),
+                "tun.address_not_ready",
+                "tun",
+            ),
+            (
+                NetError::Tun(TunError::MtuMismatch {
+                    expected: 1160,
+                    actual: 1500,
+                }),
+                "tun.mtu_mismatch",
                 "tun",
             ),
             (
