@@ -159,7 +159,7 @@ sudo p2p-net            # 启动引擎，直接进入命令菜单（不生成 IN
 
 之后在菜单用 `invite` 生成邀请（始终列出可新连接的候选并要求显式选择；活动会话先 `disconnect`，不分配新地址），或 `join` 粘贴一次 INVITE。交互式界面可完成配对、查看 peer 与状态；`quit`/`q` 退出时，若引擎由本次启动，会先让引擎走清理路径再退出。
 
-优雅离开：引擎正常停止（`quit`/`SIGINT`/`SIGTERM`）或显式 `disconnect`/`disconnect --all` 时，会在关闭链路前向每个已连接 peer 的已认证控制流各发一条 `GoingAway`（原因 `shutdown`/`disconnect`）。发送是尽力而为，单条上限 500 ms、整体约 2 s，失败只记日志，绝不阻止退出；这不是配对/连接超时。对端收到后立即关闭该会话并停止重连，`peers`/`status` 显示“对端已离线，可 invite 重新配对”或“对端已断开本连接，可 invite 重新配对”，可裸 `invite` 并在候选列表中显式选择重新配对，无需先手动 `disconnect`。对端崩溃/断网仍按 `Reconnecting` 处理；rc.8 及更早版本会忽略该消息，自动关闭只在双方均为本版本之后生效。
+优雅离开：引擎正常停止（`quit`/`SIGINT`/`SIGTERM`）或显式 `disconnect`/`disconnect --all` 时，会在关闭链路前向每个已连接 peer 的已认证控制流各发一条 `GoingAway`（原因 `shutdown`/`disconnect`）。发送是尽力而为，单条上限 500 ms、整体约 2 s，失败只记日志，绝不阻止退出；这不是配对/连接超时。对端收到后立即关闭该会话并停止重连（核心行为，不依赖 UI）。前台 `run` 的事件流会立即打印 `PeerLeft` 文案；交互菜单不订阅事件流，在下一次 `status`/`peers`/空行刷新时显示“对端已离线，可 invite 重新配对”或“对端已断开本连接，可 invite 重新配对”，可裸 `invite` 并在候选列表中显式选择重新配对，无需先手动 `disconnect`。对端崩溃/断网仍按 `Reconnecting` 处理；rc.8 及更早版本会忽略该消息，自动关闭只在双方均为本版本之后生效。
 
 也可以前台运行引擎；其余子命令都通过本地控制 socket 控制这个进程：
 

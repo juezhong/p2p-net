@@ -44,7 +44,7 @@ p2p-net> invite
 4. **状态与 UI**：
    - `PeerStatus` 增加可选字段（serde default，旧快照仍可解码）记录最近一次对端通告，例如 `remote_left: Option<GoingAwayReason>`。
    - `peers`/`status` 对 `Shutdown` 显示“已配置、当前未连接（对端已离线，可 invite 重新配对）”；对 `Disconnect` 显示“已配置、当前未连接（对端已断开本连接，可 invite 重新配对）”。仍保留 `peer <IP> (<显示名>)`。
-   - 新增一个可被 CLI 渲染的事件（例如 `Event::PeerLeft { peer, reason }`），让对端在事件流上立即看到“对端已离线/已断开，会话已自动关闭”，而不是只看到笼统的 `已关闭`。
+   - 新增一个可被 CLI 渲染的事件（例如 `Event::PeerLeft { peer, reason }`），让对端在事件流上立即看到“对端已离线/已断开，会话已自动关闭”，而不是只看到笼统的 `已关闭`。前台 `run` 的事件流立即渲染；交互菜单不订阅事件流，会在下一次 `status`/`peers`/空行刷新时反映自动关闭后的离线状态。
    - 本地 `disconnect`、新配对开始或重新连接成功时清除该标记。
 5. **边界**：
    - 只影响发送方自己的会话；恶意/异常已认证 peer 谎报离开最多关闭自己，不涉及信任升级。
@@ -64,7 +64,7 @@ p2p-net> invite
 
 ## 验收
 
-- 复现 rc.8 场景：B 正常 `quit` 后，所有与之连接的 peer 都收到通知并自动关闭该会话；A 的 `peers` 立即显示“对端已离线（可 invite 重新配对）”，无需手动 `disconnect`。
+- 复现 rc.8 场景：B 正常 `quit` 后，所有与之连接的 peer 都在已认证控制流上收到通知并自动关闭该会话（不依赖 UI）；前台 `run` 的事件流立即打印 `PeerLeft` 文案，交互菜单在下一次 `status`/`peers`/空行刷新时显示“对端已离线（可 invite 重新配对）”，无需手动 `disconnect`。
 - 对端主动 `disconnect` 时另一端同样自动关闭并显示相应原因；`disconnect --all` 对每个活动 peer 都生效。
 - 对端崩溃/断网仍然是 `Reconnecting`，没有被误判成离线；没有新增应用层超时。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿。

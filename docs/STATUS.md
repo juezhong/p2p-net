@@ -2,6 +2,17 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
 
+## 2026-12-03：rc.9 评审修复（`fix/rc9-review`，未发布）
+
+- 基线：集成分支 `feat/v0.1-rc9` @ `015c09c`（票 040/041/042 已合入）；本分支未推送、未发布；真实双机验收仍归票 015，不把本轮自动化算作双机验证。
+- 规格修复：
+  - 全部可邀请目标都在 `Pairing` 时，裸 `invite`/`QueryInviteCandidates` 不再提示裸 `disconnect`（该列表不含 `Pairing`）。错误改为提示用显式 `invite <IP>` 重新发起（actor 允许替换进行中的配对）或等待配对结束；混合状态同时保留断开活动会话与配对说明。`Pairing` 仍不是候选、也不进裸 `disconnect` 列表。
+  - 裸 `disconnect` 在活动会话之外补入 `StatusSnapshot::unpersisted_peers`（已连接但地址簿写盘失败）。快照只携带其地址、不携带会话状态，故明确标注“已连接但未持久化”；仍要求显式编号选择，不自动断开。
+- 标准修复：`resolve_target`（IP 优先 + 实时 `QueryStatus` + `names::resolve_peer_target`）与 rename 成功文案各收敛为单一共享实现；`GoingAwayReason` 中文文案由同一原因短语派生；`SessionState` 的 active / invite / legacy-invite / disconnectable 分类集中到 `net-core::domain`，actor 与交互菜单复用同一谓词；保留 `Command::CreateNewInvite` 旧客户端兼容路径（新 CLI 不使用）。
+- 文档：票 041 测试项改为“超长按 64 字符截断（与 039 一致）”；票 039 增补说明自票 041 起 `Roster.names` 只通告本机 hostname、第三方不再经 roster 学到其他 peer 名称；票 040/SPEC/README 明确自动关闭是核心行为，前台 `run` 事件流立即打印，交互菜单在下一次刷新时反映。
+- 自动化（Linux x86_64，先 `source ../env.sh`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **540**（net-core 单元 384、net-cli 单元 127、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 残余风险：交互菜单不订阅引擎事件流，`PeerLeft` 与自动关闭后的离线状态要等到下一次 `status`/`peers`/空行刷新才显示；这不影响会话已关闭并停止重连的核心行为，也无需为此引入新的流式/轮询架构。真实双机/三机验收仍未执行。
+
 ## 2026-12-03：票 042 断开/邀请显式候选选择（`feat/042-explicit-selection`，未发布）
 
 - 基线：集成分支 `feat/v0.1-rc9` @ `aa00bde`（含票 040/041）；实现分支 `feat/042-explicit-selection`，提交 `526c4ae`（core）、`aa04736`（CLI）。未推送、未创建 tag/Release；真实双机验收归票 015。
