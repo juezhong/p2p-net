@@ -34,3 +34,9 @@ LangString webview2Downloading ${LANG_ENGLISH} "Downloading WebView2 bootstrappe
 LangString webview2InstallError ${LANG_ENGLISH} "Error: Installing WebView2 failed with exit code $Webview2InstallExitCode"
 LangString webview2InstallSuccess ${LANG_ENGLISH} "WebView2 installed successfully"
 LangString deleteAppData ${LANG_ENGLISH} "Delete the application data"
+
+; p2p-net uninstall thorough cleanup (ticket 062, SPEC §18.8.5).
+LangString p2pnetThoroughCleanupPrompt ${LANG_ENGLISH} "Thorough cleanup (administrator required)$\n$\nRemove the p2p-net Wintun adapter. The shared Wintun driver is uninstalled only when no other product (WireGuard, Tailscale, ...) uses it. This needs one administrator prompt.$\n$\nApplication files are deleted either way. User data and the data-directory pointer are kept."
+LangString p2pnetCleanupFinished ${LANG_ENGLISH} "Thorough cleanup was requested. If another product still uses Wintun, the shared driver was kept on purpose.$\n$\nTo remove leftovers manually, open Device Manager and uninstall the 'P2PNet Tunnel' network adapter, or run pnputil /enum-drivers."
+LangString p2pnetCleanupNotRun ${LANG_ENGLISH} "The administrator prompt was cancelled or failed, so the Wintun adapter and shared driver were not removed. Application files are still deleted.$\n$\nTo clean up manually, open Device Manager and uninstall the 'P2PNet Tunnel' network adapter, or run pnputil /enum-drivers and remove the Wintun driver."
+LangString p2pnetCleanupSkipped ${LANG_ENGLISH} "Thorough cleanup was skipped. The Wintun adapter and shared driver remain.$\n$\nTo clean up manually, open Device Manager and uninstall the 'P2PNet Tunnel' network adapter, or run pnputil /enum-drivers and remove the Wintun driver."
