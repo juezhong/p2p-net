@@ -600,8 +600,10 @@ level = "info"        # error|warn|info|debug
 
 - 复用每条 peer 的已认证 managed QUIC 连接上的**双向流**；不新增数据通道，不使用 UDP 控制包，不破坏 DATAGRAM 数据面。
 - 每条消息一帧：长度前缀 + JSON；单帧上限 **64 KiB**；字段至少含 `version`、`msg_id`、`from`、`to`、`kind`。
+- `msg_id` 只需在**发送方引擎实例**内唯一：每次引擎启动生成随机实例标识（128 bit），形如 `"{virtual_ip}/{instance}-{counter}"`。重启后 `counter` 可从 1 重新开始，但实例部分不同，因此对端不会把新会话的消息误判为重放。`msg_id` 始终是不透明字符串，协议版本仍为 1；旧对端只做 `(from, msg_id)` 比较。
 - 接收任务随连接 generation 重建；连接重连后重新接受流；发送失败返回可重试错误。
-- 消息按 `(from, msg_id)` 去重，按 `session_id` 关联请求与响应；过期/重放消息丢弃并计数。
+- 消息按 `(from, msg_id)` 去重，按 `session_id` 关联请求与响应；过期/重放消息丢弃并计数（`introduction.replays`，`status --json`/`doctor` 可见；拒绝时以 DEBUG 记录 peer、`msg_id` 与累计数）。
+- 建立新的已认证控制通道（新的会话/配对）时，清理该 peer 的旧 `(from, msg_id)` 去重记录。这仅是对实例唯一 ID 的防御性补充，不替代随机会话实例标识。
 
 #### 9.6.2 消息类型
 
@@ -614,6 +616,8 @@ level = "info"        # error|warn|info|debug
 | `PairReject`（可选） | `from, to, session_id, reason` | 目标拒绝、校验失败，或介绍人无路径时由介绍人代发。接收方按 `(channel_from, session_id)` 关联，不以 `from` 关联。 |
 | `AddressReservation` | `state, inviter, assigned, nonce, roster, epoch, origin, ttl` | 配置阶段地址预留广播；只让成员/owner 跳过地址，不建立成员、不修改 roster、不转发数据。按 `(inviter, assigned, nonce)` 去重，忽略旧 epoch，`Released` 为墓碑；`ttl` 是跳数（默认 1），不是过期时间。 |
 | `GoingAway` | `from, to, reason: shutdown｜disconnect`（票 040） | 发送方优雅离开本会话。只走直连已认证控制流：`is_forwardable() == false`、`session_id() == None`，不经介绍人转发、不承载业务数据。接收方校验 `channel_from == from`、`to == 本机`、发送方为已配置 peer/已知会话后，立即移除 link/控制通道/队列并置 `Closed`，记录 `remote_left`；不写配置/预留，不改 roster/信任。新代码缺少 `reason` 时按 `shutdown` 解码；旧代码收到该变体按 malformed 丢弃并计数。 |
+
+表中所有消息共享 §9.6.1 的信封；`msg_id` 的唯一性范围是发送方引擎实例，不是全局唯一，也不要求跨进程或跨重启可预测。接收方的去重只应把“同一实例、同一 `msg_id`”视为重放；新实例（重启）重置计数器是合法的。
 
 #### 9.6.3 自动建链流程
 

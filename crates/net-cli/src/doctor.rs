@@ -186,6 +186,7 @@ pub fn diagnose(env: &DoctorEnv) -> Report {
         daemon_check(env),
         datagram_check(env),
         control_channel_check(env),
+        control_replay_check(env),
     ];
     let exit_code = checks
         .iter()
@@ -394,6 +395,27 @@ fn control_channel_check(env: &DoctorEnv) -> Check {
             result: CheckResult::Info,
             detail: "部分已连接 peer 没有控制通道；介绍配对不可用，数据面不受影响".to_string(),
         }
+    }
+}
+
+/// Surface replay drops: a legitimate control message silently rejected as a
+/// replay was the rc.9 restart bug fixed by ticket 044.
+fn control_replay_check(env: &DoctorEnv) -> Check {
+    const LABEL: &str = "控制重放";
+    match &env.daemon {
+        DaemonProbe::Snapshot(snapshot) => Check {
+            label: LABEL,
+            result: CheckResult::Info,
+            detail: format!(
+                "introduction.replays={}（已丢弃 {} 条重放控制消息）",
+                snapshot.introduction.replays, snapshot.introduction.replays
+            ),
+        },
+        _ => Check {
+            label: LABEL,
+            result: CheckResult::Info,
+            detail: "需运行中的引擎才能读取重放计数".to_string(),
+        },
     }
 }
 
@@ -611,6 +633,23 @@ mod tests {
             .any(|(label, result, detail)| *label == "DATAGRAM"
                 && *result == CheckResult::Pass
                 && detail.contains("1160")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_counts_are_visible_in_the_report() {
+        let dir = unique_dir("replay");
+        let mut snapshot = snapshot(SessionState::Connected, 1160);
+        snapshot.introduction.replays = 3;
+        let env = env(&dir, "0000000000001000", DaemonProbe::Snapshot(snapshot));
+        let report = diagnose(&env);
+        let check = report
+            .checks
+            .iter()
+            .find(|check| check.label == "控制重放")
+            .expect("a control replay check is always present");
+        assert_eq!(check.result, CheckResult::Info);
+        assert!(check.detail.contains("replays=3"), "{}", check.detail);
         let _ = fs::remove_dir_all(&dir);
     }
 
