@@ -18,8 +18,11 @@ pub mod config_store;
 pub mod control;
 pub mod credential;
 pub mod domain;
+/// Embedded engine facade shared by the Windows engine and GUI (SPEC §18.4).
+pub mod embedded;
 pub mod engine;
 pub mod error;
+pub(crate) mod event;
 pub mod introduction;
 pub mod io;
 #[cfg(any(test, feature = "test-util"))]

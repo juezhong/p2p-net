@@ -22,6 +22,7 @@ use tracing::{info, warn};
 use crate::config::{NetworkConfig, VirtualIp, MIN_MTU};
 use crate::domain::{Event, GoingAwayReason, SessionState};
 use crate::error::{NetError, TransportError, TunError};
+use crate::event::EventEmitter;
 use crate::io::{PacketSink, PacketSource};
 use crate::link::{effective_mtu, LinkError, LinkState, LinkStats, PacketLink, SendError};
 use crate::packet::{build_icmp_frag_needed, parse_ipv4, Ipv4Header};
@@ -66,7 +67,7 @@ pub struct DataPlaneHandle {
 struct DataPlaneShared {
     config: NetworkConfig,
     sink: Arc<dyn PacketSink>,
-    events: broadcast::Sender<Event>,
+    events: EventEmitter,
     peers: Mutex<HashMap<VirtualIp, PeerRuntime>>,
     /// Addresses that belong to the address book (configured peers, active
     /// reservations, and every peer that ever entered the data plane).
@@ -280,11 +281,26 @@ impl DataPlaneHandle {
 /// Start the data plane. The returned handle is the only control surface; the
 /// ingress task keeps running until [`DataPlaneHandle::shutdown`] or a fatal
 /// TUN failure.
+///
+/// The raw event sender keeps the Linux CLI's event channel unchanged. The
+/// embedded engine uses [`spawn_data_plane_with_emitter`] so data-plane events
+/// also receive sequence numbers (SPEC §18.4.3).
 pub fn spawn_data_plane(
     config: &NetworkConfig,
     source: Box<dyn PacketSource>,
     sink: Arc<dyn PacketSink>,
     events: broadcast::Sender<Event>,
+) -> DataPlaneHandle {
+    spawn_data_plane_with_emitter(config, source, sink, EventEmitter::raw(events))
+}
+
+/// Start the data plane with a pre-built emitter (raw plus optional sequenced
+/// channel).
+pub(crate) fn spawn_data_plane_with_emitter(
+    config: &NetworkConfig,
+    source: Box<dyn PacketSource>,
+    sink: Arc<dyn PacketSink>,
+    events: EventEmitter,
 ) -> DataPlaneHandle {
     let (stop, _stop_rx) = watch::channel(false);
     let known_addresses = config.peers.iter().map(|peer| peer.virtual_ip).collect();
@@ -472,7 +488,7 @@ struct PeerContext {
     reconnect: Arc<Mutex<ReconnectPhase>>,
     alive: Arc<AtomicBool>,
     sink: Arc<dyn PacketSink>,
-    events: broadcast::Sender<Event>,
+    events: EventEmitter,
     config_mtu: u16,
 }
 
@@ -944,8 +960,8 @@ fn generation_of(state: LinkState) -> u64 {
     }
 }
 
-fn send_event(events: &broadcast::Sender<Event>, event: Event) {
-    let _ = events.send(event);
+fn send_event(events: &EventEmitter, event: Event) {
+    events.send(event);
 }
 
 #[cfg(test)]
