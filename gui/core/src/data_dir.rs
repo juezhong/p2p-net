@@ -95,7 +95,9 @@ pub fn check_path_shape(raw: &str) -> Result<(), DataDirError> {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/');
-    let unix_absolute = text.starts_with('/');
+    // On Windows `/foo` is drive-relative, not absolute; only accept it on
+    // Unix hosts (used by the Linux tests and future non-Windows frontends).
+    let unix_absolute = !cfg!(windows) && text.starts_with('/');
 
     if drive_absolute {
         let rest = &text[3..];
@@ -299,15 +301,18 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn accepts_absolute_windows_and_unix_paths() {
-        for path in [
-            r"C:\Users\alice\p2p-net data",
-            "D:/数据 目录",
-            r"c:\data",
-            "/tmp/p2p-net",
-            "/home/用户/数据",
-        ] {
+    fn accepts_absolute_paths_for_the_host_platform() {
+        for path in [r"C:\Users\alice\p2p-net data", "D:/数据 目录", r"c:\data"] {
             check_path_shape(path).unwrap_or_else(|error| panic!("{path}: {error:?}"));
+        }
+        #[cfg(not(windows))]
+        for path in ["/tmp/p2p-net", "/home/用户/数据"] {
+            check_path_shape(path).unwrap_or_else(|error| panic!("{path}: {error:?}"));
+        }
+        #[cfg(windows)]
+        {
+            let error = check_path_shape("/tmp/p2p-net").expect_err("drive-relative");
+            assert_eq!(error.code(), CODE_NOT_ABSOLUTE);
         }
     }
 
@@ -323,12 +328,14 @@ mod tests {
 
     #[test]
     fn rejects_drive_and_filesystem_roots() {
-        for path in [r"C:\", "C:/", "C:\\\\", "/", "//".trim_start_matches('/')] {
-            if path.is_empty() {
-                continue;
-            }
+        for path in [r"C:\", "C:/", "C:\\\\"] {
             let error = check_path_shape(path).expect_err(path);
             assert_eq!(error.code(), CODE_DRIVE_ROOT, "{path}");
+        }
+        #[cfg(not(windows))]
+        {
+            let error = check_path_shape("/").expect_err("root");
+            assert_eq!(error.code(), CODE_DRIVE_ROOT);
         }
     }
 
@@ -376,11 +383,10 @@ mod tests {
 
     #[test]
     fn rejects_a_reparse_ancestor() {
-        // Unix-style components so the ancestor walk is exercised on Linux.
-        let fs = FakeFs::new()
-            .with_reparse("/data")
-            .with_dir("/data/p2p-net");
-        let error = validate_data_dir("/data/p2p-net", &fs).expect_err("ancestor reparse");
+        // Components so the ancestor walk is exercised on the host platform.
+        let (parent, target) = ancestor_paths();
+        let fs = FakeFs::new().with_reparse(parent).with_dir(target);
+        let error = validate_data_dir(target, &fs).expect_err("ancestor reparse");
         assert_eq!(error.code(), CODE_REPARSE);
     }
 
@@ -409,6 +415,16 @@ mod tests {
         let fs = FakeFs::new().fail_metadata(std::io::ErrorKind::PermissionDenied);
         let error = validate_data_dir(r"C:\data\p2p-net", &fs).expect_err("metadata");
         assert_eq!(error.code(), CODE_INACCESSIBLE);
+    }
+
+    #[cfg(windows)]
+    fn ancestor_paths() -> (&'static str, &'static str) {
+        (r"C:\data", r"C:\data\p2p-net")
+    }
+
+    #[cfg(not(windows))]
+    fn ancestor_paths() -> (&'static str, &'static str) {
+        ("/data", "/data/p2p-net")
     }
 
     #[test]
