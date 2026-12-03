@@ -86,7 +86,8 @@ mod tests {
             config_path: None,
             reservations: Vec::new(),
             reservation_error: None,
-            drop_unknown_destination: 0,
+            drop_unknown_address: 0,
+            drop_peer_offline: 0,
             drop_invalid: 0,
             introduction: IntroductionStatus::default(),
         }

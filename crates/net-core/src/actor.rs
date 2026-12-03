@@ -315,8 +315,14 @@ pub struct StatusSnapshot {
     /// reservations" (ticket 033).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reservation_error: Option<String>,
-    /// Data-plane-wide count of packets with no known destination.
-    pub drop_unknown_destination: u64,
+    /// Data-plane-wide count of packets whose destination is not in the
+    /// address book (ticket 046).
+    #[serde(default)]
+    pub drop_unknown_address: u64,
+    /// Data-plane-wide count of packets to a known peer address that has no
+    /// active session (ticket 046).
+    #[serde(default)]
+    pub drop_peer_offline: u64,
     /// Data-plane-wide count of malformed packets (SPEC §5.3).
     #[serde(default)]
     pub drop_invalid: u64,
@@ -440,6 +446,15 @@ impl ActorHandle {
             None => (ReservationBook::new(), None),
         };
         let reservations_synced = reservation_path.is_none();
+        // Seed drop classification with the committed address book and every
+        // active reservation, so pings to a known-but-offline address are
+        // reported as peer-offline drops from the first packet (ticket 046).
+        for peer in &config.peers {
+            data_plane.remember_address(peer.virtual_ip);
+        }
+        for peer in reservations.active_assigned() {
+            data_plane.remember_address(peer);
+        }
         let actor = Actor {
             config,
             hostname: hostname.and_then(|name| crate::sys::sanitize_display_name(&name)),
@@ -890,6 +905,7 @@ impl Actor {
                 message = self.commands.recv() => match message {
                     Some(ActorMessage::Execute { command, reply }) => {
                         self.handle_command(command, reply).await;
+                        self.sync_known_addresses();
                     }
                     Some(ActorMessage::Shutdown { reply }) => {
                         self.shutdown_engine().await;
@@ -904,6 +920,7 @@ impl Actor {
                 feedback = self.feedback_rx.recv() => {
                     if let Some(feedback) = feedback {
                         self.handle_feedback(feedback).await;
+                        self.sync_known_addresses();
                     }
                 }
                 event = self.engine_events.recv() => match event {
@@ -3924,6 +3941,30 @@ impl Actor {
         }
     }
 
+    /// Keep the data plane's drop-classification address book current
+    /// (ticket 046).
+    ///
+    /// Configured peers, active reservations and addresses advertised in
+    /// validated rosters count as known. The data plane never resolves a
+    /// destination against this set for forwarding; it only separates
+    /// "unknown address" from "known peer with no active session".
+    fn sync_known_addresses(&self) {
+        let Some(plane) = self.data_plane.as_ref() else {
+            return;
+        };
+        for peer in &self.config.peers {
+            plane.remember_address(peer.virtual_ip);
+        }
+        for peer in self.reservations.active_assigned() {
+            plane.remember_address(peer);
+        }
+        for roster in self.rosters.values() {
+            for peer in roster {
+                plane.remember_address(*peer);
+            }
+        }
+    }
+
     fn status(&self) -> StatusSnapshot {
         let peers = self
             .config
@@ -3994,10 +4035,15 @@ impl Actor {
             config_path: self.config_path.clone(),
             reservations,
             reservation_error: self.reservation_error.clone(),
-            drop_unknown_destination: self
+            drop_unknown_address: self
                 .data_plane
                 .as_ref()
-                .map(DataPlaneHandle::drop_unknown_destination)
+                .map(DataPlaneHandle::drop_unknown_address)
+                .unwrap_or(0),
+            drop_peer_offline: self
+                .data_plane
+                .as_ref()
+                .map(DataPlaneHandle::drop_peer_offline)
                 .unwrap_or(0),
             drop_invalid: self
                 .data_plane
@@ -5807,7 +5853,8 @@ level = "debug"
         assert_eq!(status.peers[0].state, SessionState::Idle);
         assert_eq!(status.peers[0].generation, None);
         assert_eq!(status.peers[0].rtt_ms, None);
-        assert_eq!(status.drop_unknown_destination, 0);
+        assert_eq!(status.drop_unknown_address, 0);
+        assert_eq!(status.drop_peer_offline, 0);
         assert_eq!(status.drop_invalid, 0);
 
         let json = serde_json::to_string(&status).expect("snapshot is serializable");
@@ -6870,6 +6917,34 @@ level = "debug"
             serde_json::from_value(legacy).expect("old snapshot without the fields decodes");
         assert_eq!(decoded.peers[0].display_name, None);
         assert_eq!(decoded.peers[0].remote_left, None);
+    }
+
+    #[test]
+    fn old_status_json_with_the_lumped_drop_counter_still_deserializes() {
+        let (actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let mut legacy = serde_json::to_value(actor.status()).expect("serialize status");
+        let object = legacy.as_object_mut().expect("snapshot object");
+        object.remove("drop_unknown_address");
+        object.remove("drop_peer_offline");
+        object.insert(
+            "drop_unknown_destination".to_string(),
+            serde_json::json!(17),
+        );
+        legacy["peers"][0]["stats"]
+            .as_object_mut()
+            .expect("stats object")
+            .insert("drop_unknown_destination".to_string(), serde_json::json!(3));
+
+        let decoded: StatusSnapshot =
+            serde_json::from_value(legacy).expect("pre-ticket-046 snapshot decodes");
+        assert_eq!(
+            decoded.drop_unknown_address, 0,
+            "a missing split counter defaults to zero"
+        );
+        assert_eq!(
+            decoded.drop_peer_offline, 0,
+            "a missing split counter defaults to zero"
+        );
     }
 
     fn ipv4_packet(source: VirtualIp, destination: VirtualIp, payload_len: usize) -> bytes::Bytes {
