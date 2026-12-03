@@ -57,3 +57,11 @@ Get-DnsClientServerAddress
 ## 备注
 
 - 本票可能暴露 `p2p-sdk` 的 Windows 行为问题；若需要修改 SDK，按跨仓规则在 `p2p-sdk` 立票，本仓库只升级 rev。
+
+## Resolution（源码与 headless harness 完成；真机验收未执行，状态保持 open）
+
+- 分支 `feat/056-windows-first-e2e`（基于 `feat/windows-v0.2` tip `830628e`）；提交见分支日志。
+- 引擎：`net-engine` 在 Windows 上选择真实 `net_core::tun::WintunProvider`（ticket 054/055 已完成，本票复核无占位）。UAC 后 preflight 扩展为：令牌提升 → `wintun.dll` SHA256 + 强制加载（Authenticode `verify_binary_signature`）→ 残留适配器名称+确定性 GUID/活会话探测 → Administrators 成员资格（路由权限非破坏性代理）→ 数据/配置/日志目录可写；失败发 `fatal`、退出 11。
+- Harness：隐藏的 `headless-e2e`（`--features test-tun`，非发布）复用真实管道协议与 `FileConfigApi`/`Engine` 命令面，支持创建/加入配置、离线/在线 `Reserve`/`ReserveAck`、`QueryInviteCandidates`、`Pair` 的 INVITE/REPLY、事件打印与 `stop`；另提供 `--smoke`（mock TUN、无真实对端）供 Windows CI 验证命令链路。运行命令与证据模板见 `docs/STATUS.md` 的票 056 条目。
+- 自动化：Linux `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；Windows GNU 代理 `cargo clippy -p net-engine --target x86_64-pc-windows-gnu --features test-tun --all-targets -- -D warnings` 与 `cargo clippy -p net-core --target x86_64-pc-windows-gnu -- -D warnings` 通过（仅编译，未运行）。
+- **验收框保持未勾选**：真实 Win10/11 x64、真实 UAC、真实 Wintun、真实 Linux v0.1.0 双向配对、ping/TCP/UDP、MTU 1160、路由/DNS 不变、崩溃残留清理、无中继回退均未执行；CI/mock 不替代真机证据。最终 21 项归票 063。
