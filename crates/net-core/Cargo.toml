@@ -21,6 +21,9 @@ p2p-sdk.workspace = true
 quinn.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# UUIDv5 derivation for the deterministic Wintun adapter GUID (SPEC §18.5.2).
+# The policy itself is platform-neutral and tested on Linux too.
+sha1.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
@@ -36,6 +39,10 @@ tun.workspace = true
 
 # Real Windows equivalents for the platform shims (ticket 052).
 [target.'cfg(windows)'.dependencies]
+# Wintun adapter/session/ring management (ticket 054, SPEC §18.5.1).
+wintun-bindings.workspace = true
+# Runtime SHA256 check of the shipped wintun.dll.
+sha2.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]

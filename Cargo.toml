@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/net-core", "crates/net-cli"]
+members = ["crates/net-core", "crates/net-cli", "crates/net-engine"]
 
 [workspace.package]
 version = "0.1.0"
@@ -40,12 +40,26 @@ quinn = "0.11"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 tun = "0.7"
+sha1 = "0.10"
+sha2 = "0.10"
+# Wintun is the v0.2 Windows L3 backend (SPEC §18.5.1). The exact patch release
+# is pinned because the DLL hash and the safe wrapper's session semantics are
+# part of this ticket's contract; `async` supplies `AsyncSession`, and
+# `verify_binary_signature` checks Authenticode signer WireGuard LLC.
+wintun-bindings = { version = "=0.7.40", features = [
+    "async",
+    "verify_binary_signature",
+] }
 # Windows-only system APIs for the platform shims (ticket 052): the real
 # hostname and CSPRNG equivalents. `cfg(windows)` dependencies only, so the
 # Linux workspace never builds this crate.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Security_Cryptography",
+    "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
 ] }
 
