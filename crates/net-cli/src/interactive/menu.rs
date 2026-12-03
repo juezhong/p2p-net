@@ -95,7 +95,7 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         usage: "invite [IP]",
-        description: "生成连接 INVITE（复用配置或已确认预留地址，不分配新地址）",
+        description: "优先复用活跃预留；没有预留时列出已配置成员；不分配新地址",
     },
     CommandEntry {
         usage: "join",

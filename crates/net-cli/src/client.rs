@@ -395,7 +395,7 @@ pub(crate) fn peers_report(snapshot: &StatusSnapshot) -> String {
     } else {
         output.push_str(&format!("已持久化 peer: {}\n", snapshot.peers.len()));
         for peer in &snapshot.peers {
-            output.push_str(&peer_line(peer));
+            output.push_str(&peer_state_line(peer));
             output.push('\n');
         }
     }
@@ -476,17 +476,36 @@ fn peer_details(peer: &PeerStatus) -> String {
     line
 }
 
-fn peer_line(peer: &PeerStatus) -> String {
+/// `peer 10.77.0.2` or `peer 10.77.0.2 (fedora-vm)`.
+///
+/// Ticket 039: the name is display-only and may collide; the IP is always
+/// kept so the line is still unambiguous.
+fn peer_headline(peer: &PeerStatus) -> String {
+    match peer.display_name.as_deref() {
+        Some(name) if !name.is_empty() => format!("peer {} ({name})", peer.peer),
+        _ => format!("peer {}", peer.peer),
+    }
+}
+
+/// The headline + session-state text shared by `peers` and `status`.
+///
+/// Ticket 038 keeps “已配置、当前未连接（可 invite 重新配对）” for a configured
+/// idle peer; ticket 039 keeps `peer <IP> (<name>)` in front. `status` appends
+/// its counters after this line, so this helper never includes them.
+fn peer_state_line(peer: &PeerStatus) -> String {
+    let headline = peer_headline(peer);
+    if peer.state == SessionState::Idle {
+        return format!("{headline}: 已配置、当前未连接（可 invite 重新配对）");
+    }
     if peer.state != SessionState::Connected {
         return format!(
-            "peer {}: 未连接/未信任（{}）",
-            peer.peer,
+            "{headline}: 已配置、当前未连接（{}）",
             session_state_zh(peer.state)
         );
     }
     format!(
-        "peer {}: 已连接{}（{}）",
-        peer.peer,
+        "{headline}: {}{}（{}）",
+        session_state_zh(peer.state),
         peer_details(peer),
         origin_zh(peer)
     )
@@ -599,13 +618,7 @@ pub(crate) fn print_status(snapshot: &StatusSnapshot) {
         snapshot.drop_unknown_destination, snapshot.drop_invalid
     );
     for peer in &snapshot.peers {
-        println!(
-            "peer {}: {}{}（{}）",
-            peer.peer,
-            session_state_zh(peer.state),
-            peer_details(peer),
-            origin_zh(peer)
-        );
+        println!("{}", peer_state_line(peer));
         println!(
             "  发送 {} 包/{} 字节，接收 {} 包/{} 字节",
             peer.stats.sent_packets,
@@ -664,6 +677,7 @@ mod tests {
                     origin: net_core::domain::PairingOrigin::Manual,
                     introduced_by: None,
                     control_available: false,
+                    display_name: None,
                 },
                 PeerStatus {
                     peer: vip("10.77.0.3"),
@@ -674,6 +688,7 @@ mod tests {
                     origin: net_core::domain::PairingOrigin::Manual,
                     introduced_by: None,
                     control_available: false,
+                    display_name: None,
                 },
             ],
             unpersisted_peers: Vec::new(),
@@ -684,6 +699,21 @@ mod tests {
             drop_invalid: 9,
             introduction: net_core::actor::IntroductionStatus::default(),
         }
+    }
+
+    #[test]
+    fn peers_report_renders_a_display_name_next_to_the_ip() {
+        let mut snapshot = snapshot();
+        snapshot.peers[0].display_name = Some("fedora-vm".to_string());
+        let report = peers_report(&snapshot);
+        assert!(
+            report.contains("peer 10.77.0.2 (fedora-vm): 已连接"),
+            "a learned name is shown next to the IP: {report}"
+        );
+        assert!(
+            report.contains("peer 10.77.0.3: 已配置、当前未连接"),
+            "a peer without a name keeps the plain IP form and ticket 038 wording: {report}"
+        );
     }
 
     #[test]
@@ -857,16 +887,22 @@ mod tests {
     }
 
     #[test]
-    fn peers_report_marks_every_non_connected_peer_as_untrusted() {
+    fn peers_report_marks_every_non_connected_peer_as_configured_and_reinvitable() {
         let report = peers_report(&snapshot());
         assert!(report.contains("peer 10.77.0.2: 已连接"), "{report}");
         assert!(report.contains("generation=3"), "{report}");
-        assert!(report.contains("未连接/未信任"), "{report}");
+        assert!(
+            report.contains("已配置、当前未连接（可 invite 重新配对）"),
+            "{report}"
+        );
         let unconnected = report
             .lines()
             .find(|line| line.contains("10.77.0.3"))
             .expect("idle peer is listed");
-        assert!(unconnected.contains("未连接/未信任（空闲）"), "{report}");
+        assert!(
+            unconnected.contains("已配置、当前未连接（可 invite 重新配对）"),
+            "{report}"
+        );
         assert!(!unconnected.contains("已连接"), "{report}");
     }
 

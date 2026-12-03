@@ -571,6 +571,7 @@ mod tests {
                 origin: net_core::domain::PairingOrigin::Manual,
                 introduced_by: None,
                 control_available: false,
+                display_name: None,
             }],
             unpersisted_peers: Vec::new(),
             config_path: None,

@@ -22,7 +22,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
 use crate::actor::StatusSnapshot;
-use crate::domain::{Command, Event};
+use crate::domain::{Command, Event, InviteCandidate};
 use crate::error::NetError;
 use crate::sys::effective_uid;
 
@@ -32,6 +32,22 @@ pub const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
 pub const CONTROL_DIR_MODE: u32 = 0o700;
 /// Permission bits for the control socket itself.
 pub const CONTROL_SOCKET_MODE: u32 = 0o600;
+
+/// Prefix of the internal error produced when a request cannot be decoded.
+///
+/// An older engine that does not know a newer [`Command`] variant fails while
+/// deserializing the request instead of returning a typed error. Clients can
+/// recognise that case and suggest upgrading instead of showing the raw decode
+/// error.
+const INVALID_REQUEST_PREFIX: &str = "invalid control request:";
+
+/// Whether `error` means the engine could not decode the request at all.
+///
+/// This is how an engine answers a [`Command`] variant it does not know (for
+/// example an older engine receiving `QueryInviteCandidates`).
+pub fn is_unsupported_request(error: &NetError) -> bool {
+    matches!(error, NetError::Internal(message) if message.starts_with(INVALID_REQUEST_PREFIX))
+}
 
 /// One command sent by a CLI client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +74,12 @@ pub struct ControlResponse {
     pub error: Option<NetError>,
     /// Status snapshot, only for `QueryStatus`.
     pub status: Option<StatusSnapshot>,
+    /// Invite candidates, only for `QueryInviteCandidates` (ticket 038).
+    ///
+    /// Omitted for every other command so existing responses stay
+    /// byte-for-byte stable and older clients keep decoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_candidates: Option<Vec<InviteCandidate>>,
 }
 
 impl ControlResponse {
@@ -68,6 +90,7 @@ impl ControlResponse {
             events,
             error: None,
             status,
+            invite_candidates: None,
         }
     }
 
@@ -78,6 +101,7 @@ impl ControlResponse {
             events: Vec::new(),
             error: Some(error),
             status: None,
+            invite_candidates: None,
         }
     }
 }
@@ -383,7 +407,7 @@ async fn handle_connection<H: ControlHandler>(stream: UnixStream, handler: Arc<H
         Ok(Some(line)) => match serde_json::from_slice::<ControlRequest>(&line) {
             Ok(request) => handler.handle(request).await,
             Err(err) => ControlResponse::failure(NetError::Internal(format!(
-                "invalid control request: {err}"
+                "{INVALID_REQUEST_PREFIX} {err}"
             ))),
         },
         Ok(None) => return,
@@ -448,8 +472,9 @@ mod tests {
     use super::*;
     use crate::actor::{PeerStatus, StatusSnapshot};
     use crate::config::VirtualIp;
-    use crate::domain::EngineState;
+    use crate::domain::{EngineState, InviteCandidateKind, SessionState};
     use crate::link::LinkStats;
+    use crate::reservation::ReservationState;
     use serde_json::json;
     use std::time::Duration;
 
@@ -501,6 +526,7 @@ mod tests {
                 origin: crate::domain::PairingOrigin::Manual,
                 introduced_by: None,
                 control_available: false,
+                display_name: None,
             }],
             unpersisted_peers: Vec::new(),
             config_path: None,
@@ -538,6 +564,61 @@ mod tests {
             serde_json::to_vec(&ControlRequest::new(command)).expect("request serializes");
         line.push(b'\n');
         request(path, &line).await
+    }
+
+    #[test]
+    fn unsupported_request_detection_covers_only_decode_failures() {
+        assert!(is_unsupported_request(&NetError::Internal(
+            "invalid control request: unknown variant `query_invite_candidates`".to_string()
+        )));
+        assert!(!is_unsupported_request(&NetError::Internal(
+            "engine actor stopped".to_string()
+        )));
+        assert!(!is_unsupported_request(&NetError::Config(
+            crate::error::ConfigError::Reservation("no candidates".to_string())
+        )));
+    }
+
+    #[test]
+    fn invite_candidate_responses_are_additive_and_optional() {
+        let response = ControlResponse {
+            ok: true,
+            events: Vec::new(),
+            error: None,
+            status: None,
+            invite_candidates: Some(vec![InviteCandidate {
+                peer: vip("10.77.0.2"),
+                kind: InviteCandidateKind::Reservation,
+                reservation: Some(ReservationState::Acknowledged),
+                session: SessionState::Idle,
+                label: Some("fedora-vm".to_string()),
+            }]),
+        };
+        let value = serde_json::to_value(&response).expect("response serializes");
+        assert_eq!(value["invite_candidates"][0]["peer"], "10.77.0.2");
+        assert_eq!(value["invite_candidates"][0]["kind"], "reservation");
+        assert_eq!(
+            serde_json::from_value::<ControlResponse>(value).expect("response decodes"),
+            response
+        );
+
+        // Older responses without the field keep decoding, and ordinary
+        // responses omit it.
+        let legacy: ControlResponse = serde_json::from_value(json!({
+            "ok": true,
+            "events": [],
+            "error": null,
+            "status": null
+        }))
+        .expect("legacy response decodes");
+        assert!(legacy.invite_candidates.is_none());
+
+        let ordinary = ControlResponse::success(Vec::new(), None);
+        let value = serde_json::to_value(ordinary).expect("ordinary response serializes");
+        assert!(
+            value.get("invite_candidates").is_none(),
+            "empty candidate sets must be omitted: {value}"
+        );
     }
 
     #[tokio::test]

@@ -132,6 +132,44 @@ pub enum Command {
     DisconnectAll,
     /// Ask the engine for a status snapshot.
     QueryStatus,
+    /// Read-only `invite` candidate query (ticket 038).
+    ///
+    /// The actor resolves the same candidates a bare `invite` would use:
+    /// active local `Acknowledged` reservations when any exist, otherwise the
+    /// configured peers. It never allocates, writes a file or starts a session.
+    QueryInviteCandidates,
+}
+
+/// Where an `invite` candidate comes from (ticket 038).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteCandidateKind {
+    /// An active local `Acknowledged` reservation; the address is not a
+    /// persisted peer yet.
+    Reservation,
+    /// A peer already present in `config.peers`, including connected ones.
+    ConfiguredPeer,
+}
+
+/// One address a bare `invite` may reuse (ticket 038).
+///
+/// Read-only: it carries no credential or SDK INVITE text. The CLI displays
+/// and selects from these values, then asks the actor to start the pairing via
+/// `Pair { peer, CreateInvite }` so the choice is revalidated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteCandidate {
+    /// Reusable virtual address.
+    pub peer: VirtualIp,
+    /// Reservation or persisted configured peer.
+    pub kind: InviteCandidateKind,
+    /// Reservation state when `kind` is `reservation`; omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation: Option<ReservationState>,
+    /// Current session state for this address.
+    pub session: SessionState,
+    /// Display name from `PeerConfig.label`; omitted when empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// One step of the manual pairing flow (SPEC §9.1).
@@ -495,6 +533,54 @@ mod tests {
     }
 
     #[test]
+    fn query_invite_candidates_command_is_stable_and_roundtrips() {
+        let command = Command::QueryInviteCandidates;
+        assert_eq!(
+            serde_json::to_value(&command).unwrap(),
+            json!({"type": "query_invite_candidates"})
+        );
+        let json = serde_json::to_string(&command).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), command);
+    }
+
+    #[test]
+    fn invite_candidate_json_fields_are_stable() {
+        let reservation = InviteCandidate {
+            peer: ip("10.77.0.2"),
+            kind: InviteCandidateKind::Reservation,
+            reservation: Some(ReservationState::Acknowledged),
+            session: SessionState::Idle,
+            label: Some("fedora-vm".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_value(&reservation).unwrap(),
+            json!({
+                "peer": "10.77.0.2",
+                "kind": "reservation",
+                "reservation": "acknowledged",
+                "session": "idle",
+                "label": "fedora-vm"
+            })
+        );
+
+        let configured = InviteCandidate {
+            peer: ip("10.77.0.3"),
+            kind: InviteCandidateKind::ConfiguredPeer,
+            reservation: None,
+            session: SessionState::Connected,
+            label: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&configured).unwrap(),
+            json!({
+                "peer": "10.77.0.3",
+                "kind": "configured_peer",
+                "session": "connected"
+            })
+        );
+    }
+
+    #[test]
     fn commands_roundtrip() {
         let commands = vec![
             Command::Start,
@@ -507,6 +593,7 @@ mod tests {
             },
             Command::DisconnectAll,
             Command::QueryStatus,
+            Command::QueryInviteCandidates,
             Command::Reserve,
             Command::ReserveNew,
             Command::ReserveAck {
