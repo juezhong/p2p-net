@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use net_core::config::VirtualIp;
+use net_core::error::{NetError, PairingError};
 use net_core::introduction::{ControlBody, ControlMessage, ControlTransport};
 use net_core::link::PacketLink;
 use net_core::pairing::Pairing;
@@ -109,6 +110,79 @@ async fn loopback_pairing_establishes_bidirectional_datagrams() {
     })
     .await
     .expect("loopback pairing must finish within 60 s");
+}
+
+/// Envelope/base64/peer errors must not destroy the creator's one-time state:
+/// the corrected REPLY is still accepted (ticket 031).
+#[tokio::test]
+async fn envelope_errors_keep_the_creator_retryable() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let bind: SocketAddr = "127.0.0.1:0".parse().expect("loopback bind");
+        let creator_ip = ip("10.77.0.1");
+        let joiner_ip = ip("10.77.0.2");
+
+        let (mut creator, invite) = Pairing::create_with(joiner_ip, creator_ip, &[bind], &[])
+            .await
+            .expect("creator generates INVITE");
+        let (_joiner, reply) = Pairing::join_with(&invite, creator_ip, joiner_ip, &[bind], &[])
+            .await
+            .expect("joiner accepts INVITE and generates REPLY");
+
+        // No envelope prefix.
+        assert!(creator.submit_reply("p2pnet1:garbage").is_err());
+        // A well-formed envelope naming another peer.
+        let foreign = net_core::pairing::encode_pairing_text("whatever", ip("10.77.0.9"));
+        assert!(creator.submit_reply(&foreign).is_err());
+
+        // These failures never reached the SDK, so the corrected REPLY still
+        // completes the creator side without regenerating the INVITE.
+        creator
+            .submit_reply(&reply)
+            .expect("corrected REPLY accepted");
+    })
+    .await
+    .expect("REPLY retry loopback must finish within 60 s");
+}
+
+/// Once the SDK rejects a REPLY it has consumed the one-time creator state, so
+/// the same INVITE can never be retried; the user must generate a fresh one.
+#[tokio::test]
+async fn sdk_rejected_reply_consumes_the_invite_and_requires_a_fresh_one() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let bind: SocketAddr = "127.0.0.1:0".parse().expect("loopback bind");
+        let creator_ip = ip("10.77.0.1");
+        let joiner_ip = ip("10.77.0.2");
+
+        let (mut creator, invite) = Pairing::create_with(joiner_ip, creator_ip, &[bind], &[])
+            .await
+            .expect("creator generates INVITE");
+        let (_joiner, reply) = Pairing::join_with(&invite, creator_ip, joiner_ip, &[bind], &[])
+            .await
+            .expect("joiner accepts INVITE and generates REPLY");
+
+        // A well-formed envelope whose SDK payload is not a REPLY reaches the
+        // SDK, which consumes `PendingCreator` while rejecting it.
+        let invalid_sdk = net_core::pairing::encode_pairing_text("not an sdk reply", joiner_ip);
+        let error = creator
+            .submit_reply(&invalid_sdk)
+            .expect_err("SDK rejects the text");
+        assert!(
+            matches!(error, NetError::Pairing(PairingError::FreshInviteRequired)),
+            "{error:?}"
+        );
+
+        // The original, valid REPLY cannot revive the consumed INVITE, and the
+        // error must not look like a generic "pairing is not ready".
+        let error = creator
+            .submit_reply(&reply)
+            .expect_err("the consumed INVITE cannot be retried");
+        assert!(
+            matches!(error, NetError::Pairing(PairingError::FreshInviteRequired)),
+            "{error:?}"
+        );
+    })
+    .await
+    .expect("SDK-rejection loopback must finish within 60 s");
 }
 
 /// Establish a manual loopback pairing and wrap both sides as managed links.
@@ -250,7 +324,7 @@ async fn three_node_control_streams_coexist_with_datagrams() {
 }
 
 #[tokio::test]
-async fn v2_invite_carries_the_assigned_address_and_roster() {
+async fn invite_carries_the_roster_but_no_configuration_address() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let bind: SocketAddr = "127.0.0.1:0".parse().expect("loopback bind");
         let creator_ip = ip("10.77.0.1");
@@ -258,20 +332,23 @@ async fn v2_invite_carries_the_assigned_address_and_roster() {
         let roster = vec![creator_ip, joiner_ip];
 
         let (mut creator, invite) =
-            Pairing::create_assigning_with(joiner_ip, creator_ip, joiner_ip, roster, &[bind], &[])
+            Pairing::create_with_roster_with(joiner_ip, creator_ip, roster, &[bind], &[])
                 .await
-                .expect("creator generates a v2 INVITE");
+                .expect("creator generates a ticket 034 INVITE");
 
         let envelope =
-            net_core::pairing::decode_envelope(&invite).expect("INVITE is a v2 envelope");
+            net_core::pairing::decode_envelope(&invite).expect("INVITE is a pairing envelope");
         assert_eq!(envelope.ip, creator_ip);
-        assert_eq!(envelope.assigned_ip, Some(joiner_ip));
+        assert_eq!(
+            envelope.assigned_ip, None,
+            "the connection stage must not recommend a configuration address"
+        );
         assert_eq!(envelope.roster, Some(vec![creator_ip, joiner_ip]));
 
-        // The joiner uses the assigned address from the envelope.
+        // The joiner keeps the address already written by `config init`.
         let (joiner, reply) = Pairing::join_with(&invite, creator_ip, joiner_ip, &[bind], &[])
             .await
-            .expect("joiner accepts the v2 INVITE");
+            .expect("joiner accepts the roster-only INVITE");
         creator.submit_reply(&reply).expect("creator accepts REPLY");
 
         assert_eq!(

@@ -7,7 +7,10 @@
 //! directory and is removed on shutdown. It is a Unix socket only: this is not
 //! a TCP service.
 
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -166,10 +169,23 @@ fn runtime_dir_from(
     None
 }
 
-/// Removes the socket file when dropped, if it is still a Unix socket.
+/// Removes the socket file when dropped, if it is still the same socket this
+/// guard bound.
+///
+/// The guard records the bound socket's `(device, inode)`; a later engine's
+/// socket at the same path has different metadata and is left alone. It also
+/// holds an exclusive `flock` on a sibling `control.lock` file for its whole
+/// lifetime, so two engines can never own the same control path concurrently.
 #[derive(Debug)]
 pub struct SocketPathGuard {
     path: PathBuf,
+    /// Hard link that pins the inode this guard bound, so the inode cannot be
+    /// reused by a later socket at the same path while the guard exists.
+    token: PathBuf,
+    device: u64,
+    inode: u64,
+    /// Released (and therefore unlocks) when the guard is dropped.
+    _lock: File,
 }
 
 impl SocketPathGuard {
@@ -181,25 +197,81 @@ impl SocketPathGuard {
 
 impl Drop for SocketPathGuard {
     fn drop(&mut self) {
-        remove_socket_if_present(&self.path);
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        if let Ok(metadata) = std::fs::symlink_metadata(&self.path) {
+            if metadata.file_type().is_socket()
+                && metadata.dev() == self.device
+                && metadata.ino() == self.inode
+            {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+        // The token link keeps the inode alive until here; drop it last so an
+        // external replacement could not reuse the inode before the check.
+        let _ = std::fs::remove_file(&self.token);
+    }
+}
+
+/// Acquire the exclusive engine lock next to the control socket.
+///
+/// `flock(LOCK_EX | LOCK_NB)` is atomic and released automatically when the
+/// process exits, so a crashed engine never leaves a stale lock behind.
+fn acquire_engine_lock(path: &Path) -> io::Result<File> {
+    let lock_path = path.with_file_name("control.lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(CONTROL_SOCKET_MODE)
+        .open(&lock_path)?;
+    // SAFETY: `flock` only reads the file descriptor and scalar flags.
+    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(lock);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("已有引擎持有控制 socket {}", path.display()),
+        ))
+    } else {
+        Err(error)
     }
 }
 
 /// Create the parent directory (0700) and bind a control socket (0600).
 ///
-/// An existing socket file is treated as stale and replaced. Any other file at
-/// the path is left untouched and reported as an error.
+/// A live engine is detected before anything is removed: an exclusive lock
+/// plus a connect probe refuse a second engine instead of stealing its socket.
+/// A stale socket file (no listener) is replaced. Any other file at the path is
+/// left untouched and reported as an error.
 pub fn bind_listener(path: &Path) -> io::Result<(UnixListener, SocketPathGuard)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "控制 socket 路径没有父目录"))?;
     std::fs::create_dir_all(parent)?;
     set_mode(parent, CONTROL_DIR_MODE)?;
 
+    // Hold the lock before touching the path. Two simultaneous `run` starts
+    // race here; exactly one wins and the other is refused.
+    let lock = acquire_engine_lock(path)?;
+
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
-            use std::os::unix::fs::FileTypeExt;
             if metadata.file_type().is_socket() {
+                // With the exclusive lock held this should already be stale,
+                // but probe anyway so an older engine without the lock is
+                // never silently displaced.
+                if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("控制 socket {} 正在被另一个引擎使用", path.display()),
+                    ));
+                }
                 std::fs::remove_file(path)?;
             } else {
                 return Err(io::Error::new(
@@ -214,10 +286,21 @@ pub fn bind_listener(path: &Path) -> io::Result<(UnixListener, SocketPathGuard)>
 
     let listener = UnixListener::bind(path)?;
     set_mode(path, CONTROL_SOCKET_MODE)?;
+    // Pin the bound inode with an internal hard link. If an external actor
+    // replaces the socket later, its inode differs (ours cannot be reused
+    // while the token exists), so `Drop` only removes our own socket.
+    let token = path.with_file_name(format!(".control.sock.owner.{}", std::process::id()));
+    let _ = std::fs::remove_file(&token);
+    std::fs::hard_link(path, &token)?;
+    let metadata = std::fs::symlink_metadata(&token)?;
     Ok((
         listener,
         SocketPathGuard {
             path: path.to_path_buf(),
+            token,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            _lock: lock,
         },
     ))
 }
@@ -227,18 +310,35 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
-fn remove_socket_if_present(path: &Path) {
-    use std::os::unix::fs::FileTypeExt;
-    if let Ok(metadata) = std::fs::symlink_metadata(path) {
-        if metadata.file_type().is_socket() {
-            let _ = std::fs::remove_file(path);
-        }
+/// A transient `accept()` failure that must not stop the server.
+fn is_transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+    )
+}
+
+/// Source of accepted control connections.
+///
+/// Abstracted so tests can inject a transient `accept()` error without a real
+/// kernel fault; production uses a [`UnixListener`].
+#[async_trait]
+trait Acceptor: Send + Sync {
+    async fn accept(&self) -> io::Result<UnixStream>;
+}
+
+struct ListenerAcceptor(UnixListener);
+
+#[async_trait]
+impl Acceptor for ListenerAcceptor {
+    async fn accept(&self) -> io::Result<UnixStream> {
+        self.0.accept().await.map(|(stream, _address)| stream)
     }
 }
 
 /// Serve control connections forever (until the listener fails).
 pub async fn serve<H: ControlHandler>(listener: UnixListener, handler: H) -> io::Result<()> {
-    serve_until(listener, handler, None).await
+    serve_acceptor(ListenerAcceptor(listener), handler, None).await
 }
 
 /// Serve control connections until `shutdown` becomes `true`.
@@ -247,11 +347,11 @@ pub async fn serve_with_shutdown<H: ControlHandler>(
     handler: H,
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    serve_until(listener, handler, Some(shutdown)).await
+    serve_acceptor(ListenerAcceptor(listener), handler, Some(shutdown)).await
 }
 
-async fn serve_until<H: ControlHandler>(
-    listener: UnixListener,
+async fn serve_acceptor<H: ControlHandler, A: Acceptor>(
+    acceptor: A,
     handler: H,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> io::Result<()> {
@@ -259,15 +359,19 @@ async fn serve_until<H: ControlHandler>(
     loop {
         let accepted = match shutdown.as_mut() {
             Some(stop) => tokio::select! {
-                accepted = listener.accept() => Some(accepted),
+                accepted = acceptor.accept() => Some(accepted),
                 _ = stop.wait_for(|stop| *stop) => None,
             },
-            None => Some(listener.accept().await),
+            None => Some(acceptor.accept().await),
         };
         let Some(accepted) = accepted else {
             return Ok(());
         };
-        let (stream, _address) = accepted?;
+        let stream = match accepted {
+            Ok(stream) => stream,
+            Err(error) if is_transient_accept_error(&error) => continue,
+            Err(error) => return Err(error),
+        };
         let handler = Arc::clone(&handler);
         tokio::spawn(handle_connection(stream, handler));
     }
@@ -351,6 +455,23 @@ mod tests {
 
     struct FakeHandler;
 
+    /// Returns one injected `EINTR` before delegating to a real listener.
+    struct FlakyAcceptor {
+        inner: UnixListener,
+        failures: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Acceptor for FlakyAcceptor {
+        async fn accept(&self) -> io::Result<UnixStream> {
+            use std::sync::atomic::Ordering;
+            if self.failures.swap(0, Ordering::SeqCst) > 0 {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            self.inner.accept().await.map(|(stream, _address)| stream)
+        }
+    }
+
     #[async_trait]
     impl ControlHandler for FakeHandler {
         async fn handle(&self, request: ControlRequest) -> ControlResponse {
@@ -381,7 +502,10 @@ mod tests {
                 introduced_by: None,
                 control_available: false,
             }],
+            unpersisted_peers: Vec::new(),
+            config_path: None,
             reservations: Vec::new(),
+            reservation_error: None,
             drop_unknown_destination: 0,
             drop_invalid: 0,
             introduction: crate::actor::IntroductionStatus::default(),
@@ -668,6 +792,110 @@ mod tests {
                 "status": null
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_live_engine_socket_is_never_replaced() {
+        let dir = unique_dir("live-refuse");
+        let path = dir.join("control.sock");
+        let (listener, guard) = bind_listener(&path).expect("first engine binds");
+        let server = tokio::spawn(serve(listener, FakeHandler));
+
+        let error = bind_listener(&path).expect_err("a second engine must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+
+        // The first engine's socket is still reachable, not unlinked.
+        let response = request_command(&path, Command::Start)
+            .await
+            .expect("first engine still serves");
+        assert!(response.ok);
+
+        server.abort();
+        drop(guard);
+        assert!(!path.exists(), "the owning guard removes its own socket");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_engine_starts_create_exactly_one_owner() {
+        let dir = unique_dir("concurrent-bind");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("control.sock");
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let start = |path: PathBuf, barrier: Arc<tokio::sync::Barrier>| {
+            tokio::spawn(async move {
+                barrier.wait().await;
+                // Keep the guard alive until both tasks have attempted the
+                // lock, so the second one really races against a held lock.
+                bind_listener(&path)
+            })
+        };
+        let left = start(path.clone(), Arc::clone(&barrier));
+        let right = start(path.clone(), barrier);
+        let left = left.await.expect("left task");
+        let right = right.await.expect("right task");
+
+        let successes = [left.is_ok(), right.is_ok()]
+            .iter()
+            .filter(|success| **success)
+            .count();
+        assert_eq!(
+            successes, 1,
+            "exactly one concurrent engine may own the socket: left={left:?} right={right:?}"
+        );
+        for error in [left.as_ref().err(), right.as_ref().err()]
+            .into_iter()
+            .flatten()
+        {
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        }
+        drop(left);
+        drop(right);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_guard_only_removes_the_socket_it_created() {
+        let dir = unique_dir("guard-owner");
+        let path = dir.join("control.sock");
+        let (listener, guard) = bind_listener(&path).expect("bind");
+        drop(listener);
+        std::fs::remove_file(&path).expect("remove own socket");
+        // Simulate a later engine publishing its socket at the same path.
+        let replacement = std::os::unix::net::UnixListener::bind(&path).expect("replacement");
+
+        drop(guard);
+
+        assert!(
+            path.exists(),
+            "dropping an old guard must not delete a later engine's socket"
+        );
+        drop(replacement);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transient_accept_errors_do_not_stop_the_server() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = unique_dir("accept-retry");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let acceptor = FlakyAcceptor {
+            inner: listener,
+            failures: AtomicUsize::new(1),
+        };
+        let server = tokio::spawn(serve_acceptor(acceptor, FakeHandler, None));
+
+        let response = request_command(&path, Command::Start)
+            .await
+            .expect("server keeps serving after a transient accept error");
+        assert!(response.ok);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

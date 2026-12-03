@@ -2,6 +2,60 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-02**。
 
+## 2026-12-02：票 034–037 完成（`feat/v0.1-rc6`，未发布）
+
+- 集成分支 `feat/v0.1-rc6` tip `8739420`；票 034（合并 `e798a9f`）、035（合并 `8e8771a`）、036（合并 `c95d920`）、037（合并 `a2d8b50`）已全部关闭；两轴评审修复 `323f9d7`/`7956969`（合并 `8739420`）。
+- 结果：连接阶段 `invite` 不再分配/推荐配置地址，新 INVITE 信封不含 `assigned_ip`（旧信封仅解码兼容），`join` 使用本机配置地址；config 模式仅初始 `.1` 且无 peer 时可离线 `reserve`/`reserve ack`（`pending_broadcast`，启动重播、冲突失败关闭）；`reserve` 子命令/帮助/未知命令提示与严格分阶段文案统一；`reserve ack` 成功后直接生成并打印连接 INVITE，推荐流程简化为 4 步，新增“邀请新成员”向导。
+- 审查修复：统一在线/离线分配与拒绝文案、预留列表渲染与解析；冲突检测覆盖已同步 roster；已提交 peer 的 pending 预留启动对账；邀请方一致性绑定收紧；`is_sensitive_input` 恢复前缀脱敏。
+- 自动化：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **460**（net-core 单元 330、net-cli 单元 101、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored（Linux x86_64，`source env.sh`）。
+- 未推送、未创建 tag/Release；真实双机/三机、LAN/NAT、分区验收仍归票 015。
+
+## 2026-12-02：票 030–033 完成（`feat/v0.1-rc6`，未发布）
+
+- 集成分支 `feat/v0.1-rc6` tip `e06ea03`；票 030（合并 `46f10f5`）、031（`b3aeafc`）、032（`0b27a82`）、033（`f7a8322`）已全部合并并关闭；审查修复 `9315391`（合并 `e06ea03`）。
+- 结果：配置阶段短入网凭证/回执；手工配对无应用层超时、无 6 位码；先持久化再报成功与控制面独占；地址预留持久化/回执/广播，无自动过期或租约。
+- 自动化：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 414，0 failed / 0 ignored（Linux x86_64，`source env.sh`）。
+- 未推送、未创建 tag/Release；真实双机/三机、LAN/NAT、分区验收仍归票 015。
+
+## 2026-12-02：rc.6 审查修复（`fix/rc6-review`，不发布）
+
+- 基线：`feat/v0.1-rc6` @ `f7a8322`；修复合并 `e06ea03`；票 030–033 已关闭；未推送、未创建 tag、未发布 Release。
+- 配对：删除 net-core 内复制的 SDK v2 REPLY 预检（前缀/摘要校验）与 `sha2` 依赖；信封/对端错误仍保留 `AwaitingReply` 可重试。SDK 拒绝 REPLY 时 `PendingCreator` 已消耗：清空会话并返回 `PairingError::FreshInviteRequired`（退出码 5），要求重新生成 INVITE；不再落到 `pairing is not ready`。`pair --reply` 不再显示 6 位比较码（仅 DEBUG 日志）。
+- 预留：`merge()` 以状态秩为主单调，更高 epoch 不得把 `Acknowledged` 退回 `Offered`；`Released` 终态；同秩仅新 epoch 刷新。`find_remote` 以 `(inviter, assigned, nonce)` 为键，`reserve forget` 删除活动远程项而不被旧墓碑遮蔽。`commit_owner_entry` 在写后回读失败时从磁盘重新加载并采用磁盘状态，避免内存/磁盘分叉与重复分配。新增写盘/回读失败注入测试。
+- 共享/清理：新增 `net-core::address` 统一 `10.77.0/24`、nonce、可加入地址与 roster 校验；`JoinNonce` 用于 `Reservation`/`ControlBody` 内部（控制面 JSON 仍为字节数组、`reservations.toml` 仍为 base64url 字符串）；删除未使用 API；CLI 预留/凭证文案与事件渲染去重。
+- 文档：SPEC §9.1、票 031/033 明确 SDK 拒绝后必须新 INVITE；ARCHITECTURE 控制面不变量改为 roster/配对信令/地址预留，`ttl` 为跳数。
+- 自动化（Linux x86_64，先 `source env.sh`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全部通过；唯一用例 **414**（net-core 单元 299、net-cli 单元 86、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。
+- 已知限制：真实双机/三机与 NAT 仍未验证，归票 015；本分支不发布。
+
+## 2026-12-02：票 033 地址预留回执、持久化与广播（`ticket/033-reservation-persistence`，不发布）
+
+- 基线：`feat/v0.1-rc6` @ `0b27a82`（票 032 已合入）；实现分支 `ticket/033-reservation-persistence`。未推送、未创建 tag、未发布 Release、未关闭票 033；真实多机/三机验收仍归票 015。
+- 新模块 `net-core::reservation`：
+  - `ReservationState` = `Offered`/`Acknowledged`/`Released`（`Offered < Acknowledged < Released`，`Committed` 由持久化 peer/roster 表示）。
+  - `Reservation{inviter, assigned, nonce, state, owner, epoch, updated_at}`；**无过期时间、无租约**。同一 `(inviter, assigned, nonce)` 按 epoch/状态单调合并；`Released` 为墓碑，旧广播不能复活；owner 权威；全量快照只合并、不因缺失静默删除远程预留；同址不同 key 按 `(inviter_ip, nonce, epoch)` 确定性裁决。
+  - `reservations.toml` 位于 `config.toml` 同目录，0600、父目录 0700、复用原子写与回读校验；读取/解析/校验失败返回错误，调用方失败关闭。
+- actor/allocator：
+  - 启动加载预留文件；分配输入 = 持久 peer + 本地预留 + 远程预留；`.254` 后仍报 `AddressExhausted`。
+  - 已有 peer 的节点只有“已连接控制流 + 至少一次 roster + 预留快照已交换”后才允许新分配；未同步拒绝。预留文件损坏时 `reserve`/`invite` 均返回 `ConfigError::ReservationStore`。
+  - `reserve`（及裸 `invite` 的新临时预留）先原子写盘，再提交内存/广播；owner 写失败不广播、不打印可用凭证；成员写失败仍在内存跳过、报错并在状态标“未持久化”。
+  - 连接成功仍按票 032 先持久化 peer/roster 再报成功；随后删除该地址的本地/远程预留并落盘。成员收到包含该地址的 roster 时删除远程预留。配对取消/拒绝/连接失败/引擎退出/进程退出均不释放预留；只有显式 cancel/forget、删除配置/预留文件才释放。
+- 控制面：
+  - 新增 `AddressReservation{state, inviter, assigned, nonce, roster, epoch, origin, ttl}`，仅接受已认证控制流；校验地址/roster/ttl，按 key 去重、忽略旧 epoch；不写 peer/roster、不广播 roster。
+  - owner 先落盘后向所有已连接成员 full-mesh 广播；接收方落盘后按 `origin/ttl` 单跳/多跳转发；控制流/roster 同步时交换全量预留快照并幂等合并。
+  - 同址冲突按确定性规则释放败方；本地败方写 `Released` 并广播，同时发出冲突事件/错误提示加入方重新配置。明确不声称分区强一致。
+- CLI/文档：
+  - 新增 `reserve`、`reserve ack <RECEIPT>`、`reserve cancel <IP>`、`reserve forget <INVITER> <IP> [--yes]` 子命令与菜单形式；`reserve` 只打印短 `p2pjoin1:` 凭证和加入方 `config init` 步骤，不打印 IP；`reserve forget` 需确认且只改本机。
+  - `status`/`peers` 分区显示已持久化成员 / 本机半预留 / 本机半确认 / 远程半预留/半确认，标注未上线/未持久化，并显示预留文件错误。
+  - SPEC 术语、§8.1、§9.1、§9.6.2、§9.7、§11、§16 与 README 更新，明确 `reserve` 是配置阶段地址预留，连接阶段仍用 SDK `invite`/`join`。
+- 自动化（Linux x86_64，先 `source env.sh`）：
+  - `cargo fmt --all -- --check` → 退出码 0。
+  - `cargo clippy --workspace --all-targets -- -D warnings` → 退出码 0。
+  - `cargo test --workspace` → 退出码 0；唯一用例 **404**（net-core 单元 290、net-cli 单元 86、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 4），0 failed / 0 ignored。新增覆盖：写盘后重启重新广播快照；成员落盘并重启仍跳过；取消后地址可复用且旧 nonce/epoch 不复用；远程 `Released` 释放地址且旧 `Offered` 不复活；本地冲突败方释放并报事件；损坏文件阻止分配；未完成预留快照同步前不分配；`reserve`/`reserve ack` 凭证回执往返；`reserve forget` 只删目标远程项；广播可观察时文件已含 `Offered`。
+- 已知限制（本轮不伪造验证）：
+  - 真实双机/三机、LAN/NAT、分区、拔网/切网仍未验证，归票 015。
+  - 预留广播不是分布式共识：分区期间新建预留的其他节点在收到广播/快照前仍可能不知道；成员可能在收到败方广播前短暂保留败方预留（地址仍被跳过，不重复分配）。
+  - 冲突的本地败方通过引擎事件/日志提示；附着的交互 CLI 不订阅引擎事件流，需通过 `status`/`reserve cancel` 或引擎日志确认。
+
 ## 2026-12-02：v0.1.0-rc.5 发布
 
 - `main` @ `5d2756f`；tag `v0.1.0-rc.5`；Release run `46836404850` 成功（gnu/musl build + publish）。
@@ -283,6 +337,14 @@ netns e2e: oversize observation A[... server_received=2000B] B[... client_sent=2
 | [027](../issues/027-invite-address-lifetime.md) | 地址生命周期 | 邀请地址临时预留、确认后持久化、介绍配对延迟提交 | closed（`4fe4cf8`，审查修复 `c3d8f14`） |
 | [028](../issues/028-verify-local-no-release.md) | 验证 | 本地构建与单机流程验证（不发布） | closed（`28dfcf8`，审查修复 `c3d8f14`）；真实多机待 015 |
 | [029](../issues/029-release-rc5.md) | 发布 | rc.5 构建与发布 | closed（tag `v0.1.0-rc.5`，run `46836404850`） |
+| [030](../issues/030-config-init-input-and-guidance.md) | UX | 配置阶段短凭证与引导 | closed（`46f10f5`，审查修复 `e06ea03`） |
+| [031](../issues/031-manual-pairing-timeout-and-reply.md) | 配对 | 取消应用层超时与 6 位码 | closed（`b3aeafc`，审查修复 `e06ea03`） |
+| [032](../issues/032-pairing-persistence-and-control-consistency.md) | 一致性 | 持久化与控制面一致性 | closed（`0b27a82`，审查修复 `e06ea03`） |
+| [033](../issues/033-address-reservation-ack-and-broadcast.md) | 地址 | 预留持久化、回执与广播 | closed（`f7a8322`，审查修复 `e06ea03`） |
+| [034](../issues/034-invite-reuses-reservation-address.md) | 地址 | 连接阶段 invite 不再分配/推荐地址 | closed（`e798a9f`，审查修复 `8739420`） |
+| [035](../issues/035-config-mode-reserve.md) | UX | config 模式离线预留与待广播 | closed（`8e8771a`，审查修复 `8739420`） |
+| [036](../issues/036-reserve-cli-syntax-and-help.md) | UX | reserve 语法、帮助与严格分阶段文案 | closed（`c95d920`，审查修复 `8739420`） |
+| [037](../issues/037-simplify-pairing-flow.md) | UX | 简化配对流程（4 步 + 向导） | closed（`a2d8b50`，审查修复 `8739420`） |
 
 > 票 008 曾交付 `packaging/p2p-net.service`；该 unit 已按用户 2026-12-02 的决定由票 016 整体移除，v0.1 默认按需运行。
 
