@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/net-engine"],
+    "resources": {
+      "third-party/wintun.dll": "wintun.dll",
+      "third-party/wintun-LICENSE.txt": "wintun-LICENSE.txt",
+      "third-party/NOTICE.txt": "NOTICE.txt"
+    }
+  }
+}
