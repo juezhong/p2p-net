@@ -117,18 +117,99 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
+/// Linux stores Unix socket paths in a fixed 108-byte `sun_path` array,
+/// including the terminating NUL. Keep a margin so a test directory never
+/// sits right at the kernel limit.
+pub const SUN_PATH_LIMIT: usize = 108;
+/// Safety margin for the bind implementation and any path suffix appended by
+/// the runtime layer.
+pub const SOCKET_PATH_MARGIN: usize = 8;
+/// Longest test-owned socket path accepted, in bytes.
+pub const SOCKET_PATH_MAX: usize = SUN_PATH_LIMIT - 1 - SOCKET_PATH_MARGIN;
+
+/// Reject a Unix socket path that cannot bind on Linux before any child
+/// process starts. `path` must be the exact socket path the engine will use.
+pub fn check_socket_path(path: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let len = path.as_os_str().as_bytes().len();
+    if len <= SOCKET_PATH_MAX {
+        Ok(())
+    } else {
+        Err(format!(
+            "Unix control socket path is {len} bytes, over the {SOCKET_PATH_MAX}-byte \
+             test budget (Linux `sun_path` is {SUN_PATH_LIMIT} bytes): {}",
+            path.display()
+        ))
+    }
+}
+
+/// Self-check for [`check_socket_path`]. Called by the integration test (not
+/// registered as a separate libtest case, so the workspace test count stays
+/// stable) so byte accounting regressions fail even in SKIP environments.
+pub fn socket_path_budget_self_check() {
+    let short = Path::new("/tmp/p2pna-1-2/runtime-a/p2p-net/control.sock");
+    assert!(
+        check_socket_path(short).is_ok(),
+        "a short /tmp control socket path must fit: {}",
+        short.display()
+    );
+    let long = PathBuf::from(format!("/tmp/{}/control.sock", "x".repeat(SOCKET_PATH_MAX)));
+    assert!(
+        check_socket_path(&long).is_err(),
+        "an oversized control socket path must be rejected: {}",
+        long.display()
+    );
+}
+
 /// Create a unique temporary directory for one test run.
 pub fn unique_dir(prefix: &str) -> Result<PathBuf, String> {
-    let base = std::env::temp_dir();
+    unique_dir_for_socket(prefix, Path::new("runtime-a/p2p-net/control.sock"))
+}
+
+/// Create a unique temporary directory whose control socket at
+/// `socket_relative` still fits `sun_path`.
+///
+/// `/tmp` is preferred so a long external `TMPDIR` (for example a deep
+/// workspace checkout) can never push the socket path over `SUN_LEN`. The
+/// external temporary directory is only a fallback, and its path is validated
+/// before the directory is created.
+pub fn unique_dir_for_socket(prefix: &str, socket_relative: &Path) -> Result<PathBuf, String> {
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or_default();
-    let dir = base.join(format!("{prefix}-{pid}-{nanos}"));
-    fs::create_dir_all(&dir)
-        .map_err(|err| format!("cannot create test dir {}: {err}", dir.display()))?;
-    Ok(dir)
+    let name = format!("{prefix}-{pid}-{nanos}");
+
+    let mut bases = vec![PathBuf::from("/tmp")];
+    let fallback = std::env::temp_dir();
+    if fallback != Path::new("/tmp") {
+        bases.push(fallback);
+    }
+
+    let mut attempts = Vec::new();
+    for base in bases {
+        if !base.is_dir() {
+            attempts.push(format!("{}: not a directory", base.display()));
+            continue;
+        }
+        let dir = base.join(&name);
+        if let Err(err) = check_socket_path(&dir.join(socket_relative)) {
+            attempts.push(format!("{}: {err}", base.display()));
+            continue;
+        }
+        match fs::create_dir_all(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) => attempts.push(format!("{}: {err}", dir.display())),
+        }
+    }
+
+    Err(format!(
+        "no temporary base directory can hold test dir `{name}` with a control \
+         socket under {SOCKET_PATH_MAX} bytes: {}",
+        attempts.join("; ")
+    ))
 }
 
 /// Block until `path` exists, or `deadline` passes.

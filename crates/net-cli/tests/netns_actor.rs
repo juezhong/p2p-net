@@ -72,6 +72,7 @@ const STATUS_POLL: Duration = Duration::from_millis(50);
 
 #[test]
 fn netns_actor() {
+    support::socket_path_budget_self_check();
     if env::var_os(IN_NETNS).is_some() {
         run_parent();
     } else {
@@ -199,6 +200,9 @@ fn orchestrate(harness: &mut Harness, dir: &Path, deadline: Instant) -> Result<(
     // `default_runtime_dir` accepts an existing directory owned by the
     // effective uid; both are created under the namespace's root mapping.
     for runtime in [&runtime_a, &runtime_b] {
+        support::check_socket_path(&control_socket(runtime)).map_err(|err| {
+            format!("refusing to start an engine whose control socket cannot bind: {err}")
+        })?;
         fs::create_dir_all(runtime)
             .map_err(|err| format!("cannot create {}: {err}", runtime.display()))?;
     }
