@@ -2,7 +2,7 @@
 
 安全 P2P 虚拟网络（L3 TUN / 游戏）
 
-> **状态：v0.1.0-rc.10 已发布（prerelease）并合并 `main`；rc.10 双机主路径实测通过，崩溃检测与重连边界转票 049/050，三机介绍、真实 NAT 与其余验收仍待票 015。** rc.10 修复重复退出不广播、退出后约 120 秒才判定离线、丢包计数误导与日志噪声；Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.10>。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
+> **状态：v0.1.0 正式发布，仅支持 Linux x86_64；同 commit 的 v0.1.0-rc.11 prerelease 同步。** v0.1.0 新增约 30 秒的崩溃断链检测与 60 秒重连终止窗口（对端引擎重启后需重新配对）；rc.10 已完成重复退出自动离线、丢包计数与日志降噪。Android/Windows/macOS 未发布；真实 NAT、三机介绍与崩溃/重连真机时延仍待票 015。Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0>。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
 
 ## 产品目标
 
@@ -98,7 +98,7 @@ sudo p2p-net --config /data/p2p-net/config.toml
 从 GitHub Release 下载对应产物。`musl` 为静态链接，不依赖目标机 glibc：
 
 ```bash
-VERSION=v0.1.0-rc.10   # 最新已发布版本（prerelease）
+VERSION=v0.1.0   # 最新正式版本（仅 Linux x86_64）
 # 较新的发行版（glibc ≥ 2.38；旧发行版请用下面的 musl）
 curl -LO "https://github.com/juezhong/p2p-net/releases/download/${VERSION}/p2p-net-${VERSION}-linux-x86_64-gnu"
 # 任意 Linux x86_64（静态，推荐）

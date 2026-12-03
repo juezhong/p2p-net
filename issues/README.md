@@ -63,6 +63,7 @@
 | [048](048-log-noise-cleanup.md) | 清理：预留快照与拆除日志噪声 |
 | [049](049-crash-detection-latency.md) | 修复：崩溃断链检测时延（rc.11） |
 | [050](050-reconnect-boundary-and-terminal.md) | 设计：重连能力边界与终止出口（rc.11） |
+| [051](051-release-v0.1.0.md) | 发布 v0.1.0（仅 Linux x86_64） |
 
 ## SDK 基线
 
