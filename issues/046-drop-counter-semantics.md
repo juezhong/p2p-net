@@ -74,6 +74,6 @@ A: peer 10.77.0.2: 已配置、当前未连接（重连中）
 - Engine 维护仅用于丢弃归类的已知地址簿（配置 peer、活跃预留、已验证 roster、曾进入数据面的地址）；`LinkStats` 移除从未使用的每 peer `drop_unknown_destination`，保留 `drop_reconnecting`。未改变数据面转发、队列、MTU、重连或发送策略。
 - CLI/SPEC/帮助：三类计数分开展示并注明为引擎启动以来累计；每 peer 的队列满/过大/非法与“重连缓冲丢弃（重连超过 50 ms，本地策略，不代表链路质量）”分行；离线 peer 说明丢包归属；“发送”标注为已交给本地链路、不代表对端已收到。
 - 测试：三类计数、健康双向转发时未知地址/对端离线为 0、重连缓冲不混入、CLI 文案、旧快照解码。
-- 验证：两轴评审修复后最终集成分支 `feat/v0.1-rc10` @ `59080d1`；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿，唯一用例 **567**，0 failed / 0 ignored。
+- 验证：两轴评审修复后集成分支 `feat/v0.1-rc10` @ `59080d1`，另含 actor/CLI netns 用例 `f2f69c2` 与短临时目录修复 `1c3daa3`；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿，唯一用例 **568**，0 failed / 0 ignored。
 - 偏差：未实现“自上次查询以来”的增量——CLI `status` 是一次性进程，没有自然的“上次查询”状态；明确标注为引擎启动以来累计。
 - 残余：真实双机上的计数语义、展示与重连后再退出组合场景仍归票 015；不把本轮自动化写成真机验证。
