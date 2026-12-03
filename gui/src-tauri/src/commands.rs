@@ -1,26 +1,30 @@
-//! Tauri commands for ticket 057.
+//! Tauri commands for the p2p-net GUI (tickets 057/058).
 //!
 //! Every command that touches the filesystem or HKCU goes through
 //! `spawn_blocking`; the async runtime is never blocked on synchronous I/O.
+//! Engine start/stop are async and never hold the runtime lock across `.await`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use net_core::error::UiError;
-use p2p_net_gui_core::app::{AppService, AppSnapshot, DataDirCheck, Diagnostics, JoinOutcome};
+use p2p_net_gui_core::app::{AppSnapshot, DataDirCheck, Diagnostics, JoinOutcome};
+use p2p_net_gui_core::engine::EngineView;
 use tauri::{AppHandle, State};
+
+use crate::engine_runtime::EngineRuntime;
 
 /// Managed application state shared by commands and the close handler.
 pub struct AppState {
-    service: Arc<AppService>,
+    engine: Arc<EngineRuntime>,
     wizard_dirty: AtomicBool,
 }
 
 impl AppState {
-    /// Wrap the application service.
-    pub fn new(service: AppService) -> Self {
+    /// Wrap the engine runtime (which owns the configuration service).
+    pub fn new(engine: Arc<EngineRuntime>) -> Self {
         Self {
-            service: Arc::new(service),
+            engine,
             wizard_dirty: AtomicBool::new(false),
         }
     }
@@ -33,6 +37,11 @@ impl AppState {
     /// Record whether the wizard holds unsubmitted input.
     pub fn set_wizard_dirty(&self, dirty: bool) {
         self.wizard_dirty.store(dirty, Ordering::SeqCst);
+    }
+
+    /// Shared engine runtime.
+    pub fn engine(&self) -> &Arc<EngineRuntime> {
+        &self.engine
     }
 }
 
@@ -55,11 +64,11 @@ where
         .map_err(task_error)
 }
 
-/// Current phase, data directory, configuration summary and paths.
+/// Current phase, data directory, configuration summary, paths and engine view.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_app_state(state: State<'_, AppState>) -> Result<AppSnapshot, UiError> {
-    let service = Arc::clone(&state.service);
-    run_blocking(move || service.snapshot()).await
+    let engine = Arc::clone(state.engine());
+    run_blocking(move || engine.app_snapshot()).await
 }
 
 /// Validate a candidate data directory without persisting it.
@@ -68,7 +77,7 @@ pub async fn validate_data_dir(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<DataDirCheck, UiError> {
-    let service = Arc::clone(&state.service);
+    let service = state.engine().service();
     run_blocking(move || service.validate_candidate(&path)).await
 }
 
@@ -78,7 +87,7 @@ pub async fn confirm_data_dir(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<AppSnapshot, UiError> {
-    let service = Arc::clone(&state.service);
+    let service = state.engine().service();
     run_blocking(move || service.confirm_data_dir(&path)).await?
 }
 
@@ -89,7 +98,7 @@ pub async fn create_network(
     network_name: String,
     display_name: String,
 ) -> Result<AppSnapshot, UiError> {
-    let service = Arc::clone(&state.service);
+    let service = state.engine().service();
     run_blocking(move || service.create_network(&network_name, &display_name)).await?
 }
 
@@ -100,7 +109,7 @@ pub async fn join_network(
     credential: String,
     display_name: String,
 ) -> Result<JoinOutcome, UiError> {
-    let service = Arc::clone(&state.service);
+    let service = state.engine().service();
     run_blocking(move || service.join_network(&credential, &display_name)).await?
 }
 
@@ -111,7 +120,7 @@ pub async fn rename_peer(
     peer: String,
     label: String,
 ) -> Result<AppSnapshot, UiError> {
-    let service = Arc::clone(&state.service);
+    let service = state.engine().service();
     run_blocking(move || service.rename_peer(&peer, &label)).await?
 }
 
@@ -121,22 +130,49 @@ pub async fn set_local_display_name(
     state: State<'_, AppState>,
     name: String,
 ) -> Result<AppSnapshot, UiError> {
-    let service = Arc::clone(&state.service);
+    let service = state.engine().service();
     run_blocking(move || service.set_local_display_name(&name)).await?
 }
 
 /// Delete `config.toml` (caller has already confirmed).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn delete_config(state: State<'_, AppState>) -> Result<AppSnapshot, UiError> {
-    let service = Arc::clone(&state.service);
+    let service = state.engine().service();
     run_blocking(move || service.delete_config()).await?
 }
 
-/// Read-only diagnostics overlay data.
+/// Read-only diagnostics overlay data, including the engine view.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_diagnostics(state: State<'_, AppState>) -> Result<Diagnostics, UiError> {
-    let service = Arc::clone(&state.service);
-    run_blocking(move || service.diagnostics()).await
+    let engine = Arc::clone(state.engine());
+    run_blocking(move || engine.diagnostics()).await
+}
+
+/// Start the engine: pre-UAC preflight → UAC → hello → running.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn start_network(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EngineView, UiError> {
+    state.engine().start(app).await
+}
+
+/// Stop the engine: `stop` frame, then wait up to 15 s for process exit.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn stop_network(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EngineView, UiError> {
+    state.engine().stop(&app).await
+}
+
+/// Drop a UAC-cancelled or engine-error notice and return to "已配置".
+#[tauri::command(rename_all = "snake_case")]
+pub async fn dismiss_engine_notice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EngineView, UiError> {
+    Ok(state.engine().dismiss_notice(&app))
 }
 
 /// Track unsubmitted wizard input for the close handler.
@@ -145,16 +181,28 @@ pub fn set_wizard_dirty(state: State<'_, AppState>, dirty: bool) {
     state.set_wizard_dirty(dirty);
 }
 
-/// User confirmed discarding wizard input: close the application.
+/// User confirmed closing: stop a live engine, then exit.
 #[tauri::command(rename_all = "snake_case")]
-pub fn confirm_close(app: AppHandle, state: State<'_, AppState>) {
+pub async fn confirm_close(app: AppHandle, state: State<'_, AppState>) -> Result<(), UiError> {
     state.set_wizard_dirty(false);
+    state.engine().stop_for_close(&app).await;
     app.exit(0);
+    Ok(())
 }
 
-/// Exit without a wizard confirmation (data-directory page / unconfigured).
+/// Exit without touching the engine (data-directory page / stopped app).
 #[tauri::command(rename_all = "snake_case")]
-pub fn quit_app(app: AppHandle) {
+pub fn quit_app(app: AppHandle, state: State<'_, AppState>) {
+    if state.engine().phase().is_live() {
+        // Never exit silently while a privileged engine may still be running.
+        state.set_wizard_dirty(false);
+        let engine = Arc::clone(state.engine());
+        tauri::async_runtime::spawn(async move {
+            engine.stop_for_close(&app).await;
+            app.exit(0);
+        });
+        return;
+    }
     app.exit(0);
 }
 
@@ -163,11 +211,71 @@ mod tests {
     use super::*;
     use p2p_net_gui_core::app::AppService;
     use p2p_net_gui_core::data_dir::RealDataDirFs;
+    use p2p_net_gui_core::engine::{EngineLauncher, LaunchContext, LaunchOutcome};
+    use p2p_net_gui_core::ipc_client::{BoxPipe, PipeConnector};
+    use p2p_net_gui_core::platform::RandomSource;
     use p2p_net_gui_core::settings::system_settings;
+    use std::io;
     use std::path::PathBuf;
 
-    #[test]
-    fn wizard_dirty_flag_defaults_to_clean() {
+    struct NoopLauncher;
+
+    impl EngineLauncher for NoopLauncher {
+        fn launch(&self, _context: &LaunchContext) -> LaunchOutcome {
+            LaunchOutcome::Failed(UiError::new("test", "engine", "unused", None))
+        }
+    }
+
+    struct NoopProbe;
+
+    impl p2p_net_gui_core::engine::EngineProbe for NoopProbe {
+        fn version(
+            &self,
+            _engine_path: &std::path::Path,
+        ) -> Result<p2p_net_gui_core::engine::EngineVersion, UiError> {
+            Err(UiError::new("test", "engine", "unused", None))
+        }
+    }
+
+    struct NoopWebView;
+
+    impl p2p_net_gui_core::engine::WebViewProbe for NoopWebView {
+        fn available(&self) -> bool {
+            false
+        }
+    }
+
+    struct NoopFs;
+
+    impl p2p_net_gui_core::engine::LaunchFs for NoopFs {
+        fn is_file(&self, _path: &std::path::Path) -> bool {
+            false
+        }
+
+        fn ensure_writable_dir(&self, _path: &std::path::Path) -> Result<(), UiError> {
+            Ok(())
+        }
+    }
+
+    struct NoopConnector;
+
+    #[async_trait::async_trait]
+    impl PipeConnector for NoopConnector {
+        async fn connect(&self, _pipe_name: &str) -> io::Result<BoxPipe> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+    }
+
+    struct NoopRandom;
+
+    impl RandomSource for NoopRandom {
+        fn fill(&self, buffer: &mut [u8]) -> io::Result<()> {
+            buffer.fill(7);
+            Ok(())
+        }
+    }
+
+    fn runtime() -> Arc<EngineRuntime> {
         let service = AppService::new(
             system_settings(),
             Arc::new(RealDataDirFs),
@@ -176,11 +284,39 @@ mod tests {
             PathBuf::from("logs"),
             "test",
         );
-        let state = AppState::new(service);
+        Arc::new(EngineRuntime::new(
+            Arc::new(service),
+            None,
+            PathBuf::from("p2p-net.exe"),
+            Arc::new(NoopLauncher),
+            Arc::new(NoopProbe),
+            Arc::new(NoopWebView),
+            Arc::new(NoopFs),
+            Arc::new(NoopConnector),
+            Arc::new(NoopRandom),
+        ))
+    }
+
+    #[test]
+    fn wizard_dirty_flag_defaults_to_clean() {
+        let state = AppState::new(runtime());
         assert!(!state.is_wizard_dirty());
         state.set_wizard_dirty(true);
         assert!(state.is_wizard_dirty());
         state.set_wizard_dirty(false);
         assert!(!state.is_wizard_dirty());
+    }
+
+    #[test]
+    fn a_stopped_runtime_has_a_stopped_view_and_exits_directly() {
+        let state = AppState::new(runtime());
+        assert_eq!(
+            state.engine().view().phase,
+            p2p_net_gui_core::engine::EnginePhase::Stopped
+        );
+        assert_eq!(
+            state.engine().close_action(false),
+            p2p_net_gui_core::engine::CloseAction::ExitDirectly
+        );
     }
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  applyEngineView,
   chooseRole,
   displayNameIssue,
   finishReceipt,
@@ -13,16 +14,24 @@ import {
   primaryAction,
   receiptStep,
   secondaryActions,
+  setCloseConfirmOpen,
   setDeleteConfirmed,
   setDiagnostics,
+  setStopConfirmOpen,
   startWizard,
+  stoppedEngine,
   toggleDiagnostics,
   updateCredential,
   updateLocalDisplayName,
   updateNetworkName,
   wizardDirty,
   type AppSnapshot,
+  type EngineView,
 } from "./model";
+
+function engine(overrides: Partial<EngineView> = {}): EngineView {
+  return { ...stoppedEngine(), ...overrides };
+}
 
 function snapshot(overrides: Partial<AppSnapshot> = {}): AppSnapshot {
   return {
@@ -35,6 +44,7 @@ function snapshot(overrides: Partial<AppSnapshot> = {}): AppSnapshot {
     local_display_name: null,
     version: "0.2.0",
     log_dir: "C:\\app\\logs",
+    engine: stoppedEngine(),
     ...overrides,
   };
 }
@@ -187,12 +197,12 @@ describe("one-time join receipt", () => {
 });
 
 describe("configured console", () => {
-  it("disables start with an explicit ticket-058 reason", () => {
+  it("offers start as the primary action", () => {
     const model = hydrate(configured);
     const action = primaryAction(model);
+    expect(action.id).toBe("start-network");
     expect(action.label).toBe("启动网络");
-    expect(action.enabled).toBe(false);
-    expect(action.reason).toContain("058");
+    expect(action.enabled).toBe(true);
   });
 
   it("offers modify, delete and diagnostics as secondary actions", () => {
@@ -242,11 +252,180 @@ describe("diagnostics overlay", () => {
       config: configured.config,
       config_error: null,
       data_dir_error: null,
+      engine: stoppedEngine(),
     });
     expect(model.diagnostics?.config_path).toContain("config.toml");
     expect(model.diagnostics?.reservations_present).toBe(true);
     model = toggleDiagnostics(model);
     expect(model.diagnosticsOpen).toBe(false);
+  });
+});
+
+describe("engine lifecycle screens", () => {
+  it("maps every engine phase without skipping states", () => {
+    expect(
+      hydrate({ ...configured, engine: engine({ phase: "waiting_uac" }) }).screen,
+    ).toEqual({ kind: "starting", waitingUac: true });
+    expect(
+      hydrate({ ...configured, engine: engine({ phase: "starting" }) }).screen,
+    ).toEqual({ kind: "starting", waitingUac: false });
+    expect(
+      hydrate({ ...configured, engine: engine({ phase: "running" }) }).screen,
+    ).toEqual({ kind: "running" });
+    expect(
+      hydrate({ ...configured, engine: engine({ phase: "stopping" }) }).screen,
+    ).toEqual({ kind: "stopping" });
+    expect(
+      hydrate({ ...configured, engine: engine({ phase: "needs_admin" }) }).screen,
+    ).toEqual({ kind: "needs-admin" });
+    expect(
+      hydrate({ ...configured, engine: engine({ phase: "engine_error" }) }).screen,
+    ).toEqual({ kind: "engine-error" });
+  });
+
+  it("waiting for UAC disables every other action", () => {
+    const model = hydrate({
+      ...configured,
+      engine: engine({ phase: "waiting_uac" }),
+    });
+    expect(primaryAction(model).label).toContain("等待管理员授权");
+    expect(primaryAction(model).enabled).toBe(false);
+    expect(primaryAction(model).reason).toContain("允许");
+  });
+
+  it("running exposes add-member as a placeholder and stop as secondary", () => {
+    const model = hydrate({
+      ...configured,
+      engine: engine({
+        phase: "running",
+        engine_pid: 4242,
+        engine_version: "0.2.0",
+        instance_id: "a".repeat(32),
+        event_seq: "12",
+        status: {
+          engine_state: "running",
+          peer_total: 0,
+          peer_connected: 0,
+          unpersisted_peers: 0,
+          drop_unknown_address: 0,
+          drop_peer_offline: 0,
+          drop_invalid: 0,
+        },
+      }),
+    });
+    const primary = primaryAction(model);
+    expect(primary.id).toBe("add-member");
+    expect(primary.enabled).toBe(false);
+    expect(primary.reason).toContain("059");
+    expect(secondaryActions(model).map((action) => action.id)).toEqual([
+      "stop-network",
+      "toggle-diagnostics",
+    ]);
+  });
+
+  it("needs-admin offers a retry and keeps the configuration", () => {
+    const model = hydrate({
+      ...configured,
+      engine: engine({
+        phase: "needs_admin",
+        message: {
+          code: "uac.cancelled",
+          category: "uac",
+          message_zh: "需要管理员授权才能启动网络",
+          detail: null,
+        },
+      }),
+    });
+    expect(model.snapshot?.config?.network_name).toBe("home");
+    const primary = primaryAction(model);
+    expect(primary.id).toBe("start-network");
+    expect(primary.label).toBe("重新请求授权");
+    expect(primary.enabled).toBe(true);
+    expect(secondaryActions(model).map((action) => action.id)).toContain(
+      "dismiss-engine-notice",
+    );
+  });
+
+  it("engine error never auto-restarts and offers detail/restart/quit", () => {
+    const model = hydrate({
+      ...configured,
+      engine: engine({
+        phase: "engine_error",
+        message: {
+          code: "engine.runtime_fatal",
+          category: "engine",
+          message_zh: "引擎运行时发生致命错误",
+          detail: "退出码 14",
+        },
+      }),
+    });
+    expect(primaryAction(model).id).toBe("show-engine-error");
+    expect(secondaryActions(model).map((action) => action.id)).toEqual([
+      "start-network",
+      "quit-app",
+      "toggle-diagnostics",
+    ]);
+  });
+
+  it("stopping disables actions and surfaces a stop timeout honestly", () => {
+    let model = hydrate({
+      ...configured,
+      engine: engine({ phase: "stopping" }),
+    });
+    expect(primaryAction(model).enabled).toBe(false);
+    expect(primaryAction(model).label).toContain("停止中");
+
+    model = hydrate({
+      ...configured,
+      engine: engine({
+        phase: "stopping",
+        stop_timeout: true,
+        message: {
+          code: "engine.stop_timeout",
+          category: "engine",
+          message_zh: "引擎未退出，可能仍在清理虚拟网卡与路由",
+          detail: null,
+        },
+      }),
+    });
+    expect(primaryAction(model).reason).toContain("未退出");
+  });
+
+  it("applying a pushed engine view updates the screen and event sequence", () => {
+    const model = hydrate(configured);
+    const running = applyEngineView(
+      model,
+      engine({ phase: "running", event_seq: "1" }),
+    );
+    expect(running.screen.kind).toBe("running");
+    expect(running.snapshot?.engine.event_seq).toBe("1");
+  });
+
+  it("a pushed engine view does not replace non-engine screens", () => {
+    const wizard = startWizard(hydrate(snapshot({ phase: "unconfigured" })));
+    const applied = applyEngineView(wizard, engine({ phase: "running" }));
+    expect(applied.screen.kind).toBe("wizard");
+  });
+});
+
+describe("confirmation dialogs", () => {
+  it("records the close kind and stop confirmation", () => {
+    let model = setCloseConfirmOpen(
+      hydrate(configured),
+      true,
+      "engine",
+      "停止网络并退出？",
+      "将断开所有成员、删除虚拟网卡与路由。",
+    );
+    expect(model.closeConfirmOpen).toBe(true);
+    expect(model.closeConfirmKind).toBe("engine");
+    expect(model.closeConfirmTitle).toContain("停止网络");
+    model = setCloseConfirmOpen(model, false);
+    expect(model.closeConfirmOpen).toBe(false);
+
+    const stopped = setStopConfirmOpen(model, true);
+    expect(stopped.stopConfirmOpen).toBe(true);
+    expect(setStopConfirmOpen(stopped, false).stopConfirmOpen).toBe(false);
   });
 });
 

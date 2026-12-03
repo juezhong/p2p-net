@@ -4,10 +4,25 @@ import { open } from "@tauri-apps/plugin-dialog";
 
 import type {
   AppSnapshot,
+  CloseKind,
   DataDirCheck,
   Diagnostics,
+  EngineView,
   JoinOutcome,
 } from "./model";
+
+/** Payload of `close-confirm-requested`. */
+export interface CloseConfirmPayload {
+  kind: CloseKind;
+  title: string;
+  message: string;
+}
+
+/** Payload of `engine-event` / `engine-gap` / `engine-instance-changed`. */
+export interface EngineEventPayload {
+  seq: string;
+  event: unknown;
+}
 
 /** Typed wrappers around the Tauri commands (snake_case argument rename). */
 export const api = {
@@ -56,6 +71,18 @@ export const api = {
     return invoke<Diagnostics>("get_diagnostics");
   },
 
+  startNetwork(): Promise<EngineView> {
+    return invoke<EngineView>("start_network");
+  },
+
+  stopNetwork(): Promise<EngineView> {
+    return invoke<EngineView>("stop_network");
+  },
+
+  dismissEngineNotice(): Promise<EngineView> {
+    return invoke<EngineView>("dismiss_engine_notice");
+  },
+
   setWizardDirty(dirty: boolean): Promise<void> {
     return invoke<void>("set_wizard_dirty", { dirty });
   },
@@ -78,7 +105,37 @@ export const api = {
     return typeof picked === "string" ? picked : null;
   },
 
-  onCloseConfirmRequested(handler: () => void): Promise<UnlistenFn> {
-    return listen("close-confirm-requested", () => handler());
+  onCloseConfirmRequested(
+    handler: (payload: CloseConfirmPayload) => void,
+  ): Promise<UnlistenFn> {
+    return listen<CloseConfirmPayload>("close-confirm-requested", (event) =>
+      handler(event.payload),
+    );
+  },
+
+  onCloseIgnored(handler: () => void): Promise<UnlistenFn> {
+    return listen("close-ignored", () => handler());
+  },
+
+  onEngineChanged(handler: (view: EngineView) => void): Promise<UnlistenFn> {
+    return listen<EngineView>("engine-changed", (event) =>
+      handler(event.payload),
+    );
+  },
+
+  onEngineEvent(
+    handler: (payload: EngineEventPayload) => void,
+  ): Promise<UnlistenFn> {
+    return listen<EngineEventPayload>("engine-event", (event) =>
+      handler(event.payload),
+    );
+  },
+
+  onEngineGap(handler: () => void): Promise<UnlistenFn> {
+    return listen("engine-gap", () => handler());
+  },
+
+  onEngineInstanceChanged(handler: () => void): Promise<UnlistenFn> {
+    return listen("engine-instance-changed", () => handler());
   },
 };

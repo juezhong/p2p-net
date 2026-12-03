@@ -12,8 +12,10 @@ tauri-build.workspace = true
 [dependencies]
 net-core.workspace = true
 p2p-net-gui-core = { path = "../core" }
+async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 tauri.workspace = true
 tauri-plugin-dialog.workspace = true
 tauri-plugin-single-instance.workspace = true
