@@ -33,4 +33,4 @@ assignee: Claude Code
 - Release（prerelease）：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.9>。
 - 资产已下载到 `binarys/net/rc.9/`，`sha256sum -c SHA256SUMS` 全部 OK；musl（static-pie）`--version` 为 `p2p-net 0.1.0`、`--help` 正常。gnu 在 Ubuntu latest 构建，要求 GLIBC 2.38+；本机 glibc 2.31 无法运行（预期），跨机优先 musl。
 - SHA256：musl `2263fa1563ef5c4d27fbc06c7b9a7db2de5fe4a1fdae8464bd9f8045680f0be4`，gnu `a328f0fc11febbd3080a90edef8860a48a99553304d0714ec6f1b78c16a95eb7`。
-- 自动化：最终唯一用例 540，0 failed / 0 ignored；真实双机/三机验收仍归票 015。按 rc.8 先例，用户真机确认 rc.9 后再合并 `main` 并记录 merge SHA。
+- 自动化：最终唯一用例 540，0 failed / 0 ignored；真实双机/三机验收仍归票 015。用户真机确认 rc.9 后已合并 `main`（merge `bc6336f`）。
