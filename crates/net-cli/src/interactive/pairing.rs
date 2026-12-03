@@ -102,17 +102,40 @@ fn handle_response(response: &ControlResponse) -> Result<PairingTexts, String> {
     Ok(texts)
 }
 
-fn select_peer(config: &NetworkConfig) -> Result<VirtualIp, String> {
-    match config.peers.as_slice() {
+fn peer_display(peer: &net_core::actor::PeerStatus) -> String {
+    match peer.display_name.as_deref() {
+        Some(name) if !name.trim().is_empty() => format!("{} ({})", peer.peer, name.trim()),
+        _ => peer.peer.to_string(),
+    }
+}
+
+/// Ask which configured peer to close, using the engine's live snapshot so a
+/// rename or a peer learned after CLI startup is visible (tickets 041/042).
+fn select_peer(snapshot: &StatusSnapshot) -> Result<VirtualIp, String> {
+    match snapshot.peers.as_slice() {
         [] => Err(
-            "配置里没有 peer；请先用 `p2p-net config init` 生成配置，再用 `invite` 配对"
+            "引擎里没有已配置 peer；请先用 `p2p-net config init` 生成配置，再用 `invite` 配对"
                 .to_string(),
         ),
-        [only] => Ok(only.virtual_ip),
+        [only] => {
+            // Ticket 041: a single candidate still shows `IP (name)`; never a
+            // bare short address that hides the local alias.
+            println!(
+                "使用 {}: {}",
+                peer_display(only),
+                session_state_zh(only.state)
+            );
+            Ok(only.peer)
+        }
         peers => {
             println!("有多个 peer，请选择：");
             for (index, peer) in peers.iter().enumerate() {
-                println!("  {}) {}", index + 1, peer.virtual_ip);
+                println!(
+                    "  {}) {}: {}",
+                    index + 1,
+                    peer_display(peer),
+                    session_state_zh(peer.state)
+                );
             }
             let choice = super::prompt("序号: ")?;
             select_peer_by_index(peers, &choice)
@@ -125,7 +148,7 @@ fn select_peer(config: &NetworkConfig) -> Result<VirtualIp, String> {
 /// Ticket 030 fixes the old `saturating_sub(1)`, which silently turned `0`
 /// into the first peer.
 fn select_peer_by_index(
-    peers: &[net_core::config::PeerConfig],
+    peers: &[net_core::actor::PeerStatus],
     choice: &str,
 ) -> Result<VirtualIp, String> {
     let index = choice
@@ -137,7 +160,7 @@ fn select_peer_by_index(
     };
     peers
         .get(index)
-        .map(|peer| peer.virtual_ip)
+        .map(|peer| peer.peer)
         .ok_or_else(|| "无效序号：超出范围".to_string())
 }
 
@@ -183,11 +206,6 @@ const OLD_ENGINE_HINT: &str =
 enum InviteChoice {
     Selected(InviteCandidate),
     Cancelled,
-}
-
-/// Short form used by the reuse line, e.g. `.2` in the fixed `/24`.
-fn short_address(peer: VirtualIp) -> String {
-    format!(".{}", peer.get().octets()[3])
 }
 
 /// Human label for the candidate's origin/state (ticket 038).
@@ -346,7 +364,7 @@ pub(super) fn pair_create() -> Result<(), String> {
     };
     println!(
         "复用 {}（{}）",
-        short_address(candidate.peer),
+        candidate_display(&candidate),
         candidate_kind_zh(&candidate)
     );
     // `None` means the connected-peer confirmation was declined: return before
@@ -367,6 +385,23 @@ pub(super) fn pair_create() -> Result<(), String> {
         return Err("引擎没有返回 INVITE".to_string());
     }
     continue_invite(peer)
+}
+
+/// Resolve `<IP|名称>` against the engine's live status snapshot.
+///
+/// An IP is accepted without a round trip. A name always comes from the live
+/// snapshot: the CLI never resolves against its startup config (ticket 041).
+pub(super) fn resolve_target(target: &str) -> Result<VirtualIp, String> {
+    if let Some(peer) = crate::names::parse_virtual_ip(target) {
+        return Ok(peer);
+    }
+    let snapshot = fetch_snapshot()?;
+    crate::names::resolve_peer_target(&snapshot, target)
+}
+
+/// `invite <IP|名称>`: reuse the configured or already reserved address.
+pub(super) fn pair_create_for_target(target: &str) -> Result<(), String> {
+    pair_create_for(resolve_target(target)?)
 }
 
 /// `invite <IP>`: reuse the configured or already reserved address for `peer`.
@@ -701,10 +736,17 @@ fn handle_reservation_response(response: &ControlResponse) -> Result<(), String>
     handle_response(response).map(|_| ())
 }
 
-/// Bare `disconnect`: ask which configured peer to close, then close it.
-pub(super) fn disconnect(config: &NetworkConfig) -> Result<(), String> {
-    let peer = select_peer(config)?;
+/// Bare `disconnect`: choose from the engine's live configured peers, then
+/// close the chosen session.
+pub(super) fn disconnect() -> Result<(), String> {
+    let snapshot = fetch_snapshot()?;
+    let peer = select_peer(&snapshot)?;
     disconnect_peer(peer)
+}
+
+/// `disconnect <IP|名称>`: resolve against the live snapshot, then close it.
+pub(super) fn disconnect_target(target: &str) -> Result<(), String> {
+    disconnect_peer(resolve_target(target)?)
 }
 
 /// `disconnect <IP>`: close exactly one peer session.
@@ -712,6 +754,29 @@ pub(super) fn disconnect_peer(peer: VirtualIp) -> Result<(), String> {
     let response = send_command(CoreCommand::Disconnect { peer })?;
     handle_response(&response)?;
     println!("peer {peer} 已断开。");
+    Ok(())
+}
+
+/// `peers rename <IP|名称> <新名称>` / `... --clear`: persist a local alias.
+///
+/// The actor revalidates the address/name and owns persistence; the CLI only
+/// resolves the target against the live snapshot and renders the outcome.
+pub(super) fn rename_peer(target: &str, label: Option<String>) -> Result<(), String> {
+    let peer = resolve_target(target)?;
+    let requested = label.clone();
+    let response = send_command(CoreCommand::RenamePeer {
+        peer,
+        label: requested.clone(),
+    })?;
+    handle_response(&response)?;
+    match requested {
+        Some(raw) => {
+            let name = net_core::sys::sanitize_display_name(&raw)
+                .unwrap_or_else(|| raw.trim().to_string());
+            println!("peer {peer}: 本机名称已设为 {name}（仅本机显示，不是身份）");
+        }
+        None => println!("peer {peer}: 已清除本机名称；对端下一次 roster 可能重新填入 hostname"),
+    }
     Ok(())
 }
 
@@ -775,18 +840,24 @@ mod tests {
         }
     }
 
+    fn peer_status(address: &str) -> net_core::actor::PeerStatus {
+        net_core::actor::PeerStatus {
+            peer: ip(address),
+            state: SessionState::Idle,
+            generation: None,
+            rtt_ms: None,
+            stats: net_core::link::LinkStats::default(),
+            origin: net_core::domain::PairingOrigin::Manual,
+            introduced_by: None,
+            control_available: false,
+            display_name: None,
+            remote_left: None,
+        }
+    }
+
     #[test]
     fn selection_rejects_zero_and_out_of_range_indexes() {
-        let peers = vec![
-            PeerConfig {
-                virtual_ip: ip("10.77.0.1"),
-                label: None,
-            },
-            PeerConfig {
-                virtual_ip: ip("10.77.0.2"),
-                label: None,
-            },
-        ];
+        let peers = vec![peer_status("10.77.0.1"), peer_status("10.77.0.2")];
         assert_eq!(select_peer_by_index(&peers, "1").unwrap(), ip("10.77.0.1"));
         assert_eq!(
             select_peer_by_index(&peers, " 2 ").unwrap(),
@@ -798,6 +869,23 @@ mod tests {
                 "{invalid:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn ip_targets_resolve_without_the_engine() {
+        assert_eq!(
+            resolve_target(" 10.77.0.2 ").unwrap(),
+            ip("10.77.0.2"),
+            "an explicit IP never depends on a live snapshot"
+        );
+    }
+
+    #[test]
+    fn peer_display_keeps_the_ip_and_adds_the_local_name() {
+        let mut peer = peer_status("10.77.0.2");
+        assert_eq!(peer_display(&peer), "10.77.0.2");
+        peer.display_name = Some("老王".to_string());
+        assert_eq!(peer_display(&peer), "10.77.0.2 (老王)");
     }
 
     fn invite_candidate(
@@ -967,8 +1055,6 @@ mod tests {
             false,
         );
         assert_eq!(candidate_display(&empty_label), "10.77.0.4");
-
-        assert_eq!(short_address(ip("10.77.0.2")), ".2");
     }
 
     #[test]

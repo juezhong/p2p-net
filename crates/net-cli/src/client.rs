@@ -41,7 +41,14 @@ pub(crate) enum ClientError {
 }
 
 /// Send one pairing step to the running engine.
-pub fn pair(peer: VirtualIp, action: PairAction) -> ExitCode {
+///
+/// `<target>` is a virtual IP or a local unique display name. IP parsing wins;
+/// a name is resolved against the engine's live status snapshot (ticket 041).
+pub fn pair(target: &str, action: PairAction) -> ExitCode {
+    let peer = match resolve_target(target) {
+        Ok(peer) => peer,
+        Err(code) => return code,
+    };
     match send(Command::Pair { peer, action }) {
         Ok(response) => report_pair(&response),
         Err(error) => report_client_error(error),
@@ -88,12 +95,17 @@ pub fn status(json: bool) -> ExitCode {
 
 /// Close one peer session, or every session with `--all`, leaving the TUN and
 /// the `run` process alive (SPEC §9.3, §9.5).
-pub fn disconnect(peer: Option<VirtualIp>, all: bool) -> ExitCode {
+///
+/// A single target may be a virtual IP or a local unique display name.
+pub fn disconnect(peer: Option<String>, all: bool) -> ExitCode {
     let command = match (all, peer) {
         (true, _) => Command::DisconnectAll,
-        (false, Some(peer)) => Command::Disconnect { peer },
+        (false, Some(target)) => match resolve_target(&target) {
+            Ok(peer) => Command::Disconnect { peer },
+            Err(code) => return code,
+        },
         (false, None) => {
-            eprintln!("disconnect: 必须且只能指定 <PEER_IP> 或 --all 之一");
+            eprintln!("disconnect: 必须且只能指定 <PEER_IP|名称> 或 --all 之一");
             return ExitCode::from(2);
         }
     };
@@ -112,6 +124,54 @@ pub fn disconnect(peer: Option<VirtualIp>, all: bool) -> ExitCode {
                             println!("peer {peer}: 已断开");
                         }
                     }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => report_client_error(error),
+    }
+}
+
+/// Resolve `<IP|名称>` against the engine's live snapshot.
+///
+/// IP parsing is a pure local check; only a name needs the engine round trip.
+/// Resolution never reads the CLI's startup config (ticket 041).
+fn resolve_target(target: &str) -> Result<VirtualIp, ExitCode> {
+    if let Some(peer) = crate::names::parse_virtual_ip(target) {
+        return Ok(peer);
+    }
+    let response = match send(Command::QueryStatus) {
+        Ok(response) => response,
+        Err(error) => return Err(report_client_error(error)),
+    };
+    let snapshot = snapshot_or_error(&response)?;
+    crate::names::resolve_peer_target(snapshot, target).map_err(|message| {
+        eprintln!("{message}");
+        ExitCode::from(2)
+    })
+}
+
+/// `peers rename <IP|名称> <新名称>` / `... --clear`: persist a local alias.
+pub fn rename_peer(target: &str, label: Option<String>) -> ExitCode {
+    let peer = match resolve_target(target) {
+        Ok(peer) => peer,
+        Err(code) => return code,
+    };
+    let requested = label.clone();
+    match send(Command::RenamePeer { peer, label }) {
+        Ok(response) => {
+            if let Some(error) = &response.error {
+                eprintln!("{}: {error}", error.category());
+                return exit_code(error);
+            }
+            match requested {
+                Some(raw) => {
+                    let name = net_core::sys::sanitize_display_name(&raw)
+                        .unwrap_or_else(|| raw.trim().to_string());
+                    println!("peer {peer}: 本机名称已设为 {name}（仅本机显示，不是身份）");
+                }
+                None => {
+                    println!("peer {peer}: 已清除本机名称；对端下一次 roster 可能重新填入 hostname")
                 }
             }
             ExitCode::SUCCESS
