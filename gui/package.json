@@ -1,0 +1,25 @@
+{
+  "name": "p2p-net-gui",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "description": "p2p-net Windows GUI (Tauri 2 + TypeScript + Vite)",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "@tauri-apps/plugin-dialog": "2.9.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "vitest": "3.2.7"
+  }
+}

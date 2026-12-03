@@ -49,6 +49,16 @@ cargo tauri build
 - CI 可覆盖构建、配置 API、状态机与路径校验；**HKCU 实际写入、首次启动 UI、英文/中文路径与空间、Windows 窗口行为需要真机**。
 - 本票不触发 UAC、不创建 TUN；启动/停止归 058。
 
+## 结果（2026-12-03，仅有源码；真机未验证）
+
+- 新增独立 `gui/` workspace：`gui/core`（无 Tauri 依赖，可在 Linux 测试）+ `gui/src-tauri`（Tauri 2 命令壳）；npm 依赖与 `package-lock.json` 已固定。根 workspace 仍只有 `net-core`/`net-cli`。
+- 数据目录：纯字符串校验 + `DataDirFs` 试写；`HKCU\Software\p2p-net\DataDir` 经 `GuiSettings` trait（Windows `winreg`，测试 fake）。指针无效要求重选，不静默回退。
+- 向导：创建 `.1` / 加入 `p2pjoin1:` 无默认；加入方一次性 `p2pack1:` 回执不落盘；完成只写配置。
+- 已配置控制台：启动按钮禁用并标注 058；修改配置（本机显示名 + peer label）、删除配置（保留 `reservations.toml`）、只读诊断；单实例与关闭确认。
+- 规格差异：本机显示名在 v0.1 schema 无字段，暂存 `HKCU\Software\p2p-net\DisplayName`，058 应作为 `EngineOptions.hostname` 传入；详见 `docs/STATUS.md`。
+- 已跑：`npm run build`、`npm test`（18 项）、`cargo test --manifest-path gui/Cargo.toml -p p2p-net-gui-core`（35 项）、`cargo check/clippy --target x86_64-pc-windows-gnu --workspace --all-targets`（通过，未 MSVC/未链接/未运行）。根 workspace 三门禁另行回归。
+- 未完成：真实 Windows 的首启/HKCU/窗口/单实例、MSVC 构建与 `tauri build`；其余验收项保持不变。
+
 ## 备注
 
 - 本票是 GUI 的第一个垂直切片；只链配置面，不持有运行时。

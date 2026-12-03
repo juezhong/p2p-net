@@ -1,0 +1,23 @@
+[package]
+name = "p2p-net-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tauri 2 GUI for p2p-net (Windows v0.2)"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+net-core.workspace = true
+p2p-net-gui-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tauri-plugin-dialog.workspace = true
+tauri-plugin-single-instance.workspace = true
+
+[lib]
+name = "p2p_net_gui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
