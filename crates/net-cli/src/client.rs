@@ -490,6 +490,14 @@ pub(crate) fn peers_report(snapshot: &StatusSnapshot) -> String {
         for peer in &snapshot.peers {
             output.push_str(&peer_state_line(peer));
             output.push('\n');
+            if peer_is_offline(peer) {
+                // Ticket 046: do not let an offline peer look like a lossy
+                // link. Its packets are classified by the data plane as
+                // peer-offline drops, exactly as `status` explains.
+                output.push_str(
+                    "  该 peer 当前无活动会话；发往它的包计入“对端离线”累计，不是本 peer 的链路丢包\n",
+                );
+            }
         }
     }
     if !snapshot.unpersisted_peers.is_empty() {
@@ -739,10 +747,12 @@ pub(crate) fn status_report(snapshot: &StatusSnapshot) -> String {
          重连缓冲丢弃是本地重连策略，不代表链路质量。\n",
     );
     if snapshot.introduction.replays > 0 {
-        println!(
-            "控制消息重放丢弃: {}（introduction.replays）",
+        // Keep this in the returned report: printing directly would bypass the
+        // caller's output buffer and reorder it ahead of the engine line.
+        output.push_str(&format!(
+            "控制消息重放丢弃: {}（introduction.replays）\n",
             snapshot.introduction.replays
-        );
+        ));
     }
     for peer in &snapshot.peers {
         output.push_str(&peer_state_line(peer));
@@ -1166,6 +1176,36 @@ mod tests {
                 "该 peer 当前无活动会话；发往它的包计入上面的“对端离线”累计，不是本 peer 的链路丢包"
             ),
             "an offline peer explains where its packets are counted: {report}"
+        );
+    }
+
+    #[test]
+    fn status_report_keeps_the_replay_count_in_the_returned_text_after_engine() {
+        let mut snapshot = snapshot();
+        snapshot.introduction.replays = 4;
+
+        let report = status_report(&snapshot);
+
+        let engine_at = report.find("引擎:").expect("engine line");
+        let replay_at = report
+            .find("控制消息重放丢弃: 4（introduction.replays）")
+            .expect("the replay counter must be part of the returned report, not printed directly");
+        assert!(
+            replay_at > engine_at,
+            "the replay counter must follow the engine line: {report}"
+        );
+    }
+
+    #[test]
+    fn peers_report_explains_offline_peer_drops_like_status() {
+        let report = peers_report(&snapshot());
+        let peer_at = report.find("peer 10.77.0.3").expect("idle peer line");
+        let note_at = report
+            .find("该 peer 当前无活动会话；发往它的包计入“对端离线”累计，不是本 peer 的链路丢包")
+            .expect("peers output must explain where offline packets are counted");
+        assert!(
+            note_at > peer_at,
+            "the note must follow the offline peer it explains: {report}"
         );
     }
 
