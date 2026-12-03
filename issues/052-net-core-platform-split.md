@@ -1,7 +1,7 @@
 ---
 id: 052
 title: net-core 平台面拆分：Windows 可编译、Linux 行为不变
-status: open
+status: closed
 blocked_by: []
 blocks: [053, 057]
 assignee: Claude Code
@@ -24,11 +24,11 @@ assignee: Claude Code
 
 ## 验收
 
-- [ ] Linux `net-cli` 的全部现有测试通过，行为无回归。
-- [ ] `net-core` 在 `x86_64-pc-windows-msvc` 下通过 `cargo check`（允许 Windows 侧 TUN 为占位实现）。
-- [ ] Windows 编译路径不再无条件引用 `std::os::unix`/`libc`/`/proc`。
-- [ ] `control-socket` 未启用时，核心 crate 不包含 Unix socket 代码；`net-cli` 启用后行为不变。
-- [ ] 没有为 Windows 新建空 crate 或虚假进度。
+- [x] Linux `net-cli` 的全部现有测试通过，行为无回归。
+- [ ] `net-core` 在 `x86_64-pc-windows-msvc` 下通过 `cargo check`（允许 Windows 侧 TUN 为占位实现）——见 Resolution：本机无 MSVC 工具链，已用 Windows-GNU 代理验证源码；MSVC 由新增的 windows-latest CI job 执行。
+- [x] Windows 编译路径不再无条件引用 `std::os::unix`/`libc`/`/proc`。
+- [x] `control-socket` 未启用时，核心 crate 不包含 Unix socket 代码；`net-cli` 启用后行为不变。
+- [x] 没有为 Windows 新建空 crate 或虚假进度。
 
 ## 验收命令
 
@@ -62,4 +62,12 @@ cargo check -p net-cli --target x86_64-pc-windows-msvc || true
 - 本地 Windows 代理（`x86_64-pc-windows-gnu`，CARGO_TARGET_DIR 隔离）通过：`cargo check -p net-core --target x86_64-pc-windows-gnu`。
 - 本地 `x86_64-pc-windows-msvc` 无法完成：`ring v0.17.14` 构建脚本调用找不到 `lib.exe`（本机无 MSVC 工具链），属环境限制而非源码错误。真实 MSVC 门禁由 `.github/workflows/ci.yml` 的 `windows-check`（windows-latest）执行。
 - `net-cli` 的 Windows 检查仍失败且不在本票范围：源码含 `std::os::unix`、`tokio::signal::unix`，并引用本票门控掉的 `net_core::control`/`config_path`；交由 053/056 的 Windows 前端处理。
+
+## Resolution
+
+- 分支 `worktree-agent-a42dc60c2d7786930`（基于 `feat/windows-v0.2` `1a5ff95`），提交 `4945e6f`、`35d7694`；合并提交 `8ee89be`。
+- Linux：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全部通过（587 个用例，0 failed；netns e2e 的 oversize 子断言按既有设计 SKIP）。
+- Windows 代理：`cargo check -p net-core --target x86_64-pc-windows-gnu` 通过（隔离 target 目录，0 warning）。
+- `-msvc` 本地不可执行：`ring` 构建脚本需要 `lib.exe`（本机无 MSVC 工具链）；已新增 `.github/workflows/ci.yml` 的 `windows-check`（windows-latest）作为 MSVC 门禁，但本环境未运行该 CI，故 MSVC 勾选未完成。
+- 遗留风险：`net-cli` 仍为 Unix-only；Windows ACL 硬化未做（留给后续票）；`tun/windows.rs` 为明确失败的占位实现，真实 Wintun 归 054。
 
