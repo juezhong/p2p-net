@@ -659,7 +659,7 @@ mod windows_impl {
             let Some(line) = line else {
                 return message("engine closed the pipe before hello_ack");
             };
-            match protocol::parse_server_line(&line)? {
+            match protocol::parse_server_message(&line)? {
                 ServerMessage::HelloAck {
                     protocol_version,
                     engine_version,
@@ -684,7 +684,7 @@ mod windows_impl {
             tokio::spawn(async move {
                 loop {
                     match protocol::read_frame_line(&mut reader).await {
-                        Ok(Some(line)) => match protocol::parse_server_line(&line) {
+                        Ok(Some(line)) => match protocol::parse_server_message(&line) {
                             Ok(message) => {
                                 if tx.send(Incoming::Message(message)).await.is_err() {
                                     break;

@@ -2,6 +2,7 @@ import "./styles.css";
 
 import { api } from "./api";
 import {
+  applyEngineView,
   cancelWizard,
   chooseRole,
   hydrate,
@@ -17,7 +18,9 @@ import {
   setDataDirInput,
   setDeleteConfirmed,
   setDiagnostics,
+  setEngineEventSeq,
   setError,
+  setStopConfirmOpen,
   startWizard,
   toggleDiagnostics,
   updateCredential,
@@ -25,6 +28,7 @@ import {
   updateNetworkName,
   wizardDirty,
   type Action,
+  type EngineView,
   type Model,
   type UiError,
 } from "./model";
@@ -63,6 +67,7 @@ function render(): void {
     <main class="content">${screenHtml()}</main>
     ${diagnosticsOverlay()}
     ${closeModal()}
+    ${stopModal()}
   `;
   syncActions();
   void syncWizardDirty();
@@ -111,6 +116,16 @@ function screenHtml(): string {
       </section>`;
     case "configured":
       return configuredHtml();
+    case "starting":
+      return startingHtml();
+    case "running":
+      return runningHtml();
+    case "stopping":
+      return stoppingHtml();
+    case "needs-admin":
+      return needsAdminHtml();
+    case "engine-error":
+      return engineErrorHtml();
     case "config-invalid":
       return `<section class="card">
         <h1>配置无法读取</h1>
@@ -168,6 +183,111 @@ function configuredHtml(): string {
       <dt>MTU / TUN</dt><dd>${config.mtu} / ${esc(config.tun_name)}</dd>
       <dt>本机显示名</dt><dd>${displayName ? esc(displayName) : "未设置"}</dd>
     </dl>
+    <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
+    <div class="actions secondary">${secondaryActions(model)
+      .map((action) => actionButton(action, "secondary"))
+      .join("")}</div>
+  </section>`;
+}
+
+function startingHtml(): string {
+  const waiting = model.screen.kind === "starting" && model.screen.waitingUac;
+  return `<section class="card">
+    <div class="status-row">
+      <h1>${waiting ? "等待管理员授权" : "启动中"}</h1>
+      <span class="badge">${waiting ? "UAC" : "启动中"}</span>
+    </div>
+    <p class="muted">${waiting
+      ? "系统弹窗要求管理员授权。应用不能替你点击“允许”；取消会回到“需要管理员授权”。"
+      : "引擎已启动，正在创建虚拟网卡、地址与路由。"}</p>
+    ${errorBox(model.snapshot?.engine.message ?? null)}
+    <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
+  </section>`;
+}
+
+function runningHtml(): string {
+  const config = model.snapshot?.config;
+  const engine = model.snapshot?.engine;
+  if (!config || !engine) {
+    return `<section class="card"><p class="muted">运行状态不可用。</p></section>`;
+  }
+  const connected = engine.status?.peer_connected ?? 0;
+  const total = engine.status?.peer_total ?? config.peer_count;
+  const title = total === 0 ? "运行中 · 无成员" : `运行中 · 已连接 ${connected}/${total}`;
+  const counters = engine.status
+    ? `<dl class="summary compact">
+        <dt>丢弃（未知地址/离线/无效）</dt>
+        <dd>${engine.status.drop_unknown_address} / ${engine.status.drop_peer_offline} / ${engine.status.drop_invalid}</dd>
+      </dl>`
+    : "";
+  return `<section class="card">
+    <div class="status-row">
+      <h1>${title}</h1>
+      <span class="badge ok">引擎运行中</span>
+    </div>
+    <dl class="summary">
+      <dt>网络名</dt><dd>${esc(config.network_name)}</dd>
+      <dt>本机地址</dt><dd>${esc(config.virtual_ip)}</dd>
+      <dt>TUN / 有效 MTU</dt><dd>${esc(config.tun_name)} / ${config.mtu}</dd>
+      <dt>数据目录</dt><dd><code>${esc(model.snapshot?.data_dir ?? "")}</code></dd>
+      <dt>日志目录</dt><dd><code>${esc(model.snapshot?.log_dir ?? "")}</code></dd>
+      <dt>引擎</dt><dd>${esc(
+        `${engine.engine_version ?? "?"} · PID ${engine.engine_pid ?? "?"}`,
+      )}</dd>
+      <dt>实例 ID</dt><dd><code>${esc(engine.instance_id ?? "—")}</code></dd>
+      <dt>事件序号</dt><dd>${esc(engine.event_seq ?? "0")}</dd>
+    </dl>
+    ${counters}
+    <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
+    <div class="actions secondary">${secondaryActions(model)
+      .map((action) => actionButton(action, "secondary"))
+      .join("")}</div>
+    <p class="hint">“添加成员”在本票为占位；配对与一次性凭证由票 059 实现。</p>
+  </section>`;
+}
+
+function stoppingHtml(): string {
+  const engine = model.snapshot?.engine;
+  return `<section class="card">
+    <div class="status-row">
+      <h1>停止中</h1>
+      <span class="badge">清理中</span>
+    </div>
+    <p class="muted">正在清理会话、删除虚拟网卡与 <code>10.77.0.0/24</code> 路由。默认路由与 DNS 不受影响。</p>
+    ${engine && engine.stop_timeout
+      ? `<p class="warn">${esc(
+          engine.message?.message_zh ?? "引擎未退出，可能仍在清理",
+        )}</p>`
+      : ""}
+    <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
+  </section>`;
+}
+
+function needsAdminHtml(): string {
+  const message = model.snapshot?.engine.message ?? null;
+  return `<section class="card">
+    <div class="status-row">
+      <h1>需要管理员授权</h1>
+      <span class="badge warn-badge">未启动</span>
+    </div>
+    <p class="muted">配置未改变，也没有写入任何管理员级配置。你可以重新请求授权，或返回主控台。</p>
+    ${errorBox(message)}
+    <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
+    <div class="actions secondary">${secondaryActions(model)
+      .map((action) => actionButton(action, "secondary"))
+      .join("")}</div>
+  </section>`;
+}
+
+function engineErrorHtml(): string {
+  const message = model.snapshot?.engine.message ?? null;
+  return `<section class="card">
+    <div class="status-row">
+      <h1>引擎错误</h1>
+      <span class="badge error-badge">已停止</span>
+    </div>
+    <p class="muted">引擎崩溃或失联后不会自动重启。退出时虚拟网卡或路由可能残留，下次启动会按限定范围清理。</p>
+    ${errorBox(message)}
     <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
     <div class="actions secondary">${secondaryActions(model)
       .map((action) => actionButton(action, "secondary"))
@@ -298,6 +418,11 @@ function diagnosticsOverlay(): string {
         ["预留文件", `${data.reservations_path ?? "—"}${data.reservations_present ? "" : "（不存在）"}`],
         ["日志目录", data.log_dir],
         ["本机显示名", data.local_display_name ?? "未设置"],
+        ["引擎阶段", data.engine.phase],
+        ["引擎 PID", data.engine.engine_pid?.toString() ?? "—"],
+        ["实例 ID", data.engine.instance_id ?? "—"],
+        ["事件序号", data.engine.event_seq ?? "—"],
+        ["引擎错误", data.engine.message?.message_zh ?? "—"],
         [
           "配置摘要",
           data.config
@@ -316,6 +441,11 @@ function diagnosticsOverlay(): string {
       <header class="status-row"><h2>诊断（只读）</h2>
         <button class="btn ghost" data-action="toggle-diagnostics">关闭</button></header>
       <dl class="summary compact">${rows}</dl>
+      ${data?.engine_log_tail
+        ? `<h3>引擎日志（只读尾部）</h3><pre class="receipt log-tail">${esc(
+            data.engine_log_tail,
+          )}</pre>`
+        : `<p class="hint">暂无引擎日志；导出诊断包由票 060 实现。</p>`}
       <p class="hint">本票不导出诊断包；不显示凭证、回执或 nonce。</p>
     </div>
   </div>`;
@@ -325,13 +455,35 @@ function closeModal(): string {
   if (!model.closeConfirmOpen) {
     return "";
   }
+  const label =
+    model.closeConfirmKind === "wizard"
+      ? "丢弃并退出"
+      : model.closeConfirmKind === "engine_error"
+        ? "仍要退出"
+        : "停止网络并退出";
   return `<div class="modal-backdrop" role="dialog" aria-modal="true">
     <div class="modal">
-      <h2>丢弃未提交的输入并退出？</h2>
-      <p class="muted">配置向导中的输入尚未提交，退出后无法恢复。</p>
+      <h2>${esc(model.closeConfirmTitle)}</h2>
+      <p class="muted">${esc(model.closeConfirmMessage)}</p>
       <div class="actions">
-        <button class="btn danger" data-action="close-confirm-yes">丢弃并退出</button>
+        <button class="btn danger" data-action="close-confirm-yes">${esc(label)}</button>
         <button class="btn secondary" data-action="close-confirm-no">取消</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function stopModal(): string {
+  if (!model.stopConfirmOpen) {
+    return "";
+  }
+  return `<div class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal">
+      <h2>停止网络？</h2>
+      <p class="muted">将断开所有成员、删除虚拟网卡与 10.77.0.0/24 路由；默认路由与 DNS 不受影响。</p>
+      <div class="actions">
+        <button class="btn danger" data-action="stop-confirm-yes">停止网络</button>
+        <button class="btn secondary" data-action="stop-confirm-no">取消</button>
       </div>
     </div>
   </div>`;
@@ -527,6 +679,46 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       render();
       break;
     }
+    case "start-network":
+      await withBusy(async () => {
+        const view = await api.startNetwork();
+        model = applyEngineView(model, view);
+      });
+      break;
+    case "add-member":
+      // Placeholder: pairing and one-time credentials are ticket 059.
+      break;
+    case "show-engine-error":
+    case "toggle-engine-error":
+      try {
+        model = setDiagnostics(model, await api.diagnostics());
+      } catch (error) {
+        model = setError(model, toUiError(error));
+      }
+      model = { ...model, diagnosticsOpen: true };
+      render();
+      break;
+    case "dismiss-engine-notice":
+      await withBusy(async () => {
+        const view = await api.dismissEngineNotice();
+        model = applyEngineView(model, view);
+      });
+      break;
+    case "stop-network":
+      model = setStopConfirmOpen(model, true);
+      render();
+      break;
+    case "stop-confirm-no":
+      model = setStopConfirmOpen(model, false);
+      render();
+      break;
+    case "stop-confirm-yes":
+      await withBusy(async () => {
+        model = setStopConfirmOpen(model, false);
+        const view = await api.stopNetwork();
+        model = applyEngineView(model, view);
+      });
+      break;
     case "close-confirm-yes":
       await api.confirmClose();
       break;
@@ -581,10 +773,37 @@ root.addEventListener("click", (event) => {
 
 async function bootstrap(): Promise<void> {
   try {
-    await api.onCloseConfirmRequested(() => {
-      model = setCloseConfirmOpen(model, true);
+    await api.onCloseConfirmRequested((payload) => {
+      model = setCloseConfirmOpen(
+        model,
+        true,
+        payload.kind,
+        payload.title,
+        payload.message,
+      );
       render();
     });
+    await api.onCloseIgnored(() => {
+      model = setError(model, {
+        code: "uac.pending",
+        category: "uac",
+        message_zh: "请先在系统弹窗中选择“允许”或“取消”",
+        detail: null,
+      });
+      render();
+    });
+    await api.onEngineChanged((view: EngineView) => {
+      model = applyEngineView(model, view);
+      render();
+    });
+    await api.onEngineEvent((payload) => {
+      model = setEngineEventSeq(model, payload.seq);
+      render();
+    });
+    // The backend re-baselines on a gap / instance change; 059 will use the
+    // hooks to reset one-time texts.
+    await api.onEngineGap(() => undefined);
+    await api.onEngineInstanceChanged(() => undefined);
     await refresh();
     render();
   } catch (error) {

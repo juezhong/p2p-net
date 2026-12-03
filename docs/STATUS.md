@@ -1,6 +1,16 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–055 的 Engine/Wintun/IPC 源码、票 056 的首个端到端 harness 源码与票 057 的配置 GUI 切片（均未真机验证）；UAC/Wintun/跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
+> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片与票 058 的启动/停止、UAC 与运行面板源码（均未真机验证）；跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
+
+## 2026-12-03：票 058 GUI 启动/停止、UAC 与运行面板（仅有源码；真机未验证）
+
+- 有源码：`net-core::ipc` 成为 GUI↔引擎唯一的帧定义（`net-engine::protocol` 仅重导出），新增 GUI 侧 `gui/core` 模块：`engine`（启动参数/引号、UAC 前 preflight、全局状态机、退出码映射、关闭策略、进程与启动器 trait）、`ipc_client`（`hello`/`hello_ack`、串行请求、事件/缺口/`instance_id` 重置、`stop`）、`gui_log`（`gui-*.log`，5 MiB 轮转/保留 5 个，沿用 `Redaction`）、`platform`（Windows `ShellExecuteExW`/`CreateProcessW --version`/WebView2/BCryptGenRandom/命名管道客户端；非 Windows 明确 unsupported）。
+- 启动：sidecar 绝对路径 `<install>\net-engine.exe`；UAC 前 preflight 依次校验配置 `validate()`、引擎文件、`--version` 的管道协议精确匹配 1、WebView2、数据/日志目录可写；失败留在“已配置”且不弹 UAC。通过后 `ShellExecuteExW(verb="runas", SEE_MASK_NOCLOSEPROCESS, SW_HIDE)`，保留进程句柄；**不用** `cmd.exe`/`std::process::Command` 启动提权引擎；握手后再校验 `hello_ack.engine_version` 与 UAC 前 `--version` 一致，防止 sidecar 在两次检查之间被替换。`--display-name` 为新增可选参数（HKCU 显示名在提权到另一管理员时不可读），引擎经 `sanitize_display_name` 作为 `EngineOptions.hostname`。
+- 状态机（`EngineStateMachine`）：`stopped → waiting_uac → starting → running → stopping → stopped`；UAC 取消（`ERROR_CANCELLED` 1223）→`needs_admin`（配置不变）；启动/preflight/IPC 失败→`engine_error`；停止超时 15 s 只显示“引擎未退出”，保持 `stopping`，不假装成功；崩溃不自动重拉。退出码 2/10/11/12/13/14/15/16 映射到稳定 `UiError.code`，12 的文案含“正在退出，请稍候重试”。
+- 运行面板：引擎状态、TUN/有效 MTU（配置值，引擎启动时已读回校验）、数据/日志路径、`instance_id`/`event_seq`、PID/版本与丢弃计数；主操作“添加成员”为占位（059），次操作“停止网络”（二次确认）+“诊断”。诊断覆盖层只读展示最新 `engine-*.log` 的尾部（16 KiB，导出归 060），不并发写引擎日志。关闭矩阵：运行/启动/停止中二次确认“停止网络并退出”；UAC 弹窗中忽略应用内关闭；引擎错误二次确认并提示残留；已停止直接退出；单实例仅聚焦。
+- IPC 客户端：单连接、单在途请求、64 KiB 行；事件 `seq` 缺口上报并重新 `QueryStatus` 取基线（不重放）；`instance_id` 变化重置基线并发出事件；`fatal` 帧转成稳定错误；请求/停止均有超时。
+- 测试：`p2p-net-gui-core` 61 项（mock 引擎驱动状态机、UAC 取消/关闭矩阵/退出码、preflight、参数与 Windows 引号、`--version` 解析、管道握手/请求/事件/缺口/实例变化/fatal/stop/断开、GUI 日志轮转/脱敏/引擎日志尾部）；前端 vitest 27 项（阶段映射、运行面板动作、确认框、推送更新）。`cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets`（core 与 src-tauri）通过。
+- 未验证（真机/CI 边界）：真实 UAC 弹窗与 `ShellExecuteExW` 进程句柄/`ERROR_CANCELLED`、命名管道 DACL/Medium 标签下的实际连接、`CreateProcessW` 版本探测与 WebView2 注册表探测、`GetExitCodeProcess`/15 s 停止、关闭确认与单实例、MSVC `tauri build`/NSIS、真实 Wintun。归 063/056。UAC、管道与进程句柄行为在本机（Linux）不可执行，不得视为已通过。
 
 ## 2026-12-03：票 056 首个 Windows 端到端源码与 headless harness（真机未执行）
 
@@ -80,7 +90,7 @@
 - 新增独立 `gui/` workspace（不加入根 workspace）：Tauri 2 + TypeScript + Vite，`gui/core` 为 Tauri 无关的配置/数据目录逻辑，`gui/src-tauri` 只做命令壳。
 - 数据目录：默认 `<install>\data`；纯字符串路径校验（绝对、非盘符/文件系统根、非 UNC、非 reparse）与 `DataDirFs` 文件系统探测（创建、试写临时文件）分离；通过后写 `HKCU\Software\p2p-net\DataDir`（REG_SZ）。指针缺失/无效时进入选择页，**不静默回退**；`HKCU` 读写经 `GuiSettings` trait，Linux 测试用内存 fake。
 - 配置向导：创建 `.1` 或粘贴 `p2pjoin1:` 加入，角色无默认；创建写 `config.toml`（网络名 + 可选显示名）；加入由 `ConfigApi::joiner` 写入本机地址/roster，并由 GUI 生成一次性 `p2pack1:` 回执（不落盘）。完成只写配置，不启动、不连接、不信任。
-- 已配置 · 未启动：主操作“启动网络”显式禁用并提示“引擎尚未接入（由票 058 实现）”；次操作“修改配置”“删除配置”（二次确认，保留 `reservations.toml`）与只读诊断覆盖层。修改配置可改 GUI 本机显示名与 `[[peers]] label`。
+- 已配置 · 未启动：主操作“启动网络”显式禁用并提示“引擎尚未接入（由票 058 实现；058 已完成该主操作）”；次操作“修改配置”“删除配置”（二次确认，保留 `reservations.toml`）与只读诊断覆盖层。修改配置可改 GUI 本机显示名与 `[[peers]] label`。
 - 关闭/单实例：`set_wizard_dirty` + 窗口 `CloseRequested` 只对未提交向导输入二次确认；其余已停止/未配置直接退出；单实例插件只聚焦已有窗口。同步文件 I/O 全部经 `spawn_blocking`。
 - 规格差异：v0.1 `config.toml` 没有“本机显示名”字段（`[[peers]] label` 只描述对端）。因此 GUI 的本机显示名保存在 `HKCU\Software\p2p-net\DisplayName`，058 启动引擎时应作为 `EngineOptions.hostname` 传入；`config.toml` 只持久化对端 label。此差异未改 SPEC/共享 schema。
 - 已验证：前端 `vitest` 18 项；`p2p-net-gui-core` 35 项（路径校验、数据目录指针、配置 API 临时目录集成、回执/删除/诊断）；`cargo check/clippy --target x86_64-pc-windows-gnu --workspace --all-targets` 通过（仅为 GNU 编译检查，未 MSVC 链接、未运行）。

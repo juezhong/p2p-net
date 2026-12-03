@@ -135,5 +135,10 @@ jobs:
       - name: GUI core tests
         run: cargo test --manifest-path gui/Cargo.toml -p p2p-net-gui-core
 
+      # Ticket 058: state-machine, launch-argument and close-policy tests that
+      # live next to the Tauri commands (still no real UAC/Wintun).
+      - name: GUI command tests
+        run: cargo test --manifest-path gui/Cargo.toml -p p2p-net-gui
+
       - name: Build GUI
         run: cargo build --manifest-path gui/Cargo.toml -p p2p-net-gui

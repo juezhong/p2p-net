@@ -13,6 +13,7 @@ use net_core::embedded::{ConfigApi, FileConfigApi};
 use net_core::error::UiError;
 
 use crate::data_dir::{validate_data_dir, DataDirError, DataDirFs};
+use crate::engine::{EngineView, LaunchContext};
 use crate::settings::GuiSettings;
 
 /// Configuration file name inside the chosen data directory.
@@ -78,6 +79,8 @@ pub struct AppSnapshot {
     pub version: String,
     /// `<install>\logs`.
     pub log_dir: String,
+    /// Engine lifecycle view (ticket 058).
+    pub engine: EngineView,
 }
 
 /// Result of validating a candidate data directory without persisting it.
@@ -125,6 +128,10 @@ pub struct Diagnostics {
     pub config_error: Option<UiError>,
     /// Data-directory pointer error, if any.
     pub data_dir_error: Option<UiError>,
+    /// Engine lifecycle view (running panel / diagnostics).
+    pub engine: EngineView,
+    /// Read-only tail of the newest `engine-*.log` (ticket 058; export is 060).
+    pub engine_log_tail: Option<String>,
 }
 
 /// Data-directory resolution: ready, or a selection/repair is required.
@@ -201,6 +208,7 @@ impl AppService {
                 local_display_name,
                 version: self.version.clone(),
                 log_dir,
+                engine: EngineView::stopped(),
             },
             DataDirStatus::Ready(dir) => {
                 let config_path = dir.join(CONFIG_FILE);
@@ -222,6 +230,7 @@ impl AppService {
                     local_display_name,
                     version: self.version.clone(),
                     log_dir,
+                    engine: EngineView::stopped(),
                 }
             }
         }
@@ -377,7 +386,51 @@ impl AppService {
             config: snapshot.config,
             config_error: snapshot.config_error,
             data_dir_error: snapshot.data_dir_error,
+            engine: EngineView::stopped(),
+            engine_log_tail: crate::gui_log::read_engine_log_tail(
+                &self.log_dir,
+                crate::gui_log::ENGINE_LOG_TAIL_BYTES,
+            ),
         }
+    }
+
+    /// Build the engine launch context from the confirmed configuration
+    /// (ticket 058). Fails without a data directory or a readable config.
+    pub fn launch_context(
+        &self,
+        engine_path: PathBuf,
+        gui_pid: u32,
+        pipe_name: String,
+        nonce: String,
+    ) -> Result<LaunchContext, UiError> {
+        let data_dir = self.confirmed_data_dir()?;
+        let config_path = data_dir.join(CONFIG_FILE);
+        if !config_path.exists() {
+            return Err(not_configured());
+        }
+        let config = self.api.load(&config_path)?;
+        self.api.validate(&config)?;
+        Ok(LaunchContext {
+            engine_path,
+            config_path,
+            data_dir,
+            log_dir: self.log_dir.clone(),
+            config,
+            display_name: self.read_local_display_name(),
+            gui_pid,
+            pipe_name,
+            nonce,
+        })
+    }
+
+    /// `<install>\logs`, also used by the GUI log writer.
+    pub fn log_dir(&self) -> &Path {
+        &self.log_dir
+    }
+
+    /// GUI version, as reported in diagnostics.
+    pub fn version(&self) -> &str {
+        &self.version
     }
 
     fn resolve_data_dir(&self) -> DataDirStatus {

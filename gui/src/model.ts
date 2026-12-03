@@ -12,6 +12,51 @@ export type Phase =
 
 export type Role = "create" | "join";
 
+/** Engine lifecycle (SPEC §18.7.2). */
+export type EnginePhase =
+  | "stopped"
+  | "waiting_uac"
+  | "starting"
+  | "running"
+  | "stopping"
+  | "needs_admin"
+  | "engine_error";
+
+export interface EngineStatusSummary {
+  engine_state: string;
+  peer_total: number;
+  peer_connected: number;
+  unpersisted_peers: number;
+  drop_unknown_address: number;
+  drop_peer_offline: number;
+  drop_invalid: number;
+}
+
+export interface EngineView {
+  phase: EnginePhase;
+  message: UiError | null;
+  engine_pid: number | null;
+  engine_version: string | null;
+  instance_id: string | null;
+  event_seq: string | null;
+  stop_timeout: boolean;
+  status: EngineStatusSummary | null;
+}
+
+/** Baseline engine view for snapshots produced before an engine starts. */
+export function stoppedEngine(): EngineView {
+  return {
+    phase: "stopped",
+    message: null,
+    engine_pid: null,
+    engine_version: null,
+    instance_id: null,
+    event_seq: null,
+    stop_timeout: false,
+    status: null,
+  };
+}
+
 export interface UiError {
   code: string;
   category: string;
@@ -44,6 +89,7 @@ export interface AppSnapshot {
   local_display_name: string | null;
   version: string;
   log_dir: string;
+  engine: EngineView;
 }
 
 export interface Diagnostics {
@@ -58,6 +104,8 @@ export interface Diagnostics {
   config: ConfigSummary | null;
   config_error: UiError | null;
   data_dir_error: UiError | null;
+  engine: EngineView;
+  engine_log_tail: string | null;
 }
 
 export interface DataDirCheck {
@@ -77,9 +125,17 @@ export type Screen =
   | { kind: "unconfigured" }
   | { kind: "configured" }
   | { kind: "config-invalid" }
+  | { kind: "starting"; waitingUac: boolean }
+  | { kind: "running" }
+  | { kind: "stopping" }
+  | { kind: "needs-admin" }
+  | { kind: "engine-error" }
   | { kind: "wizard"; step: "role" | "create" | "join" | "receipt" }
   | { kind: "edit" }
   | { kind: "delete" };
+
+/** Close-confirmation variants the backend can request. */
+export type CloseKind = "wizard" | "engine" | "engine_error";
 
 export interface Action {
   id: string;
@@ -105,6 +161,10 @@ export interface Model {
   diagnosticsOpen: boolean;
   diagnostics: Diagnostics | null;
   closeConfirmOpen: boolean;
+  closeConfirmKind: CloseKind;
+  closeConfirmTitle: string;
+  closeConfirmMessage: string;
+  stopConfirmOpen: boolean;
 }
 
 const DEFAULT_NETWORK_NAME = "p2p";
@@ -129,6 +189,10 @@ export function initialModel(): Model {
     diagnosticsOpen: false,
     diagnostics: null,
     closeConfirmOpen: false,
+    closeConfirmKind: "wizard",
+    closeConfirmTitle: "丢弃未提交的输入并退出？",
+    closeConfirmMessage: "配置向导中的输入尚未提交，退出后无法恢复。",
+    stopConfirmOpen: false,
   };
 }
 
@@ -138,24 +202,75 @@ export function hydrate(snapshot: AppSnapshot): Model {
     ...initialModel(),
     snapshot,
     loading: false,
-    screen: screenForPhase(snapshot.phase),
+    screen: screenForSnapshot(snapshot),
     dataDirInput: snapshot.data_dir ?? snapshot.default_data_dir,
     dataDirError: snapshot.data_dir_error,
     localDisplayName: snapshot.local_display_name ?? "",
   };
 }
 
-export function screenForPhase(phase: Phase): Screen {
-  switch (phase) {
+export function screenForSnapshot(snapshot: AppSnapshot): Screen {
+  switch (snapshot.phase) {
     case "needs_data_dir":
       return { kind: "data-dir" };
     case "unconfigured":
       return { kind: "unconfigured" };
-    case "configured":
-      return { kind: "configured" };
     case "config_invalid":
       return { kind: "config-invalid" };
+    case "configured":
+      break;
   }
+  switch (snapshot.engine.phase) {
+    case "stopped":
+      return { kind: "configured" };
+    case "waiting_uac":
+      return { kind: "starting", waitingUac: true };
+    case "starting":
+      return { kind: "starting", waitingUac: false };
+    case "running":
+      return { kind: "running" };
+    case "stopping":
+      return { kind: "stopping" };
+    case "needs_admin":
+      return { kind: "needs-admin" };
+    case "engine_error":
+      return { kind: "engine-error" };
+  }
+}
+
+/** Merge a pushed engine view into the snapshot without losing screens that
+ * are not engine-owned (data directory, wizard, edit, delete). */
+export function applyEngineView(model: Model, engine: EngineView): Model {
+  if (!model.snapshot) {
+    return model;
+  }
+  const snapshot = { ...model.snapshot, engine };
+  const engineOwned = [
+    "configured",
+    "starting",
+    "running",
+    "stopping",
+    "needs-admin",
+    "engine-error",
+  ].includes(model.screen.kind);
+  return {
+    ...model,
+    snapshot,
+    screen: engineOwned ? screenForSnapshot(snapshot) : model.screen,
+  };
+}
+
+export function setEngineEventSeq(model: Model, seq: string): Model {
+  if (!model.snapshot) {
+    return model;
+  }
+  return {
+    ...model,
+    snapshot: {
+      ...model.snapshot,
+      engine: { ...model.snapshot.engine, event_seq: seq },
+    },
+  };
 }
 
 export function startWizard(model: Model): Model {
@@ -251,8 +366,24 @@ export function setDataDirError(model: Model, error: UiError | null): Model {
   return { ...model, dataDirError: error };
 }
 
-export function setCloseConfirmOpen(model: Model, open: boolean): Model {
-  return { ...model, closeConfirmOpen: open };
+export function setCloseConfirmOpen(
+  model: Model,
+  open: boolean,
+  kind: CloseKind = "wizard",
+  title = "停止网络并退出？",
+  message = "将断开所有成员、删除虚拟网卡与路由。",
+): Model {
+  return {
+    ...model,
+    closeConfirmOpen: open,
+    closeConfirmKind: kind,
+    closeConfirmTitle: title,
+    closeConfirmMessage: message,
+  };
+}
+
+export function setStopConfirmOpen(model: Model, open: boolean): Model {
+  return { ...model, stopConfirmOpen: open };
 }
 
 export function networkNameIssue(value: string): string | null {
@@ -320,8 +451,42 @@ export function primaryAction(model: Model): Action {
       return action(
         "start-network",
         "启动网络",
+        !model.busy,
+        model.busy ? "正在启动" : null,
+      );
+    case "starting":
+      return action(
+        "none",
+        model.screen.waitingUac ? "等待管理员授权…" : "启动中…",
         false,
-        "引擎尚未接入（由票 058 实现）",
+        model.screen.waitingUac
+          ? "请在系统弹窗中选择“允许”"
+          : "引擎正在创建虚拟网卡",
+      );
+    case "running":
+      return action(
+        "add-member",
+        "添加成员",
+        false,
+        "配对由票 059 实现",
+      );
+    case "needs-admin":
+      return action(
+        "start-network",
+        "重新请求授权",
+        !model.busy,
+        model.busy ? "正在请求授权" : null,
+      );
+    case "engine-error":
+      return action("show-engine-error", "查看详情", true, null);
+    case "stopping":
+      return action(
+        "none",
+        "停止中…",
+        false,
+        model.snapshot?.engine.stop_timeout
+          ? "引擎未退出，可能仍在清理"
+          : "正在清理虚拟网卡与路由",
       );
     case "config-invalid":
       return action(
@@ -411,6 +576,25 @@ export function secondaryActions(model: Model): Action[] {
         action("open-edit", "修改配置", enabled, null),
         action("open-delete", "删除配置", enabled, null),
         action("toggle-diagnostics", "诊断", enabled, null),
+      ];
+    case "starting":
+    case "stopping":
+      return [action("toggle-diagnostics", "诊断", true, null)];
+    case "running":
+      return [
+        action("stop-network", "停止网络", !model.busy, model.busy ? "正在停止" : null),
+        action("toggle-diagnostics", "诊断", true, null),
+      ];
+    case "needs-admin":
+      return [
+        action("toggle-diagnostics", "查看原因", true, null),
+        action("dismiss-engine-notice", "返回主控台", !model.busy, null),
+      ];
+    case "engine-error":
+      return [
+        action("start-network", "重启引擎（再次 UAC）", !model.busy, null),
+        action("quit-app", "退出", !model.busy, null),
+        action("toggle-diagnostics", "诊断", true, null),
       ];
     case "config-invalid":
       return [action("toggle-diagnostics", "诊断", enabled, null)];

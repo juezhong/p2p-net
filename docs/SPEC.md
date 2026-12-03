@@ -1009,6 +1009,7 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
   - `--gui-pid <pid>`：GUI 进程 PID，用于 SID、会话与管道客户端校验。
   - `--protocol-version 1`：GUI↔引擎管道协议版本。
   - `--config <绝对 config.toml>`、`--data-dir <绝对目录>`、`--log-dir <绝对目录>`。
+  - 可选 `--display-name <名字>`：GUI 保存在 HKCU 的本机显示名；提权引擎运行在另一管理员账户时无法可靠读取 GUI 的 HKCU，因此由 GUI 显式传入。引擎经 `sanitize_display_name` 后作为 `EngineOptions.hostname`，缺省使用系统 hostname。该参数只影响显示名，不进入配置 schema。
 - `net-engine.exe --version` 不要求提权，输出 `net-engine <version> (protocol <n>)`，供 GUI 的 UAC 前 preflight 与 CI 使用。`--cleanup --tun-name <name>` 只供卸载彻底清理（§18.8.5），不建管道、不启动数据面。
 - **UAC 前 preflight（GUI）**：配置解析/`validate()`、引擎文件存在、`engine_version` 与管道 `protocol_version` 精确匹配、WebView2 可用、数据/日志目录可写；失败显示明确错误并留在“已配置”，**不弹 UAC**。
 - 引擎拒绝 UNC 路径、reparse point、符号链接、相对路径与非普通文件/目录；失败退出码 2。

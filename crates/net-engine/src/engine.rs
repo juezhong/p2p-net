@@ -352,7 +352,11 @@ async fn run_async(
         return exit(EXIT_PREFLIGHT);
     }
 
-    let hostname = net_core::sys::local_hostname();
+    let hostname = engine_args
+        .display_name
+        .as_deref()
+        .and_then(net_core::sys::sanitize_display_name)
+        .or_else(net_core::sys::local_hostname);
     let options = EngineOptions::new()
         .with_config_store(Arc::new(FileConfigStore::new(engine_args.config.clone())));
     let options = match hostname {
