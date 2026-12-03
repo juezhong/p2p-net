@@ -2,6 +2,14 @@
 
 > 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片、票 058 的启动/停止、UAC 与运行面板、票 059 的添加成员/配对与 peer 行、票 060 的边界状态/恢复/诊断导出/离线预留、票 061 的 NSIS 安装包配置/hook/CI，以及票 062 的卸载彻底清理与共享 Wintun 驱动保护（均未真机验证；未构建 setup.exe）；跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
 
+## 2026-12-03：首个 Windows CI 运行（47135037225）的测试/打包缺陷修复
+
+- 事实：`feat/windows-v0.2`（tip `315533c`）首个 Windows CI 运行中 **MSVC 构建成功**，仅 3 个测试/打包缺陷失败；修复后尚未在 `windows-latest` 重跑，不得视为 Windows 已验证。
+- `net-engine` 管道 ACL 与日志文件 ACL 单测：Windows 把当前用户 SID 缩写为 `LA` 并把 `GENERIC_*` 映射为具体权限（管道 `0x12019f`、文件 `FR`），原先的 `GA`/完整 SID 子串断言误报。测试改为直接从安全描述符读取 DACL，用具体 SID 与访问掩码断言：SYSTEM 全权、当前用户仅一条对应的读/读写 ACE、无 Everyone/Users；安全语义未放宽。
+- `gui/core` reparse 单测：`/data/p2p-net` 在 Windows 是盘符相对路径，会在 reparse 检查前以 `data_dir.not_absolute` 失败；测试改用平台临时根下的绝对路径，并保留相对路径用例。
+- NSIS：`${GetFullPathName}` 并非 NSIS 3.x 的宏或核心指令，生成的 `installer.nsi` 报 `Invalid command`；改为 `System::Call 'kernel32::GetFullPathNameW(...)'`，保留空/相对先行校验、规范化后的盘符根检查，并对失败/截断中止。`installer.test.ts` 增加静态回归断言。
+- 本机门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、GUI `npm ci && npm run build && npm test`、`cargo test -p p2p-net-gui-core`、Windows-GNU `cargo check/clippy --tests -p net-engine --features test-tun` 与 GUI core check/clippy 均通过（Windows-GNU 仅编译；本 Linux 主机不能运行 Windows 测试）。
+
 ## 2026-12-03：v0.2 双轴评审修复（源码/测试；真机未验证）
 
 - SPEC §18.6.3 impersonation：引擎在握手时 `ImpersonateNamedPipeClient` → `OpenThreadToken` + `DuplicateTokenEx` → `RevertToSelf` 复制 GUI 调用者 token；运行时 peer/reservation 写统一经 `net-core::embedded::ConfigStore`（新增 `CallerIdentity` seam，`FileConfigStore::with_caller_identity`），每次同步原子写前 `SetThreadToken`、写后 `RevertToSelf`，期间不 `.await`。impersonation 失败/无法恢复身份时写失败（`config.persist`），绝不回退管理员身份。Linux CLI 路径（直接 `write_peers_atomic`/`ReservationBook::save` + `owner`）逐项不变。平台无关 seam 有 Linux 单测（失败不落盘）；真实令牌、ACL 与 over-the-shoulder 写盘仍必须在 Win10/11 真机验证（§18.11）。

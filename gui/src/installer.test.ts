@@ -106,6 +106,16 @@ describe("NSIS template: directory page", () => {
     expect(template).toContain(".p2p-net-write-test.tmp");
     expect(template).toContain('FileOpen $R7 "$R6" w');
   });
+
+  it("normalizes with the Win32 API instead of an undefined macro", () => {
+    // NSIS 3.x has no `${GetFullPathName}` macro or core instruction; using it
+    // made makensis reject the generated installer. Call kernel32 through the
+    // bundled System plugin and keep the post-normalization drive-root check.
+    expect(template).not.toContain("${GetFullPathName}");
+    expect(template).toContain("kernel32::GetFullPathNameW");
+    expect(template).toContain("w .R0");
+    expect(template).toContain("StrCpy $INSTDIR $R0");
+  });
 });
 
 describe("NSIS hooks: engine block and base uninstall", () => {

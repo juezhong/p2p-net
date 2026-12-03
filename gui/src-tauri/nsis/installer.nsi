@@ -830,9 +830,16 @@ Function ValidateInstallDir
 
   ; Normalize `.`/`..` and trailing separators, then check for a drive root
   ; such as `C:\` that appears after normalization.
+  ;
+  ; NSIS has no GetFullPathName macro/instruction (it was never in FileFunc.nsh
+  ; or the core instruction set), so call the Win32 API through the bundled
+  ; System plugin. GetFullPathNameW returns the copied length on success, a
+  ; value larger than the buffer if it would truncate, and 0 on failure.
   ClearErrors
-  ${GetFullPathName} "$INSTDIR" $R0
+  System::Call 'kernel32::GetFullPathNameW(w "$INSTDIR", i ${NSIS_MAX_STRLEN}, w .R0, p 0) i .R1'
   ${If} ${Errors}
+  ${OrIf} $R1 == 0
+  ${OrIf} $R1 > ${NSIS_MAX_STRLEN}
   ${OrIf} $R0 == ""
     MessageBox MB_ICONSTOP "$(p2pnetDirEmpty)"
     Abort
