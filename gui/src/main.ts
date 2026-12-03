@@ -7,13 +7,17 @@ import {
   awaitCredential,
   awaitInvite,
   backToMethod,
+  beginRecovery,
   cancelAddMember,
   cancelWizard,
   chooseAddMemberMethod,
   chooseRole,
+  clearLostState,
   continueAddMember,
   credentialSent,
+  enterJoinCredential,
   finishAddMember,
+  finishRecovery,
   hydrate,
   initialModel,
   inviteSent,
@@ -26,6 +30,8 @@ import {
   primaryAction,
   receiptStep,
   receiptStepForAddMember,
+  recoverAfterReload,
+  recoveryPeer,
   replySent,
   reservationCandidates,
   secondaryActions,
@@ -33,6 +39,7 @@ import {
   selectReservation,
   selectedReservation,
   setBusy,
+  setClearReservationsConfirm,
   setCloseConfirmOpen,
   setDataDirError,
   setDataDirInput,
@@ -55,6 +62,7 @@ import {
   updateNetworkName,
   wizardDirty,
   type Action,
+  type AppSnapshot,
   type EngineStatusSummary,
   type EngineView,
   type Model,
@@ -89,7 +97,11 @@ function render(): void {
       <div class="brand">p2p-net <span class="version">v${esc(
         model.snapshot?.version ?? "",
       )}</span></div>
-      <button class="btn ghost" data-action="toggle-diagnostics">诊断</button>
+      <button class="btn ghost" data-action="toggle-diagnostics" ${
+        model.screen.kind === "recovering"
+          ? 'disabled title="恢复中，请等待与引擎对账完成"'
+          : ""
+      }>诊断</button>
     </header>
     ${model.error ? errorBanner(model.error) : ""}
     ${model.notice ? `<div class="banner info" role="status">${esc(model.notice)}</div>` : ""}
@@ -99,6 +111,7 @@ function render(): void {
     ${stopModal()}
     ${disconnectModal()}
     ${disconnectAllModal()}
+    ${clearReservationsModal()}
   `;
   syncActions();
   void syncWizardDirty();
@@ -157,6 +170,15 @@ function screenHtml(): string {
       return needsAdminHtml();
     case "engine-error":
       return engineErrorHtml();
+    case "recovering":
+      return `<section class="card">
+        <div class="status-row">
+          <h1>恢复中</h1>
+          <span class="badge">对账</span>
+        </div>
+        <p class="muted">WebView 重建后正在用快照与事件序号与引擎对账。完成前禁用所有操作；一次性文本无法恢复。</p>
+        <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
+      </section>`;
     case "config-invalid":
       return `<section class="card">
         <h1>配置无法读取</h1>
@@ -361,8 +383,9 @@ function needsAdminHtml(): string {
       <h1>需要管理员授权</h1>
       <span class="badge warn-badge">未启动</span>
     </div>
-    <p class="muted">配置未改变，也没有写入任何管理员级配置。你可以重新请求授权，或返回主控台。</p>
+    <p class="muted">配置未改变，也没有写入任何管理员级配置。你可以重新请求授权、查看原因，或返回主控台。</p>
     ${errorBox(message)}
+    ${message ? `<p class="hint">错误码：<code>${esc(message.code)}</code></p>` : ""}
     <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
     <div class="actions secondary">${secondaryActions(model)
       .map((action) => actionButton(action, "secondary"))
@@ -372,13 +395,18 @@ function needsAdminHtml(): string {
 
 function engineErrorHtml(): string {
   const message = model.snapshot?.engine.message ?? null;
+  const exitCode = model.snapshot?.engine.exit_code;
   return `<section class="card">
     <div class="status-row">
       <h1>引擎错误</h1>
       <span class="badge error-badge">已停止</span>
     </div>
-    <p class="muted">引擎崩溃或失联后不会自动重启。退出时虚拟网卡或路由可能残留，下次启动会按限定范围清理。</p>
+    <p class="muted">引擎崩溃、失联、UAC 后自检失败或管道失败后不会自动重启。退出时虚拟网卡或路由可能残留，下次启动会按限定范围清理。</p>
     ${errorBox(message)}
+    ${exitCode !== null && exitCode !== undefined
+      ? `<p class="hint">引擎退出码：<code data-testid="engine-exit-code">${exitCode}</code></p>`
+      : ""}
+    ${message ? `<p class="hint">错误码：<code>${esc(message.code)}</code></p>` : ""}
     <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
     <div class="actions secondary">${secondaryActions(model)
       .map((action) => actionButton(action, "secondary"))
@@ -520,7 +548,12 @@ function addMemberHtml(): string {
         ${
           model.reservationSelection?.kind === "existing" &&
           selectedReservation(model)?.state === "offered"
-            ? `<p class="warn">若尚未把凭证发给对方，原 p2pjoin1: 文本已无法从本机恢复；可返回新建预留或等待票 060 的恢复动作。</p>`
+            ? `<p class="warn">若尚未把凭证发给对方且一次性文本已丢失，请在恢复步骤选择“取消预留并重新邀请”；不会自动释放或改写现有预留。</p>`
+            : ""
+        }
+        ${
+          model.snapshot?.reservations_error
+            ? `<p class="warn">${esc(model.snapshot.reservations_error.message_zh)}</p>`
             : ""
         }
       </section>`;
@@ -625,8 +658,8 @@ function addMemberHtml(): string {
           model.lostReason ??
             "事件流曾出现缺口或引擎实例已变化，一次性文本无法恢复。",
         )}</p>
-        <p class="muted">应用不会伪造恢复。连接阶段的邀请可以按同一预留重新生成；凭证阶段请返回主控台重新开始。完整恢复动作由票 060 提供。</p>
-        <p class="hint">预留与地址保持不变；不会自动释放。</p>
+        <p class="muted">应用不会伪造恢复。${lostRecoveryHint(model)}</p>
+        <p class="hint">未提交的输入框内容已丢失；预留与地址保持不变。取消配对不会释放预留；取消预留需要显式操作。</p>
         ${addMemberActions()}
       </section>`;
   }
@@ -683,6 +716,8 @@ function diagnosticsOverlay(): string {
     return "";
   }
   const data = model.diagnostics;
+  const engine = data?.engine ?? stoppedEngineForDisplay();
+  const status = engine.status;
   const rows = data
     ? [
         ["版本", data.version],
@@ -692,11 +727,13 @@ function diagnosticsOverlay(): string {
         ["预留文件", `${data.reservations_path ?? "—"}${data.reservations_present ? "" : "（不存在）"}`],
         ["日志目录", data.log_dir],
         ["本机显示名", data.local_display_name ?? "未设置"],
-        ["引擎阶段", data.engine.phase],
-        ["引擎 PID", data.engine.engine_pid?.toString() ?? "—"],
-        ["实例 ID", data.engine.instance_id ?? "—"],
-        ["事件序号", data.engine.event_seq ?? "—"],
-        ["引擎错误", data.engine.message?.message_zh ?? "—"],
+        ["引擎阶段", engine.phase],
+        ["引擎退出码", engine.exit_code?.toString() ?? "—"],
+        ["引擎 PID", engine.engine_pid?.toString() ?? "—"],
+        ["引擎版本", engine.engine_version ?? "—"],
+        ["实例 ID", engine.instance_id ?? "—"],
+        ["事件序号", engine.event_seq ?? "—"],
+        ["引擎错误", engine.message?.message_zh ?? "—"],
         [
           "配置摘要",
           data.config
@@ -710,19 +747,116 @@ function diagnosticsOverlay(): string {
         )
         .join("")
     : `<p class="muted">正在读取诊断信息…</p>`;
+  const peers = status?.peers.length
+    ? `<h3>成员状态</h3><div class="peer-table">${status.peers
+        .map(
+          (row) => `<div class="peer-row">
+            <div class="peer-main"><strong>${esc(row.ip)}</strong>
+              <span class="badge">${esc(peerStateLabel(row.state))}</span></div>
+            <div class="peer-detail">RTT ${
+              row.rtt_ms === null ? "—" : `${row.rtt_ms} ms`
+            } · 收/发 ${row.received_packets}/${row.sent_packets} 包 · 丢弃 ${row.drop_total} · 有效 MTU ${row.effective_mtu}</div>
+          </div>`,
+        )
+        .join("")}</div>`
+    : "";
+  const reservations =
+    data && (data.local_reservations.length > 0 || data.reservations_error)
+      ? `<h3>预留摘要（本机）</h3>
+         ${
+           data.reservations_error
+             ? `<p class="warn">${esc(data.reservations_error.message_zh)}</p>`
+             : `<dl class="summary compact">${data.local_reservations
+                 .map(
+                   (row) =>
+                     `<dt>${esc(row.assigned)}</dt><dd>${esc(row.state)} · ${
+                       row.pending_broadcast ? "待广播" : "已持久化"
+                     }</dd>`,
+                 )
+                 .join("")}</dl>`
+         }`
+      : "";
+  const clearEnabled = data?.reservations_present && engine.phase === "stopped";
+  const clearReason = !data?.reservations_present
+    ? "没有遗留预留文件"
+    : engine.phase !== "stopped"
+      ? "请先停止网络再清理预留"
+      : null;
   return `<div class="overlay" role="dialog" aria-label="诊断">
     <div class="overlay-card">
       <header class="status-row"><h2>诊断（只读）</h2>
         <button class="btn ghost" data-action="toggle-diagnostics">关闭</button></header>
       <dl class="summary compact">${rows}</dl>
+      ${peers}
+      ${reservations}
       ${data?.engine_log_tail
         ? `<h3>引擎日志（只读尾部）</h3><pre class="receipt log-tail">${esc(
             data.engine_log_tail,
           )}</pre>`
-        : `<p class="hint">暂无引擎日志；导出诊断包由票 060 实现。</p>`}
-      <p class="hint">本票不导出诊断包；不显示凭证、回执或 nonce。</p>
+        : `<p class="hint">暂无引擎日志。</p>`}
+      <div class="actions">
+        <button class="btn secondary" data-action="export-diagnostics">导出诊断包…</button>
+        <div class="action" data-action-wrap="open-clear-reservations">
+          <button class="btn danger" data-action="open-clear-reservations" ${
+            clearEnabled ? "" : "disabled"
+          }>清理遗留预留文件…</button>
+          ${
+            clearReason
+              ? `<span class="reason" data-reason="open-clear-reservations">${esc(clearReason)}</span>`
+              : ""
+          }
+        </div>
+      </div>
+      <p class="hint">诊断包只含脱敏配置、脱敏预留摘要、GUI/引擎日志与 OS 信息；不含 INVITE/REPLY、p2pjoin1:/p2pack1:、nonce、密钥或公网地址。</p>
     </div>
   </div>`;
+}
+
+function stoppedEngineForDisplay(): EngineView {
+  return {
+    phase: "stopped",
+    message: null,
+    engine_pid: null,
+    engine_version: null,
+    instance_id: null,
+    event_seq: null,
+    exit_code: null,
+    stop_timeout: false,
+    status: null,
+  };
+}
+
+function clearReservationsModal(): string {
+  if (!model.clearReservationsConfirm) {
+    return "";
+  }
+  return `<div class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal">
+      <h2>清理遗留 reservations.toml？</h2>
+      <p class="muted">将删除 <code>${esc(
+        model.diagnostics?.reservations_path ?? "reservations.toml",
+      )}</code>。这会移除所有本地预留与待广播状态；config.toml、日志与其他文件不受影响。此操作不可撤销。</p>
+      <div class="actions">
+        <button class="btn danger" data-action="clear-reservations-confirm">清理预留文件</button>
+        <button class="btn secondary" data-action="clear-reservations-cancel">取消</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function lostRecoveryHint(model: Model): string {
+  switch (model.lostRecovery) {
+    case "regenerate_invite":
+      return "可按同一预留重新生成连接邀请，不重新分配地址。";
+    case "re_paste_invite":
+      return "请重新粘贴邀请方的连接邀请以生成新的 REPLY；本机地址不会改变。";
+    case "cancel_reservation_reinvite":
+      return "原 p2pjoin1: 凭证无法恢复；可显式取消该预留后重新邀请（需要引擎运行）。";
+    case "re_paste_receipt":
+      return "请重新粘贴对方的 p2pack1: 回执以完成预留确认。";
+    default:
+      return "请返回主控台重新开始。";
+  }
 }
 
 function closeModal(): string {
@@ -909,12 +1043,20 @@ function peerEdits(): Array<{ ip: string; label: string; original: string }> {
   );
 }
 
-function applyPairingResponse(model: Model, response: {
-  view: EngineView;
-  error: UiError | null;
-  retryable: boolean;
-}): Model {
-  let next = applyEngineView(model, response.view);
+function applyPairingResponse(
+  model: Model,
+  response: {
+    view: EngineView;
+    error: UiError | null;
+    retryable: boolean;
+    offline?: boolean;
+    snapshot?: AppSnapshot | null;
+  },
+): Model {
+  let next = response.snapshot
+    ? { ...model, snapshot: response.snapshot }
+    : model;
+  next = applyEngineView(next, response.view);
   if (response.error) {
     next = setError(next, response.error);
   }
@@ -1020,6 +1162,9 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       });
       break;
     case "toggle-diagnostics": {
+      if (model.screen.kind === "recovering") {
+        break;
+      }
       if (!model.diagnosticsOpen) {
         try {
           model = setDiagnostics(model, await api.diagnostics());
@@ -1031,6 +1176,36 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       render();
       break;
     }
+    case "export-diagnostics":
+      await withBusy(async () => {
+        const picked = await api.pickDiagnosticsPath();
+        if (!picked) {
+          return;
+        }
+        const report = await api.exportDiagnostics(picked);
+        model = setNotice(
+          model,
+          `诊断包已导出：${report.path}（${report.entries} 个文件，${report.bytes} 字节）。`,
+        );
+      });
+      break;
+    case "open-clear-reservations":
+      model = setClearReservationsConfirm(model, true);
+      render();
+      break;
+    case "clear-reservations-cancel":
+      model = setClearReservationsConfirm(model, false);
+      render();
+      break;
+    case "clear-reservations-confirm":
+      await withBusy(async () => {
+        model = setClearReservationsConfirm(model, false);
+        const snapshot = await api.clearReservations();
+        model = hydrate(snapshot);
+        model = setDiagnostics(model, await api.diagnostics());
+        model = setNotice(model, "已清理遗留的 reservations.toml；config.toml 与日志未受影响。");
+      });
+      break;
     case "start-network":
       await withBusy(async () => {
         const view = await api.startNetwork();
@@ -1039,6 +1214,13 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       break;
     case "add-member":
       model = startAddMember(model);
+      render();
+      break;
+    case "add-member-offline":
+      model = setNotice(
+        startAddMember(model),
+        "引擎已停止：初始 .1 且无成员时可直接离线预留；连接邀请仍需先启动网络。",
+      );
       render();
       break;
     case "add-method-invite":
@@ -1070,6 +1252,21 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         const response = await api.reserveMember(mode);
         model = applyPairingResponse(model, response);
         if (
+          !response.error &&
+          response.offline &&
+          response.credential &&
+          response.assigned
+        ) {
+          model = enterJoinCredential(
+            model,
+            response.assigned,
+            response.credential,
+          );
+          model = setNotice(
+            model,
+            "已在引擎停止时离线预留；预留标记为待广播，启动网络后补播。生成连接邀请需先启动网络。",
+          );
+        } else if (
           response.error &&
           model.screen.kind === "add-member" &&
           model.screen.step === "await-credential"
@@ -1090,13 +1287,11 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "regenerate-invite": {
       const peer =
         model.pairingPeer ??
-        (model.reservationSelection?.kind === "existing"
-          ? model.reservationSelection.assigned
-          : null);
+        recoveryPeer(model);
       if (!peer) {
         break;
       }
-      model = awaitInvite(model);
+      model = awaitInvite(clearLostState(model));
       await withBusy(async () => {
         const response = await api.createMemberInvite(peer);
         model = applyPairingResponse(model, response);
@@ -1109,6 +1304,46 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
             ...model,
             screen: { kind: "add-member", step: "reserve" },
           };
+        }
+      });
+      break;
+    }
+    case "re-paste-invite":
+      model = {
+        ...clearLostState(model),
+        screen: { kind: "add-member", step: "paste-invite" },
+        inviteInput: "",
+        error: null,
+      };
+      render();
+      break;
+    case "re-paste-receipt":
+      model = {
+        ...clearLostState(model),
+        screen: { kind: "add-member", step: "await-receipt" },
+        error: null,
+      };
+      render();
+      break;
+    case "cancel-reservation-reinvite": {
+      const peer = recoveryPeer(model);
+      if (!peer) {
+        break;
+      }
+      await withBusy(async () => {
+        const response = await api.cancelMemberReservation(peer);
+        model = applyPairingResponse(model, response);
+        if (!response.error) {
+          model = {
+            ...clearLostState(model),
+            screen: { kind: "add-member", step: "reserve" },
+            reservationSelection: null,
+            receiptInput: "",
+          };
+          model = setNotice(
+            model,
+            `已取消 ${peer} 的预留。请重新新建预留并邀请（会分配新地址）。`,
+          );
         }
       });
       break;
@@ -1129,7 +1364,12 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
           reservation,
         );
         model = applyPairingResponse(model, response);
-        if (
+        if (!response.error && response.offline) {
+          model = setNotice(
+            finishAddMember(model),
+            "回执已在引擎停止时离线记录并标记待广播；启动网络后补播，之后可生成连接邀请。",
+          );
+        } else if (
           response.error &&
           model.screen.kind === "add-member" &&
           model.screen.step === "await-invite"
@@ -1419,16 +1659,34 @@ async function bootstrap(): Promise<void> {
       scheduleEngineRefresh();
     });
     await refresh();
-    // A rebuild loses the frontend-only one-time texts. If the engine still
-    // reports an in-progress pairing, say so honestly instead of pretending
-    // to restore the text (full recovery actions belong to ticket 060).
-    const pairing = (model.snapshot?.engine.status?.peers ?? []).some(
-      (row) => row.state === "pairing" || row.state === "connecting",
-    );
-    if (pairing) {
+    const phase = model.snapshot?.engine.phase;
+    if (phase === "running") {
+      // The GUI process may have outlived a WebView rebuild. Reconcile with a
+      // fresh snapshot + event_seq; all actions stay disabled until it completes
+      // (SPEC §18.7.8). One-time texts are never restored.
+      model = beginRecovery(model);
+      render();
+      try {
+        const view = await api.recoverSession();
+        model = applyEngineView(model, view);
+      } catch (error) {
+        try {
+          await refresh();
+        } catch {
+          model = setError(model, toUiError(error));
+        }
+      }
+      model = recoverAfterReload(
+        model,
+        "WebView 重建后一次性文本无法恢复；已按快照恢复引擎、成员与预留。",
+      );
+      if (model.screen.kind === "recovering") {
+        model = finishRecovery(model);
+      }
+    } else if (phase === "starting" || phase === "stopping") {
       model = setNotice(
         model,
-        "检测到成员仍处于配对/连接中。若窗口或 WebView 曾重建，一次性文本已丢失；可取消后重新配对（完整恢复由票 060 提供）。",
+        "正在与引擎对账；一次性文本无法从快照恢复。请等待当前操作完成。",
       );
     }
     render();

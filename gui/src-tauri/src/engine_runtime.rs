@@ -208,6 +208,14 @@ impl EngineRuntime {
         ))
     }
 
+    /// Reconcile a rebuilt WebView with the live engine: take a fresh
+    /// `QueryStatus` snapshot and its `event_seq` without opening a second
+    /// pipe (SPEC §18.4.3/§18.7.8). The one-time texts cannot be restored; the
+    /// frontend marks them lost and offers the recovery actions.
+    pub async fn recover_session(self: &Arc<Self>, app: &AppHandle) -> Result<EngineView, UiError> {
+        self.refresh_view(app).await
+    }
+
     /// Close decision for the window event handler.
     pub fn close_action(&self, wizard_dirty: bool) -> CloseAction {
         engine::close_action(self.phase(), wizard_dirty)

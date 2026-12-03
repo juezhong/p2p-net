@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 import type {
   AppSnapshot,
@@ -30,6 +30,21 @@ export interface PairingCommandResponse {
   view: EngineView;
   error: UiError | null;
   retryable: boolean;
+  /** The command ran against local files while the engine was stopped. */
+  offline: boolean;
+  /** One-time `p2pjoin1:` credential from an offline reserve. */
+  credential: string | null;
+  /** Address allocated by an offline reserve. */
+  assigned: string | null;
+  /** Updated snapshot from the offline path. */
+  snapshot: AppSnapshot | null;
+}
+
+/** Result of writing a diagnostics ZIP. */
+export interface ExportReport {
+  path: string;
+  entries: number;
+  bytes: number;
 }
 
 /** Typed wrappers around the Tauri commands (snake_case argument rename). */
@@ -77,6 +92,18 @@ export const api = {
 
   diagnostics(): Promise<Diagnostics> {
     return invoke<Diagnostics>("get_diagnostics");
+  },
+
+  recoverSession(): Promise<EngineView> {
+    return invoke<EngineView>("recover_session");
+  },
+
+  exportDiagnostics(destination: string): Promise<ExportReport> {
+    return invoke<ExportReport>("export_diagnostics", { destination });
+  },
+
+  clearReservations(): Promise<AppSnapshot> {
+    return invoke<AppSnapshot>("clear_reservations");
   },
 
   startNetwork(): Promise<EngineView> {
@@ -135,6 +162,10 @@ export const api = {
     return invoke<PairingCommandResponse>("cancel_member_pairing", { peer });
   },
 
+  cancelMemberReservation(peer: string): Promise<PairingCommandResponse> {
+    return invoke<PairingCommandResponse>("cancel_member_reservation", { peer });
+  },
+
   disconnectPeer(peer: string): Promise<PairingCommandResponse> {
     return invoke<PairingCommandResponse>("disconnect_peer", { peer });
   },
@@ -157,6 +188,19 @@ export const api = {
       multiple: false,
       defaultPath,
       title: "选择数据目录",
+    });
+    return typeof picked === "string" ? picked : null;
+  },
+
+  async pickDiagnosticsPath(): Promise<string | null> {
+    const stamp = new Date()
+      .toISOString()
+      .replace(/[:.]/g, "-")
+      .slice(0, 19);
+    const picked = await save({
+      title: "导出诊断包",
+      defaultPath: `p2p-net-diagnostics-${stamp}.zip`,
+      filters: [{ name: "ZIP", extensions: ["zip"] }],
     });
     return typeof picked === "string" ? picked : null;
   },

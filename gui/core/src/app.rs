@@ -11,9 +11,11 @@ use net_core::config::{NetworkConfig, VirtualIp};
 use net_core::credential::{JoinCredential, JoinNonce};
 use net_core::embedded::{ConfigApi, FileConfigApi};
 use net_core::error::UiError;
+use net_core::reservation::{Reservation, ReservationBook, ReserveMode};
 
 use crate::data_dir::{validate_data_dir, DataDirError, DataDirFs};
 use crate::engine::{EngineView, LaunchContext};
+use crate::pairing::ReservationRow;
 use crate::settings::GuiSettings;
 
 /// Configuration file name inside the chosen data directory.
@@ -81,6 +83,13 @@ pub struct AppSnapshot {
     pub log_dir: String,
     /// Engine lifecycle view (ticket 058).
     pub engine: EngineView,
+    /// Owner reservations read from `reservations.toml` while the engine is
+    /// stopped (ticket 060). Always present; the engine snapshot is the
+    /// authority while it is running.
+    pub offline_reservations: Vec<ReservationRow>,
+    /// A corrupt/unreadable `reservations.toml`; fail closed, never treat it as
+    /// an empty book (SPEC §18.6.4).
+    pub reservations_error: Option<UiError>,
 }
 
 /// Result of validating a candidate data directory without persisting it.
@@ -101,6 +110,18 @@ pub struct JoinOutcome {
     pub snapshot: AppSnapshot,
     /// One-time `p2pack1:` receipt for the inviter.
     pub receipt: String,
+}
+
+/// Result of an offline (engine stopped) reservation: the credential is
+/// returned exactly once and never written to disk.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OfflineReserveOutcome {
+    /// Updated application snapshot, including the new reservation row.
+    pub snapshot: AppSnapshot,
+    /// Address assigned by the offline allocator.
+    pub assigned: String,
+    /// One-time `p2pjoin1:` credential.
+    pub credential: String,
 }
 
 /// Read-only diagnostics overlay data (SPEC §18.7.6).
@@ -130,6 +151,10 @@ pub struct Diagnostics {
     pub data_dir_error: Option<UiError>,
     /// Engine lifecycle view (running panel / diagnostics).
     pub engine: EngineView,
+    /// Reservation rows loaded from disk while the engine is stopped.
+    pub local_reservations: Vec<ReservationRow>,
+    /// Corrupt/unreadable `reservations.toml`, if any.
+    pub reservations_error: Option<UiError>,
     /// Read-only tail of the newest `engine-*.log` (ticket 058; export is 060).
     pub engine_log_tail: Option<String>,
 }
@@ -209,6 +234,8 @@ impl AppService {
                 version: self.version.clone(),
                 log_dir,
                 engine: EngineView::stopped(),
+                offline_reservations: Vec::new(),
+                reservations_error: None,
             },
             DataDirStatus::Ready(dir) => {
                 let config_path = dir.join(CONFIG_FILE);
@@ -220,6 +247,7 @@ impl AppService {
                 } else {
                     (PHASE_UNCONFIGURED, None, None)
                 };
+                let (offline_reservations, reservations_error) = local_reservation_rows(&dir);
                 AppSnapshot {
                     phase,
                     data_dir: Some(dir.to_string_lossy().into_owned()),
@@ -231,6 +259,8 @@ impl AppService {
                     version: self.version.clone(),
                     log_dir,
                     engine: EngineView::stopped(),
+                    offline_reservations,
+                    reservations_error,
                 }
             }
         }
@@ -359,6 +389,90 @@ impl AppService {
         Ok(self.snapshot())
     }
 
+    /// Whether the engine-stopped configuration face may reserve/acknowledge
+    /// (SPEC §18.6.5): initial `.1` with an empty peer table.
+    pub fn offline_reservation_eligible(&self) -> Result<(), UiError> {
+        let data_dir = self.confirmed_data_dir()?;
+        let config_path = data_dir.join(CONFIG_FILE);
+        if !config_path.exists() {
+            return Err(not_configured());
+        }
+        let config = self.api.load(&config_path)?;
+        self.api.validate(&config)?;
+        if config.virtual_ip.get().octets() != [10, 77, 0, 1] {
+            return Err(engine_required(format!(
+                "本机是 {}，只有初始 10.77.0.1 可以在引擎停止时预留",
+                config.virtual_ip
+            )));
+        }
+        if !config.peers.is_empty() {
+            return Err(engine_required(format!(
+                "已有 {} 个成员，预留与回执必须由运行中的引擎同步",
+                config.peers.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Offline config-stage reservation (ordinary permission, no UAC).
+    pub fn offline_reserve(&self, mode: ReserveMode) -> Result<OfflineReserveOutcome, UiError> {
+        self.offline_reservation_eligible()?;
+        let data_dir = self.confirmed_data_dir()?;
+        let config_path = data_dir.join(CONFIG_FILE);
+        let offered = self.api.reserve_offline(&config_path, mode)?;
+        Ok(OfflineReserveOutcome {
+            snapshot: self.snapshot(),
+            assigned: offered.reservation.assigned.to_string(),
+            credential: offered.credential,
+        })
+    }
+
+    /// Offline acknowledgement of a returned `p2pack1:` receipt. The caller
+    /// must first verify the receipt belongs to the explicitly selected
+    /// reservation.
+    pub fn offline_acknowledge(&self, receipt: &str) -> Result<AppSnapshot, UiError> {
+        self.offline_reservation_eligible()?;
+        let data_dir = self.confirmed_data_dir()?;
+        self.api
+            .acknowledge_offline(&data_dir.join(CONFIG_FILE), receipt)?;
+        Ok(self.snapshot())
+    }
+
+    /// Remove a leftover `reservations.toml`. The caller must be in a state
+    /// where the engine is stopped and the user has confirmed the deletion.
+    pub fn clear_reservations(&self) -> Result<AppSnapshot, UiError> {
+        let data_dir = self.confirmed_data_dir()?;
+        match std::fs::remove_file(data_dir.join(RESERVATIONS_FILE)) {
+            Ok(()) => Ok(self.snapshot()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(self.snapshot()),
+            Err(error) => Err(UiError::new(
+                "config.reservation_store",
+                "config",
+                "无法删除预留文件",
+                Some(error.to_string()),
+            )),
+        }
+    }
+
+    /// Build a redacted diagnostics ZIP at the user-selected destination.
+    pub fn export_diagnostics(
+        &self,
+        destination: &Path,
+        engine: &EngineView,
+    ) -> Result<crate::diagnostics::ExportReport, UiError> {
+        let data_dir = match self.resolve_data_dir() {
+            DataDirStatus::Ready(dir) => Some(dir),
+            DataDirStatus::NeedsSelection { .. } => None,
+        };
+        crate::diagnostics::export_package(
+            destination,
+            data_dir.as_deref(),
+            &self.log_dir,
+            &self.version,
+            engine,
+        )
+    }
+
     /// Read-only diagnostics for the overlay.
     pub fn diagnostics(&self) -> Diagnostics {
         let snapshot = self.snapshot();
@@ -387,6 +501,8 @@ impl AppService {
             config_error: snapshot.config_error,
             data_dir_error: snapshot.data_dir_error,
             engine: EngineView::stopped(),
+            local_reservations: snapshot.offline_reservations,
+            reservations_error: snapshot.reservations_error,
             engine_log_tail: crate::gui_log::read_engine_log_tail(
                 &self.log_dir,
                 crate::gui_log::ENGINE_LOG_TAIL_BYTES,
@@ -567,6 +683,50 @@ fn summarize(config: &NetworkConfig) -> ConfigSummary {
             })
             .collect(),
     }
+}
+
+/// Rows for an engine-stopped console, loaded from `reservations.toml`.
+///
+/// A missing file is an empty book; a corrupt file is reported and yields no
+/// rows so the UI can fail closed instead of offering a new allocation.
+fn local_reservation_rows(dir: &Path) -> (Vec<ReservationRow>, Option<UiError>) {
+    let path = dir.join(RESERVATIONS_FILE);
+    if !path.exists() {
+        return (Vec::new(), None);
+    }
+    match ReservationBook::load(&path) {
+        Ok(book) => (book.entries().iter().map(reservation_row).collect(), None),
+        Err(error) => (
+            Vec::new(),
+            Some(UiError::new(
+                "config.reservation_store",
+                "config",
+                "预留文件无法读取，已停止新的地址分配",
+                Some(error.to_string()),
+            )),
+        ),
+    }
+}
+
+fn reservation_row(entry: &Reservation) -> ReservationRow {
+    ReservationRow {
+        assigned: entry.assigned.to_string(),
+        inviter: entry.inviter.to_string(),
+        state: entry.state.as_str().to_string(),
+        session: "idle".to_string(),
+        owner: entry.owner,
+        persisted: true,
+        pending_broadcast: entry.pending_broadcast,
+    }
+}
+
+fn engine_required(detail: impl Into<String>) -> UiError {
+    UiError::new(
+        "pairing.engine_required",
+        "pairing",
+        "该节点需要先启动网络（引擎）才能预留或确认回执",
+        Some(detail.into()),
+    )
 }
 
 fn config_exists() -> UiError {
@@ -1087,6 +1247,168 @@ mod tests {
             fixture.reservations_path().exists(),
             "reservations.toml must survive delete"
         );
+    }
+
+    #[test]
+    fn offline_reserve_only_for_the_initial_creator_without_peers() {
+        let fixture = fixture("offline-reserve");
+        fixture.create();
+
+        assert!(fixture.service.offline_reservation_eligible().is_ok());
+        let outcome = fixture
+            .service
+            .offline_reserve(ReserveMode::Bare)
+            .expect("offline reserve");
+
+        assert_eq!(outcome.assigned, "10.77.0.2");
+        assert!(outcome.credential.starts_with("p2pjoin1:"));
+        assert!(fixture.reservations_path().exists());
+        let book = ReservationBook::load(&fixture.reservations_path()).expect("book");
+        let entry = book
+            .find_local("10.77.0.2".parse().unwrap())
+            .expect("entry");
+        assert_eq!(
+            entry.state,
+            net_core::reservation::ReservationState::Offered
+        );
+        assert!(entry.pending_broadcast, "offline writes stay pending");
+        assert!(
+            !directory_contains_text(&fixture.data_dir(), &outcome.credential),
+            "the one-time credential must never reach disk"
+        );
+        let row = outcome
+            .snapshot
+            .offline_reservations
+            .iter()
+            .find(|row| row.assigned == "10.77.0.2")
+            .expect("offline reservation row");
+        assert!(row.pending_broadcast);
+        assert_eq!(row.state, "offered");
+        assert_eq!(row.session, "idle");
+        assert!(outcome.snapshot.reservations_error.is_none());
+    }
+
+    #[test]
+    fn offline_reserve_refuses_joiners_and_creators_with_peers() {
+        let joiner = fixture("offline-joiner");
+        joiner.confirm();
+        joiner
+            .service
+            .join_network(&credential().encode(), "Bob")
+            .expect("join");
+        let error = joiner
+            .service
+            .offline_reserve(ReserveMode::Bare)
+            .expect_err("joiner requires the engine");
+        assert_eq!(error.code, "pairing.engine_required");
+        assert!(error.detail.unwrap().contains("10.77.0.1"));
+        assert!(!joiner.reservations_path().exists());
+
+        let creator = fixture("offline-creator-peer");
+        creator.create();
+        let mut config = load_config(&creator.config_path()).expect("config");
+        config.peers.push(net_core::config::PeerConfig {
+            virtual_ip: "10.77.0.2".parse().unwrap(),
+            label: None,
+        });
+        net_core::config_store::write_peers_atomic(&creator.config_path(), &config.peers, None)
+            .expect("seed peer");
+        let error = creator
+            .service
+            .offline_reserve(ReserveMode::Bare)
+            .expect_err("creator with a peer requires the engine");
+        assert_eq!(error.code, "pairing.engine_required");
+        assert!(error.detail.unwrap().contains("成员"));
+        assert!(!creator.reservations_path().exists());
+    }
+
+    #[test]
+    fn offline_ack_advances_the_reservation_and_keeps_pending_broadcast() {
+        let fixture = fixture("offline-ack");
+        fixture.create();
+        let outcome = fixture
+            .service
+            .offline_reserve(ReserveMode::Bare)
+            .expect("offline reserve");
+        let credential = JoinCredential::decode(&outcome.credential).expect("credential decodes");
+        let receipt = credential.receipt(JoinNonce::from_bytes([9; 8])).encode();
+
+        let snapshot = fixture
+            .service
+            .offline_acknowledge(&receipt)
+            .expect("offline ack");
+        assert_eq!(snapshot.phase, PHASE_CONFIGURED);
+        let book = ReservationBook::load(&fixture.reservations_path()).expect("book");
+        let entry = book
+            .find_local("10.77.0.2".parse().unwrap())
+            .expect("entry");
+        assert_eq!(
+            entry.state,
+            net_core::reservation::ReservationState::Acknowledged
+        );
+        assert!(entry.pending_broadcast);
+        assert!(
+            load_config(&fixture.config_path())
+                .expect("config")
+                .peers
+                .is_empty(),
+            "acknowledgement does not create a member"
+        );
+        assert_eq!(
+            snapshot
+                .offline_reservations
+                .iter()
+                .find(|row| row.assigned == "10.77.0.2")
+                .expect("row")
+                .state,
+            "acknowledged"
+        );
+    }
+
+    #[test]
+    fn offline_reservation_fails_closed_on_a_corrupt_file() {
+        let fixture = fixture("offline-corrupt");
+        fixture.create();
+        std::fs::write(fixture.reservations_path(), "not toml").expect("corrupt file");
+
+        let snapshot = fixture.service.snapshot();
+        assert_eq!(
+            snapshot.reservations_error.expect("error").code,
+            "config.reservation_store"
+        );
+        assert!(snapshot.offline_reservations.is_empty());
+
+        let error = fixture
+            .service
+            .offline_reserve(ReserveMode::Bare)
+            .expect_err("must fail closed");
+        assert_eq!(error.code, "config.reservation_store");
+        assert_eq!(
+            std::fs::read_to_string(fixture.reservations_path()).unwrap(),
+            "not toml",
+            "a corrupt file is never silently replaced"
+        );
+    }
+
+    #[test]
+    fn clearing_reservations_keeps_the_configuration_and_logs() {
+        let fixture = fixture("clear-reservations");
+        fixture.create();
+        fixture
+            .service
+            .offline_reserve(ReserveMode::Bare)
+            .expect("reserve");
+        std::fs::create_dir_all(&fixture.log_dir).expect("log dir");
+        std::fs::write(fixture.log_dir.join("engine-test.log"), "keep").expect("log");
+
+        let snapshot = fixture.service.clear_reservations().expect("clear");
+        assert!(!fixture.reservations_path().exists());
+        assert!(fixture.config_path().exists());
+        assert!(fixture.log_dir.join("engine-test.log").exists());
+        assert!(snapshot.offline_reservations.is_empty());
+        assert!(snapshot.reservations_error.is_none());
+        // Idempotent when the file is already gone.
+        fixture.service.clear_reservations().expect("clear again");
     }
 
     #[test]
