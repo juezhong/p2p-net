@@ -1,0 +1,17 @@
+[package]
+name = "p2p-net-gui-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tauri-independent configuration and data-directory logic for the p2p-net GUI"
+
+[dependencies]
+# Pure net-core config/credential surface (ticket 053). No runtime engine, no
+# `control-socket`, no `quinn`/`p2p_sdk` types.
+net-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg.workspace = true

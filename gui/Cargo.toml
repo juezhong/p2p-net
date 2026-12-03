@@ -1,0 +1,32 @@
+# Independent GUI workspace (SPEC §18.10 W3).
+#
+# This workspace is intentionally NOT a member of the repository root
+# workspace: the Linux CI gate builds `net-core`/`net-cli` only. The Windows CI
+# job builds this workspace on `windows-latest`, where Tauri's platform
+# dependencies are available.
+[workspace]
+resolver = "2"
+members = ["core", "src-tauri"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-2.0-only"
+
+[workspace.dependencies]
+# Pure configuration surface only (ticket 053). Never enable `control-socket`
+# and never reference `quinn`/`p2p-sdk` from GUI code.
+net-core = { path = "../crates/net-core" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+
+# Tauri 2 and plugins, pinned exactly.
+tauri = "=2.13.0"
+tauri-build = "=2.8.0"
+tauri-plugin-dialog = "=2.9.0"
+tauri-plugin-single-instance = "=2.5.5"
+
+# Windows registry access for the HKCU data-directory pointer (SPEC §18.6.2).
+# Target-scoped so the Linux `p2p-net-gui-core` tests never link it.
+winreg = "=0.56.0"
