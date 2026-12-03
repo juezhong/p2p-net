@@ -170,13 +170,18 @@ TUN read → 解析目的 IPv4 → 查 peer 表
   ├─ 命中且链路 Connected → PacketLink::try_send
   ├─ 命中但队列满 → 丢最旧包，计数 drop_queue_full
   ├─ 命中但包长 > link.max_packet_size() → 丢包，计数 drop_too_large，按需回 ICMP
-  └─ 未命中 → 丢包，计数 drop_unknown_destination
+  ├─ 命中但重连缓冲已过期 → 丢包，计数 drop_reconnecting
+  ├─ 未命中且地址在地址簿（已配置/已知）→ 丢包，计数 drop_peer_offline
+  └─ 未命中且地址未知 → 丢包，计数 drop_unknown_address
 ```
 
 - TUN 读循环单任务、非阻塞发送；网络队列满**不得**阻塞 TUN 读。
 - 每 peer 发送队列容量 **256 包**；满时丢最旧（游戏流优先新鲜度），计入统计。
 - 单包超过链路可发送长度时：不回退到分片；若内层包带 DF 且来自本地，回 ICMPv4 Type 3 Code 4（fragmentation needed），否则丢弃计数。
 - 按目的虚拟 IP 查 peer；v0.1 不做内核路由旁路，虚拟子网路由由系统路由表完成。
+- 票 046 计数口径：`drop_unknown_address`、`drop_peer_offline`、`drop_invalid` 是数据面全局计数，自引擎启动以来累计，不随单次会话结束清零。地址簿包括配置 peer、活跃预留、已验证 roster 与曾进入数据面的地址；发往“已知但当前没有活动会话”的地址计入 `drop_peer_offline`，不再混入未知地址。
+- `sent_packets`/`sent_bytes` 在 `try_send` 成功时增加，只表示包已交给本地链路（进入 QUIC DATAGRAM 发送缓冲），**不代表对端已收到**。每 peer 统计窗口在 `generation` 变化时重置。
+- `drop_reconnecting` 是超过 50 ms 重连缓冲后的本地丢弃（§9.4），不是网络丢包或链路质量指标。
 
 ### 5.3 接收路径
 
@@ -189,6 +194,7 @@ PacketLink::recv → 校验长度 → 写入 TUN
 - 接收循环每 peer 一个任务；单消费者。
 - 写入 TUN 失败（如 fd 关闭）视为致命错误，进入关闭流程。
 - 不校验源 IP 与 peer 虚拟 IP 的对应关系之外的内容；源地址由内层协议使用，伪造风险由“已认证 peer”边界承担（见 §10.4）。
+- 每 peer 的 `drop_invalid`（收到畸形包）与 `drop_too_large`（超过有效 MTU）属于当前链路统计窗口，`generation` 变化时重置；它们与入口全局的未知地址/对端离线计数分开（§5.2、§9.4）。
 
 ### 5.4 MTU
 
@@ -289,7 +295,8 @@ pub enum Event {
 - core 以单个 actor 任务串行处理 Command，向外广播 Event；UI 不做业务判断。
 - 同一 peer 同一时间只允许一个配对流程；新 `Pair` 覆盖旧的 `Pairing` 会话前必须先取消。
 - `Event` 必须可序列化（CLI `--json` 与未来 GUI 复用），不含 SDK 类型。介绍事件的 `session_id` 带 `serde(default)`，旧 JSON 缺少该字段时按空串解码。
-- 票 040：`Event::PeerLeft { peer, reason }` 在收到合法 `GoingAway` 时广播（`reason` 为 `shutdown`/`disconnect`）。`PeerStatus` 增加可选 `remote_left: Option<GoingAwayReason>`（`serde(default)`，旧快照仍可解码）；本地 `disconnect`、新配对、重连成功时清除。
+- 票 040：`Event::PeerLeft { peer, reason }` 在收到合法 `GoingAway` 时广播（`reason` 为 `shutdown`/`disconnect`；票 045 的关闭码兜底另用仅本地的 `remote_closed`）。`PeerStatus` 增加可选 `remote_left: Option<GoingAwayReason>`（`serde(default)`，旧快照仍可解码）；本地 `disconnect`、新配对、重连成功时清除。
+- 票 046：`StatusSnapshot` 用 `drop_unknown_address`/`drop_peer_offline` 取代原来的单一 `drop_unknown_destination`（两者均 `serde(default)`，旧快照仍可解码）。`LinkStats` 移除从未使用的每 peer `drop_unknown_destination`；每 peer 保留 `drop_reconnecting`。
 
 ### 6.3 PacketLink 抽象
 
@@ -436,6 +443,7 @@ ip route add 10.77.0.0/24 dev p2pnet0
 - **分区边界**：离线分配只服务于天然单节点的初始 `.1` 引导，不提供分布式唯一性保证；已有成员的网络增员必须在线串行完成。广播/持久化不是共识，分区期间仍可能冲突；程序在启动/分配前检测并失败关闭，但已交给加入方的凭证可能仍需人工重新配置。方案 C（任意节点离线生成 + 事后裁决）不采用。
 - **三态与无自动过期**：`Offered`（半预留）< `Acknowledged`（半确认，收到 `p2pack1:` 回执）< `Released`（终态墓碑）。状态只前进：更高状态必须来自不更旧的 epoch，同状态只在 epoch 更新时刷新；更高 epoch **不得**把 `Acknowledged` 退回 `Offered`，旧 epoch/旧状态被忽略；`Released` 不能被旧广播复活。**没有 `expires_at`、租约或超时**：只有 owner 的 `reserve cancel`、删除配置/预留文件，或成员的显式 `reserve forget` 才结束预留。owner 的完整快照只合并已有状态，快照缺失某条远程预留不会静默删除它。
 - **远程预留与同步门槛**：远程 `Offered`/`Acknowledged` 参与地址分配，但只在“已连接控制流 + 至少一次 roster + 预留快照已交换”之后；未完成同步前拒绝分配新地址。`status`/`peers` 分区显示已持久化成员 / 本机半预留 / 本机半确认 / 远程半预留/半确认，并标注未上线/未持久化。
+- **快照不发送收件人自己的地址（票 048）**：向某个 peer 发送预留快照时跳过 `assigned == 该 peer` 的条目；该地址即将/已经成为对端的持久化 peer，对端会以“assigns this node's own address”拒绝，属于协议冗余。其余条目照常发送，预留状态机与文件不变；过滤只影响本次发送，不释放、不过期预留。
 - **预留文件损坏**：`reservations.toml` 读取、解析或校验失败时**失败关闭**：报错并阻止新地址分配，直到修复或显式删除；不得按空预留继续分配。
 - **并发冲突**：A、B 在收到彼此广播前同时预留同一地址时，按确定性 `(inviter_ip, nonce, epoch)` 较小者胜；败方把本地预留写为 `Released` 并广播，提示自己的加入方重新配置。连接阶段地址冲突仍然拒绝。广播/持久化不能解决网络分区，不声称强一致；用户串行加入、立即广播 `Offered` 与同步门槛是主要防线。
 - `reserve` 的地址分配只在 actor 或 config 模式预留路径的单写路径内执行：分配时同时考虑配置地址簿与本地/远程预留；连接阶段不参与分配。CLI 不基于状态快照自行分配。
@@ -577,16 +585,22 @@ level = "info"        # error|warn|info|debug
 
 - 依赖 SDK managed link：链路断开 → `Reconnecting`；SDK 重连成功 → 新 generation → `Connected`。
 - core 不主动重拨、不重建 TUN；重连期间缓冲最多 50 ms，之后丢包并计数。
+- 票 046：超过 50 ms 缓冲后的丢弃计入每 peer 的 `drop_reconnecting`，它是**本地重连策略**计数，不是网络丢包、链路质量或对端丢失指标；它单独展示，不与队列满/过大/非法等本地丢弃混为“丢包”。每 peer 统计在 `generation` 变化时重置；数据面全局的 `drop_unknown_address`/`drop_peer_offline` 自引擎启动累计。
+- 发往已配置/已知但当前没有活动会话的地址的包计入全局 `drop_peer_offline`；地址不在地址簿时才计入 `drop_unknown_address`。`sent_packets` 只表示已交给链路，不代表对端已收到。
 - 重连使用 SDK 当前行为（bootstrap 的旧远端地址）；NAT 映射变化导致失败属于已知风险，v0.1 不自行修复。
 - SDK 的 managed link 无限退避重连，`net-core` 不自行重拨、不设次数上限。只有 SDK 报告认证失败/停止（`ManagedLinkPhase::AuthenticationFailed`/`Stopped`）时进入 `Failed`（`Transport(LinkClosed)` 或 `NoDirectPath`）；用户可随时 `disconnect` 终止重连。
-- **优雅离开与故障的区分（票 040）**：对端正常退出或显式断开时，本端在已认证控制流上收到 `GoingAway`，立即 `Closed` 并停止重连；对端崩溃、拔网或丢包仍没有该消息，继续按 `Reconnecting` 处理。没有新增保活、心跳或应用层超时；发送端的退出清理等待上限（每 peer 500 ms、整体约 2 s）只用于递送通告，不是连接/配对超时。
+- **优雅离开与故障的区分（票 040/045）**：对端正常退出或显式断开时，本端在已认证控制流上收到 `GoingAway`，立即 `Closed` 并停止重连；对端崩溃、拔网或丢包仍没有该消息，继续按 `Reconnecting` 处理。没有新增保活、心跳或应用层超时；发送端的退出清理等待上限（每 peer 500 ms、整体约 2 s）只用于递送通告，不是连接/配对超时。
+- **有界 flush（票 045）**：`GoingAway` 仍为 best-effort。所有写入完成后，发送端在既有整体预算内保留至多 150 ms 的 flush 窗口，再关闭 managed link 与 endpoint；SDK 公开 API 没有“关闭帧已发出”的 future，因此在 `AuthenticatedQuicLink::shutdown` 返回后再保留至多 100 ms，让 quinn 驱动有机会发出 `GoingAway` 流数据与 CONNECTION_CLOSE。这是投递窗口，不是应用层超时，也不改变“配对/连接无应用层超时”的约定；停止总时长增加有界且很小。
+- **关闭码兜底（票 045）**：若 `GoingAway` 丢失，接收端在 SDK 会话的 **bootstrap QUIC** 以应用关闭码 0 结束时，视为对端优雅离开：关闭该 peer 会话、设置 `remote_left = remote_closed`（通用原因，见下）、广播 `PeerLeft`，不进入重连。不能使用 managed link 自身的 `Connection::close_reason()`：SDK worker 在发布 `Reconnecting` 前会先本地 `shutdown` 该连接，把远端关闭原因覆盖为 `LocallyClosed`（loopback 测试已确认）。bootstrap QUIC 不会在本端被本地关闭，因此其关闭原因可可靠区分“对端主动结束会话”（码 0）与超时/传输错误/重置（保持 `Reconnecting`）。该判定只读取关闭原因，不引入新的超时或心跳；崩溃、拔网仍按 `Reconnecting`。
+  - **已知限制**：quinn 的 `ConnectionRef::drop` 隐式关闭同样使用应用关闭码 0 与空 reason，因此干净 drop 或 panic unwind 也可能被判为优雅离开。`SIGKILL`、拔网没有关闭帧，仍为 `Reconnecting`；把“有码 0 关闭帧的干净关闭”按离线处理是有意取舍，避免重新引入 120 秒假 `Connected` 窗口，不额外叠加脆弱的时序启发式。
+  - **原因语义**：关闭码本身无法区分 `shutdown` 与 `disconnect`，因此兜底路径使用仅本地产生的 `remote_closed`，CLI 显示“对端已关闭本连接（未收到原因）”，不得把 disconnect 误报成 shutdown。该原因不写入控制线，只出现在本地事件/状态快照。
 
 ### 9.5 断开语义
 
 - `Disconnect`：先向该 peer 发送 `GoingAway { reason: disconnect }`（尽力而为、有界等待），再关闭 link、清空队列、状态 `Closed`；配置与 TUN 不变。
 - 裸 `disconnect`（交互菜单，票 042）：读取引擎实时 `QueryStatus`，**只列出当前可断开的活动会话** `Connecting`/`Connected`/`Reconnecting`/`Failed`；`Idle`/`Closed`/`Pairing` 不列入。统一显示“序号 + IP + 名称 + 状态”，**即使只有一个也要求显式序号**；空行取消、`0`/越界/非数字报错且不断开任何会话。零个活动会话报告“当前没有可断开的活动会话”，不得提示 `config init`。已连接但地址簿写盘失败、快照 `unpersisted_peers` 中的 peer 也是活动会话，必须同样列入并标注“已连接但未持久化”。`disconnect <IP|名称>` 与 `disconnect --all` 保持显式行为。
 - `DisconnectAll`：对每个活动 peer 各发一条 `GoingAway { reason: disconnect }`，再全部关闭；TUN 保留。
-- 进程退出（`Command::Stop`、`SIGINT`、`SIGTERM`）：在关闭任何 peer 链路前，向**每一个有已认证控制流的 peer**各发一条 `GoingAway { reason: shutdown }`；full mesh 下即广播所有活动会话，不经介绍人转发。发送为 best-effort：单条至多 500 ms、整体至多约 2 s，失败只记日志，绝不阻止退出。之后所有 peer 进入 `Closed`，再关闭 TUN。
+- 进程退出（`Command::Stop`、`SIGINT`、`SIGTERM`）：在关闭任何 peer 链路前，向**每一个有已认证控制流的 peer**各发一条 `GoingAway { reason: shutdown }`；full mesh 下即广播所有活动会话，不经介绍人转发。发送为 best-effort：单条至多 500 ms、整体至多约 2 s，失败只记日志，绝不阻止退出。发送后保留 §9.4 所述的有界 flush 窗口，再关闭 link/endpoint；之后所有 peer 进入 `Closed`，再关闭 TUN。
 - 接收 `GoingAway`：仅在 `channel_from == message.from`、`message.to == 本机`、发送方是已配置 peer/已知会话时接受；否则按既有 rejected 统计丢弃且不改变状态。接受后立即关闭该 peer 的 link、移除控制通道/队列、清理介绍状态，状态 `Closed` 并记录 `remote_left`；不写 `config.toml`/`reservations.toml`，不改变地址簿、预留、信任或成员关系。之后可直接裸 `invite`/`invite <IP>` 重新配对，无需先手动 `disconnect`。
 - 混合版本：旧版本收到 `GoingAway` 按 malformed 丢弃并计数；自动关闭只在双方均为票 040 之后版本时生效，不作为跨版本保证。
 - 用户取消配对：释放临时资源，状态 `Idle`。
@@ -599,8 +613,10 @@ level = "info"        # error|warn|info|debug
 
 - 复用每条 peer 的已认证 managed QUIC 连接上的**双向流**；不新增数据通道，不使用 UDP 控制包，不破坏 DATAGRAM 数据面。
 - 每条消息一帧：长度前缀 + JSON；单帧上限 **64 KiB**；字段至少含 `version`、`msg_id`、`from`、`to`、`kind`。
+- `msg_id` 只需在**发送方引擎实例**内唯一：每次引擎启动生成随机实例标识（128 bit），形如 `"{virtual_ip}/{instance}-{counter}"`。重启后 `counter` 可从 1 重新开始，但实例部分不同，因此对端不会把新会话的消息误判为重放。`msg_id` 始终是不透明字符串，协议版本仍为 1；旧对端只做 `(from, msg_id)` 比较。
 - 接收任务随连接 generation 重建；连接重连后重新接受流；发送失败返回可重试错误。
-- 消息按 `(from, msg_id)` 去重，按 `session_id` 关联请求与响应；过期/重放消息丢弃并计数。
+- 消息按 `(from, msg_id)` 去重，按 `session_id` 关联请求与响应；过期/重放消息丢弃并计数（`introduction.replays`，`status --json`/`doctor` 可见；拒绝时以 DEBUG 记录 peer、`msg_id` 与累计数）。
+- 建立新的已认证控制通道（新的会话/配对）时，清理该 peer 的旧 `(from, msg_id)` 去重记录。这仅是对实例唯一 ID 的防御性补充，不替代随机会话实例标识。
 
 #### 9.6.2 消息类型
 
@@ -612,7 +628,9 @@ level = "info"        # error|warn|info|debug
 | `PairCommit` | `from, to, session_id` | 创建方已接受 REPLY，通知目标可以自动确认并连接；用于消除创建方尚未 Ready 的时序竞争。 |
 | `PairReject`（可选） | `from, to, session_id, reason` | 目标拒绝、校验失败，或介绍人无路径时由介绍人代发。接收方按 `(channel_from, session_id)` 关联，不以 `from` 关联。 |
 | `AddressReservation` | `state, inviter, assigned, nonce, roster, epoch, origin, ttl` | 配置阶段地址预留广播；只让成员/owner 跳过地址，不建立成员、不修改 roster、不转发数据。按 `(inviter, assigned, nonce)` 去重，忽略旧 epoch，`Released` 为墓碑；`ttl` 是跳数（默认 1），不是过期时间。 |
-| `GoingAway` | `from, to, reason: shutdown｜disconnect`（票 040） | 发送方优雅离开本会话。只走直连已认证控制流：`is_forwardable() == false`、`session_id() == None`，不经介绍人转发、不承载业务数据。接收方校验 `channel_from == from`、`to == 本机`、发送方为已配置 peer/已知会话后，立即移除 link/控制通道/队列并置 `Closed`，记录 `remote_left`；不写配置/预留，不改 roster/信任。新代码缺少 `reason` 时按 `shutdown` 解码；旧代码收到该变体按 malformed 丢弃并计数。 |
+| `GoingAway` | `from, to, reason: shutdown｜disconnect`（票 040） | 发送方优雅离开本会话。只走直连已认证控制流：`is_forwardable() == false`、`session_id() == None`，不经介绍人转发、不承载业务数据。接收方校验 `channel_from == from`、`to == 本机`、发送方为已配置 peer/已知会话后，立即移除 link/控制通道/队列并置 `Closed`，记录 `remote_left`；不写配置/预留，不改 roster/信任。新代码缺少 `reason` 时按 `shutdown` 解码；旧代码收到该变体按 malformed 丢弃并计数。该消息仍可能丢失：票 045 起，若对端随后以应用关闭码 0 结束会话的 bootstrap QUIC，本端同样按优雅离开关闭会话并记录 `remote_left = remote_closed`（不进入重连）；关闭码无法区分 shutdown/disconnect，且 quinn 隐式关闭也用码 0，详见 §9.4；崩溃/拔网没有关闭帧，仍为 `Reconnecting`。 |
+
+表中所有消息共享 §9.6.1 的信封；`msg_id` 的唯一性范围是发送方引擎实例，不是全局唯一，也不要求跨进程或跨重启可预测。接收方的去重只应把“同一实例、同一 `msg_id`”视为重放；新实例（重启）重置计数器是合法的。
 
 #### 9.6.3 自动建链流程
 
@@ -665,6 +683,7 @@ level = "info"        # error|warn|info|debug
 - 配对文本（INVITE/REPLY）绝不写入日志；配置文件只记录路径事件，不记录内容。
 - 审计事件：配对开始/成功/失败、介绍的 started/succeeded/failed（事件与日志均含 `introducer`、`session_id`）、连接建立/断开、路由变更、致命错误。
 - 不记录 IP 包内容。
+- **正常传输拆除不产生 ERROR（票 048）**：SDK 的 UDP demux 在连接/进程正常停止时拆除，`quinn` 会把该 `io::Error` 以 `ERROR I/O error: UDP demultiplexer shut down` 透传；CLI 日志层只过滤这一条已知消息、且只在 ERROR 级别。真正的 TUN/传输错误仍按原级别输出；同一文本出现在其他级别时不过滤。
 
 ### 10.3 诊断
 

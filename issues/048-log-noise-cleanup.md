@@ -1,7 +1,7 @@
 ---
 id: 048
 title: 清理首次连接预留自地址告警与正常拆除的 UDP demux ERROR 噪声
-status: open
+status: closed
 blocked_by: []
 blocks: [047]
 assignee: Claude Code
@@ -52,3 +52,12 @@ rc.9 真机日志中有两处噪声，不影响数据转发，但会误导排障
 ## 备注
 
 - 两处都是噪声/协议冗余，不改变地址预留与传输语义；随 rc.10 一起发布（票 047）。
+
+## Resolution
+
+- 分支：`feat/048-log-noise`；实现提交 `146a9de`、文档 `bc1b9cc`，合并 `feat/v0.1-rc10` 为 `7770dc6`。实现分支未 push；随票 047 推送/发布，`main` 合并需用户真机确认后由票 047 执行。
+- 预留快照过滤：`send_reservation_snapshot(peer)` 跳过 `assigned == peer` 的条目，其余条目照常发送；不改变预留状态机、文件或生命周期，不新增释放/过期/租约。首次连接不再把对端自己的地址发给对端，因此不再触发 `reservation assigns this node's own address` 拒绝。
+- 日志降噪：CLI `RedactingFormat` 仅过滤 `ERROR I/O error: UDP demultiplexer shut down` 这一条已知正常拆除消息；同一文本出现在 WARN/INFO/DEBUG，或任何真实 TUN/传输错误，均保持原输出。未修改、未复制 `p2p-sdk`。
+- 测试：core 新增 `snapshot_skips_the_address_assigned_to_its_recipient`（排除收件人自身地址、其他条目完整、预留文件不变）；CLI 新增目标消息被过滤与其他错误/级别不被误吞的测试。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；合并最新 rc10 后唯一用例 **557**。两轴评审修复后集成分支 `feat/v0.1-rc10` @ `59080d1`，另含 actor/CLI netns 用例 `f2f69c2` 与短临时目录修复 `1c3daa3`，唯一用例 **568**；日志过滤在评审修复 `116bf80` 中从子串 `contains` 收紧为“级别 + 可选时间戳 + 精确消息”匹配，含同样子串的真实错误不再被吞。
+- 残余：真实双机首次连接与正常停止路径的日志效果未实测，归票 015；过滤只针对该精确文本，若 SDK/quinn 改变措辞需同步更新常量。

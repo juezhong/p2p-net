@@ -1,7 +1,7 @@
 ---
 id: 045
 title: 优雅退出通知的可靠投递与对端主动关闭的快速离线判定
-status: open
+status: closed
 blocked_by: []
 blocks: [047]
 assignee: Claude Code
@@ -72,3 +72,13 @@ B 已成功写出通知（票 044 解释了 A 为何没接收），但 A 也没�
 
 - 票 044 修复确定性的重放误杀；本票让单条控制帧丢失时也能快速、自动离线。
 - 附带观察（不在本票范围）：B 日志中首次连接出现 `rejected an address reservation ... reservation assigns this node's own address`，是 A 在 promote 前发出的预留快照被 B 拒绝，属噪声而非功能故障，可另开清理票。
+
+## Resolution
+
+- 分支：`feat/045-graceful-flush`；提交 `37bb9f3`（主实现）、`3f2d49a`（忽略重置会话后的过期 PeerLeft）、`b74fe1c`（quinn 依赖注释）；合并 `feat/v0.1-rc10` 为 `342f9d9`。
+- 发送端：`announce_going_away` 在所有通知写完后保留最多 150 ms 有界 flush；`QuicDatagramLink::shutdown` 在关闭后用最多 100 ms 让 quinn 发出控制帧/CONNECTION_CLOSE。总停止时间仍受既有单条 500 ms / 整体约 2 s 预算约束，不是应用层超时。
+- 接收端：监听 bootstrap QUIC 的 `closed()`（managed link 的 close reason 被 SDK 在发布 `Reconnecting` 前覆盖为 `LocallyClosed`，不可用）。`ApplicationClosed(code 0)` → `LinkState::RemoteLeft`，engine 发 `PeerLeft`/`PeerState::Closed`，actor 记录 `remote_left`，不进入重连；超时、传输错误、重置仍为 `Reconnecting`。评审后新增仅本地产生的 `GoingAwayReason::RemoteClosed`（序列化 `remote_closed`，从不写入控制线），CLI 显示“对端已关闭本连接（未收到原因）”，避免把 disconnect 误报成 shutdown。
+- 测试：close code 0 / 非 0 / TimedOut / LocallyClosed / None 分类；engine `RemoteLeft → PeerLeft(RemoteClosed) + Closed` 且不重连；actor 两种事件顺序与重置会话后忽略过期 `PeerLeft`；`quic_loopback` 真实 SDK 链路 shutdown 后对端 5 s 内判定 `RemoteLeft`。
+- 验证：两轴评审修复合并 `59080d1`，随后加入 actor/CLI 级 netns 用例（`f2f69c2`）与短临时目录修复（`1c3daa3`）；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿，唯一用例 **568**，0 failed / 0 ignored。
+- netns 集成：新增 `crates/net-cli/tests/netns_actor.rs`（`unshare -Urn --map-root-user` + 两个 netns/veth + 真实 `p2p-net run` + 控制 socket，约 10s）。实测：A/B 真实配对后 B SIGTERM，A 约 2.0–2.1s 内 `Closed`/`remote_left=shutdown` 且不 Reconnecting；B 重启后再配对、第二次 SIGTERM 仍约 2.1s 离线（覆盖票 044）；SIGKILL 后 3s 观察窗口内不误判为 PeerLeft/Closed。SIGKILL→Reconnecting 的 120s 转换由 engine 路径失败单测覆盖，真实双机归票 015。测试优先使用 `/tmp/p2pnet-netns-actor-*` 短目录并校验 `sun_path` 上限，长 `TMPDIR`（env.sh）下也可运行。
+- 残余：quinn 在最后一个 `ConnectionRef` 释放时用 code 0 + 空 reason 隐式关闭，因此干净 drop/panic unwind 也可能被判为离线；SIGKILL/拔网无关闭帧仍为 `Reconnecting`。该取舍已在 SPEC/代码注释记录；真实长时双机验收归票 015。

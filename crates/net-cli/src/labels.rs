@@ -86,6 +86,9 @@ fn going_away_reason_zh(reason: GoingAwayReason) -> &'static str {
     match reason {
         GoingAwayReason::Shutdown => "对端已离线",
         GoingAwayReason::Disconnect => "对端已断开本连接",
+        // The code-0 fallback cannot tell the two apart, so say only what is
+        // known: the peer closed the session without a reason.
+        GoingAwayReason::RemoteClosed => "对端已关闭本连接（未收到原因）",
     }
 }
 
@@ -126,6 +129,16 @@ mod tests {
         assert_eq!(
             going_away_state_text_zh(GoingAwayReason::Disconnect),
             "对端已断开本连接，可 invite 重新配对"
+        );
+        // The close-code fallback cannot tell shutdown from disconnect, so it
+        // must not claim either one (ticket 045 review).
+        assert_eq!(
+            peer_left_event_zh(GoingAwayReason::RemoteClosed),
+            "对端已关闭本连接（未收到原因），会话已自动关闭（可直接 invite 重新配对）"
+        );
+        assert_eq!(
+            going_away_state_text_zh(GoingAwayReason::RemoteClosed),
+            "对端已关闭本连接（未收到原因），可 invite 重新配对"
         );
         // Both surfaces must derive from the same reason phrase.
         assert!(peer_left_event_zh(GoingAwayReason::Shutdown)

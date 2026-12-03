@@ -1,7 +1,7 @@
 ---
 id: 044
 title: 控制消息 ID 跨引擎实例唯一化，修复重启后 GoingAway 被当作重放丢弃
-status: open
+status: closed
 blocked_by: []
 blocks: [047]
 assignee: Claude Code
@@ -62,3 +62,12 @@ rc.9 真实双机验收（2026-12-03）确认了一个可稳定复现的缺陷�
 ## 备注
 
 - 本票只解决“合法消息被误杀”；发送端 flush 与接收端快速离线判定见票 045。
+
+## Resolution
+
+- 分支：`feat/044-msg-id-dedup`；实现提交 `d0d55d5`；合并 `feat/v0.1-rc10` 为 `ca84b3a`。
+- `Actor` 启动时生成 128-bit 随机 `instance_id`（`util::fill_os_random`，失败时混合时间/pid 回退），`msg_id` 改为 `{virtual_ip}/{instance}-{counter}`，协议版本仍为 1；`ControlDedup` 新增 `clear_peer`，`attach_control` 在建立新的已认证控制通道时清理该 peer 的旧记录。
+- 重放拒绝新增 DEBUG 日志；`status` 在 `introduction.replays > 0` 时显示，`doctor` 增加“控制重放”检查。
+- 测试：同一 counter、不同实例接受；同一实例重复拒绝；只清理指定 peer；actor 级“重连后 Roster 合并、第二次 GoingAway 产生 PeerLeft”。
+- 验证：两轴评审修复后集成分支 `feat/v0.1-rc10` @ `59080d1`，另含 actor/CLI netns 用例 `f2f69c2` 与短临时目录修复 `1c3daa3`；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿，唯一用例 **568**，0 failed / 0 ignored。
+- 残余：新通道清理后，同一实例的旧 ID 会在新通道被接受（同一通道内仍拒绝）；被转发消息的第三方作者记录不按通道属主清理。真实双机重复退出归票 015。
