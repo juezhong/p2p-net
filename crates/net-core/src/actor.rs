@@ -905,7 +905,10 @@ impl Actor {
                 });
             }
             Command::QueryInviteCandidates => {
-                let outcome = match self.invite_candidates() {
+                // Zero candidates is reported by the actor so the CLI shows
+                // the same dynamic, actionable text (including an Offered
+                // reservation hint) as `CreateNewInvite`.
+                let outcome = match self.queryable_invite_candidates() {
                     Ok(candidates) => CommandOutcome {
                         invite_candidates: Some(candidates),
                         ..CommandOutcome::default()
@@ -1682,6 +1685,16 @@ impl Actor {
             .iter()
             .map(|peer| self.configured_candidate(peer))
             .collect())
+    }
+
+    /// Candidate set for the read-only query: like [`Self::invite_candidates`]
+    /// but with no candidates reported as the actionable zero-candidate error.
+    fn queryable_invite_candidates(&self) -> Result<Vec<InviteCandidate>, NetError> {
+        let candidates = self.invite_candidates()?;
+        if candidates.is_empty() {
+            return Err(ConfigError::Reservation(self.no_invite_candidates_message()).into());
+        }
+        Ok(candidates)
     }
 
     /// Resolve a bare `invite` to exactly one address, never choosing silently
@@ -4634,6 +4647,28 @@ level = "debug"
         assert!(message.contains("没有已配置成员"), "{message}");
         assert!(message.contains("连接阶段不分配地址"), "{message}");
         assert_eq!(error.exit_code(), 2);
+
+        let query_error = actor
+            .queryable_invite_candidates()
+            .expect_err("the read-only query surfaces the same actionable error");
+        assert_eq!(query_error.to_string(), message);
+    }
+
+    #[tokio::test]
+    async fn query_invite_candidates_reports_zero_candidates_as_an_actionable_error() {
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node(&net, creator_config());
+
+        let outcome = node.handle.execute(Command::QueryInviteCandidates).await;
+        let Some(NetError::Config(ConfigError::Reservation(ref message))) = outcome.error else {
+            panic!("zero candidates must be an actionable reservation error");
+        };
+        assert!(message.contains("reserve"), "{message}");
+        assert!(message.contains("reserve ack"), "{message}");
+        assert!(message.contains("没有已配置成员"), "{message}");
+        assert!(outcome.invite_candidates.is_none());
+
+        node.handle.shutdown().await;
     }
 
     #[tokio::test]
