@@ -46,15 +46,17 @@ const CONTROL_MAX_CONCURRENT_STREAMS: usize = 16;
 /// and runtime go away (ticket 045).
 const LINK_CLOSE_FLUSH_WINDOW: Duration = Duration::from_millis(100);
 /// How long the link monitor waits after a non-graceful bootstrap-QUIC loss
-/// for a new authenticated `Connected` generation before declaring the peer
-/// terminal (ticket 050, SPEC §9.4).
+/// while the SDK is `Reconnecting` for a new authenticated `Connected`
+/// generation before declaring the peer terminal (ticket 050, SPEC §9.4).
 ///
 /// This is a local session-management policy, not a pairing/connection timeout.
 /// It exists because an engine restart cannot be recovered by the SDK's
 /// transport-level reconnect: the old credentials and remote address no longer
 /// match, so the peer may remain `Reconnecting` forever. A graceful application
-/// close (code 0) still maps to `RemoteLeft` immediately; only an explicit
-/// `Connected` generation cancels the window.
+/// close (code 0) still maps to `RemoteLeft` immediately. The loss itself is
+/// remembered permanently: a newer `Connected` generation disarms the current
+/// window, and a later `Reconnecting` arms a fresh one instead of leaving the
+/// peer able to retry forever.
 const RECONNECT_TERMINAL_WINDOW: Duration = Duration::from_secs(60);
 
 /// Control-channel counters shared by the accept loop and senders.
@@ -417,27 +419,22 @@ impl QuicDatagramLink {
             let bootstrap_close = bootstrap.closed();
             tokio::pin!(bootstrap_close);
             let mut bootstrap_closed = false;
-            // Ticket 050: armed when the bootstrap QUIC closes without the
-            // graceful application close code. While the SDK is
-            // `Reconnecting`, an explicit `Connected` generation cancels it;
-            // otherwise the peer turns terminal after the local window.
-            let mut bootstrap_lost_at: Option<Instant> = None;
-            // Last generation the SDK had already authenticated when the
-            // bootstrap was lost. Only a newer `Connected` generation means a
-            // real recovery; a stale duplicate of the same generation does not
-            // cancel the window.
-            let mut bootstrap_loss_generation = 0u64;
+            // Ticket 050: the bootstrap QUIC loss is remembered permanently
+            // for this link, while the deadline is re-armable. It is armed
+            // while the SDK is `Reconnecting` after the loss; a newer
+            // `Connected` generation disarms it, and a later `Reconnecting`
+            // starts a fresh window.
+            let mut window = ReconnectTerminalWindow::new(RECONNECT_TERMINAL_WINDOW);
             loop {
                 // Re-create the timer each iteration so a cancelled window
                 // never wakes the loop. Without an armed window this branch is
                 // disabled by its guard.
+                let deadline = window.deadline;
                 let window_timer = async {
-                    match bootstrap_lost_at {
-                        Some(lost_at) => {
-                            tokio::time::sleep_until(tokio::time::Instant::from_std(
-                                lost_at + RECONNECT_TERMINAL_WINDOW,
-                            ))
-                            .await;
+                    match deadline {
+                        Some(deadline) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
+                                .await;
                         }
                         None => std::future::pending::<()>().await,
                     }
@@ -454,11 +451,15 @@ impl QuicDatagramLink {
                             break;
                         }
                         // A timeout/reset on the bootstrap is not a leave by
-                        // itself. Start the terminal window: the managed link
-                        // may still recover within it, but an engine restart
-                        // cannot be recovered by the SDK.
-                        bootstrap_loss_generation = monitor_status.borrow().generation;
-                        bootstrap_lost_at = Some(Instant::now());
+                        // itself. Remember the loss permanently and arm the
+                        // terminal window if the SDK is already reconnecting;
+                        // otherwise a later `Reconnecting` will arm it.
+                        let snapshot = monitor_status.borrow().clone();
+                        window.record_bootstrap_loss(
+                            Instant::now(),
+                            snapshot.phase,
+                            snapshot.generation,
+                        );
                     }
                     changed = monitor_status.changed() => {
                         if changed.is_err() {
@@ -469,27 +470,19 @@ impl QuicDatagramLink {
                             snapshot.phase,
                             ManagedLinkPhase::AuthenticationFailed | ManagedLinkPhase::Stopped
                         );
-                        // Recovery inside the window: a *newer* authenticated
-                        // generation means the peer is still on the same engine
-                        // session, so stop counting.
-                        if snapshot.phase == ManagedLinkPhase::Connected
-                            && snapshot.generation > bootstrap_loss_generation
-                        {
-                            bootstrap_lost_at = None;
-                        }
+                        window.observe(
+                            Instant::now(),
+                            snapshot.phase,
+                            snapshot.generation,
+                        );
                         let _ = monitor_tx.send_replace(map_state(&snapshot));
                         if terminal {
                             break;
                         }
                     }
-                    _ = window_timer, if bootstrap_lost_at.is_some() => {
+                    _ = window_timer, if window.deadline.is_some() => {
                         let snapshot = monitor_status.borrow().clone();
-                        if reconnect_window_expired(
-                            bootstrap_lost_at,
-                            Instant::now(),
-                            snapshot.phase,
-                            RECONNECT_TERMINAL_WINDOW,
-                        ) {
+                        if window.expired(Instant::now(), snapshot.phase) {
                             let _ = monitor_tx.send_replace(
                                 LinkState::ReconnectExhausted {
                                     generation: snapshot.generation,
@@ -497,9 +490,9 @@ impl QuicDatagramLink {
                             );
                             break;
                         }
-                        // The link stopped reconnecting by the deadline (for
-                        // example it stayed `Connected`); nothing to exhaust.
-                        bootstrap_lost_at = None;
+                        // A `Connected` snapshot disarms defensively; the
+                        // permanent loss flag lets a later `Reconnecting`
+                        // re-arm instead of retrying forever.
                     }
                 }
             }
@@ -712,23 +705,93 @@ fn is_graceful_remote_close(reason: Option<&ConnectionError>) -> bool {
     )
 }
 
-/// Whether an armed terminal window has expired while still reconnecting.
+/// Re-armable local terminal window for a lost bootstrap QUIC (ticket 050).
 ///
-/// Pure decision helper (ticket 050) so the timing policy can be unit tested
-/// without a real clock. The window only fires in `Reconnecting`: a link that
-/// is (still) `Connected` has not lost its path, and any new `Connected`
-/// generation is treated as recovery and cancels the window before this is
-/// called.
-fn reconnect_window_expired(
-    lost_at: Option<Instant>,
-    now: Instant,
-    phase: ManagedLinkPhase,
+/// Pure timing policy so the state machine can be unit tested without a real
+/// clock. The bootstrap loss is permanent for the link (there is no second
+/// close event to observe), but the deadline is not: a newer `Connected`
+/// generation disarms it and a later `Reconnecting` arms a fresh one. That
+/// prevents the previous design's permanent disarm when the timer fired in a
+/// non-`Reconnecting` phase.
+#[derive(Debug)]
+struct ReconnectTerminalWindow {
     window: Duration,
-) -> bool {
-    let Some(lost_at) = lost_at else {
-        return false;
-    };
-    phase == ManagedLinkPhase::Reconnecting && now.saturating_duration_since(lost_at) >= window
+    /// Set permanently by a non-graceful bootstrap close.
+    bootstrap_lost: bool,
+    /// Deadline of the window currently armed; `None` before any
+    /// `Reconnecting` observation or after a recovery.
+    deadline: Option<Instant>,
+    /// Highest `Connected` generation seen when the current window was armed.
+    /// Only a strictly newer generation counts as recovery; a stale duplicate
+    /// of the same generation does not disarm the window.
+    armed_generation: u64,
+}
+
+impl ReconnectTerminalWindow {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            bootstrap_lost: false,
+            deadline: None,
+            armed_generation: 0,
+        }
+    }
+
+    /// Record a non-graceful bootstrap close at `now`.
+    ///
+    /// Arms immediately when the SDK is already `Reconnecting` (including a
+    /// close observed during an ongoing reconnect); otherwise the next
+    /// `Reconnecting` observation arms a fresh window.
+    fn record_bootstrap_loss(&mut self, now: Instant, phase: ManagedLinkPhase, generation: u64) {
+        self.bootstrap_lost = true;
+        self.arm_if_reconnecting(now, phase, generation);
+    }
+
+    /// Observe an SDK phase snapshot.
+    ///
+    /// A `Connected` generation newer than the one at arming is a real
+    /// recovery: disarm the deadline but keep `bootstrap_lost` so a later
+    /// `Reconnecting` can arm again. A `Reconnecting` snapshot with no armed
+    /// deadline starts a fresh [`Self::window`].
+    fn observe(&mut self, now: Instant, phase: ManagedLinkPhase, generation: u64) {
+        if !self.bootstrap_lost {
+            return;
+        }
+        if phase == ManagedLinkPhase::Connected && generation > self.armed_generation {
+            self.deadline = None;
+            return;
+        }
+        self.arm_if_reconnecting(now, phase, generation);
+    }
+
+    fn arm_if_reconnecting(&mut self, now: Instant, phase: ManagedLinkPhase, generation: u64) {
+        if phase == ManagedLinkPhase::Reconnecting && self.deadline.is_none() {
+            self.deadline = Some(now + self.window);
+            self.armed_generation = generation;
+        }
+    }
+
+    /// Whether the armed deadline has passed and the peer must go terminal.
+    ///
+    /// A `Connected` snapshot at expiry disarms defensively (the link is not
+    /// retrying, so there is nothing to exhaust yet); `Connecting`,
+    /// `Reconnecting`, `AuthenticationFailed` and `Stopped` all terminate.
+    fn expired(&mut self, now: Instant, phase: ManagedLinkPhase) -> bool {
+        if !self.bootstrap_lost {
+            return false;
+        }
+        let Some(deadline) = self.deadline else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        if phase == ManagedLinkPhase::Connected {
+            self.deadline = None;
+            return false;
+        }
+        true
+    }
 }
 
 fn map_state(status: &ManagedLinkStatus) -> LinkState {
@@ -882,47 +945,145 @@ mod tests {
     }
 
     #[test]
-    fn terminal_window_requires_a_loss_and_reconnecting_phase() {
-        let window = Duration::from_secs(60);
+    fn terminal_window_is_sixty_seconds() {
+        assert_eq!(RECONNECT_TERMINAL_WINDOW, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn no_bootstrap_loss_never_expires() {
         let now = Instant::now();
+        let mut window = ReconnectTerminalWindow::new(Duration::from_secs(60));
+        assert!(!window.expired(
+            now + Duration::from_secs(3600),
+            ManagedLinkPhase::Reconnecting
+        ));
+        assert!(window.deadline.is_none());
+    }
+
+    #[test]
+    fn bootstrap_loss_while_reconnecting_arms_and_expires() {
+        let now = Instant::now();
+        let window_len = Duration::from_secs(60);
+        let mut window = ReconnectTerminalWindow::new(window_len);
+
+        window.record_bootstrap_loss(now, ManagedLinkPhase::Reconnecting, 3);
+        assert!(window.bootstrap_lost);
+        assert_eq!(window.deadline, Some(now + window_len));
         assert!(
-            !reconnect_window_expired(None, now, ManagedLinkPhase::Reconnecting, window),
-            "no bootstrap loss means no window"
-        );
-        assert!(
-            !reconnect_window_expired(
-                Some(now - Duration::from_secs(59)),
-                now,
-                ManagedLinkPhase::Reconnecting,
-                window
+            !window.expired(
+                now + window_len - Duration::from_secs(1),
+                ManagedLinkPhase::Reconnecting
             ),
             "the window has not expired yet"
         );
         assert!(
-            reconnect_window_expired(
-                Some(now - window),
-                now,
-                ManagedLinkPhase::Reconnecting,
-                window
-            ),
+            window.expired(now + window_len, ManagedLinkPhase::Reconnecting),
             "a full window while reconnecting is exhausted"
         );
+    }
+
+    #[test]
+    fn bootstrap_loss_while_connected_arms_on_the_next_reconnecting() {
+        let now = Instant::now();
+        let window_len = Duration::from_secs(60);
+        let mut window = ReconnectTerminalWindow::new(window_len);
+
+        // The bootstrap can close while the SDK still reports Connected; no
+        // window is armed until the link actually starts reconnecting.
+        window.record_bootstrap_loss(now, ManagedLinkPhase::Connected, 3);
+        assert!(window.bootstrap_lost);
+        assert_eq!(window.deadline, None);
+        assert!(
+            !window.expired(now + window_len, ManagedLinkPhase::Connected),
+            "no armed window yet"
+        );
+
+        let reconnecting_at = now + Duration::from_secs(5);
+        window.observe(reconnecting_at, ManagedLinkPhase::Reconnecting, 3);
+        assert_eq!(window.deadline, Some(reconnecting_at + window_len));
+        assert!(
+            window.expired(reconnecting_at + window_len, ManagedLinkPhase::Reconnecting),
+            "a full window after the first Reconnecting is exhausted"
+        );
+    }
+
+    #[test]
+    fn newer_connected_generation_disarms_but_a_later_reconnecting_rearms() {
+        let now = Instant::now();
+        let window_len = Duration::from_secs(60);
+        let mut window = ReconnectTerminalWindow::new(window_len);
+
+        window.record_bootstrap_loss(now, ManagedLinkPhase::Reconnecting, 3);
+        assert!(window.deadline.is_some());
+
+        // A newer authenticated generation is a real recovery: disarm.
+        window.observe(now + Duration::from_secs(2), ManagedLinkPhase::Connected, 4);
+        assert_eq!(window.deadline, None);
+        assert!(
+            window.bootstrap_lost,
+            "recovery must not forget the original bootstrap loss"
+        );
+
+        // A later Reconnecting must arm a fresh window, not retry forever.
+        let rearmed_at = now + Duration::from_secs(10);
+        window.observe(rearmed_at, ManagedLinkPhase::Reconnecting, 4);
+        assert_eq!(window.deadline, Some(rearmed_at + window_len));
+        assert!(window.expired(rearmed_at + window_len, ManagedLinkPhase::Reconnecting));
+    }
+
+    #[test]
+    fn same_generation_connected_does_not_disarm_the_window() {
+        let now = Instant::now();
+        let window_len = Duration::from_secs(60);
+        let mut window = ReconnectTerminalWindow::new(window_len);
+
+        window.record_bootstrap_loss(now, ManagedLinkPhase::Reconnecting, 3);
+        // A stale duplicate of the generation present at the loss is not a
+        // recovery.
+        window.observe(now + Duration::from_secs(2), ManagedLinkPhase::Connected, 3);
+        assert!(window.deadline.is_some());
+        assert!(window.expired(now + window_len, ManagedLinkPhase::Reconnecting));
+    }
+
+    #[test]
+    fn expiry_in_connecting_and_terminal_phases_terminates() {
+        let now = Instant::now();
+        let window_len = Duration::from_secs(60);
         for phase in [
-            ManagedLinkPhase::Connected,
             ManagedLinkPhase::Connecting,
+            ManagedLinkPhase::Reconnecting,
             ManagedLinkPhase::AuthenticationFailed,
             ManagedLinkPhase::Stopped,
         ] {
+            let mut window = ReconnectTerminalWindow::new(window_len);
+            window.record_bootstrap_loss(now, ManagedLinkPhase::Reconnecting, 3);
             assert!(
-                !reconnect_window_expired(Some(now - Duration::from_secs(61)), now, phase, window),
-                "only Reconnecting can exhaust the window: {phase:?}"
+                window.expired(now + window_len, phase),
+                "expiry must terminate while {phase:?}"
             );
         }
     }
 
     #[test]
-    fn terminal_window_is_sixty_seconds() {
-        assert_eq!(RECONNECT_TERMINAL_WINDOW, Duration::from_secs(60));
+    fn expiry_while_connected_disarms_defensively_and_can_rearm() {
+        let now = Instant::now();
+        let window_len = Duration::from_secs(60);
+        let mut window = ReconnectTerminalWindow::new(window_len);
+
+        window.record_bootstrap_loss(now, ManagedLinkPhase::Reconnecting, 3);
+        assert!(
+            !window.expired(now + window_len, ManagedLinkPhase::Connected),
+            "a Connected snapshot at expiry must not fabricate a terminal failure"
+        );
+        assert_eq!(window.deadline, None, "it disarms defensively");
+
+        // The permanent loss flag still allows a later Reconnecting to arm.
+        window.observe(
+            now + window_len + Duration::from_secs(1),
+            ManagedLinkPhase::Reconnecting,
+            3,
+        );
+        assert!(window.deadline.is_some(), "a later Reconnecting re-arms");
     }
 
     #[test]
