@@ -78,10 +78,6 @@ export const api = {
     });
   },
 
-  renamePeer(peer: string, label: string): Promise<AppSnapshot> {
-    return invoke<AppSnapshot>("rename_peer", { peer, label });
-  },
-
   setLocalDisplayName(name: string): Promise<AppSnapshot> {
     return invoke<AppSnapshot>("set_local_display_name", { name });
   },

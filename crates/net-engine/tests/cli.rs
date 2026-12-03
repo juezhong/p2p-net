@@ -185,6 +185,30 @@ fn cleanup_on_a_non_windows_host_is_explicitly_unsupported() {
     assert!(stderr.contains("Windows"), "{stderr}");
 }
 
+#[cfg(not(windows))]
+#[test]
+fn cleanup_writes_a_failed_result_file_for_the_uninstaller() {
+    // The NSIS hook reads this file because ExecShellWait cannot report the
+    // elevated child's exit code. On an unsupported host it must say "failed",
+    // never "ok".
+    let result = std::env::temp_dir().join(format!(
+        "p2p-net-cleanup-result-cli-{}.txt",
+        std::process::id()
+    ));
+    let result_text = result.to_string_lossy().into_owned();
+    let output = run(&[
+        "--cleanup",
+        "--tun-name",
+        "p2pnet0",
+        "--result-file",
+        &result_text,
+    ]);
+    assert_eq!(output.status.code(), Some(3));
+    let contents = std::fs::read_to_string(&result).expect("result file must be written");
+    assert!(contents.starts_with("failed"), "{contents:?}");
+    std::fs::remove_file(&result).ok();
+}
+
 #[test]
 fn engine_mode_rejects_relative_and_unc_paths() {
     for path in ["relative/config.toml", r"\\server\share\config.toml"] {

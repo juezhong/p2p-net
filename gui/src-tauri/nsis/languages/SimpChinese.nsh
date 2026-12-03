@@ -37,6 +37,7 @@ LangString deleteAppData ${LANG_SIMPCHINESE} "删除应用程序数据"
 
 ; p2p-net 卸载彻底清理（票 062，SPEC §18.8.5）。
 LangString p2pnetThoroughCleanupPrompt ${LANG_SIMPCHINESE} "彻底清理（需要管理员）$\n$\n删除 p2p-net 的 Wintun 适配器；只有在没有其他产品（WireGuard、Tailscale 等）使用 Wintun 时才卸载共享驱动。此操作需要一次管理员授权。$\n$\n无论是否清理，都会删除应用文件；用户数据与数据目录指针会保留。"
-LangString p2pnetCleanupFinished ${LANG_SIMPCHINESE} "已请求彻底清理。如果仍有其他产品使用 Wintun，共享驱动会按设计保留。$\n$\n如需手动清除残留，请打开设备管理器卸载“P2PNet Tunnel”网络适配器，或运行 pnputil /enum-drivers。"
+LangString p2pnetCleanupFinished ${LANG_SIMPCHINESE} "引擎报告彻底清理成功。如果仍有其他产品使用 Wintun，共享驱动会按设计保留。$\n$\n如需手动清除残留，请打开设备管理器卸载“P2PNet Tunnel”网络适配器，或运行 pnputil /enum-drivers。"
+LangString p2pnetCleanupIncomplete ${LANG_SIMPCHINESE} "引擎报告清理未完成（例如适配器被占用或驱动卸载失败），Wintun 适配器和/或共享驱动可能仍然存在。$\n$\n如需手动清理，请打开设备管理器卸载“P2PNet Tunnel”网络适配器，或运行 pnputil /enum-drivers 后删除 Wintun 驱动。"
 LangString p2pnetCleanupNotRun ${LANG_SIMPCHINESE} "管理员授权被取消或启动失败，因此未删除 Wintun 适配器与共享驱动。应用文件仍会被删除。$\n$\n如需手动清理，请打开设备管理器卸载“P2PNet Tunnel”网络适配器，或运行 pnputil /enum-drivers 后删除 Wintun 驱动。"
 LangString p2pnetCleanupSkipped ${LANG_SIMPCHINESE} "已跳过彻底清理，Wintun 适配器与共享驱动会保留。$\n$\n如需手动清理，请打开设备管理器卸载“P2PNet Tunnel”网络适配器，或运行 pnputil /enum-drivers 后删除 Wintun 驱动。"

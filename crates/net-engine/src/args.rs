@@ -14,8 +14,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
-/// Prefix of the engine's named pipe (`\\.\pipe\p2p-net-<32 hex>`).
-pub const PIPE_NAME_PREFIX: &str = r"\\.\pipe\p2p-net-";
+pub use net_core::ipc::PIPE_NAME_PREFIX;
 
 /// Full engine command line.
 ///
@@ -82,16 +81,26 @@ pub struct Cli {
     pub cleanup: bool,
 
     /// TUN name whose adapter `--cleanup` may remove. Required with
-    /// `--cleanup`; the same 1–15 character rule as `config.toml`.
+    /// `--cleanup` unless `--config`/`--data-dir` supplies it; the same
+    /// 1–15 character rule as `config.toml`.
     #[arg(long, value_name = "NAME")]
     pub tun_name: Option<String>,
+
+    /// Write `ok` or `failed` plus a message to this absolute file before
+    /// `--cleanup` exits, so the uninstaller can report the real outcome
+    /// (`ExecShellWait` does not expose the child exit code).
+    #[arg(long, value_name = "PATH")]
+    pub result_file: Option<PathBuf>,
 }
 
 /// Validated `--cleanup` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupArgs {
-    /// TUN name the cleanup may remove; never a wildcard.
+    /// TUN name the cleanup may remove; never a wildcard. Derived from
+    /// `--tun-name`, `--config` or `--data-dir\config.toml`.
     pub tun_name: String,
+    /// Optional file that receives the cleanup outcome before exit.
+    pub result_file: Option<PathBuf>,
 }
 
 /// Validated engine launch arguments.
@@ -139,6 +148,10 @@ pub enum ArgsError {
     Conflicting(&'static str),
     /// `--tun-name` is empty, too long, or contains `/`/whitespace.
     BadTunName,
+    /// More than one of `--tun-name`, `--config`, `--data-dir` was given.
+    MultipleTunSources,
+    /// `--config`/`--data-dir` did not yield a readable configuration.
+    Config(String),
 }
 
 impl fmt::Display for ArgsError {
@@ -157,6 +170,10 @@ impl fmt::Display for ArgsError {
             Self::BadTunName => {
                 f.write_str("--tun-name must be 1..=15 characters without '/' or whitespace")
             }
+            Self::MultipleTunSources => {
+                f.write_str("give exactly one of --tun-name, --config or --data-dir to --cleanup")
+            }
+            Self::Config(error) => write!(f, "cannot read the cleanup configuration: {error}"),
         }
     }
 }
@@ -278,25 +295,22 @@ pub fn validate_cleanup_tun_name(name: &str) -> Result<(), ArgsError> {
 
 /// Turn `--cleanup` into validated arguments.
 ///
-/// Cleanup never builds a pipe or data plane, so every engine-mode switch is
-/// rejected rather than silently ignored. The hidden `--self-test-tun` mode is
-/// rejected too; the binary dispatches cleanup before the self-test.
+/// The TUN name comes from exactly one of `--tun-name`, `--config` or
+/// `--data-dir` (the latter reads `<dir>\config.toml`). Deriving it from the
+/// user's real configuration is what lets an uninstaller clean up a renamed
+/// `[tun] name` (SPEC §18.8.5). Cleanup never builds a pipe or data plane, so
+/// every engine-mode switch is rejected rather than silently ignored. The
+/// hidden `--self-test-tun` mode is rejected too; the binary dispatches cleanup
+/// before the self-test.
 pub fn cleanup_args(cli: &Cli) -> Result<CleanupArgs, ArgsError> {
     if cli.self_test_tun {
         return Err(ArgsError::Conflicting("--self-test-tun"));
     }
-    let tun_name = cli
-        .tun_name
-        .clone()
-        .ok_or(ArgsError::Missing("--tun-name"))?;
-    validate_cleanup_tun_name(&tun_name)?;
     for (present, flag) in [
         (cli.pipe.is_some(), "--pipe"),
         (cli.nonce.is_some(), "--nonce"),
         (cli.gui_pid.is_some(), "--gui-pid"),
         (cli.protocol_version.is_some(), "--protocol-version"),
-        (cli.config.is_some(), "--config"),
-        (cli.data_dir.is_some(), "--data-dir"),
         (cli.log_dir.is_some(), "--log-dir"),
         (cli.display_name.is_some(), "--display-name"),
     ] {
@@ -304,7 +318,48 @@ pub fn cleanup_args(cli: &Cli) -> Result<CleanupArgs, ArgsError> {
             return Err(ArgsError::Conflicting(flag));
         }
     }
-    Ok(CleanupArgs { tun_name })
+
+    let sources = usize::from(cli.tun_name.is_some())
+        + usize::from(cli.config.is_some())
+        + usize::from(cli.data_dir.is_some());
+    if sources == 0 {
+        return Err(ArgsError::Missing("--tun-name, --config or --data-dir"));
+    }
+    if sources > 1 {
+        return Err(ArgsError::MultipleTunSources);
+    }
+
+    let tun_name = if let Some(tun_name) = &cli.tun_name {
+        validate_cleanup_tun_name(tun_name)?;
+        tun_name.clone()
+    } else if let Some(config) = &cli.config {
+        validate_path_shape(config).map_err(ArgsError::Path)?;
+        read_tun_name(config)?
+    } else {
+        let data_dir = cli.data_dir.as_deref().expect("exactly one source");
+        validate_path_shape(data_dir).map_err(ArgsError::Path)?;
+        read_tun_name(&data_dir.join("config.toml"))?
+    };
+
+    let result_file = match &cli.result_file {
+        Some(path) => {
+            validate_path_shape(path).map_err(ArgsError::Path)?;
+            Some(path.clone())
+        }
+        None => None,
+    };
+
+    Ok(CleanupArgs {
+        tun_name,
+        result_file,
+    })
+}
+
+/// Read `config.toml` and return its validated TUN name.
+fn read_tun_name(config: &Path) -> Result<String, ArgsError> {
+    let config = net_core::config::load_config(config)
+        .map_err(|error| ArgsError::Config(error.to_string()))?;
+    Ok(config.tun_name)
 }
 
 /// Turn the parsed CLI into validated engine arguments.
@@ -314,6 +369,9 @@ pub fn engine_args(cli: &Cli) -> Result<EngineArgs, ArgsError> {
     }
     if cli.tun_name.is_some() {
         return Err(ArgsError::Conflicting("--tun-name requires --cleanup"));
+    }
+    if cli.result_file.is_some() {
+        return Err(ArgsError::Conflicting("--result-file requires --cleanup"));
     }
     let pipe = cli.pipe.clone().ok_or(ArgsError::Missing("--pipe"))?;
     let nonce = cli.nonce.clone().ok_or(ArgsError::Missing("--nonce"))?;
@@ -612,9 +670,12 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_requires_a_tun_name() {
+    fn cleanup_requires_a_tun_name_source() {
         let cli = Cli::try_parse_from(["net-engine", "--cleanup"]).expect("cleanup flag");
-        assert_eq!(cleanup_args(&cli), Err(ArgsError::Missing("--tun-name")));
+        assert_eq!(
+            cleanup_args(&cli),
+            Err(ArgsError::Missing("--tun-name, --config or --data-dir"))
+        );
     }
 
     #[test]
@@ -640,7 +701,7 @@ mod tests {
 
     #[test]
     fn cleanup_rejects_engine_only_arguments() {
-        let cases: [(&[&str], &'static str); 8] = [
+        let cases: [(&[&str], &'static str); 6] = [
             (
                 &[
                     "--pipe",
@@ -651,8 +712,6 @@ mod tests {
             (&["--nonce", "0123456789abcdef0123456789abcdef"], "--nonce"),
             (&["--gui-pid", "42"], "--gui-pid"),
             (&["--protocol-version", "1"], "--protocol-version"),
-            (&["--config", "/tmp/config.toml"], "--config"),
-            (&["--data-dir", "/tmp/data"], "--data-dir"),
             (&["--log-dir", "/tmp/logs"], "--log-dir"),
             (&["--display-name", "host"], "--display-name"),
         ];
@@ -663,6 +722,113 @@ mod tests {
                 "{flag}"
             );
         }
+    }
+
+    // -- uninstaller: derive the TUN name from the user's real config ------
+
+    fn write_config(tag: &str, tun_name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "p2p-net-cleanup-args-{tag}-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut config = net_core::config_init::config_for_creator();
+        config.tun_name = tun_name.to_string();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            net_core::config::render_config(&config).expect("render config"),
+        )
+        .expect("write config");
+        (dir, path)
+    }
+
+    #[test]
+    fn cleanup_derives_the_tun_name_from_an_absolute_config() {
+        let (dir, path) = write_config("config", "renamed0");
+        let cli = Cli::try_parse_from([
+            "net-engine",
+            "--cleanup",
+            "--config",
+            path.to_str().expect("UTF-8 path"),
+        ])
+        .expect("cleanup config");
+        assert_eq!(cleanup_args(&cli).expect("valid").tun_name, "renamed0");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cleanup_derives_the_tun_name_from_a_data_directory() {
+        let (dir, _path) = write_config("data-dir", "renamed1");
+        let cli = Cli::try_parse_from([
+            "net-engine",
+            "--cleanup",
+            "--data-dir",
+            dir.to_str().expect("UTF-8 path"),
+        ])
+        .expect("cleanup data dir");
+        assert_eq!(cleanup_args(&cli).expect("valid").tun_name, "renamed1");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cleanup_rejects_ambiguous_or_unreadable_tun_name_sources() {
+        let (dir, path) = write_config("ambiguous", "renamed2");
+        let both = Cli::try_parse_from([
+            "net-engine",
+            "--cleanup",
+            "--tun-name",
+            "p2pnet0",
+            "--config",
+            path.to_str().expect("UTF-8 path"),
+        ])
+        .expect("two sources");
+        assert_eq!(cleanup_args(&both), Err(ArgsError::MultipleTunSources));
+
+        // A data directory without config.toml is a hard error, not a silent
+        // fallback to p2pnet0 (the NSIS hook only uses the fallback after
+        // checking FileExists).
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).expect("empty dir");
+        let missing = Cli::try_parse_from([
+            "net-engine",
+            "--cleanup",
+            "--data-dir",
+            empty.to_str().expect("UTF-8 path"),
+        ])
+        .expect("data dir");
+        assert!(matches!(cleanup_args(&missing), Err(ArgsError::Config(_))));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cleanup_accepts_an_absolute_result_file() {
+        let result = std::env::temp_dir().join("p2p-net-cleanup-result.txt");
+        let cli = Cli::try_parse_from([
+            "net-engine",
+            "--cleanup",
+            "--tun-name",
+            "p2pnet0",
+            "--result-file",
+            result.to_str().expect("UTF-8 path"),
+        ])
+        .expect("result file");
+        assert_eq!(cleanup_args(&cli).expect("valid").result_file, Some(result));
+
+        let relative = Cli::try_parse_from([
+            "net-engine",
+            "--cleanup",
+            "--tun-name",
+            "p2pnet0",
+            "--result-file",
+            "result.txt",
+        ])
+        .expect("relative result file parses");
+        assert_eq!(
+            cleanup_args(&relative),
+            Err(ArgsError::Path(PathError::Relative))
+        );
     }
 
     #[test]

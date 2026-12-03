@@ -28,20 +28,26 @@ use windows_sys::Win32::Security::Cryptography::{
     BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, SetFileSecurityW,
-    TokenElevation, TokenSessionId, TokenUser, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-    SECURITY_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    AdjustTokenPrivileges, DuplicateTokenEx, GetTokenInformation, LookupPrivilegeValueW,
+    RevertToSelf, SecurityImpersonation, SetFileSecurityW, TokenElevation, TokenImpersonation,
+    TokenSessionId, TokenUser, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, SECURITY_ATTRIBUTES,
+    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+    TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    CreateMutexW, GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken,
+    OpenThreadToken, SetThreadToken, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
+
+use net_core::embedded::CallerIdentity;
+use net_core::error::{ConfigError, NetError};
+use net_core::sys::{hex_lower, wide};
 
 use crate::session::ClientIdentity;
 
@@ -49,10 +55,6 @@ use crate::session::ClientIdentity;
 const SDDL_LOCAL_SYSTEM: &str = "SY";
 /// SID of Builtin Administrators.
 const SDDL_ADMINISTRATORS: &str = "BA";
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 fn last_os_error() -> io::Error {
     io::Error::last_os_error()
@@ -411,6 +413,138 @@ pub fn client_identity(pipe: &NamedPipeServer) -> io::Result<ClientIdentity> {
     identity_for_process(pid)
 }
 
+// ---------------------------------------------------------------------------
+// Caller impersonation for user-file writes (SPEC §18.6.3)
+// ---------------------------------------------------------------------------
+
+/// A duplicate of the connected GUI's impersonation token.
+///
+/// Captured once during the pipe handshake. Each write installs it on the
+/// calling thread with `SetThreadToken`, performs the synchronous atomic write
+/// and always returns to the engine's administrator identity with
+/// `RevertToSelf`. There is deliberately no fallback when impersonation fails:
+/// the write must fail rather than touch user files as the admin.
+pub struct ClientCallerIdentity {
+    token: HANDLE,
+}
+
+// SAFETY: a token HANDLE is a kernel object usable from any thread; the
+// impersonation itself is thread-scoped (`SetThreadToken`).
+unsafe impl Send for ClientCallerIdentity {}
+unsafe impl Sync for ClientCallerIdentity {}
+
+impl ClientCallerIdentity {
+    /// Impersonate the connected pipe client, duplicate its token and revert.
+    ///
+    /// Must run on one thread with no `.await` between the calls, because
+    /// `ImpersonateNamedPipeClient` installs a thread token.
+    pub fn capture(pipe: &NamedPipeServer) -> io::Result<Self> {
+        // SAFETY: `pipe` is a connected server handle owned by the caller.
+        let ok = unsafe { ImpersonateNamedPipeClient(pipe.as_raw_handle() as HANDLE) };
+        if ok == 0 {
+            return Err(last_os_error());
+        }
+
+        let mut thread_token: HANDLE = null_mut();
+        // SAFETY: `GetCurrentThread` returns a pseudo-handle; `thread_token` is
+        // a valid out pointer. TRUE allows opening the impersonation token.
+        let opened = unsafe {
+            OpenThreadToken(
+                GetCurrentThread(),
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE,
+                1,
+                &mut thread_token,
+            )
+        };
+        let duplicated = if opened == 0 {
+            Err(last_os_error())
+        } else {
+            let mut token: HANDLE = null_mut();
+            // SAFETY: `thread_token` is a live thread token and `token` is a
+            // valid out pointer; no attributes are requested.
+            let ok = unsafe {
+                DuplicateTokenEx(
+                    thread_token,
+                    TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE,
+                    null(),
+                    SecurityImpersonation,
+                    TokenImpersonation,
+                    &mut token,
+                )
+            };
+            let error = if ok == 0 { Some(last_os_error()) } else { None };
+            unsafe { CloseHandle(thread_token) };
+            match error {
+                Some(error) => Err(error),
+                None => Ok(Self { token }),
+            }
+        };
+
+        // Always restore the process identity, even when duplication failed.
+        // SAFETY: RevertToSelf takes no pointers.
+        let reverted = unsafe { RevertToSelf() };
+        if reverted == 0 {
+            let error = last_os_error();
+            if let Ok(identity) = duplicated {
+                drop(identity);
+            }
+            return Err(error);
+        }
+        duplicated
+    }
+}
+
+impl Drop for ClientCallerIdentity {
+    fn drop(&mut self) {
+        // SAFETY: the token handle is owned by this value.
+        unsafe { CloseHandle(self.token) };
+    }
+}
+
+impl CallerIdentity for ClientCallerIdentity {
+    fn with_caller_identity(
+        &self,
+        write: &mut dyn FnMut() -> Result<(), NetError>,
+    ) -> Result<(), NetError> {
+        // SAFETY: a null thread handle means "the calling thread"; the token is
+        // a live duplicate with TOKEN_IMPERSONATE.
+        let ok = unsafe { SetThreadToken(null(), self.token) };
+        if ok == 0 {
+            return Err(ConfigError::Persist(format!(
+                "cannot impersonate the pipe client: {}",
+                last_os_error()
+            ))
+            .into());
+        }
+
+        // No `.await` may occur here: the thread token is process-wide state
+        // observed by every filesystem call on this thread. Catch a panic so
+        // the thread always leaves the caller identity.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
+
+        // SAFETY: RevertToSelf takes no pointers and always restores the
+        // process token.
+        let reverted = unsafe { RevertToSelf() };
+        let revert_error = if reverted == 0 {
+            Some(last_os_error())
+        } else {
+            None
+        };
+
+        match outcome {
+            Ok(result) => match revert_error {
+                Some(error) => Err(ConfigError::Persist(format!(
+                    "cannot revert after writing user files: {error}"
+                ))
+                .into()),
+                None => result,
+            },
+            // Reverting already happened above; never swallow the panic.
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+}
+
 /// Random 128-bit engine instance id as 32 lowercase hex characters.
 pub fn random_instance_id() -> io::Result<String> {
     let mut bytes = [0u8; 16];
@@ -430,12 +564,7 @@ pub fn random_instance_id() -> io::Result<String> {
             status as u32
         )));
     }
-    let mut hex = String::with_capacity(32);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok(hex)
+    Ok(hex_lower(&bytes))
 }
 
 // ---------------------------------------------------------------------------

@@ -28,7 +28,7 @@ use crate::args::{self, Cli, EngineArgs, PIPE_NAME_PREFIX};
 use crate::logging;
 use crate::platform::windows::{
     acquire_instance_mutex, client_identity, create_pipe, is_elevated, random_instance_id,
-    GuiProcess, PipeSecurity,
+    ClientCallerIdentity, GuiProcess, PipeSecurity,
 };
 use crate::preflight::writable_directories;
 use crate::session::{handshake, ClientIdentity, HandshakeExpectations, SessionHandler};
@@ -291,6 +291,23 @@ async fn run_async(
         }
     };
 
+    // Capture the GUI caller's impersonation token now, while the connected
+    // pipe is still available. Runtime config/reservation writes then run as
+    // the GUI user (SPEC §18.6.3). Without it the engine refuses to continue
+    // rather than writing user files with the administrator identity.
+    let caller = match ClientCallerIdentity::capture(&pipe) {
+        Ok(caller) => Arc::new(caller),
+        Err(error) => {
+            error!(
+                event = "engine_impersonation_failed",
+                category = "ipc",
+                error = %error,
+                "cannot capture the pipe client impersonation token"
+            );
+            return exit(EXIT_IPC);
+        }
+    };
+
     let instance_id = match random_instance_id() {
         Ok(instance_id) => instance_id,
         Err(error) => {
@@ -357,8 +374,11 @@ async fn run_async(
         .as_deref()
         .and_then(net_core::sys::sanitize_display_name)
         .or_else(net_core::sys::local_hostname);
-    let options = EngineOptions::new()
-        .with_config_store(Arc::new(FileConfigStore::new(engine_args.config.clone())));
+    // Every runtime write goes through the store, which installs the caller's
+    // token around the synchronous atomic write (SPEC §18.6.3). The store also
+    // tells the actor where `config.toml`/`reservations.toml` live.
+    let store = FileConfigStore::new(engine_args.config.clone()).with_caller_identity(caller);
+    let options = EngineOptions::new().with_config_store(Arc::new(store));
     let options = match hostname {
         Some(hostname) => options.with_hostname(hostname),
         None => options,

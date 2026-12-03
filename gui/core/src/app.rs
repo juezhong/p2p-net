@@ -355,26 +355,6 @@ impl AppService {
         })
     }
 
-    /// Rename one configured peer; writes `config.toml`.
-    pub fn rename_peer(&self, peer: &str, label: &str) -> Result<AppSnapshot, UiError> {
-        let data_dir = self.confirmed_data_dir()?;
-        let config_path = data_dir.join(CONFIG_FILE);
-        if !config_path.exists() {
-            return Err(not_configured());
-        }
-        let peer: VirtualIp = peer.trim().parse().map_err(|_| {
-            UiError::new(
-                "config.invalid_peer_address",
-                "config",
-                "成员地址无效",
-                Some(peer.to_string()),
-            )
-        })?;
-        let label = normalize_display_name(label)?;
-        self.api.rename(&config_path, peer, label)?;
-        Ok(self.snapshot())
-    }
-
     /// Set or clear the GUI-local display name.
     pub fn set_local_display_name(&self, name: &str) -> Result<AppSnapshot, UiError> {
         let display_name = normalize_display_name(name)?;
@@ -1166,42 +1146,6 @@ mod tests {
             .expect_err("invalid credential");
         assert_eq!(error.code, "config.invalid");
         assert!(!fixture.config_path().exists());
-    }
-
-    #[test]
-    fn rename_peer_persists_a_unicode_label() {
-        let fixture = fixture("rename");
-        fixture.confirm();
-        let outcome = fixture
-            .service
-            .join_network(&credential().encode(), "Bob")
-            .expect("join");
-
-        let snapshot = fixture
-            .service
-            .rename_peer("10.77.0.2", " 老王 ")
-            .expect("rename");
-        assert_eq!(snapshot.phase, PHASE_CONFIGURED);
-        let config = load_config(&fixture.config_path()).expect("config parses");
-        assert_eq!(config.peers[1].label.as_deref(), Some("老王"));
-
-        let error = fixture
-            .service
-            .rename_peer("10.77.0.9", "x")
-            .expect_err("unknown peer");
-        assert_eq!(error.code, "config.invalid");
-        assert_eq!(outcome.snapshot.phase, PHASE_CONFIGURED);
-    }
-
-    #[test]
-    fn rename_peer_requires_a_configured_network() {
-        let fixture = fixture("rename-unconfigured");
-        fixture.confirm();
-        let error = fixture
-            .service
-            .rename_peer("10.77.0.2", "x")
-            .expect_err("not configured");
-        assert_eq!(error.code, "config.not_configured");
     }
 
     #[test]

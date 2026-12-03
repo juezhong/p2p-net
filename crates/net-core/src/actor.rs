@@ -35,7 +35,7 @@ use crate::domain::{
     Command, EngineState, Event, GoingAwayReason, InviteCandidate, InviteCandidateKind, PairAction,
     PairingOrigin, PairingPrompt, SessionState,
 };
-use crate::embedded::EngineSnapshot;
+use crate::embedded::{ConfigStore, EngineSnapshot};
 use crate::engine::DataPlaneHandle;
 use crate::error::{ConfigError, NetError, PairingError};
 use crate::event::{EventEmitter, SequencedEvent};
@@ -47,7 +47,8 @@ use crate::link::{LinkStats, PacketLink};
 use crate::pairing::{address_mismatch_message, decode_envelope, Pairing};
 use crate::reservation::{
     allocate_offered, bare_reserve_refusal, reservation_path_for, reservation_write_hint,
-    Reservation, ReservationBook, ReservationKey, ReservationState, ReserveMode, DEFAULT_TTL,
+    Reservation, ReservationBook, ReservationError, ReservationKey, ReservationState, ReserveMode,
+    DEFAULT_TTL,
 };
 use crate::roster;
 use crate::sdk_link::transport_tuning;
@@ -475,18 +476,23 @@ impl ActorHandle {
         config: NetworkConfig,
         data_plane: DataPlaneHandle,
         events: EventEmitter,
-        config_path: Option<PathBuf>,
-        owner: Option<Owner>,
+        config_store: Option<Arc<dyn ConfigStore>>,
         hostname: Option<String>,
     ) -> Self {
+        let config_path = config_store
+            .as_ref()
+            .and_then(|store| store.config_path().map(PathBuf::from));
         Self::spawn_inner_with_emitter(
             config,
             data_plane,
             events,
             config_path,
-            owner,
+            // Windows user-file ownership is enforced by the ConfigStore's
+            // impersonation seam, not by Unix uid/gid restoration.
+            None,
             Arc::new(SdkPairingBackend),
             hostname,
+            config_store,
         )
     }
 
@@ -507,9 +513,13 @@ impl ActorHandle {
             owner,
             backend,
             hostname,
+            None,
         )
     }
 
+    // The CLI, embedded facade and tests share one spawn path; the extra
+    // persistence seam is the only recent addition.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_inner_with_emitter(
         config: NetworkConfig,
         data_plane: DataPlaneHandle,
@@ -518,6 +528,7 @@ impl ActorHandle {
         owner: Option<Owner>,
         backend: Arc<dyn PairingBackend>,
         hostname: Option<String>,
+        config_store: Option<Arc<dyn ConfigStore>>,
     ) -> Self {
         let (commands, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (feedback_tx, feedback_rx) = mpsc::unbounded_channel();
@@ -525,23 +536,38 @@ impl ActorHandle {
         let stop = data_plane.stop_sender();
         let task_events = events.clone();
         let reservation_path = config_path.as_deref().map(reservation_path_for);
-        let (reservations, reservation_error) = match &reservation_path {
-            Some(path) => match ReservationBook::load(path) {
+        let (reservations, reservation_error) = if let Some(store) = &config_store {
+            match store.load_reservations() {
                 Ok(book) => (book, None),
                 Err(error) => {
                     warn!(
                         event = "reservation_store_unavailable",
                         category = "config",
-                        path = %path.display(),
                         error = %error,
                         "reservation file is unreadable; new address allocation is blocked"
                     );
                     (ReservationBook::new(), Some(error.to_string()))
                 }
-            },
-            None => (ReservationBook::new(), None),
+            }
+        } else {
+            match &reservation_path {
+                Some(path) => match ReservationBook::load(path) {
+                    Ok(book) => (book, None),
+                    Err(error) => {
+                        warn!(
+                            event = "reservation_store_unavailable",
+                            category = "config",
+                            path = %path.display(),
+                            error = %error,
+                            "reservation file is unreadable; new address allocation is blocked"
+                        );
+                        (ReservationBook::new(), Some(error.to_string()))
+                    }
+                },
+                None => (ReservationBook::new(), None),
+            }
         };
-        let reservations_synced = reservation_path.is_none();
+        let reservations_synced = reservation_path.is_none() && config_store.is_none();
         // Seed drop classification with the committed address book and every
         // active reservation, so pings to a known-but-offline address are
         // reported as peer-offline drops from the first packet (ticket 046).
@@ -556,6 +582,7 @@ impl ActorHandle {
             hostname: hostname.and_then(|name| crate::sys::sanitize_display_name(&name)),
             config_path,
             owner,
+            config_store,
             data_plane: Some(data_plane),
             events: events.clone(),
             commands: command_rx,
@@ -611,13 +638,13 @@ impl ActorHandle {
             .await
             .is_err()
         {
-            return CommandOutcome::failure(NetError::Internal(
+            return CommandOutcome::failure(NetError::EngineNotRunning(
                 "engine actor is not running".to_string(),
             ));
         }
         match response.await {
             Ok(outcome) => outcome,
-            Err(_) => CommandOutcome::failure(NetError::Internal(
+            Err(_) => CommandOutcome::failure(NetError::EngineNotRunning(
                 "engine actor stopped before replying".to_string(),
             )),
         }
@@ -664,10 +691,10 @@ impl ActorHandle {
         self.commands
             .send(ActorMessage::Snapshot { reply })
             .await
-            .map_err(|_| NetError::Internal("engine actor is not running".to_string()))?;
-        response
-            .await
-            .map_err(|_| NetError::Internal("engine actor stopped before replying".to_string()))
+            .map_err(|_| NetError::EngineNotRunning("engine actor is not running".to_string()))?;
+        response.await.map_err(|_| {
+            NetError::EngineNotRunning("engine actor stopped before replying".to_string())
+        })
     }
 
     /// Register a sequenced receiver and take a snapshot in the actor's
@@ -680,10 +707,12 @@ impl ActorHandle {
         self.commands
             .send(ActorMessage::SubscribeSequenced { reply })
             .await
-            .map_err(|_| NetError::Internal("engine actor is not running".to_string()))?;
+            .map_err(|_| NetError::EngineNotRunning("engine actor is not running".to_string()))?;
         response
             .await
-            .map_err(|_| NetError::Internal("engine actor stopped before replying".to_string()))?
+            .map_err(|_| {
+                NetError::EngineNotRunning("engine actor stopped before replying".to_string())
+            })?
             .ok_or_else(|| {
                 NetError::Internal("embedded event sequencing is unavailable".to_string())
             })
@@ -972,6 +1001,37 @@ impl IntroSession {
     }
 }
 
+/// A failed reservation write, preserving the Unix ownership hint.
+enum ReservationSaveError {
+    /// Direct file path (Unix CLI): keep the chown/chmod guidance verbatim.
+    Direct {
+        path: PathBuf,
+        error: ReservationError,
+    },
+    /// ConfigStore seam (Windows engine): already a mapped `NetError`.
+    Store(NetError),
+}
+
+impl ReservationSaveError {
+    /// Map to the stable error shape shown to the user.
+    fn into_net_error(self) -> NetError {
+        match self {
+            Self::Direct { path, error } => {
+                ConfigError::ReservationStore(reservation_write_hint(&path, &error)).into()
+            }
+            Self::Store(error) => error,
+        }
+    }
+
+    /// Log-friendly detail without changing the direct-path hint.
+    fn detail(&self) -> String {
+        match self {
+            Self::Direct { error, .. } => error.to_string(),
+            Self::Store(error) => error.to_string(),
+        }
+    }
+}
+
 struct Actor {
     config: NetworkConfig,
     /// This host's display name read once at startup (ticket 039).
@@ -982,6 +1042,10 @@ struct Actor {
     hostname: Option<String>,
     /// Writable configuration path; `None` keeps registration in memory only.
     config_path: Option<PathBuf>,
+    /// Persistence seam (SPEC §18.4.2). When set, runtime writes go through it
+    /// so the Windows engine can impersonate the GUI caller; the Linux CLI
+    /// keeps the direct `config_path`/`owner` path.
+    config_store: Option<Arc<dyn ConfigStore>>,
     /// `sudo` caller ownership restored on every write.
     owner: Option<Owner>,
     data_plane: Option<DataPlaneHandle>,
@@ -1247,7 +1311,7 @@ impl Actor {
         };
         let mut next = self.config.clone();
         next.peers[index].label = sanitized;
-        let Some(path) = self.config_path.clone() else {
+        if !self.has_peer_store() {
             return fail_command(
                 &self.events,
                 ConfigError::Persist(
@@ -1256,11 +1320,11 @@ impl Actor {
                 .into(),
                 reply,
             );
-        };
-        if let Err(error) = write_peers_atomic(&path, &next.peers, self.owner) {
+        }
+        if let Err(error) = self.persist_peers(&next.peers) {
             // Memory keeps the previous name; the failure is surfaced instead
             // of pretending the rename succeeded.
-            return fail_command(&self.events, error.into(), reply);
+            return fail_command(&self.events, error, reply);
         }
         self.config = next;
         let _ = reply.send(CommandOutcome::default());
@@ -1391,6 +1455,46 @@ impl Actor {
         .with_pending_broadcast(true)
     }
 
+    /// Whether runtime peer writes have a destination (store or path).
+    fn has_peer_store(&self) -> bool {
+        self.config_store.is_some() || self.config_path.is_some()
+    }
+
+    /// Persist the peer table through the configured seam.
+    ///
+    /// When a [`ConfigStore`] is present (Windows engine), this goes through
+    /// its caller-impersonation wrapper; the Unix CLI keeps the existing
+    /// atomic writer and `owner` restoration (SPEC §18.4.2, §18.6.3).
+    fn persist_peers(&self, peers: &[PeerConfig]) -> Result<(), NetError> {
+        if let Some(store) = &self.config_store {
+            return store.write_peers(peers);
+        }
+        let Some(path) = &self.config_path else {
+            return Err(ConfigError::Persist(
+                "engine has no config file to persist peers".to_string(),
+            )
+            .into());
+        };
+        write_peers_atomic(path, peers, self.owner).map_err(NetError::from)
+    }
+
+    /// Persist one reservation book through the configured seam.
+    fn save_reservations(&self, book: &ReservationBook) -> Result<(), ReservationSaveError> {
+        if let Some(store) = &self.config_store {
+            return store
+                .write_reservations(book)
+                .map_err(ReservationSaveError::Store);
+        }
+        let Some(path) = &self.reservation_path else {
+            return Ok(());
+        };
+        book.save(path, self.owner)
+            .map_err(|error| ReservationSaveError::Direct {
+                path: path.clone(),
+                error,
+            })
+    }
+
     /// Write one owner change to disk **before** exposing it to the actor or
     /// broadcasting it. A failure leaves the in-memory book untouched, unless
     /// the write already renamed a new file into place (for example a
@@ -1401,12 +1505,12 @@ impl Actor {
         let mut next = self.reservations.clone();
         next.merge(entry.clone());
         let reservation_path = self.reservation_path.clone();
-        if let Some(path) = &reservation_path {
-            if let Err(error) = next.save(path, self.owner) {
-                self.reconcile_reservations_from_disk(path, &entry);
-                return Err(
-                    ConfigError::ReservationStore(reservation_write_hint(path, &error)).into(),
-                );
+        if self.config_store.is_some() || reservation_path.is_some() {
+            if let Err(error) = self.save_reservations(&next) {
+                if let Some(path) = &reservation_path {
+                    self.reconcile_reservations_from_disk(path, &entry);
+                }
+                return Err(error.into_net_error());
             }
         }
         let stored = next.find(&key).cloned().unwrap_or_else(|| entry.clone());
@@ -1433,7 +1537,11 @@ impl Actor {
     /// book keeps the allocator consistent with what is durable; a read failure
     /// is logged and memory is left unchanged.
     fn reconcile_reservations_from_disk(&mut self, path: &std::path::Path, intended: &Reservation) {
-        match ReservationBook::load(path) {
+        let loaded = match &self.config_store {
+            Some(store) => store.load_reservations().map_err(|error| error.to_string()),
+            None => ReservationBook::load(path).map_err(|error| error.to_string()),
+        };
+        match loaded {
             Ok(on_disk) => {
                 let landed = on_disk.find(&intended.key()).is_some_and(|stored| {
                     stored.state == intended.state && stored.epoch >= intended.epoch
@@ -1456,12 +1564,11 @@ impl Actor {
 
     /// Persist the current book (used after merging a remote entry).
     fn persist_current_book(&mut self) -> Result<(), NetError> {
-        let Some(path) = &self.reservation_path else {
+        if self.config_store.is_none() && self.reservation_path.is_none() {
             return Ok(());
-        };
-        self.reservations.save(path, self.owner).map_err(|error| {
-            ConfigError::ReservationStore(reservation_write_hint(path, &error)).into()
-        })
+        }
+        self.save_reservations(&self.reservations.clone())
+            .map_err(ReservationSaveError::into_net_error)
     }
 
     /// `reserve`: allocate the next address, generate the short credential,
@@ -1655,16 +1762,14 @@ impl Actor {
         let mut next = self.reservations.clone();
         next.forget_remote(inviter, peer);
         let reservation_path = self.reservation_path.clone();
-        if let Some(path) = &reservation_path {
-            if let Err(error) = next.save(path, self.owner) {
+        if self.config_store.is_some() || reservation_path.is_some() {
+            if let Err(error) = self.save_reservations(&next) {
                 // The rename may already have removed the entry; adopt disk so
                 // memory and the file do not diverge.
-                self.reconcile_reservations_from_disk(path, &entry);
-                return fail_command(
-                    &self.events,
-                    ConfigError::ReservationStore(reservation_write_hint(path, &error)).into(),
-                    reply,
-                );
+                if let Some(path) = &reservation_path {
+                    self.reconcile_reservations_from_disk(path, &entry);
+                }
+                return fail_command(&self.events, error.into_net_error(), reply);
             }
         }
         self.reservations = next;
@@ -1758,17 +1863,19 @@ impl Actor {
         if !next.mark_broadcast(key) {
             return;
         }
-        if let Some(path) = &self.reservation_path {
-            if let Err(error) = next.save(path, self.owner) {
-                warn!(
-                    event = "reservation_broadcast_marker_persist_failed",
-                    category = "config",
-                    path = %path.display(),
-                    error = %error,
-                    "could not persist the cleared pending-broadcast marker"
-                );
-                return;
-            }
+        if let Err(error) = self.save_reservations(&next) {
+            warn!(
+                event = "reservation_broadcast_marker_persist_failed",
+                category = "config",
+                path = %self
+                    .reservation_path
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+                error = %error.detail(),
+                "could not persist the cleared pending-broadcast marker"
+            );
+            return;
         }
         self.reservations = next;
     }
@@ -1779,17 +1886,19 @@ impl Actor {
         if !next.clear_pending_broadcast() {
             return;
         }
-        if let Some(path) = &self.reservation_path {
-            if let Err(error) = next.save(path, self.owner) {
-                warn!(
-                    event = "reservation_broadcast_marker_persist_failed",
-                    category = "config",
-                    path = %path.display(),
-                    error = %error,
-                    "could not persist cleared pending-broadcast markers"
-                );
-                return;
-            }
+        if let Err(error) = self.save_reservations(&next) {
+            warn!(
+                event = "reservation_broadcast_marker_persist_failed",
+                category = "config",
+                path = %self
+                    .reservation_path
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+                error = %error.detail(),
+                "could not persist cleared pending-broadcast markers"
+            );
+            return;
         }
         self.reservations = next;
     }
@@ -2452,12 +2561,12 @@ impl Actor {
             if let Some(path) = self.config_path.clone() {
                 // Only the peer table changes; handwritten `[log]` and runtime
                 // `--virtual-ip/--tun-name/--mtu` overrides are preserved.
-                if let Err(error) = write_peers_atomic(&path, &next.peers, self.owner) {
+                if let Err(error) = self.persist_peers(&next.peers) {
                     // The rename may already have replaced the file: re-read
                     // it and make memory match disk before reporting failure.
                     self.reconcile_from_disk(&path);
                     self.prune_persisted();
-                    return Err(error.into());
+                    return Err(error);
                 }
             }
             self.config = next;
@@ -3478,7 +3587,7 @@ impl Actor {
             return;
         }
         if let Some(path) = self.config_path.clone() {
-            if let Err(error) = write_peers_atomic(&path, &next.peers, self.owner) {
+            if let Err(error) = self.persist_peers(&next.peers) {
                 warn!(
                     event = "peer_name_persist_failed",
                     category = "config",
@@ -7596,6 +7705,7 @@ level = "debug"
             config,
             hostname: None,
             config_path: None,
+            config_store: None,
             owner: None,
             data_plane: None,
             events: EventEmitter::raw(events),

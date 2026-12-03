@@ -118,20 +118,69 @@ pub trait ConfigStore: Send + Sync {
     fn config_path(&self) -> Option<&Path>;
 }
 
+/// Runs one synchronous filesystem write as the GUI caller (SPEC §18.6.3).
+///
+/// The engine is elevated, but user-owned `config.toml`/`reservations.toml`
+/// must be written with the pipe client's identity, including the
+/// over-the-shoulder UAC case where the GUI belongs to a different user.
+/// Windows implements this with `SetThreadToken` → write → `RevertToSelf`.
+///
+/// The closure is synchronous by construction: an implementation must never be
+/// held across an `.await`. If the identity cannot be assumed, the
+/// implementation returns an error **without** running `write`; it must never
+/// silently fall back to the engine's administrator identity.
+pub trait CallerIdentity: Send + Sync {
+    /// Run `write` under the caller identity.
+    fn with_caller_identity(
+        &self,
+        write: &mut dyn FnMut() -> Result<(), NetError>,
+    ) -> Result<(), NetError>;
+}
+
 /// File-backed [`ConfigStore`] for an absolute `config.toml` path.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FileConfigStore {
     config_path: PathBuf,
+    caller: Option<Arc<dyn CallerIdentity>>,
+}
+
+impl std::fmt::Debug for FileConfigStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileConfigStore")
+            .field("config_path", &self.config_path)
+            .field("caller_identity", &self.caller.is_some())
+            .finish()
+    }
 }
 
 impl FileConfigStore {
     /// Build a store around an absolute configuration path.
+    ///
+    /// Without a [`CallerIdentity`] the write runs as the current process
+    /// identity; Linux and in-memory callers keep that behavior.
     pub fn new(config_path: PathBuf) -> Self {
-        Self { config_path }
+        Self {
+            config_path,
+            caller: None,
+        }
+    }
+
+    /// Write user files while impersonating the GUI caller (SPEC §18.6.3).
+    pub fn with_caller_identity(mut self, caller: Arc<dyn CallerIdentity>) -> Self {
+        self.caller = Some(caller);
+        self
     }
 
     fn reservation_path(&self) -> PathBuf {
         reservation_path_for(&self.config_path)
+    }
+
+    /// Run one synchronous write under the caller identity, if configured.
+    fn run_write(&self, mut write: impl FnMut() -> Result<(), NetError>) -> Result<(), NetError> {
+        match &self.caller {
+            Some(caller) => caller.with_caller_identity(&mut write),
+            None => write(),
+        }
     }
 }
 
@@ -142,12 +191,16 @@ impl ConfigStore for FileConfigStore {
     }
 
     fn write_reservations(&self, book: &ReservationBook) -> Result<(), NetError> {
-        book.save(&self.reservation_path(), None)
-            .map_err(|error| ConfigError::ReservationStore(error.to_string()).into())
+        self.run_write(|| {
+            book.save(&self.reservation_path(), None)
+                .map_err(|error| ConfigError::ReservationStore(error.to_string()).into())
+        })
     }
 
     fn write_peers(&self, peers: &[PeerConfig]) -> Result<(), NetError> {
-        write_peers_atomic(&self.config_path, peers, None).map_err(NetError::from)
+        self.run_write(|| {
+            write_peers_atomic(&self.config_path, peers, None).map_err(NetError::from)
+        })
     }
 
     fn config_path(&self) -> Option<&Path> {
@@ -243,16 +296,11 @@ impl Engine {
         let (emitter, _initial_sequenced) = EventEmitter::sequenced(raw, capacity);
         let data_plane =
             spawn_data_plane_with_emitter(&config, handle.source, handle.sink, emitter.clone());
-        let config_path = options
-            .config_store
-            .as_ref()
-            .and_then(|store| store.config_path().map(Path::to_path_buf));
         let actor = ActorHandle::spawn_embedded(
             config.clone(),
             data_plane,
             emitter,
-            config_path,
-            None,
+            options.config_store.clone(),
             options.hostname,
         );
         let initial = match actor.snapshot().await {
@@ -353,8 +401,7 @@ impl EngineHandle {
         } else {
             None
         };
-        let produced_event = outcome.error.is_some() || !outcome.events.is_empty();
-        let event_seq = produced_event.then(|| self.actor.emitter().last_seq());
+        let event_seq = (!outcome.events.is_empty()).then(|| self.actor.emitter().last_seq());
         CommandResult {
             error: outcome.error.as_ref().map(NetError::ui),
             snapshot,
@@ -952,6 +999,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn errors_without_events_do_not_report_the_global_last_seq() {
+        let (engine, _provider) = start_engine(creator_config()).await;
+        // Disconnecting an idle peer fails without producing an
+        // `outcome.events` entry (SPEC §18.3.2/§18.4.3): the result must not
+        // borrow the engine's global last sequence number.
+        let result = engine
+            .handle()
+            .send(Command::Disconnect {
+                peer: "10.77.0.9".parse().unwrap(),
+            })
+            .await;
+        assert!(result.error.is_some(), "disconnect of an idle peer fails");
+        assert!(
+            result.event_seq.is_none(),
+            "an error with no events must not return event_seq: {result:?}"
+        );
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn lifecycle_commands_are_rejected_with_a_stable_code() {
         let (engine, _provider) = start_engine(creator_config()).await;
         for command in [Command::Start, Command::Stop] {
@@ -1194,5 +1261,100 @@ mod tests {
             assert!(!name.contains("quinn"), "{name}");
             assert!(!name.contains("p2p_sdk"), "{name}");
         }
+    }
+
+    // ---- Caller identity (SPEC §18.6.3) ----------------------------------
+
+    /// Records how often the write seam ran and can fail impersonation.
+    struct FakeCallerIdentity {
+        fail: bool,
+        calls: AtomicUsize,
+    }
+
+    impl FakeCallerIdentity {
+        fn new(fail: bool) -> Self {
+            Self {
+                fail,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl CallerIdentity for FakeCallerIdentity {
+        fn with_caller_identity(
+            &self,
+            write: &mut dyn FnMut() -> Result<(), NetError>,
+        ) -> Result<(), NetError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                // Must fail the write, never fall back to the engine identity.
+                return Err(
+                    ConfigError::Persist("cannot impersonate the pipe client".to_string()).into(),
+                );
+            }
+            write()
+        }
+    }
+
+    #[test]
+    fn config_store_writes_peers_inside_the_caller_identity() {
+        let dir = unique_dir("caller-ok");
+        let path = dir.join("config.toml");
+        let api = FileConfigApi::new();
+        api.commit(&path, &api.creator()).expect("commit creator");
+
+        let identity = Arc::new(FakeCallerIdentity::new(false));
+        let store = FileConfigStore::new(path.clone()).with_caller_identity(identity.clone());
+        let peers = vec![PeerConfig {
+            virtual_ip: "10.77.0.2".parse().unwrap(),
+            label: Some("desk".to_string()),
+        }];
+
+        store.write_peers(&peers).expect("write peers");
+
+        assert_eq!(identity.calls.load(Ordering::SeqCst), 1);
+        let reloaded = load_config(&path).expect("reload");
+        assert_eq!(reloaded.peers, peers);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn impersonation_failure_fails_the_write_without_touching_the_file() {
+        let dir = unique_dir("caller-fail");
+        let path = dir.join("config.toml");
+        let api = FileConfigApi::new();
+        api.commit(&path, &api.creator()).expect("commit creator");
+        let before = std::fs::read(&path).expect("read seed");
+
+        let identity = Arc::new(FakeCallerIdentity::new(true));
+        let store = FileConfigStore::new(path.clone()).with_caller_identity(identity.clone());
+        let peers = vec![PeerConfig {
+            virtual_ip: "10.77.0.2".parse().unwrap(),
+            label: None,
+        }];
+
+        let error = store
+            .write_peers(&peers)
+            .expect_err("write must fail closed");
+
+        assert_eq!(error.ui().code, "config.persist");
+        assert_eq!(identity.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read(&path).expect("read after failure"),
+            before,
+            "an impersonation failure must not write as the admin identity"
+        );
+
+        // The reservation write uses the same seam and also fails closed.
+        let reservation_path = reservation_path_for(&path);
+        let error = store
+            .write_reservations(&ReservationBook::new())
+            .expect_err("reservation write must fail closed");
+        assert_eq!(error.ui().code, "config.persist");
+        assert!(
+            !reservation_path.exists(),
+            "no reservation file may be written on an impersonation failure"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

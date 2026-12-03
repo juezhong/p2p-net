@@ -11,6 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use net_core::error::UiError;
+#[cfg(windows)]
+use net_core::sys::wide;
 
 use crate::engine::{EngineLauncher, EngineProbe, EngineVersion, LaunchFs, WebViewProbe};
 
@@ -28,7 +30,7 @@ pub trait RandomSource: Send + Sync {
 pub fn generate_token(random: &dyn RandomSource) -> io::Result<String> {
     let mut bytes = [0u8; 16];
     random.fill(&mut bytes)?;
-    Ok(hex(&bytes))
+    Ok(net_core::sys::hex_lower(&bytes))
 }
 
 /// Generate `\\.\pipe\p2p-net-<32 hex>`.
@@ -38,15 +40,6 @@ pub fn generate_pipe_name(random: &dyn RandomSource) -> io::Result<String> {
         net_core::ipc::PIPE_NAME_PREFIX,
         generate_token(random)?
     ))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(text, "{byte:02x}");
-    }
-    text
 }
 
 /// Platform CSPRNG.
@@ -226,11 +219,6 @@ impl WebViewProbe for UnsupportedWebView {
 // ---------------------------------------------------------------------------
 // Windows: ShellExecuteExW launch and process handle
 // ---------------------------------------------------------------------------
-
-#[cfg(windows)]
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 #[cfg(windows)]
 struct WindowsLauncher;
