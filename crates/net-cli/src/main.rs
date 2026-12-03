@@ -108,6 +108,10 @@ enum Commands {
         action: Option<PeersCommands>,
     },
     /// 显示来自运行中引擎的人类可读状态快照。
+    ///
+    /// 丢包计数为引擎启动以来累计，并分开显示未知地址、对端离线与非法包；
+    /// 每 peer 的“重连缓冲丢弃”是本地重连策略（>50 ms），不代表链路质量。
+    /// “发送”表示包已交给本地链路，不代表对端已收到。
     Status {
         /// 改为打印稳定的 `StatusSnapshot` JSON 字段。
         #[arg(long)]

@@ -170,13 +170,18 @@ TUN read → 解析目的 IPv4 → 查 peer 表
   ├─ 命中且链路 Connected → PacketLink::try_send
   ├─ 命中但队列满 → 丢最旧包，计数 drop_queue_full
   ├─ 命中但包长 > link.max_packet_size() → 丢包，计数 drop_too_large，按需回 ICMP
-  └─ 未命中 → 丢包，计数 drop_unknown_destination
+  ├─ 命中但重连缓冲已过期 → 丢包，计数 drop_reconnecting
+  ├─ 未命中且地址在地址簿（已配置/已知）→ 丢包，计数 drop_peer_offline
+  └─ 未命中且地址未知 → 丢包，计数 drop_unknown_address
 ```
 
 - TUN 读循环单任务、非阻塞发送；网络队列满**不得**阻塞 TUN 读。
 - 每 peer 发送队列容量 **256 包**；满时丢最旧（游戏流优先新鲜度），计入统计。
 - 单包超过链路可发送长度时：不回退到分片；若内层包带 DF 且来自本地，回 ICMPv4 Type 3 Code 4（fragmentation needed），否则丢弃计数。
 - 按目的虚拟 IP 查 peer；v0.1 不做内核路由旁路，虚拟子网路由由系统路由表完成。
+- 票 046 计数口径：`drop_unknown_address`、`drop_peer_offline`、`drop_invalid` 是数据面全局计数，自引擎启动以来累计，不随单次会话结束清零。地址簿包括配置 peer、活跃预留、已验证 roster 与曾进入数据面的地址；发往“已知但当前没有活动会话”的地址计入 `drop_peer_offline`，不再混入未知地址。
+- `sent_packets`/`sent_bytes` 在 `try_send` 成功时增加，只表示包已交给本地链路（进入 QUIC DATAGRAM 发送缓冲），**不代表对端已收到**。每 peer 统计窗口在 `generation` 变化时重置。
+- `drop_reconnecting` 是超过 50 ms 重连缓冲后的本地丢弃（§9.4），不是网络丢包或链路质量指标。
 
 ### 5.3 接收路径
 
@@ -189,6 +194,7 @@ PacketLink::recv → 校验长度 → 写入 TUN
 - 接收循环每 peer 一个任务；单消费者。
 - 写入 TUN 失败（如 fd 关闭）视为致命错误，进入关闭流程。
 - 不校验源 IP 与 peer 虚拟 IP 的对应关系之外的内容；源地址由内层协议使用，伪造风险由“已认证 peer”边界承担（见 §10.4）。
+- 每 peer 的 `drop_invalid`（收到畸形包）与 `drop_too_large`（超过有效 MTU）属于当前链路统计窗口，`generation` 变化时重置；它们与入口全局的未知地址/对端离线计数分开（§5.2、§9.4）。
 
 ### 5.4 MTU
 
@@ -290,6 +296,7 @@ pub enum Event {
 - 同一 peer 同一时间只允许一个配对流程；新 `Pair` 覆盖旧的 `Pairing` 会话前必须先取消。
 - `Event` 必须可序列化（CLI `--json` 与未来 GUI 复用），不含 SDK 类型。介绍事件的 `session_id` 带 `serde(default)`，旧 JSON 缺少该字段时按空串解码。
 - 票 040：`Event::PeerLeft { peer, reason }` 在收到合法 `GoingAway` 时广播（`reason` 为 `shutdown`/`disconnect`）。`PeerStatus` 增加可选 `remote_left: Option<GoingAwayReason>`（`serde(default)`，旧快照仍可解码）；本地 `disconnect`、新配对、重连成功时清除。
+- 票 046：`StatusSnapshot` 用 `drop_unknown_address`/`drop_peer_offline` 取代原来的单一 `drop_unknown_destination`（两者均 `serde(default)`，旧快照仍可解码）。`LinkStats` 移除从未使用的每 peer `drop_unknown_destination`；每 peer 保留 `drop_reconnecting`。
 
 ### 6.3 PacketLink 抽象
 
@@ -578,6 +585,8 @@ level = "info"        # error|warn|info|debug
 
 - 依赖 SDK managed link：链路断开 → `Reconnecting`；SDK 重连成功 → 新 generation → `Connected`。
 - core 不主动重拨、不重建 TUN；重连期间缓冲最多 50 ms，之后丢包并计数。
+- 票 046：超过 50 ms 缓冲后的丢弃计入每 peer 的 `drop_reconnecting`，它是**本地重连策略**计数，不是网络丢包、链路质量或对端丢失指标；它单独展示，不与队列满/过大/非法等本地丢弃混为“丢包”。每 peer 统计在 `generation` 变化时重置；数据面全局的 `drop_unknown_address`/`drop_peer_offline` 自引擎启动累计。
+- 发往已配置/已知但当前没有活动会话的地址的包计入全局 `drop_peer_offline`；地址不在地址簿时才计入 `drop_unknown_address`。`sent_packets` 只表示已交给链路，不代表对端已收到。
 - 重连使用 SDK 当前行为（bootstrap 的旧远端地址）；NAT 映射变化导致失败属于已知风险，v0.1 不自行修复。
 - SDK 的 managed link 无限退避重连，`net-core` 不自行重拨、不设次数上限。只有 SDK 报告认证失败/停止（`ManagedLinkPhase::AuthenticationFailed`/`Stopped`）时进入 `Failed`（`Transport(LinkClosed)` 或 `NoDirectPath`）；用户可随时 `disconnect` 终止重连。
 - **优雅离开与故障的区分（票 040）**：对端正常退出或显式断开时，本端在已认证控制流上收到 `GoingAway`，立即 `Closed` 并停止重连；对端崩溃、拔网或丢包仍没有该消息，继续按 `Reconnecting` 处理。没有新增保活、心跳或应用层超时；发送端的退出清理等待上限（每 peer 500 ms、整体约 2 s）只用于递送通告，不是连接/配对超时。
