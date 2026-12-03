@@ -48,6 +48,7 @@
 | 虚拟网络 | 一组共享同一虚拟 IPv4 前缀、可互相直达的节点。v0.1 一个进程只服务一个虚拟网络。 |
 | 虚拟 IP | 分配给某节点 TUN 接口的私有 IPv4 地址，如 `10.77.0.1`。同时作为 v0.1 的 peer 标识。 |
 | Peer | 另一个已配对节点；由虚拟 IP 唯一标识。 |
+| 显示名（display name） | 仅用于 `status`/`peers`/邀请候选列表展示的对端名称（如 OS hostname 或 `[[peers]] label`）；通过已认证控制面交换，允许重名，**不是身份**，不参与信任、路由、地址分配或成员判定。 |
 | 会话 | 本端与某个 peer 之间的一条 SDK 认证 QUIC 连接及其托管生命周期。 |
 | 链路（Link） | `net-core` 对“可收发 IP 包的数据通道”的抽象；v0.1 唯一实现是 QUIC DATAGRAM。 |
 | DATAGRAM | RFC 9221 的不可靠 QUIC 数据报；不重传、不保证顺序、受拥塞控制。 |
@@ -410,6 +411,7 @@ ip route add 10.77.0.0/24 dev p2pnet0
 
 - 默认 `10.77.0.0/24`；v0.1 只支持 /24（校验拒绝其他前缀）。`.0`/`.255` 拒绝。`.1` 固定为创建方；`.2`–`.254` 共 **253 个**可加入地址；地址簿含自身最多 254 个（`.1`–`.254`）。
 - 初始创建者固定使用 `10.77.0.1`。地址簿 = 本机虚拟 IP + 配置中的全部 `[[peers]]`（含当前离线成员）。
+- **显示名与地址簿分离（票 039）**：peer 的 OS hostname/`label` 只用于展示，写入配置后也不改变地址分配、成员判定或信任；名称允许重名，不能作为 peer 身份。地址簿与分配仍只使用虚拟 IP。
 - **任意已同步节点都可以邀请**：`.1` 只是第一个邀请方。已有 peer 的节点（包括重新上线的 `.1`）必须至少连接到一个 peer 并完成 roster 合并后才能**在 `reserve` 中分配新地址**，避免用过期地址簿分配；只有尚无 peer 的初始 `.1` 可直接为第一个成员预留地址。
 - 分配**新地址**（仅 config 阶段 `reserve`）：邀请方从地址簿取最大末位 `+1`，从 `.2` 开始（`.1` 已属自身），`.254` 为最后可加入地址；超过 `.254` 返回明确的地址耗尽错误，不分配、不生成凭证。**连接阶段 `invite` 不分配地址**（票 034）。
 - 地址分配**单调递增且永不复用离线地址**：某地址离线或缺席仍保留，后续新节点取当前最大末位 `+1`；重启/重入必须沿用自己配置中的地址，不重新分配。
@@ -505,6 +507,7 @@ level = "info"        # error|warn|info|debug
    - **先写盘、后报成功**：成功回调必须先完成地址簿写盘，只有写盘成功才向 CLI 返回成功、打印“配对成功/地址簿已从 INVITE 导入”并广播 roster。写盘失败时命令以配置/I/O 错误失败（退出码 2），文案明确“peer 已连接，但地址簿未保存”，CLI 不得打印成功或导入。
    - 写盘失败但连接仍可用时，该 peer 保持已连接并在 `status`/`peers` 的“已连接但未持久化”一栏显式列出；随后的成功 merge 必须把它一并写盘，绝不能从过期 `self.config` 重建 peer 表而把它丢掉。临时预留继续占用该地址，直到写盘成功或显式取消预留。
 
+- **显示名（票 039）**：连接建立后，每端在已认证控制面的 `Roster` 中携带本机 OS hostname 与已知 peer 显示名；接收方只在该 peer 的 `label` 为空时持久化，**绝不覆盖用户手写 label**。hostname 去首尾空白、拒绝空值/控制字符、截断到 64 字符；非法值忽略。名称只用于显示，不进入 `p2pjoin1:`/`p2pack1:`/INVITE/REPLY，也不参与信任、路由、地址分配或成员判定；写盘失败只记录告警，不影响连接或 roster 合并。
 - 配对文本含候选与临时凭据，只通过用户选择的带外渠道传递；**不进入配置、不写入日志**。`config init` 只粘贴短入网凭证，不粘贴、不保存 SDK INVITE；INVITE 只在连接阶段使用，且没有任何 `pending-*` 文件。
 - **配置阶段短凭证格式（v0.1）**：`p2pjoin1:<base64url(payload)>`，payload 为 version=1、net=0、邀请方末段、分配地址末段、roster（1–9 个末段，去重、含邀请方与分配地址；地址簿最多 8 个 peer 加邀请方自身）、8 字节 nonce；固定 `10.77.0` 前缀不写入。加入方校验版本/网络、`assigned` 在 `.2`–`.254` 且不等于邀请方、roster 同 /24 去重且含邀请方与 `assigned`。**回执**：`p2pack1:<base64url(payload)>`，payload 为 version、邀请方末段、分配地址末段、凭证 nonce、8 字节 joiner nonce；邀请方校验 nonce/地址后才推进预留。凭证/回执不含 SDK INVITE、证书、候选地址或过期时间，只通过可信带外渠道交换。
 - **预留命令与传播（票 033）**：
@@ -580,7 +583,7 @@ level = "info"        # error|warn|info|debug
 
 | 消息 | 字段 | 语义 |
 | --- | --- | --- |
-| `Roster` | `members: [VirtualIp], epoch` | 发送方地址簿；接收方按 §9.3 合并，并可继续介绍。 |
+| `Roster` | `members: [VirtualIp], epoch, names?: {VirtualIp: String}` | 发送方地址簿；接收方按 §9.3 合并，并可继续介绍。`names` 为可选的**仅显示**名称映射（票 039），旧消息无此字段仍可解码；名称可重名，不参与信任/路由/地址分配，接收方只在 peer `label` 为空时持久化。 |
 | `PairOffer` | `from, to, session_id, invite, roster` | 创建方发给目标；通常经介绍人单跳转发。 |
 | `PairAnswer` | `from, to, session_id, reply` | 加入方回复，沿介绍人回传。 |
 | `PairCommit` | `from, to, session_id` | 创建方已接受 REPLY，通知目标可以自动确认并连接；用于消除创建方尚未 Ready 的时序竞争。 |
@@ -721,7 +724,7 @@ p2p-net doctor [--config PATH]
 - 其余子命令通过本地 Unix socket 控制已运行的 `run`；socket 不存在时报“先运行 p2p-net run”（退出码 3）。
 - `status` 快照包含 `config_path`（引擎实际加载的配置绝对路径；无写路径时省略，兼容旧输出）。附着已有引擎时，CLI 将它与本次请求的路径规范化后比较；不一致时明确警告两个路径并禁用 `invite`/`join`，不得用请求配置做地址预检而混用引擎的地址簿。
 - `pair` 的交互文本只打印一次；支持从 stdin 读取，避免进入 shell 历史。
-- `status` 默认人类可读，`--json` 输出事件/状态快照；介绍建立的 peer 标注介绍人，手工配对标注 manual。
+- `status` 默认人类可读，`--json` 输出事件/状态快照；介绍建立的 peer 标注介绍人，手工配对标注 manual。`peers`/`status` 在已知显示名时渲染为 `10.77.0.2 (fedora-vm)`，并始终保留虚拟 IP；没有名称时只显示 IP。`StatusSnapshot::PeerStatus` 的 `display_name` 为可选字段，旧 JSON（无该字段）仍可反序列化。名称仅用于展示，断言/路由/信任逻辑不得依赖它（票 039）。
 - 本地 socket 不是网络服务：不监听 TCP、不跨用户、不转发业务数据。
 - 无子命令运行 `p2p-net` 进入交互模式（面向日常使用）；上面的子命令仍供脚本使用，行为不变：
   - 控制 socket 已可达：附着到已运行的 `run`，不重复启动引擎；直接进入命令菜单。
@@ -751,7 +754,7 @@ p2p-net doctor [--config PATH]
 
 | 层 | 内容 |
 | --- | --- |
-| 单元 | 配置校验、虚拟 IP 解析、状态机迁移、队列丢弃策略、MTU 计算、错误映射；顺序地址分配（`reserve` 的 `.2/.3/.4`、离线保留、不复用空洞、`.254` 后耗尽报错）；actor/config 单写路径分配（配对取消/失败不释放预留、确认后才持久化、`status` 分离预留与已持久化 peer）；新地址分配要求已连接且有已合并 roster；连接阶段裸 `invite` 复用唯一 `Acknowledged` 预留、多个预留拒绝并要求显式选择、无预留返回可操作错误、不分配 `.4`；显式 `invite <IP>` 接受配置 peer/活跃预留并拒绝未配置地址；peer 上限返回配置类错误；新 INVITE 信封不含 `assigned_ip`、roster 含邀请方与本机、legacy 完整 IP/旧 `assigned_ip` 兼容；legacy `join` 地址匹配成功/不匹配提示邀请方重新 `invite`；地址簿合并/去重/上限；短入网凭证/回执往返、末段编码、roster 去重、版本/网络/子网/重复地址/nonce 拒绝与错误不回显全文；`config init` 凭证重试与 EOF/`q` 取消、写入分配地址与 roster、打印回执；`config init --address` 的 `.2`–`.254` 校验与 `config set-address`；未知命令与错误不回显凭证/INVITE；`disconnect` 拒绝序号 0/越界；`--config`/`P2P_NET_CONFIG` 启动指引使用当前可执行文件与最终配置路径；任意已同步节点邀请前置条件；配对成功才持久化/取消不写；手工配对无应用层超时；信封/对端错误的 REPLY 可重试，SDK 拒绝 REPLY 后必须重新生成 INVITE；介绍配对失败不残留 roster；配置路径优先级、`SUDO_UID` 映射、0600/0700 与属主、原子写入/符号链接拒绝；命令解析与默认启动只进菜单 |
+| 单元 | 配置校验、虚拟 IP 解析、状态机迁移、队列丢弃策略、MTU 计算、错误映射；顺序地址分配（`reserve` 的 `.2/.3/.4`、离线保留、不复用空洞、`.254` 后耗尽报错）；actor/config 单写路径分配（配对取消/失败不释放预留、确认后才持久化、`status` 分离预留与已持久化 peer）；新地址分配要求已连接且有已合并 roster；连接阶段裸 `invite` 复用唯一 `Acknowledged` 预留、多个预留拒绝并要求显式选择、无预留返回可操作错误、不分配 `.4`；显式 `invite <IP>` 接受配置 peer/活跃预留并拒绝未配置地址；peer 上限返回配置类错误；新 INVITE 信封不含 `assigned_ip`、roster 含邀请方与本机、legacy 完整 IP/旧 `assigned_ip` 兼容；legacy `join` 地址匹配成功/不匹配提示邀请方重新 `invite`；地址簿合并/去重/上限；短入网凭证/回执往返、末段编码、roster 去重、版本/网络/子网/重复地址/nonce 拒绝与错误不回显全文；`config init` 凭证重试与 EOF/`q` 取消、写入分配地址与 roster、打印回执；`config init --address` 的 `.2`–`.254` 校验与 `config set-address`；未知命令与错误不回显凭证/INVITE；`disconnect` 拒绝序号 0/越界；`--config`/`P2P_NET_CONFIG` 启动指引使用当前可执行文件与最终配置路径；任意已同步节点邀请前置条件；配对成功才持久化/取消不写；手工配对无应用层超时；信封/对端错误的 REPLY 可重试，SDK 拒绝 REPLY 后必须重新生成 INVITE；介绍配对失败不残留 roster；配置路径优先级、`SUDO_UID` 映射、0600/0700 与属主、原子写入/符号链接拒绝；命令解析与默认启动只进菜单；peer 显示名交换/净化/持久化、不覆盖手写 label、重名与旧控制消息/旧快照兼容（票 039） |
 | 组件 | `MockLink` 双向回环：TUN 读写泵、peer 路由、断链/重连 generation 重置；介绍控制帧编解码、64 KiB 上限、坏帧不影响数据面、去重、确定性发起方、单跳转发、目标字段校验；介绍人数据面收发包计数为 0 |
 | 内核 TUN | 无特权 user+network namespace（测试自动 `unshare -Urn` 重入，需 `unshare`/`ip`）：地址、MTU、子网路由、读写 IP 包、退出无残留 |
 | 集成（命名空间/loopback） | 两个 netns（PID 方式，不依赖 `ip netns`）+ veth + 两个 TUN：真实 SDK 配对后 ping、TCP、UDP、超大包丢弃、路由清理；三节点模拟或 QUIC loopback：A-B、A-C 直连后 B-C 自动建链，A 不转发数据 |

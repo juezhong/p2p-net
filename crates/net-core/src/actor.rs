@@ -10,7 +10,7 @@
 //! or connection timeout, and a `Connected` session only after the link
 //! reports a usable DATAGRAM size.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -174,6 +174,13 @@ pub struct PeerStatus {
     /// Whether an authenticated control stream is available for this peer.
     #[serde(default, skip_serializing_if = "is_false")]
     pub control_available: bool,
+    /// Display-only name learned from the peer or set as a label (ticket 039).
+    ///
+    /// Never an identity: names may collide and are never used for trust,
+    /// routing, address allocation or membership. Omitted from JSON when
+    /// absent so old snapshots stay byte-for-byte stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 fn is_manual_origin(origin: &PairingOrigin) -> bool {
@@ -338,18 +345,8 @@ impl ActorHandle {
             None,
             None,
             Arc::new(SdkPairingBackend),
+            crate::sys::local_hostname(),
         )
-    }
-
-    /// Spawn with an injected pairing backend (tests simulate the SDK).
-    #[cfg(any(test, feature = "test-util"))]
-    pub(crate) fn spawn_with_backend(
-        config: NetworkConfig,
-        data_plane: DataPlaneHandle,
-        events: broadcast::Sender<Event>,
-        backend: Arc<dyn PairingBackend>,
-    ) -> Self {
-        Self::spawn_inner(config, data_plane, events, None, None, backend)
     }
 
     /// Spawn the actor with a writable configuration path (ticket 020).
@@ -372,6 +369,7 @@ impl ActorHandle {
             Some(config_path),
             owner,
             Arc::new(SdkPairingBackend),
+            crate::sys::local_hostname(),
         )
     }
 
@@ -382,6 +380,7 @@ impl ActorHandle {
         config_path: Option<PathBuf>,
         owner: Option<Owner>,
         backend: Arc<dyn PairingBackend>,
+        hostname: Option<String>,
     ) -> Self {
         let (commands, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (feedback_tx, feedback_rx) = mpsc::unbounded_channel();
@@ -408,6 +407,7 @@ impl ActorHandle {
         let reservations_synced = reservation_path.is_none();
         let actor = Actor {
             config,
+            hostname: hostname.and_then(|name| crate::sys::sanitize_display_name(&name)),
             config_path,
             owner,
             data_plane: Some(data_plane),
@@ -741,6 +741,12 @@ impl IntroSession {
 
 struct Actor {
     config: NetworkConfig,
+    /// This host's display name read once at startup (ticket 039).
+    ///
+    /// Display only: it never enters trust, routing, address allocation or
+    /// membership. `None` when `/proc/sys/kernel/hostname` is unreadable or
+    /// invalid.
+    hostname: Option<String>,
     /// Writable configuration path; `None` keeps registration in memory only.
     config_path: Option<PathBuf>,
     /// `sudo` caller ownership restored on every write.
@@ -2638,12 +2644,12 @@ impl Actor {
         }
 
         match message.body.clone() {
-            ControlBody::Roster { members, .. } => {
+            ControlBody::Roster { members, names, .. } => {
                 if channel_from != message.from {
                     self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
                     return;
                 }
-                self.handle_roster(message.from, members).await;
+                self.handle_roster(message.from, members, names).await;
             }
             ControlBody::AddressReservation { .. } => {
                 self.handle_address_reservation(channel_from, message).await;
@@ -2704,7 +2710,12 @@ impl Actor {
         self.intro_stats.failed = self.intro_stats.failed.saturating_add(1);
     }
 
-    async fn handle_roster(&mut self, from: VirtualIp, members: Vec<VirtualIp>) {
+    async fn handle_roster(
+        &mut self,
+        from: VirtualIp,
+        members: Vec<VirtualIp>,
+        names: BTreeMap<VirtualIp, String>,
+    ) {
         if let Err(error) = self.merge_peers_and_persist(&members) {
             warn!(
                 peer = %from,
@@ -2715,11 +2726,69 @@ impl Actor {
             );
             return;
         }
+        // Names are display-only: a bad or unwritable name never fails the
+        // roster merge or the connection (ticket 039).
+        self.learn_peer_names(&names);
         self.rosters.insert(from, members);
         // Exchange reservation snapshots alongside the roster sync; absence
         // from the snapshot never deletes existing entries (ticket 033).
         self.send_reservation_snapshot(from).await;
         self.evaluate_introductions().await;
+    }
+
+    /// Learn display names advertised in a roster (ticket 039).
+    ///
+    /// Only a configured peer with an empty label is updated, so a
+    /// user-written label is never overwritten. Values are sanitized first:
+    /// empty or control-character names are rejected and over-long names are
+    /// truncated to 64 characters. Unknown addresses are ignored (the map can
+    /// only name configured peers).
+    ///
+    /// Fail-soft by design: memory is updated even if the configuration write
+    /// fails, because a display name must never fail a connection or roster
+    /// merge. A later successful peer-table write persists it.
+    fn learn_peer_names(&mut self, names: &BTreeMap<VirtualIp, String>) {
+        let mut next = self.config.clone();
+        let mut changed = false;
+        for (address, raw) in names {
+            if *address == next.virtual_ip {
+                continue;
+            }
+            let Some(name) = crate::sys::sanitize_display_name(raw) else {
+                continue;
+            };
+            let Some(peer) = next
+                .peers
+                .iter_mut()
+                .find(|peer| peer.virtual_ip == *address)
+            else {
+                continue;
+            };
+            let empty = peer
+                .label
+                .as_deref()
+                .is_none_or(|label| label.trim().is_empty());
+            if empty && peer.label.as_deref() != Some(name.as_str()) {
+                peer.label = Some(name);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        if let Some(path) = self.config_path.clone() {
+            if let Err(error) = write_peers_atomic(&path, &next.peers, self.owner) {
+                warn!(
+                    event = "peer_name_persist_failed",
+                    category = "config",
+                    path = %path.display(),
+                    error = %error,
+                    "learned display name kept in memory but not written"
+                );
+            }
+        }
+        // Keep the learned name in memory regardless of the write outcome.
+        self.config = next;
     }
 
     /// Receive, validate, persist and merge one remote reservation.
@@ -3111,6 +3180,7 @@ impl Actor {
     /// Send a Roster to every connected peer after a direct connection.
     async fn broadcast_roster(&mut self) {
         let members = roster::address_book(&self.config);
+        let names = self.roster_names();
         let epoch = self.message_counter;
         let peers: Vec<VirtualIp> = self.controls.keys().copied().collect();
         for peer in peers {
@@ -3119,10 +3189,37 @@ impl Actor {
                 ControlBody::Roster {
                     members: members.clone(),
                     epoch,
+                    names: names.clone(),
                 },
             );
             let _ = self.send_control(peer, &message).await;
         }
+    }
+
+    /// Display names to advertise on the control plane: this host's own
+    /// hostname plus every non-empty local peer label (ticket 039).
+    ///
+    /// The map lets a third member learn a name it never connected to
+    /// directly. All values are sanitized before they reach the wire.
+    fn roster_names(&self) -> BTreeMap<VirtualIp, String> {
+        let mut names = BTreeMap::new();
+        if let Some(name) = self
+            .hostname
+            .as_deref()
+            .and_then(crate::sys::sanitize_display_name)
+        {
+            names.insert(self.config.virtual_ip, name);
+        }
+        for peer in &self.config.peers {
+            if let Some(name) = peer
+                .label
+                .as_deref()
+                .and_then(crate::sys::sanitize_display_name)
+            {
+                names.insert(peer.virtual_ip, name);
+            }
+        }
+        names
     }
 
     /// Deterministically start introductions for address-book peers that are
@@ -3363,6 +3460,10 @@ impl Actor {
                     origin,
                     introduced_by: self.introduced_by.get(&peer).copied(),
                     control_available: self.controls.contains_key(&peer),
+                    display_name: configured
+                        .label
+                        .as_deref()
+                        .and_then(crate::sys::sanitize_display_name),
                 }
             })
             .collect();
@@ -4099,6 +4200,7 @@ level = "debug"
             ControlBody::Roster {
                 members: vec![ip("10.77.0.1"), ip("10.77.0.2")],
                 epoch: 1,
+                names: BTreeMap::new(),
             },
         );
         let sender = net
@@ -4572,7 +4674,11 @@ level = "debug"
         );
 
         actor
-            .handle_roster(ip("10.77.0.2"), vec![ip("10.77.0.1"), ip("10.77.0.2")])
+            .handle_roster(
+                ip("10.77.0.2"),
+                vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                BTreeMap::new(),
+            )
             .await;
         let assigned = actor
             .allocate_reservation_address()
@@ -5241,6 +5347,16 @@ level = "debug"
     }
 
     fn spawn_node(net: &Arc<MockNet>, config: NetworkConfig) -> TestNode {
+        spawn_node_with_hostname(net, config, None)
+    }
+
+    /// Simulated node with an explicit display hostname (ticket 039); two nodes
+    /// in one test process share the real OS hostname, so tests inject names.
+    fn spawn_node_with_hostname(
+        net: &Arc<MockNet>,
+        config: NetworkConfig,
+        hostname: Option<&str>,
+    ) -> TestNode {
         let self_ip = config.virtual_ip;
         let io = MockIo::new();
         let (events, _events_rx) = broadcast::channel(256);
@@ -5253,7 +5369,15 @@ level = "debug"
         let backend = Arc::new(MockPairingBackend {
             net: Arc::clone(net),
         });
-        let handle = ActorHandle::spawn_with_backend(config, plane, events, backend);
+        let handle = ActorHandle::spawn_inner(
+            config,
+            plane,
+            events,
+            None,
+            None,
+            backend,
+            hostname.map(str::to_string),
+        );
         TestNode {
             handle,
             io,
@@ -5266,6 +5390,16 @@ level = "debug"
         net: &Arc<MockNet>,
         config: NetworkConfig,
         path: &std::path::Path,
+    ) -> TestNode {
+        spawn_node_persistent_with_hostname(net, config, path, None)
+    }
+
+    /// Persistent simulated node with an explicit display hostname (ticket 039).
+    fn spawn_node_persistent_with_hostname(
+        net: &Arc<MockNet>,
+        config: NetworkConfig,
+        path: &std::path::Path,
+        hostname: Option<&str>,
     ) -> TestNode {
         let self_ip = config.virtual_ip;
         let io = MockIo::new();
@@ -5286,6 +5420,7 @@ level = "debug"
             Some(path.to_path_buf()),
             None,
             backend,
+            hostname.map(str::to_string),
         );
         TestNode {
             handle,
@@ -5396,6 +5531,191 @@ level = "debug"
         wait_connected(a, b.ip).await;
         wait_connected(b, a.ip).await;
         (invite, reply)
+    }
+
+    // ---- Peer display hostnames (ticket 039) ------------------------------
+
+    fn peer_name(snapshot: &StatusSnapshot, peer: VirtualIp) -> Option<String> {
+        snapshot
+            .peers
+            .iter()
+            .find(|entry| entry.peer == peer)
+            .and_then(|entry| entry.display_name.clone())
+    }
+
+    async fn wait_for_peer_label(path: &std::path::Path, peer: VirtualIp, label: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(config) = crate::config::load_config(path) {
+                if config
+                    .peers
+                    .iter()
+                    .any(|entry| entry.virtual_ip == peer && entry.label.as_deref() == Some(label))
+                {
+                    return;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "config at {} never labeled {peer} as {label}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn hostnames_are_exchanged_persisted_and_displayed() {
+        let net = Arc::new(MockNet::default());
+        let dir = unique_dir("hostname-exchange");
+        let a_path = dir.join("a.toml");
+        let b_path = dir.join("b.toml");
+        let a_config = test_config("10.77.0.1", &["10.77.0.2"]);
+        let b_config = test_config("10.77.0.2", &["10.77.0.1"]);
+        seed_config_file(&a_path, &a_config);
+        seed_config_file(&b_path, &b_config);
+        let a = spawn_node_persistent_with_hostname(&net, a_config, &a_path, Some("alpha-host"));
+        let b = spawn_node_persistent_with_hostname(&net, b_config, &b_path, Some("beta-host"));
+
+        manual_pair(&a, &b).await;
+
+        wait_for_peer_label(&a_path, b.ip, "beta-host").await;
+        wait_for_peer_label(&b_path, a.ip, "alpha-host").await;
+        wait_until("A displays B's hostname", || {
+            let handle = a.handle.clone();
+            let peer = b.ip;
+            Box::pin(async move {
+                peer_name(&status_of_handle(&handle).await, peer).as_deref() == Some("beta-host")
+            })
+        })
+        .await;
+        wait_until("B displays A's hostname", || {
+            let handle = b.handle.clone();
+            let peer = a.ip;
+            Box::pin(async move {
+                peer_name(&status_of_handle(&handle).await, peer).as_deref() == Some("alpha-host")
+            })
+        })
+        .await;
+
+        a.handle.shutdown().await;
+        b.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_user_label_is_never_overwritten_by_a_learned_hostname() {
+        let mut config = test_config("10.77.0.1", &["10.77.0.2"]);
+        config.peers[0].label = Some("user-picked".to_string());
+        let (mut actor, _events) = bare_actor(config);
+
+        let mut names = BTreeMap::new();
+        names.insert(ip("10.77.0.2"), "beta-host".to_string());
+        actor
+            .handle_roster(
+                ip("10.77.0.2"),
+                vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                names,
+            )
+            .await;
+
+        assert_eq!(
+            actor.config.peers[0].label.as_deref(),
+            Some("user-picked"),
+            "the user-written label wins over the exchanged hostname"
+        );
+        assert_eq!(
+            peer_name(&actor.status(), ip("10.77.0.2")).as_deref(),
+            Some("user-picked")
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_learned_names_are_ignored_and_oversized_ones_are_capped() {
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        let roster = vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.3")];
+
+        for raw in ["bad\nname", "   ", "\0evil"] {
+            let mut names = BTreeMap::new();
+            names.insert(ip("10.77.0.2"), raw.to_string());
+            actor
+                .handle_roster(ip("10.77.0.2"), roster.clone(), names)
+                .await;
+            assert!(
+                actor
+                    .config
+                    .peers
+                    .iter()
+                    .find(|peer| peer.virtual_ip == ip("10.77.0.2"))
+                    .expect("peer .2")
+                    .label
+                    .is_none(),
+                "invalid name {raw:?} must be ignored"
+            );
+        }
+
+        let long = "x".repeat(crate::sys::MAX_DISPLAY_NAME_CHARS + 30);
+        let mut names = BTreeMap::new();
+        names.insert(ip("10.77.0.3"), long);
+        actor.handle_roster(ip("10.77.0.2"), roster, names).await;
+        assert_eq!(
+            actor
+                .config
+                .peers
+                .iter()
+                .find(|peer| peer.virtual_ip == ip("10.77.0.3"))
+                .expect("peer .3")
+                .label,
+            Some("x".repeat(crate::sys::MAX_DISPLAY_NAME_CHARS)),
+            "an oversized name is truncated, not echoed raw"
+        );
+    }
+
+    #[tokio::test]
+    async fn roster_names_reach_a_third_member_and_duplicates_are_allowed() {
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        let mut names = BTreeMap::new();
+        // `.3` never connects to `.2`; it learns the name through the roster.
+        names.insert(ip("10.77.0.2"), "same-host".to_string());
+        names.insert(ip("10.77.0.3"), "same-host".to_string());
+        actor
+            .handle_roster(
+                ip("10.77.0.2"),
+                vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.3")],
+                names,
+            )
+            .await;
+
+        let status = actor.status();
+        assert_eq!(
+            peer_name(&status, ip("10.77.0.2")).as_deref(),
+            Some("same-host")
+        );
+        assert_eq!(
+            peer_name(&status, ip("10.77.0.3")).as_deref(),
+            Some("same-host"),
+            "duplicate display names are fine; they are not identities"
+        );
+        assert_eq!(
+            actor.roster_names().get(&ip("10.77.0.3")),
+            Some(&"same-host".to_string()),
+            "A re-advertises the name it learned for a third member"
+        );
+    }
+
+    #[test]
+    fn old_status_json_without_display_name_still_deserializes() {
+        let (actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let value = serde_json::to_value(actor.status()).expect("serialize status");
+        assert!(
+            value["peers"][0].get("display_name").is_none(),
+            "an unknown name is omitted from JSON"
+        );
+        let decoded: StatusSnapshot =
+            serde_json::from_value(value).expect("old snapshot without the field decodes");
+        assert_eq!(decoded.peers[0].display_name, None);
     }
 
     fn ipv4_packet(source: VirtualIp, destination: VirtualIp, payload_len: usize) -> bytes::Bytes {
@@ -5607,6 +5927,7 @@ level = "debug"
         let (_engine_tx, engine_events) = broadcast::channel(4);
         let actor = Actor {
             config,
+            hostname: None,
             config_path: None,
             owner: None,
             data_plane: None,
@@ -5931,6 +6252,7 @@ level = "debug"
             Some(path.clone()),
             None,
             Arc::new(FailingCreateBackend),
+            None,
         );
 
         let reserved = creator.execute(Command::Reserve).await;
@@ -7060,6 +7382,7 @@ updated_at = 1
             ControlBody::Roster {
                 members: vec![peer, self_ip],
                 epoch: 1,
+                names: BTreeMap::new(),
             },
         );
 
