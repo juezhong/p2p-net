@@ -530,6 +530,17 @@ mod windows_impl {
         require_absolute(data_dir, "--data-dir")?;
         require_absolute(log_dir, "--log-dir")?;
 
+        // The engine rejects missing absolute directories (preflight). The
+        // harness owns setup for its own temp tree; re-running is idempotent.
+        let io_error = |path: &std::path::Path, error: std::io::Error| {
+            HarnessError::Message(format!("create {}: {error}", path.display()))
+        };
+        std::fs::create_dir_all(data_dir).map_err(|error| io_error(data_dir, error))?;
+        std::fs::create_dir_all(log_dir).map_err(|error| io_error(log_dir, error))?;
+        if let Some(parent) = args.config.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
+        }
+
         let nonce = net_engine::platform::windows::random_instance_id()
             .map_err(|error| HarnessError::Message(format!("nonce generation: {error}")))?;
         let pipe = format!(r"\\.\pipe\p2p-net-{nonce}");

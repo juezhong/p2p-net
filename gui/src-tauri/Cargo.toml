@@ -5,6 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Tauri 2 GUI for p2p-net (Windows v0.2)"
+# SPEC §18.2.1 installs the GUI as `p2p-net.exe`, not the crate name.
+autobins = false
+
+[[bin]]
+name = "p2p-net"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build.workspace = true
