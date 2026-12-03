@@ -27,6 +27,9 @@ pub mod introduction;
 pub mod io;
 #[cfg(any(test, feature = "test-util"))]
 pub mod io_mock;
+/// GUI <-> engine named-pipe frames, shared by the engine and the Tauri GUI
+/// (SPEC §18.3.2). Platform-neutral so framing is tested on Linux.
+pub mod ipc;
 pub mod link;
 pub mod mock_link;
 pub mod packet;

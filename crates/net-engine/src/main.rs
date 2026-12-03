@@ -31,8 +31,8 @@ use clap::Parser;
 
 use crate::args::Cli;
 
-/// GUI ↔ engine pipe protocol version (SPEC §18.2.2).
-pub const PIPE_PROTOCOL_VERSION: u32 = 1;
+/// GUI ↔ engine pipe protocol version (SPEC §18.2.2), shared with the GUI.
+pub use net_core::ipc::PIPE_PROTOCOL_VERSION;
 
 /// `--version` payload; clap prefixes the binary name.
 pub const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (protocol 1)");

@@ -262,12 +262,12 @@ pub enum PacketError {
 ///
 /// `code` and `category` are the API contract; `message_zh` is display text and
 /// may change without a protocol bump. `detail` is already redacted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiError {
     /// Stable machine-readable code, for example `tun.permission`.
-    pub code: &'static str,
+    pub code: String,
     /// Coarse category: config/tun/route/pairing/transport/packet/engine.
-    pub category: &'static str,
+    pub category: String,
     /// Human-readable Chinese message, safe to display directly.
     pub message_zh: String,
     /// Optional folded detail, always redacted.
@@ -277,14 +277,14 @@ pub struct UiError {
 impl UiError {
     /// Build one stable error.
     pub fn new(
-        code: &'static str,
-        category: &'static str,
+        code: impl Into<String>,
+        category: impl Into<String>,
         message_zh: impl Into<String>,
         detail: Option<String>,
     ) -> Self {
         Self {
-            code,
-            category,
+            code: code.into(),
+            category: category.into(),
             message_zh: message_zh.into(),
             detail,
         }
