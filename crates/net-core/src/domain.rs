@@ -102,6 +102,14 @@ pub enum GoingAwayReason {
     Shutdown,
     /// The user explicitly disconnected this peer.
     Disconnect,
+    /// The peer's session ended with the SDK's application close code 0, but
+    /// no `GoingAway` was observed.
+    ///
+    /// This is only produced locally as the close-code fallback (ticket 045).
+    /// The close code cannot distinguish a normal shutdown from an explicit
+    /// disconnect, so the CLI must not report either one as fact. This variant
+    /// is never sent on the control wire.
+    RemoteClosed,
 }
 
 impl GoingAwayReason {
@@ -110,6 +118,7 @@ impl GoingAwayReason {
         match self {
             GoingAwayReason::Shutdown => "shutdown",
             GoingAwayReason::Disconnect => "disconnect",
+            GoingAwayReason::RemoteClosed => "remote_closed",
         }
     }
 }
@@ -600,8 +609,13 @@ mod tests {
             serde_json::to_value(GoingAwayReason::Disconnect).unwrap(),
             json!("disconnect")
         );
+        assert_eq!(
+            serde_json::to_value(GoingAwayReason::RemoteClosed).unwrap(),
+            json!("remote_closed")
+        );
         assert_eq!(GoingAwayReason::Shutdown.as_str(), "shutdown");
         assert_eq!(GoingAwayReason::Disconnect.as_str(), "disconnect");
+        assert_eq!(GoingAwayReason::RemoteClosed.as_str(), "remote_closed");
     }
 
     #[test]
@@ -609,6 +623,7 @@ mod tests {
         for (reason, expected) in [
             (GoingAwayReason::Shutdown, "shutdown"),
             (GoingAwayReason::Disconnect, "disconnect"),
+            (GoingAwayReason::RemoteClosed, "remote_closed"),
         ] {
             let event = Event::PeerLeft {
                 peer: ip("10.77.0.2"),

@@ -721,7 +721,7 @@ fn apply_state(
             &context.events,
             Event::PeerLeft {
                 peer: context.peer,
-                reason: GoingAwayReason::Shutdown,
+                reason: GoingAwayReason::RemoteClosed,
             },
         );
         send_event(
@@ -1616,7 +1616,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_graceful_close_closes_the_session_without_reconnecting() {
+    async fn remote_code_zero_close_closes_the_session_without_reconnecting() {
         let peer = vip(PEER);
         let config_1 = config(LOCAL, 1160, &[PEER]);
         let io = MockIo::new();
@@ -1648,7 +1648,9 @@ mod tests {
         .await
         .expect("graceful-close events were not broadcast");
 
-        assert_eq!(left, Some(GoingAwayReason::Shutdown));
+        // A bare code-0 close is the fallback when `GoingAway` was lost, so the
+        // exact shutdown/disconnect reason is unknown.
+        assert_eq!(left, Some(GoingAwayReason::RemoteClosed));
         assert!(closed);
         wait_for_task_exit(&plane, peer).await;
         assert_eq!(

@@ -295,7 +295,7 @@ pub enum Event {
 - core 以单个 actor 任务串行处理 Command，向外广播 Event；UI 不做业务判断。
 - 同一 peer 同一时间只允许一个配对流程；新 `Pair` 覆盖旧的 `Pairing` 会话前必须先取消。
 - `Event` 必须可序列化（CLI `--json` 与未来 GUI 复用），不含 SDK 类型。介绍事件的 `session_id` 带 `serde(default)`，旧 JSON 缺少该字段时按空串解码。
-- 票 040：`Event::PeerLeft { peer, reason }` 在收到合法 `GoingAway` 时广播（`reason` 为 `shutdown`/`disconnect`）。`PeerStatus` 增加可选 `remote_left: Option<GoingAwayReason>`（`serde(default)`，旧快照仍可解码）；本地 `disconnect`、新配对、重连成功时清除。
+- 票 040：`Event::PeerLeft { peer, reason }` 在收到合法 `GoingAway` 时广播（`reason` 为 `shutdown`/`disconnect`；票 045 的关闭码兜底另用仅本地的 `remote_closed`）。`PeerStatus` 增加可选 `remote_left: Option<GoingAwayReason>`（`serde(default)`，旧快照仍可解码）；本地 `disconnect`、新配对、重连成功时清除。
 - 票 046：`StatusSnapshot` 用 `drop_unknown_address`/`drop_peer_offline` 取代原来的单一 `drop_unknown_destination`（两者均 `serde(default)`，旧快照仍可解码）。`LinkStats` 移除从未使用的每 peer `drop_unknown_destination`；每 peer 保留 `drop_reconnecting`。
 
 ### 6.3 PacketLink 抽象
@@ -591,7 +591,9 @@ level = "info"        # error|warn|info|debug
 - SDK 的 managed link 无限退避重连，`net-core` 不自行重拨、不设次数上限。只有 SDK 报告认证失败/停止（`ManagedLinkPhase::AuthenticationFailed`/`Stopped`）时进入 `Failed`（`Transport(LinkClosed)` 或 `NoDirectPath`）；用户可随时 `disconnect` 终止重连。
 - **优雅离开与故障的区分（票 040/045）**：对端正常退出或显式断开时，本端在已认证控制流上收到 `GoingAway`，立即 `Closed` 并停止重连；对端崩溃、拔网或丢包仍没有该消息，继续按 `Reconnecting` 处理。没有新增保活、心跳或应用层超时；发送端的退出清理等待上限（每 peer 500 ms、整体约 2 s）只用于递送通告，不是连接/配对超时。
 - **有界 flush（票 045）**：`GoingAway` 仍为 best-effort。所有写入完成后，发送端在既有整体预算内保留至多 150 ms 的 flush 窗口，再关闭 managed link 与 endpoint；SDK 公开 API 没有“关闭帧已发出”的 future，因此在 `AuthenticatedQuicLink::shutdown` 返回后再保留至多 100 ms，让 quinn 驱动有机会发出 `GoingAway` 流数据与 CONNECTION_CLOSE。这是投递窗口，不是应用层超时，也不改变“配对/连接无应用层超时”的约定；停止总时长增加有界且很小。
-- **关闭码兜底（票 045）**：若 `GoingAway` 丢失，接收端在 SDK 会话的 **bootstrap QUIC** 以应用关闭码 0 结束时，视为对端优雅离开：关闭该 peer 会话、设置 `remote_left = shutdown`、广播 `PeerLeft`，不进入重连。不能使用 managed link 自身的 `Connection::close_reason()`：SDK worker 在发布 `Reconnecting` 前会先本地 `shutdown` 该连接，把远端关闭原因覆盖为 `LocallyClosed`（loopback 测试已确认）。bootstrap QUIC 不会在本端被本地关闭，因此其关闭原因可可靠区分“对端主动结束会话”（码 0）与超时/传输错误/重置（保持 `Reconnecting`）。该判定只读取关闭原因，不引入新的超时或心跳；崩溃、拔网仍按 `Reconnecting`。
+- **关闭码兜底（票 045）**：若 `GoingAway` 丢失，接收端在 SDK 会话的 **bootstrap QUIC** 以应用关闭码 0 结束时，视为对端优雅离开：关闭该 peer 会话、设置 `remote_left = remote_closed`（通用原因，见下）、广播 `PeerLeft`，不进入重连。不能使用 managed link 自身的 `Connection::close_reason()`：SDK worker 在发布 `Reconnecting` 前会先本地 `shutdown` 该连接，把远端关闭原因覆盖为 `LocallyClosed`（loopback 测试已确认）。bootstrap QUIC 不会在本端被本地关闭，因此其关闭原因可可靠区分“对端主动结束会话”（码 0）与超时/传输错误/重置（保持 `Reconnecting`）。该判定只读取关闭原因，不引入新的超时或心跳；崩溃、拔网仍按 `Reconnecting`。
+  - **已知限制**：quinn 的 `ConnectionRef::drop` 隐式关闭同样使用应用关闭码 0 与空 reason，因此干净 drop 或 panic unwind 也可能被判为优雅离开。`SIGKILL`、拔网没有关闭帧，仍为 `Reconnecting`；把“有码 0 关闭帧的干净关闭”按离线处理是有意取舍，避免重新引入 120 秒假 `Connected` 窗口，不额外叠加脆弱的时序启发式。
+  - **原因语义**：关闭码本身无法区分 `shutdown` 与 `disconnect`，因此兜底路径使用仅本地产生的 `remote_closed`，CLI 显示“对端已关闭本连接（未收到原因）”，不得把 disconnect 误报成 shutdown。该原因不写入控制线，只出现在本地事件/状态快照。
 
 ### 9.5 断开语义
 
@@ -626,7 +628,7 @@ level = "info"        # error|warn|info|debug
 | `PairCommit` | `from, to, session_id` | 创建方已接受 REPLY，通知目标可以自动确认并连接；用于消除创建方尚未 Ready 的时序竞争。 |
 | `PairReject`（可选） | `from, to, session_id, reason` | 目标拒绝、校验失败，或介绍人无路径时由介绍人代发。接收方按 `(channel_from, session_id)` 关联，不以 `from` 关联。 |
 | `AddressReservation` | `state, inviter, assigned, nonce, roster, epoch, origin, ttl` | 配置阶段地址预留广播；只让成员/owner 跳过地址，不建立成员、不修改 roster、不转发数据。按 `(inviter, assigned, nonce)` 去重，忽略旧 epoch，`Released` 为墓碑；`ttl` 是跳数（默认 1），不是过期时间。 |
-| `GoingAway` | `from, to, reason: shutdown｜disconnect`（票 040） | 发送方优雅离开本会话。只走直连已认证控制流：`is_forwardable() == false`、`session_id() == None`，不经介绍人转发、不承载业务数据。接收方校验 `channel_from == from`、`to == 本机`、发送方为已配置 peer/已知会话后，立即移除 link/控制通道/队列并置 `Closed`，记录 `remote_left`；不写配置/预留，不改 roster/信任。新代码缺少 `reason` 时按 `shutdown` 解码；旧代码收到该变体按 malformed 丢弃并计数。该消息仍可能丢失：票 045 起，若对端随后以应用关闭码 0 结束会话的 bootstrap QUIC，本端同样按优雅离开关闭会话并记录 `remote_left = shutdown`（不进入重连）；崩溃/拔网没有关闭帧，仍为 `Reconnecting`。 |
+| `GoingAway` | `from, to, reason: shutdown｜disconnect`（票 040） | 发送方优雅离开本会话。只走直连已认证控制流：`is_forwardable() == false`、`session_id() == None`，不经介绍人转发、不承载业务数据。接收方校验 `channel_from == from`、`to == 本机`、发送方为已配置 peer/已知会话后，立即移除 link/控制通道/队列并置 `Closed`，记录 `remote_left`；不写配置/预留，不改 roster/信任。新代码缺少 `reason` 时按 `shutdown` 解码；旧代码收到该变体按 malformed 丢弃并计数。该消息仍可能丢失：票 045 起，若对端随后以应用关闭码 0 结束会话的 bootstrap QUIC，本端同样按优雅离开关闭会话并记录 `remote_left = remote_closed`（不进入重连）；关闭码无法区分 shutdown/disconnect，且 quinn 隐式关闭也用码 0，详见 §9.4；崩溃/拔网没有关闭帧，仍为 `Reconnecting`。 |
 
 表中所有消息共享 §9.6.1 的信封；`msg_id` 的唯一性范围是发送方引擎实例，不是全局唯一，也不要求跨进程或跨重启可预测。接收方的去重只应把“同一实例、同一 `msg_id`”视为重放；新实例（重启）重置计数器是合法的。
 

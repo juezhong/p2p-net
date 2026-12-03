@@ -2,10 +2,22 @@
 
 use std::any::Any;
 use std::future::Future;
+use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll};
+
+/// Fill `bytes` from the OS CSPRNG via `/dev/urandom`.
+///
+/// This stays dependency-free because it is the only random source in
+/// `net-core`. Failure handling deliberately differs per caller: join nonces
+/// must fail closed (a reservation nonce is security-relevant), while the
+/// engine instance id has a defensive mixed fallback so a broken `/dev/urandom`
+/// does not prevent startup.
+pub(crate) fn fill_os_random(bytes: &mut [u8]) -> std::io::Result<()> {
+    std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(bytes))
+}
 
 /// Lock a mutex, recovering the value if a previous holder panicked.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -73,6 +85,15 @@ mod tests {
         })
         .await;
         assert_eq!(result, Err("synthetic task panic".to_string()));
+    }
+
+    #[test]
+    fn fill_os_random_draws_fresh_bytes() {
+        let mut first = [0u8; 16];
+        let mut second = [0u8; 16];
+        fill_os_random(&mut first).expect("OS randomness");
+        fill_os_random(&mut second).expect("OS randomness");
+        assert_ne!(first, second, "two OS draws must not repeat");
     }
 
     #[test]
