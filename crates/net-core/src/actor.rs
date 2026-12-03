@@ -3975,7 +3975,12 @@ impl Actor {
         // `status`/`peers` explain why the session closed.
         if let Event::PeerLeft { peer, reason } = event {
             if let Some(record) = self.sessions.get_mut(peer) {
-                record.remote_left = Some(reason);
+                // Ignore a stale broadcast once the peer has been reset to
+                // `Idle`/`Pairing`; only a live or just-closed session can be
+                // explained by a graceful leave.
+                if !matches!(record.state, SessionState::Idle | SessionState::Pairing) {
+                    record.remote_left = Some(reason);
+                }
             }
             return;
         }
@@ -9614,6 +9619,32 @@ updated_at = 1
                     "the close-code fallback must set remote_left"
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn stale_peer_left_does_not_mark_a_reset_session() {
+            let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+            let peer = ip("10.77.0.2");
+            add_connected(&mut actor, peer, SendBehavior::Ok);
+            if let Some(record) = actor.sessions.get_mut(peer) {
+                record.state = SessionState::Pairing;
+            }
+
+            // A queued broadcast from the previous session must not leak into
+            // the freshly reset pairing record.
+            actor.observe_engine_event(Event::PeerLeft {
+                peer,
+                reason: GoingAwayReason::Shutdown,
+            });
+
+            assert_eq!(
+                actor
+                    .sessions
+                    .records
+                    .get(&peer)
+                    .and_then(|record| record.remote_left),
+                None
+            );
         }
 
         #[tokio::test]
