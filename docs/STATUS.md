@@ -2,6 +2,15 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
 
+## 2026-12-03：rc.11 票 050 重连终止窗口（`feat/050-reconnect-terminal`，未发布、未合并）
+
+- 规格先行：`docs/SPEC.md` §6.4/§9.4 明确 `Reconnecting` 只承诺**同一引擎会话内**的传输短暂恢复；对端引擎重启、重新配对或换端口不会自动恢复，需要手动重新配对。新增 60 秒本地终止窗口。
+- 实现：`sdk_link` 的 monitor 在 **bootstrap QUIC 非优雅关闭**（非应用关闭码 0）时启动 `RECONNECT_TERMINAL_WINDOW = 60s`；窗口内出现新的 `Connected` generation 则取消；到期仍为 `Reconnecting` 时产生新的 `LinkState::ReconnectExhausted`，不伪造 `PeerLeft`。优雅关闭（码 0）仍立即 `RemoteLeft`。
+- 终态映射：`LinkState::ReconnectExhausted` → `SessionState::Failed`，错误为新增的 `TransportError::ReconnectExhausted`（提示“对端不可达或可能已重启，需要重新配对”，退出码 6）。地址、预留、配置与信任不变，不自动重新配对。
+- 可操作状态：`PeerStatus` 新增可选 `last_failure: Option<NetError>`（serde default，旧 JSON 可解码），由引擎新增的 `Event::PeerFailure` 写入，新配对/新 `Connected`/本地 `disconnect` 清除；`status`/`peers` 对携带 `ReconnectExhausted` 的 `Failed` peer 显示“重连已终止：对端不可达或可能已重启，请先 disconnect 再 invite 重新配对”。`Failed` peer 仍是裸 `invite` 候选。
+- 测试：窗口判定纯函数（含 Connected 取消、非 Reconnecting 不终止）、`LinkState` serde、`ReconnectExhausted` → `Failed` + 特定错误、`PeerFailure`/不产生 `PeerLeft`、status JSON 缺失字段兼容、CLI 文案；`netns_actor` 扩展为 SIGKILL 后等待 `Reconnecting`（票 049 的 30s 检测）再断言 60s 内进入 `Failed(reconnect_exhausted)`、无 `PeerLeft`、仍为 `invite` 候选。
+- 未声称：真实双机重启/重新配对证据仍归票 015；票 050 未关闭。
+
 ## 2026-12-03：v0.1.0-rc.10 发布（已合并 `main`）
 
 - tag `v0.1.0-rc.10` → `778b9ed`（merge `feat/v0.1-rc10`，父提交 `ef06fb9`）；`main`、`feat/v0.1-rc10` 与 tag 均已推送。Release run `47060255293` 成功（gnu/musl build + publish）。
