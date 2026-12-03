@@ -1,10 +1,10 @@
-# p2p-net v0.1 开发规格
+# p2p-net 开发规格
 
-> 状态：**v0.1 规格（rc.3 扩展：单层交互、XDG 配置、顺序地址、peer 介绍）**。本文是实现唯一依据；`docs/ARCHITECTURE.md` 只保留高层结构与不变量，冲突时以本文为准。
+> 状态：**v0.1 Linux CLI 已实现并发布；v0.2 Windows GUI 规格已定，尚未实现、未在 Windows 真机验证（§18）。** 本文是实现唯一依据；`docs/ARCHITECTURE.md` 只保留高层结构与不变量，冲突时以本文为准。
 >
-> 基线：2026-12-02。rc.3 扩展由票 017 汇总、018–021 实现；正文中标为【未验证】的能力在实测并写入 `docs/STATUS.md` 前不得宣称可用。
+> 基线：2026-12-03。§1–§17 是 v0.1（Linux x86_64 CLI）规格；§18 是 v0.2（Windows 10/11 x86_64 GUI）的新版本章节，不改变 v0.1 行为。v0.1 正文中标为【未验证】的能力在实测并写入 `docs/STATUS.md` 前不得宣称可用。
 >
-> 证据标注：`【已验证】` 表示有源码/官方文档/实测支撑；`【未验证】` 表示设计推断，必须在对应里程碑实测，未实测前不得对用户宣称可用。
+> 证据标注：`【已验证】` 表示有源码/官方文档/实测支撑；`【未验证】` 表示设计推断，必须在对应里程碑实测，未实测前不得对用户宣称可用。v0.2 Windows 行为默认全部【未验证】，直到 §18.11 的真机验收写入 `docs/STATUS.md`。
 
 ## 1. 目标与成功标准
 
@@ -38,7 +38,7 @@
 - NAT 变化后的自动重配对。
 - 持久身份与 known-peer 信任持久化（v0.2 再定）。
 - 超过 8 个 peer 的大规模 full mesh 及其体验承诺；`.2`–`.254` 的 253 个可加入地址用尽后不再分配。
-- IPv6、Android、Windows/macOS、TUI/GUI（版本路线见 §14）。
+- IPv6、Android、Windows/macOS、TUI/GUI（v0.1 非目标；v0.2 起 Windows 进入 §18，Android/TUI/macOS 仍见 §14）。
 - 应用层分片/重组、FEC/冗余、自定义加密 UDP 后端、多路径调度。
 
 ## 2. 术语
@@ -115,10 +115,11 @@ p2p-net/
 ├── Cargo.toml                 # workspace，固定 p2p-sdk rev
 ├── Cargo.lock                 # 提交
 ├── crates/
-│   ├── net-core/              # 业务核心：配置、TUN、link、会话、诊断
-│   └── net-cli/               # v0.1 唯一界面；bin 名 p2p-net
-│   # net-tui/、net-gui/ 在 v0.3 落地时创建，不在 M0 建空 crate
-├── android/                   # v0.2：Gradle 工程 + JNI 绑定 crate
+│   ├── net-core/              # 业务核心：配置、TUN、link、会话、诊断、embedded facade
+│   ├── net-cli/               # v0.1 Linux CLI；bin 名 p2p-net
+│   └── net-engine/            # v0.2 Windows x64 提权引擎；bin 名 net-engine（目标门控）
+├── gui/                       # v0.2 Tauri 2 Windows GUI（独立 workspace，不参与 Linux 默认门禁）
+├── android/                   # v0.3：Gradle 工程 + JNI 绑定 crate
 ├── docs/
 │   ├── SPEC.md                # 本文（唯一实现规格）
 │   ├── ARCHITECTURE.md        # 高层结构与不变量
@@ -128,8 +129,9 @@ p2p-net/
 └── README.md / AGENTS.md
 ```
 
-- v0.1 只编译 `net-core` + `net-cli`；TUI/GUI 在 v0.3 加成员，避免空 crate 和虚假进度。
-- Android 不在 workspace 内强行编译；Rust core 以 `cdylib` 供 JNI 使用（v0.2）。
+- v0.1 只编译 `net-core` + `net-cli`；v0.2 增补 `net-engine` 与 `gui/`，但 Windows-only 目标必须由 `cfg`/Cargo 目标门控或独立 workspace 隔离，使 Linux 的 `cargo fmt/clippy/test --workspace` 不要求 Windows SDK/MSVC。
+- Android 不在 workspace 内强行编译；Rust core 以 `cdylib` 供 JNI 使用（v0.3）。
+- TUI 仍后置；不在 v0.2/v0.3 建空 crate。
 
 ### 4.2 边界
 
@@ -828,6 +830,7 @@ p2p-net doctor [--config PATH]
 - 若 `unshare`/`ip` 缺失或内核禁止 user namespace，测试必须显式 skip 并打印原因，不得伪装通过。
 - `CAP_NET_ADMIN` 只用于测试内的临时 namespace；生产运行仍按 §7.2 要求。
 - 真实网络测试无法在 CI 完成，只能手工记录。
+- 上表是 v0.1 Linux 自动化门禁。v0.2 的 Windows 自动化门禁（MSVC 构建、管道/互斥量、NSIS smoke）见 §18.11；Linux CI、netns、loopback 不能作为 Windows 验收证据。
 
 ### 12.2 手工验收（v0.1 Gate）
 
@@ -893,9 +896,11 @@ p2p-net doctor [--config PATH]
 
 ## 14. 版本路线（非 v0.1 交付物）
 
-- **v0.2：Android 自有 App**。Kotlin + Jetpack Compose；`VpnService.establish()` 提供 TUN fd，`protect()` 防环；Rust core 编为 JNI `cdylib`（Android 10+ 不能 `execve` App home 文件）；前台服务 + 通知；配对用粘贴码（二维码可选）；NDK r28、`aarch64-linux-android`、16 KiB 页对齐。无 root、无 Termux TUN、不依赖第三方 App。
-- **v0.3：桌面 TUI + GUI**，共享 `net-core` 的 Command/Event；Windows/macOS 平台适配在 GUI 之后。
-- 持久身份、IPv6、9 台以上规模：各自另行决策，不属于本规格。
+- **v0.1：Linux x86_64 CLI（已发布）**。继续维护，不改变既有行为。
+- **v0.2：Windows 10/11 x86_64 GUI**。Tauri 2 Web 前端 + 普通权限 GUI + 按需 UAC 的 `net-engine.exe` 提权 sidecar + Wintun。详见 §18。**当前只有规格，未实现、未构建、未发布。**
+- **v0.3：Android 自有 App**。Tauri 2 移动端 + Kotlin `VpnService` 插件（若移动端外壳不可行，再评估 Compose 外壳，另行决策）；`VpnService.establish()` 提供 TUN fd；无 root、无 Termux TUN。不在 v0.2 规格与验收内。
+- **桌面 TUI**：仍后置，不排入 v0.2/v0.3 的交付承诺。
+- macOS、持久身份、IPv6、9 台以上规模：各自另行决策，不属于本规格。
 
 ## 15. SDK 依赖与跨仓改动
 
@@ -938,7 +943,8 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
 | INVITE 末段编码与 legacy 兼容 | 设计约束 | 固定 `10.77.0` 前缀补全；接受数字、`.n` 与完整 IP；legacy 仅解码，`join` 要求本机已配置地址符合旧推导，匹配才继续、不匹配报错；§12.1 往返与 join 测试 |
 | 配置属主/权限（`sudo` 调用者） | 设计约束 | `SUDO_UID` 映射、0600/0700、`chown` 调用者、路径来源展示；§12.1 与 §12.2 验证 |
 | 真机 TUN 创建与 rp_filter 行为 | 【未验证】宿主无 root，仅有无特权 userns | M1 用无特权 netns 覆盖；真实宿主（capability）仍待手工验收 |
-| Android VpnService/JNI 性能与后台存活 | 【未实现】 | v0.2 原型验证；本规格不承诺 |
+| Windows v0.2 GUI（Wintun/UAC/IPC/打包） | 【规格已定，未实现】全部【未验证】 | §18.11 的 Win10/11 x64 ↔ Linux v0.1.0 真机清单；CI/netns/loopback 不替代 |
+| Android VpnService/JNI 性能与后台存活 | 【未实现】 | v0.3 原型验证；本规格不承诺 |
 
 ## 17. 交付约定
 
@@ -946,4 +952,597 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
 - 每个里程碑结束更新 `docs/STATUS.md`，附命令与脱敏证据；未实测项明确写“未验证”。
 - 实现票在 map 关闭后落在 `p2p-net/issues/`，按 M0–M4 与 rc.3 任务图组织；本规格是验收依据。
 - rc.3 起，配置先行交互、XDG/`SUDO_UID` 路径、顺序地址与介绍配对以本文 §8–§9、§11 为准；`README.md`、`AGENTS.md`、`docs/ARCHITECTURE.md` 与本文冲突时以本文为准，并应同步修订。
+- v0.2 Windows GUI 以 §18 为准；在 §18.11 真机验收写入 `docs/STATUS.md` 前，README/SPEC/ARCHITECTURE/STATUS 不得写成“支持/可用/已发布”，不得提供 Windows 下载或安装指引。
 - 不修改旧 Go `p2p-friend`；不复制 `p2p-tunnel` 的业务代码；SDK 改动只走 `p2p-sdk`。
+
+## 18. Windows v0.2 GUI 规格（规划，未实现）
+
+> 状态：**规格已定，尚未实现，未在 Windows 真机验证。** 本节是 v0.2 的唯一实现规格；§1–§17 的 v0.1 Linux CLI 行为、数据面、配对、配置与错误语义继续有效，Windows 平台差异以本节为准。
+>
+> 版本：**v0.2.0**。Android 为 v0.3.0，不在本节范围。本工作区只有 Linux；本节所有 Windows 行为默认【未验证】，只有 §18.11 的真机证据写入 `docs/STATUS.md` 后才能宣称可用。
+
+### 18.1 范围、目标平台与非目标
+
+- 目标：Windows 10（22H2 / build 19045 为验收基线）与 Windows 11，x86_64；两者共用同一套实现。
+- 交付：普通权限 Tauri 2 GUI + 按需 UAC 的短生命周期提权引擎 `net-engine.exe` + Wintun 数据面；与 Linux v0.1.0 CLI 双向互操作。
+- 数据面、配对、地址、配置 schema 与 Linux v0.1 相同；Windows 不新增 wire 版本、不新增配置字段、不使用不同 `p2p-sdk` rev（§4.4）。
+- 非目标：Windows CLI/TUI；托盘常驻、后台运行、开机自启、自动连接；MSI/ARM64/便携 zip/自动更新；机器级安装或常驻服务/计划任务；接管默认路由/DNS；IPv6、L2/TAP、广播/组播、LAN 自动发现、中继/TURN/代理/信令；Android；macOS；超过 8 peer；持久身份。
+- 本节不写业务代码；实现票在规格锁定后进入 `p2p-net/issues/`。
+
+| 术语 | 含义 |
+| --- | --- |
+| GUI | `p2p-net.exe`，Tauri 2 应用；普通用户完整性运行，只做配置面与 UI。 |
+| 引擎 | `net-engine.exe`，Tauri sidecar；提权运行，是唯一创建 Wintun/地址/路由与 `net-core` 运行时的进程。 |
+| 控制管道 | GUI↔引擎的本机命名管道，JSON Lines；不是 peer wire，也不是 Linux 的 Unix control socket。 |
+| 数据目录 | 用户选择的配置/预留目录；平铺 `config.toml`、`reservations.toml`。 |
+| 一次性文本 | `p2pjoin1:`、`p2pack1:`、连接 INVITE、REPLY；不落盘、不进快照。 |
+| 实例 ID | 引擎进程生命周期内的 128 位随机 hex；GUI 用它判断引擎是否换新。 |
+| 无直连路径 | 沿用 §1.3：返回 `NoDirectPath`，不回退中继。 |
+
+### 18.2 进程模型与生命周期
+
+#### 18.2.1 进程与文件布局
+
+```text
+<install>\
+  p2p-net.exe          # Tauri GUI，普通权限
+  net-engine.exe       # 提权引擎 sidecar
+  wintun.dll           # 官方 AMD64 预编译 DLL（0.14.1）
+  wintun-LICENSE.txt   # Prebuilt Binaries License 全文
+  logs\                # gui-*.log / engine-*.log
+  data\                # 默认数据目录（可改）
+  uninstall.exe
+```
+
+- GUI 与引擎同安装目录；GUI 通过 Tauri sidecar 解析引擎**绝对路径**，不依赖 `PATH`/CWD。
+- v0.2 仅 x64；不安装服务、不建计划任务、不写 `System32`、`ProgramData`、`HKLM` 或机器级配置。
+- 业务数据只走 SDK 已认证的直连 QUIC；GUI、引擎、日志与 IPC 都不改变 §3/§5 的数据面语义。
+
+#### 18.2.2 普通权限 GUI + 按需提权
+
+- GUI 以 **asInvoker** 普通权限运行；配置、日志读取、诊断导出都在 GUI 侧完成。
+- 每次“启动网络” = **一次 UAC + 一个新引擎进程**；“停止网络” = 引擎清理后退出。v1 不保留空闲高权限进程。
+- 引擎清单为 **asInvoker**，由 GUI 用 `ShellExecuteExW(verb="runas", SEE_MASK_NOCLOSEPROCESS, SW_HIDE)` 拉起；不经 `cmd.exe`，不用 `std::process::Command`。引擎启动后自检令牌已提升，未提升则以固定退出码 10 退出。
+- 启动参数（全部为绝对路径/普通值；GUI 负责加引号，支持空格与中文）：
+  - `--pipe \\.\pipe\p2p-net-<32 hex>`：GUI 生成的 128 位随机名。
+  - `--nonce <32 hex>`：GUI 生成的 128 位随机值；不是秘密，只作纵深防御。
+  - `--gui-pid <pid>`：GUI 进程 PID，用于 SID、会话与管道客户端校验。
+  - `--protocol-version 1`：GUI↔引擎管道协议版本。
+  - `--config <绝对 config.toml>`、`--data-dir <绝对目录>`、`--log-dir <绝对目录>`。
+- `net-engine.exe --version` 不要求提权，输出 `net-engine <version> (protocol <n>)`，供 GUI 的 UAC 前 preflight 与 CI 使用。`--cleanup --tun-name <name>` 只供卸载彻底清理（§18.8.5），不建管道、不启动数据面。
+- **UAC 前 preflight（GUI）**：配置解析/`validate()`、引擎文件存在、`engine_version` 与管道 `protocol_version` 精确匹配、WebView2 可用、数据/日志目录可写；失败显示明确错误并留在“已配置”，**不弹 UAC**。
+- 引擎拒绝 UNC 路径、reparse point、符号链接、相对路径与非普通文件/目录；失败退出码 2。
+
+#### 18.2.3 单实例与进程绑定
+
+- GUI 使用 Tauri 单实例插件：第二个 GUI 只聚焦已有窗口，不拉新引擎。
+- 引擎持有命名互斥量 `Global\p2p-net-<tun_name>`；拿不到锁时以退出码 12 退出，GUI 显示“已有引擎在运行”或“引擎正在退出，请稍候重试”，不尝试连接或强杀。
+- v1 只有一张虚拟网络，因此实际表现为每机一个引擎；不支持两个 GUI 共享一个引擎，也不支持 GUI 重新附着到已存在的引擎。
+- 引擎持有 GUI 进程句柄（`OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)`），并监听唯一管道连接；管道断开或 GUI 进程退出 → 停数据面、删 Wintun 适配器、删 `10.77.0.0/24` 路由、删管道、退出。无法打开 GUI 进程句柄时，以管道断开为主信号。
+
+#### 18.2.4 启动、停止与关闭矩阵
+
+| 场景 | GUI 行为 | 引擎行为 |
+| --- | --- | --- |
+| 启动网络（已停止） | UAC 前 preflight；UAC；等待 `HelloAck`；进入“启动中” | 建管道、握手、UAC 后 preflight、`Engine::start`、开始运行 |
+| UAC 取消 | `ERROR_CANCELLED (1223)` → “需要管理员授权”；配置不变 | 无进程 |
+| UAC 其它失败 | “引擎错误”并给出错误码/详情；不自动重试 | 无进程或提前退出 |
+| UAC 后 preflight 失败 | 收到 `fatal` 帧 → “引擎错误”；不静默降级 | 发 `fatal`，清理，退出码 11 |
+| 停止网络 | 二次确认；发 `stop`；进入“停止中”；等待进程退出 | 优雅关闭会话、清理 TUN/路由、退出 0 |
+| 停止超时（15 s） | 显示“引擎未退出”；可继续等待或退出 GUI，不假装成功 | 继续清理；GUI 退出后按管道断开路径处理 |
+| 关闭窗口（运行中/重连中/成员失败） | 二次确认“停止网络并退出？”；确认后同“停止网络”再退出 | 同停止 |
+| 关闭窗口（已停止/未配置） | 直接退出；向导有未提交输入时二次确认丢弃 | 无进程 |
+| 关闭窗口（UAC 弹窗中） | 忽略应用内关闭，等系统弹窗结果 | 尚未启动或正在握手 |
+| 关闭窗口（引擎错误） | 二次确认后退出，提示适配器/路由可能残留，下次启动清理 | 已退出或正在退出 |
+| 引擎崩溃 | “引擎错误”；不自动重拉；下次“启动”重新 UAC | 退出；残留由下次启动限定清理 |
+| GUI 崩溃 | — | 管道断开/GUI 进程退出 → 清理并退出 |
+| 引擎尚在退出时再次启动 | 显示“引擎正在退出，请稍候重试” | 互斥量仍被占用，新进程退出码 12 |
+| 安装/卸载时引擎运行 | 安装器提示先在 GUI 停止网络 | 安装器不强杀提权进程 |
+
+- 引擎在 GUI 连接前最多等待 **30 s**；超时或 `--gui-pid` 已不存在则以退出码 15 退出，避免留下无人控制的提权进程。
+- 关闭窗口是 Windows 的唯一退出路径；v1 没有托盘、没有后台常驻、没有开机自启/自动连接。
+
+#### 18.2.5 引擎退出码
+
+| 退出码 | 含义 | GUI 映射（`UiError.code`） |
+| --- | --- | --- |
+| 0 | 正常停止 | — |
+| 2 | 参数/配置无效 | `config.invalid` / `engine.preflight_failed` |
+| 10 | 令牌未提升 | `engine.not_elevated` |
+| 11 | UAC 后 preflight 失败 | `engine.preflight_failed` |
+| 12 | 单实例互斥量被占用 | `engine.already_running` |
+| 13 | 管道/握手/协议失败 | `ipc.pipe` / `ipc.handshake` / `ipc.protocol_mismatch` |
+| 14 | 运行时致命错误 | `engine.runtime_fatal` |
+| 15 | GUI 未连接/已退出/连接超时 | —（正常退出路径） |
+| 16 | 清理未完成 | `engine.cleanup_incomplete` |
+
+- 退出码只用于 GUI 与日志，不改变 §10.1 的 CLI 退出码契约。
+- 管道建立成功时，引擎优先用 `fatal` 帧送达具体 `UiError`；只有管道不可用时 GUI 才退化为“退出码 + 日志尾部”的通用提示。
+
+### 18.3 引擎 IPC（命名管道）
+
+#### 18.3.1 管道与安全
+
+- 名称 `\\.\pipe\p2p-net-<32 hex>`；字节模式；启用 `PIPE_REJECT_REMOTE_CLIENTS`；**引擎是服务端，GUI 是客户端**。
+- 管道 DACL 只授予 **GUI 调用者用户 SID** + `SYSTEM`；标准用户经 over-the-shoulder 提升时，使用 GUI 进程的 SID，不使用引擎令牌的 SID。强制完整性标签显式设为 **Medium**，保证中完整性 GUI 能读写高完整性引擎创建的管道。
+- 只接受**一条连接**；连接建立后 `Hello` 校验：
+  - `nonce` 与启动参数一致；
+  - `GetNamedPipeClientProcessId() == --gui-pid`；
+  - 客户端令牌 SID 与 GUI 进程令牌 SID 一致，会话一致。
+- 校验失败 → 关闭连接并以退出码 13 退出。nonce 不是秘密；真正的门是 DACL + 客户端 PID/SID 绑定。
+
+#### 18.3.2 帧格式
+
+- UTF-8 JSON Lines；一行一个 JSON 对象，`\n` 结尾；单行上限 **64 KiB**，超长拒绝并断开。
+- 握手：
+  - GUI → 引擎：`{"type":"hello","nonce":"<hex>","gui_pid":1234,"protocol_version":1}`
+  - 引擎 → GUI：`{"type":"hello_ack","protocol_version":1,"engine_version":"0.2.0","instance_id":"<32 hex>"}`
+- 请求：复用现有 `ControlRequest` 单行 JSON，即 `{"command":…}`；同一时刻只允许一条在途请求，客户端串行发送，不需要 request id。
+- 响应：
+  - `{"type":"response","ok":true,"error":null,"snapshot":null,"invite_candidates":null,"event_seq":"12"}`
+  - `error` 是 `UiError`；`snapshot` 只在 `QueryStatus` 时为 `EngineSnapshot`；`event_seq` 是该命令最后一条事件的十进制字符串，无事件时省略/`null`。
+- 事件：
+  - `{"type":"event","seq":"12","event":{…}}`
+  - 事件只走事件帧；响应不携带 events（与 Unix control socket 的 `ControlResponse.events` 不同，互不影响）。
+- 致命：
+  - `{"type":"fatal","error":{"code":"…","category":"…","message_zh":"…","detail":"…"}}`
+- 停止：
+  - `{"type":"stop"}` → 引擎回 `{"type":"response","ok":true,…}`，随后走正常清理并退出 0。`Stop` 由管道服务端拦截，不进入 `Engine::send`。
+- 协议版本从 1 开始、**精确匹配**；任何线格式变化递增版本并同步 §18.11。管道协议不是 peer wire 版本，不得与 `p2pnet1`/`p2pjoin1`/`p2pack1` 混用。
+
+#### 18.3.3 服务端启动顺序
+
+1. 解析参数并校验路径；检查令牌已提升；拿单实例互斥量。
+2. 建管道服务端（DACL/标签/`PIPE_REJECT_REMOTE_CLIENTS`），等待 GUI 连接，最多 30 s。
+3. 完成 `Hello`/`HelloAck`；生成并发送 `instance_id`。
+4. 执行 **UAC 后 preflight**：令牌、`wintun.dll`、适配器名/残留、路由权限、日志目录可写、配置/数据目录可写。
+5. 失败 → 发 `fatal` 帧、best-effort 清理、退出 11；不自动重试。
+6. 成功 → 建 Tokio multi-thread runtime，`Engine::start(config, WintunProvider, options)`；启动即运行，不等待 `Start` 命令。
+7. 服务请求与事件；`stop`、管道断开或 GUI 进程退出 → `Engine::shutdown` → 清理 → 退出。
+
+#### 18.3.4 日志、诊断与写入边界
+
+- 日志固定 `<install>\logs\`：GUI 与引擎各自按启动写一个文件；文件名含时间与 PID；单文件 5 MiB、各保留最近 5 个；沿用 CLI `Redaction`。引擎日志以 GUI 调用者身份写盘（或显式 DACL 授予 GUI 用户读），保证中完整性 GUI 能读取；不授予其他本地用户。
+- 引擎只写启动参数传入的**用户配置文件**（peer 表、label、`reservations.toml`）和日志；绝不写 `ProgramData`、`HKLM`、系统目录或机器级配置。安装目录若落在受保护路径，安装器必须拒绝/警告，且引擎 preflight 要求日志目录对当前用户可写。运行中 GUI 不并发写同一配置；改配置必须先停止引擎。
+- GUI 只读引擎日志并提供“导出诊断包”：GUI 日志 + 引擎日志 + 脱敏配置 + 脱敏预留摘要 + 版本/OS 信息，打包为 zip 写入用户选择的位置。诊断包不含 INVITE/REPLY、`p2pjoin1:`/`p2pack1:`、nonce、密钥、公网 IP/端口。
+- IPC 只承载面向用户的 `Event`/`StatusSnapshot`/`UiError`，不传大段日志。
+
+### 18.4 可嵌入的 net-core API
+
+#### 18.4.1 嵌入边界
+
+- **运行时只归引擎**：Windows 上只有 `net-engine.exe` 链接 `net-core` 的运行时（`Engine`/actor/data plane/TUN）；它是唯一创建 Wintun、地址、路由的进程。
+- **GUI 只链配置面**：Tauri GUI 只链接 `net-core` 的纯配置 API（`config`/`config_init`/`config_store`/`credential`/`config_stage`），用于配置向导、校验/落盘、改显示名/删除配置，以及 §18.6 的“初始 `.1` 且 peers 为空”离线 `reserve`/`reserve ack`。GUI **不创建 TUN、不持有 `Engine`/`ActorHandle`、不起引擎运行时**。
+- **单写者**：引擎运行时只写 peer 表、label、`reservations.toml`；GUI 只在引擎停止时写 `config.toml` 或离线写 `reservations.toml`；两者不并发。
+- Tauri command 调用同步文件 I/O 时使用 `spawn_blocking`，不把文件 I/O 或 TUN 生命周期带进异步运行时。
+- GUI/Tauri command 与前端不出现 `quinn`/`p2p_sdk` 类型；只暴露 `net-core` 的领域类型与 `UiError`。
+- `control`（Unix socket）在实现时改为 `feature = "control-socket"` + `cfg(unix)` 双重门控，只由 `net-cli` 启用；Windows 引擎与 GUI 不启用。当前代码是 Unix-only 且未按 feature 门控，属于 W0 的改动。
+
+#### 18.4.2 最小表面
+
+新增 `net_core::embedded`（模块名暂定），最小表面：
+
+```rust
+pub struct Engine;              // 所有者，不可 Clone；拥有 TUN/data plane/actor/清理顺序
+pub struct EngineHandle;        // 可 Clone：send / snapshot / subscribe / request_shutdown
+pub struct EngineOptions;       // config_store、hostname、平台注入
+pub struct EngineSnapshot {     // status + event_seq + instance_id
+    pub status: StatusSnapshot,
+    pub event_seq: Seq,
+    pub instance_id: String,
+}
+pub struct SequencedEvent { pub seq: Seq, pub event: Event }
+pub struct CommandResult {      // 不含 events
+    pub error: Option<UiError>,
+    pub snapshot: Option<EngineSnapshot>,
+    pub invite_candidates: Option<Vec<InviteCandidate>>,
+    pub event_seq: Option<Seq>,
+}
+pub trait TunProvider: Send + 'static {
+    fn preflight(&self, config: &NetworkConfig) -> Result<(), NetError>;
+    fn open(&self, config: &NetworkConfig) -> Result<TunHandle, NetError>;
+}
+pub struct TunHandle {
+    pub source: Box<dyn PacketSource>,
+    pub sink: Arc<dyn PacketSink>,
+}
+pub trait ConfigStore: Send + Sync {
+    fn load_reservations(&self) -> Result<ReservationBook, NetError>;
+    fn write_reservations(&self, book: &ReservationBook) -> Result<(), NetError>;
+    fn write_peers(&self, peers: &[PeerConfig]) -> Result<(), NetError>;
+    fn config_path(&self) -> Option<&Path>;
+}
+```
+
+- `Engine::start(config, tun, options)` 是 async，返回 `Result<Engine, NetError>`；失败时清理已创建资源，不留半启动状态。
+- `Engine` 提供 `handle() -> EngineHandle`、`snapshot()`、`subscribe()`、`shutdown(self)`。
+- `EngineHandle::send(Command)` 只接受启动后的业务命令（`Pair`、`CreateNewInvite`、`Reserve`、`ReserveNew`、`ReserveAck`、`ReserveCancel`、`ReserveForget`、`RenamePeer`、`Disconnect`、`DisconnectAll`、`QueryInviteCandidates`、`QueryStatus`）；`Start`/`Stop` 返回稳定错误 `engine.lifecycle_command`。管道层的 `stop` 帧由服务端拦截并调用 `request_shutdown()`。
+- `shutdown(self)` 顺序：停 ingress → 停每个 peer task → drop `TunHandle`（删适配器/路由）→ actor shutdown → 发 `EngineState::Stopped` 并关闭事件流；幂等，重复调用安全。`Drop` 只做 best-effort 清理并告警，不承担正确性。
+- `TunProvider::preflight` 对应 §18.3.3 的 **UAC 之后**检查；GUI 侧的 UAC 前 preflight 仍在引擎进程外。`TunProvider::open` 负责平台设备生命周期；drop `TunHandle` 时删适配器与路由。Windows provider 不暴露裸 fd。
+- 错误沿用 `NetError::Tun`/`NetError::Route`，不新增平台专属错误类型。
+
+#### 18.4.3 事件序号、快照与对账
+
+- `Seq(u64)` 从 **1** 开始，0 保留为“尚无事件/快照基线”；递增用 `checked_add`，到顶不 wrap，发致命 `NetError::Internal("event sequence exhausted")` 并停引擎。线路上序列化为**十进制字符串**（Rust `u64`；JS 用 `BigInt`，Kotlin 用 `Long`）。
+- 单序号器在 actor 循环内：actor 先更新自身状态，再分配 `seq` 并广播；`snapshot()` 在 actor 内原子生成，因此 `(StatusSnapshot, event_seq)` 一致。
+- `subscribe() -> (EngineSnapshot, broadcast::Receiver<SequencedEvent>)`：actor 内先注册 receiver 再读快照，保证快照之后的事件 `seq > snapshot.event_seq`。
+- `CommandResult` 不含 events；命令产生的事件只出现在 `SequencedEvent` 流里。GUI 必须先订阅再发命令。
+- `Lagged` 或序号缺口：不重放、不补发；GUI 重新 `subscribe()`（或 `snapshot()`）拿新基线。`instance_id` 变化即视为新引擎，重置本地 `last_seq` 与一次性文本状态。
+- `event_seq`/`instance_id` 不落盘；CLI 的裸 `Event` 通道保留，内容、顺序、错误语义不变。
+
+#### 18.4.4 错误与文案
+
+`net-core` 提供：
+
+```rust
+pub struct UiError {
+    pub code: &'static str,        // 稳定契约，例如 "tun.permission"
+    pub category: &'static str,    // config/tun/route/pairing/transport/packet/engine/ipc/uac/data_dir
+    pub message_zh: String,        // 可直接显示
+    pub detail: Option<String>,    // 折叠展示；已脱敏
+}
+```
+
+- `NetError::ui()` 覆盖 core 错误；UAC 取消、IPC 握手/协议不匹配、preflight 失败、数据目录错误等由引擎/GUI 适配层构造同一形状。
+- 稳定码示例：`config.invalid`、`config.io`、`config.persist`、`config.reservation_store`、`tun.permission`、`tun.device_busy`、`tun.wintun_load`、`tun.address_not_ready`、`tun.mtu_mismatch`、`tun.io`、`route.conflict`、`pairing.rejected`、`pairing.no_active_session`、`pairing.already_connected`、`transport.no_direct_path`、`transport.reconnect_exhausted`、`engine.not_running`、`engine.not_elevated`、`engine.preflight_failed`、`engine.already_running`、`engine.runtime_fatal`、`engine.cleanup_incomplete`、`engine.lifecycle_command`、`ipc.pipe`、`ipc.handshake`、`ipc.protocol_mismatch`、`ipc.line_too_long`、`uac.cancelled`、`data_dir.invalid`、`data_dir.not_writable`。
+- `code` 是 API 契约，新增/改名要升管道协议版本；`message_zh` 可改文案不改 code；`detail` 必须沿用 `Redaction`，不泄露 INVITE/REPLY/凭证/nonce/密钥/公网地址。
+
+#### 18.4.5 平台裁剪与 Linux 不变
+
+- facade、`Command`、`Event`、`StatusSnapshot`、配置类型在所有平台可用；control socket 仅 Unix CLI。
+- Unix-only helper（`geteuid`/`SUDO_UID`、`/proc`、`getpwuid_r`、`st_mode`/`chown`、`/dev/urandom`）抽平台 shim；Windows 用系统 API 等价实现。`EngineOptions.hostname` 允许嵌入方直接传入主机名，core 不再强制读 `/proc`。
+- Linux `net-cli` 继续用现有 `TunDevice::open` + `spawn_data_plane` + `ActorHandle::spawn_persistent`；命令、事件、输出、退出码、配置格式、control socket、TUN/路由清理逐项不变。
+- 新增 `MockTunProvider`（内存 `PacketSource`/`PacketSink`），复用 `MockLink`/`io_mock` 与 `test-util` 下的 mock pairing backend；Linux CI 跑 facade 集成测试，不需要 TUN/提权。
+
+### 18.5 Wintun、地址、MTU 与路由
+
+#### 18.5.1 后端选型
+
+- 选 **Wintun**；只分发 wintun.net 的官方 **AMD64 已签名** `wintun.dll`，版本 **0.14.1**，SHA256 `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`（实现时以官方 ZIP 复核并写入构建校验）。不自行编译驱动、不修改 DLL、不把 Wintun/WireGuard 名称用于背书。
+- Rust 侧用 **`wintun-bindings` 0.7.x**（实现时锁定精确版本）管理 adapter/session/ring，用 **`windows-sys`** 的 IP Helper 调用地址/MTU/路由。**不使用 `tun` 0.7 的 Windows 后端**（它会经 `netsh` 配置地址、无路由 API、MTU 读写不可信、`open` 优先复用残留适配器）。
+- 不采用 WFP/ALE 拦截（它不提供 raw IP 包接口，不能替代 Wintun）；不复制 GPL-3.0 的 Clash Verge Rev 代码。只做 Wintun L3。
+- 安装包附带完整的 Prebuilt Binaries License 与第三方 notice；构建/打包时校验 DLL 的 SHA256，运行时用 `verify_binary_signature` 校验 Authenticode 签名者为 WireGuard LLC（若该 feature 不可用，则构建期校验为强制）。
+
+#### 18.5.2 适配器生命周期
+
+- 适配器名 = `config.tun_name`（1–15 字符，沿用 §8.3；Windows 用作 Wintun 名称与互斥量后缀）。
+- tunnel type 固定 `"P2PNet"`；**确定性 GUID** 由 `tun_name` 经固定 namespace 的 UUIDv5 派生，保证同一配置每次启动 NLA 稳定；不使用 `network.name`（它只是展示名）。
+- 启动先 `Adapter::open(tun_name)`，不直接 create，避免 Wintun 在重名时把别人的适配器改名为 “name 1/2…”：
+  1. 不存在 → `Adapter::create(name, "P2PNet", guid)`。
+  2. 存在且名称 + 确定性 GUID/tunnel type 匹配，且无活会话/无本进程互斥量持有者 → 视为上次崩溃残留，关闭/删除后重新创建。
+  3. 存在但无法确认属于本产品，或会话被占用 → `tun.device_busy`，不删除、不重命名他人适配器。
+  4. create 后校验实际名称/GUID；若 Wintun 仍发生重命名，删除刚创建的适配器并失败，不留下 “name 1”。
+- **绝不枚举并删除所有 Wintun 适配器**；WireGuard、Tailscale 等也在使用 Wintun。残留清理只按“名称 + 确定性 GUID + tunnel type”限定范围；无法确认时保守失败并给出人工清理指引。
+- 多实例：命名互斥量 `Global\p2p-net-<tun_name>`；拿不到锁退出码 12。不依赖“同一适配器多 session”的未验证语义。
+
+#### 18.5.3 地址、DAD、MTU 与路由
+
+适配器创建后、启动数据面前，按以下顺序配置：
+
+1. **地址**：`CreateUnicastIpAddressEntry`，`InterfaceLuid` = 适配器 LUID，`Address` = 本机虚拟 IP，`OnLinkPrefixLength = 24`，`DadTransmits = 0`（避免虚拟子网中约 3 秒的 DAD 空窗）。在 **5 s** 内轮询 `DadState` 到 `Preferred`；超时或失败 → `tun.address_not_ready` 并清理。
+2. **MTU**：`SetIpInterfaceEntry`（IPv4 family）写 `NlMtu = config.mtu`（默认 1160，范围 576–1160）；随后 `GetIpInterfaceEntry` **读回并断言精确相等**；不等 → `tun.mtu_mismatch` 并清理。不依赖 `tun` crate 的 MTU getter。
+3. **路由**：`CreateIpForwardEntry2` 只加 `10.77.0.0/24`：
+   - `DestinationPrefix = 10.77.0.0/24`
+   - `InterfaceLuid` = 适配器 LUID
+   - `NextHop = 0.0.0.0`（on-link）
+   - `Metric = 0`
+   - 若返回 `ERROR_OBJECT_ALREADY_EXISTS`，核对该前缀确实指向本适配器且 NextHop 为 `0.0.0.0`；一致视为成功，否则 `route.conflict`。
+4. **禁止**：创建/修改 `0.0.0.0/0`、`0.0.0.0/1`、`128.0.0.0/1`；删除/修改物理网卡默认路由；调用 `SetDNS`/`netsh ... dns`；修改全局路由策略。Windows 与 Linux 一样只承诺虚拟子网可达，默认路由和 DNS 保持原样。
+
+#### 18.5.4 数据面与清理
+
+- `AsyncSession`（ring capacity `0x400000`）直接适配现有 `PacketSource`/`PacketSink`：
+  - `read_packet`：`session.recv(&mut buf).await` → `Bytes`；缓冲至少 `config.mtu`。
+  - `write_packet`：`session.send(packet).await`；写失败按致命错误处理（与 Linux 写 TUN 失败一致）。
+- 不新增应用层头、不分片、不重组；一条 DATAGRAM 仍是一个完整 IPv4 包（§5.1）。
+- 清理顺序：停数据面 → `DeleteIpForwardEntry2` → 结束 Wintun session → 关闭/删除适配器（`Adapter::delete`/`WintunCloseAdapter`）→ 退出。不要对仍有未释放包的 session 强删适配器；不使用 `ForceCloseSessions=TRUE` 作为正常路径。
+- 路由/地址随适配器删除而消失；删除失败只记日志，不阻止退出，但要在下次启动按 §18.5.2 重新清理。
+
+#### 18.5.5 平台拆分与 CI
+
+- `net-core::tun` 拆为平台无关入口 + `tun/linux.rs` + `tun/windows.rs`；`sys` 同样按 `cfg` 拆分。Linux 路径逐项不变。
+- Windows CI 只做 `cargo check/clippy/build --target x86_64-pc-windows-msvc` 与不装驱动的单元测试；真实驱动安装、地址/DAD、MTU 读回、路由/DNS 不变、崩溃残留都必须在 Win10/11 真机验证（§18.11）。
+
+### 18.6 配置与数据目录
+
+#### 18.6.1 Schema 与默认值
+
+- Windows 原样复用 v0.1 `config.toml`：`[network] name/virtual_ip/prefix_len/mtu`、`[tun] name`、`[[peers]] ip/label`、可选 `[log] level`；**不新增 `[windows]` 或任何平台段**，解析/校验/默认值共用同一份代码。
+- 默认值一致：网络名 `p2p`、本机 `.1`、TUN `p2pnet0`、MTU 1160、前缀 /24、peer 上限 8。
+- 配置文件中没有路径字段；数据目录、日志目录不写入 TOML。配置文件 UTF-8 无 BOM；带 BOM 按解析错误拒绝；CRLF 由 TOML 解析器接受。
+- `label` 允许 Unicode，仍只作本机显示/寻址；hostname 由 Windows 系统 API 提供，统一走 `sanitize_display_name`（trim、拒绝空/控制字符、截断 64 字符），只作显示。
+
+#### 18.6.2 数据目录与路径提供者
+
+- 首次启动由 GUI 让用户选择数据目录；默认 **`<install>\data`**，可改。
+- 选择结果写 `HKCU\Software\p2p-net\DataDir`（REG_SZ，当前用户、单值）；GUI 读写，引擎不读 HKCU。
+- 目录校验：绝对路径、非盘符根、非 UNC、非 reparse point、可创建/可写（试写临时文件后删除）；不通过则留在选择页并提示。若指针存在但目录缺失/不可写，显示“数据目录不可用”并要求重新选择；**不静默回退**到默认目录。
+- 扁平布局：`<data>\config.toml`、`<data>\reservations.toml`；v0.2 无 identity/证书/密钥文件。日志固定 `<install>\logs`，不随数据目录走。
+- 引擎只接收启动参数传入的**绝对路径**；不猜默认、不读 HKCU、拒绝 UNC/reparse；路径支持空格与中文。
+
+#### 18.6.3 写者、权限与原子性
+
+- 同一时刻单写者：
+  - 引擎运行时写 peer 表、label、`reservations.toml`；GUI 不并发写。
+  - 引擎停止后 GUI 写 `config.toml`（config init、改显示名、删除配置）或离线写 `reservations.toml`。
+- 离线 `reserve`/`reserve ack` 仅允许**本机为初始 `.1` 且 peers 为空**（§18.6.5）；其余节点/已有 peer 必须引擎运行。
+- 原子写：同目录临时文件 → 解析/校验 → rename；拒绝跟随 reparse point/symlink；校验父目录属主。
+- Windows 文件权限等价 Linux 0600：仅当前用户 + `SYSTEM` 可读写；提权引擎创建/改写后的文件必须仍可被中完整性 GUI 读写。具体用显式 DACL/完整性标签还是验证继承，属【未验证】，由 §18.11 真机覆盖。
+- 引擎写用户文件时以 **GUI 调用者身份**写盘（`ImpersonateNamedPipeClient` + `RevertToSelf`），覆盖 over-the-shoulder 场景；impersonation 失败即失败，不回退到管理员身份。具体校验/失败语义归实现票。
+
+#### 18.6.4 互操作与持久化边界
+
+- 所有平台统一一种连接方式：配置阶段 `p2pjoin1:` / `p2pack1:`，连接阶段 `p2pnet1:` 信封内的 SDK `INVITE`/`REPLY`。文本均为 ASCII/base64url，Windows 与 Linux 直接互粘、无转换。
+- Windows v0.2 与 Linux v0.1.0 必须可互相配对：前提是 `p2pnet1` 信封、控制消息线格式与数据面 v1（原始 IPv4 DATAGRAM）不变，`p2p-sdk` 保持与 Linux v0.1.0 相同的 rev（当前 `e2f5cfb`）。
+- GUI 新增的 `snapshot + event_seq`、管道 IPC 只在本机，不改变对端 wire；管道 `protocol_version` 不是 peer wire 版本。
+- **落盘只有**：`config.toml`（本机地址、地址簿/label、`[log]`）、`reservations.toml`（`Offered`/`Acknowledged`/`Released`、nonce、epoch、`pending_broadcast`）、日志。
+- **明确不落盘**：SDK 身份/证书、会话 ID、信任关系、`event_seq`、`instance_id`、`p2pnet1:`/`p2pjoin1:`/`p2pack1:` 文本、TUN/路由状态。引擎/GUI 崩溃、机器重启后：地址簿与预留保留；会话必须重新 `invite`/`join`；不自动重连、不自动恢复、不假装已连接。
+- `reservations.toml` 损坏/不可读时 fail-closed：报错并阻止新地址分配，不按空预留继续；GUI 显示可操作错误，不自动删除。
+
+#### 18.6.5 初始 `.1` 的离线预留
+
+- 引擎停止时，GUI 允许 `config init`（创建 `.1` / 粘 `p2pjoin1:` 加入）、改显示名、删除配置；以及**仅当本机为初始 `.1` 且 peers 为空**时离线 `reserve`/`reserve ack`（普通权限、无 UAC，写 `pending_broadcast`）。
+- 其余节点或已有 peer：`reserve`/`ack`、生成连接 INVITE 一律要求引擎运行。离线预留成功后，连接 INVITE 仍需启动引擎后生成。
+- 启动后补播 `pending_broadcast`，线格式与 Linux 相同；冲突按 fail-closed 处理并要求显式 `reserve cancel`。
+
+### 18.7 UI 状态机、页面与防呆
+
+#### 18.7.1 总则
+
+- **一条全局状态机 + peer 行内子状态**；状态不可跳过；每个状态只暴露一个主操作，其余隐藏或禁用并给理由。选择页（如角色二选一）是显式互斥选项，不设默认。
+- 不用数字菜单；所有选择显式、无默认项；破坏性操作（断开、停止、退出、删除配置、删除预留）二次确认。
+- 页面拓扑：单一主控台 + 全屏接管（数据目录选择、配置向导、添加成员/配对、修改配置、引擎错误、恢复）。不设侧栏/标签栏；诊断是覆盖层，不单独占一级页面。
+- 运行中的主操作是“添加成员”，不是“断开”；“断开全部”只关会话，“停止网络”才清理 TUN/路由。停止网络在任何运行子状态都可作为次操作。
+- 取消/返回：向导按步返回或二次确认丢弃；配对取消回主控台并保留预留；Windows 关闭窗口按 §18.2.4。
+- 一次性文本（`p2pjoin1:`、`p2pack1:`、连接 INVITE、REPLY）只在生成时显示一次；快照不包含它们。
+
+#### 18.7.2 全局状态
+
+| 状态 | 进入条件 | 主操作 | 次操作 | 禁用/隐藏理由与落点 |
+| --- | --- | --- | --- | --- |
+| 首次启动 · 选择数据目录 | HKCU 指针缺失/无效 | 使用此目录（显式确认） | 浏览…；退出 | 配置/启动：先确认数据目录；取消则退出应用 |
+| 未配置 | 无 `config.toml` | 开始配置 | 诊断（只读） | 启动网络：尚未配置；添加成员：尚未配置 |
+| 配置向导 · 选择角色 | 进入向导 | 创建网络 / 加入网络（两个显式选项，无默认） | 取消 | 这是唯一角色选择点；“预留”不是第三种配置角色 |
+| 配置向导 · 字段/确认/回执 | 已选角色 | 继续 / 完成配置 | 返回；取消 | 未完成前不能启动；回执只显示一次 |
+| 已配置 · 未启动 | config 存在，引擎停止 | 启动网络 | 修改配置；删除配置（二次确认）；初始 `.1` 且无 peer 时可“添加成员（离线预留）” | 其它“添加成员”：需先启动引擎；运行中不允许改配置 |
+| 启动中 · 等待 UAC | UAC 系统弹窗 | 在系统弹窗选择“允许”（应用不能代点） | 在系统弹窗选择“取消” | 其它操作：等待系统授权 |
+| 需要管理员授权 | UAC 取消/提权失败 | 重新请求授权 | 查看原因；返回主控台 | 配置不变；不写管理员配置 |
+| 启动中 | 引擎 preflight/创建 TUN | — | — | 所有操作：启动中；失败进入“引擎错误”，不回退到“已配置”假装没发生 |
+| 运行中 · 无成员 | 引擎/TUN 就绪，无 peer 会话 | 添加成员 | 停止网络（二次确认）；诊断 | 断开全部：没有会话 |
+| 运行中 · 已连接 N | ≥1 条已认证链路 | 添加成员 | 断开全部（二次确认）；停止网络（二次确认）；诊断 | — |
+| 运行中 · 部分重连 | 有 Connected，也有 Reconnecting/Failed | 添加成员 | 断开全部；停止网络；诊断 | 单个 peer 失败不把全局判死 |
+| 重连中（全部） | 所有会话 Reconnecting | — | 停止网络；断开此成员；诊断 | 添加成员：当前无已连接会话，先等待或停止；重连窗口到期后转 Failed |
+| 成员失败/离线 | 至少一个 Failed/Closed，且无 Connected/Reconnecting | 重新配对首个失败成员 | 停止网络；断开全部；诊断 | 添加成员：先处理失败成员或使用行内重新配对；正常离开不伪造失败 |
+| 引擎错误 | 引擎崩溃/失联/preflight 失败 | 查看详情 | 重启引擎（再次 UAC）；退出 | 添加成员/停止：引擎不可用；不自动重拉 |
+| 停止中 | 清理 TUN/路由/会话 | — | — | 所有操作：停止中 |
+| 已退出 | 窗口关闭且引擎退出 | （重新打开应用） | — | 不提供托盘/后台入口 |
+
+#### 18.7.3 peer 行内子状态
+
+| 子状态 | 显示 | 行内操作 | 说明 |
+| --- | --- | --- | --- |
+| `Idle` | 未连接 | 重新配对 | 已配置但无活动会话 |
+| `Pairing` | 配对中 | 取消配对 | 取消保留预留；不是裸 `disconnect` 候选 |
+| `Connecting` | 连接中 | 取消配对 | 不伪造“已连接” |
+| `Connected` | 已连接 + RTT/收发/丢弃统计 | 断开此成员（二次确认） | 不影响其他 peer |
+| `Reconnecting` | 重连中 | 断开此成员（二次确认） | 约 30 s 检出；60 s 窗口到期转 Failed |
+| `Failed` | 失败 + `last_failure` | 重新配对 | 需要手动重新配对；地址/预留不变 |
+| `Closed` | 对端已离开/已关闭 | 重新配对 | `GoingAway` 显示“对端已离开”，不伪造失败 |
+
+- 单个 peer 的 Reconnecting/Failed 只影响该行；全局只在没有 Connected/Reconnecting 时进入“重连中/成员失败”。
+- 选择显式：即使只有一个 peer/预留，也必须点选，不设默认。
+
+#### 18.7.4 配置向导
+
+- 角色二选一：**创建网络**（成为 `.1`）或**加入网络**（粘贴 `p2pjoin1:`）；无默认。
+- 创建字段：网络名（必填，默认 `p2p`、可改）、本机显示名（可选）；本机地址只读 `10.77.0.1`；MTU/TUN/路径在“高级”折叠只读（沿用默认 1160/`p2pnet0`）。
+- 加入字段：`p2pjoin1:` 凭证；校验前缀/长度/网络/子网/nonce/roster，本机地址由凭证决定，不自行推导；成功后显示 `p2pack1:` 回执，提示“发回邀请方”，回执只显示一次。
+- 完成配置按现有 core `config init` 语义写配置（以及 core 要求一并写出的预留文件）；**不自动启动、不建立连接、不信任**。
+
+#### 18.7.5 添加成员与配对
+
+入口：主控台“添加成员” → 选择方式（**邀请新成员** / **粘贴连接邀请**，二选一，无默认；“高级：手动配对”是逃生口，不替代主流程）。
+
+邀请方：
+
+1. 选择一条活跃本地预留，或新建预留；即使只有一条也必须显式点选。
+2. 新建预留：引擎运行时走 `Reserve`/`ReserveNew`；初始 `.1` 且无 peer 时可在引擎停止时走纯配置面 `reserve_offline`（普通权限、无 UAC）。
+3. 显示 `p2pjoin1:` 凭证（一次性）；等待对方回传 `p2pack1:`。
+4. 粘贴回执 → `ReserveAck`；回执地址必须属于所选预留，否则拒绝，不静默覆盖。
+5. 显示连接 INVITE（一次性）；等待 REPLY；可对同一预留“重新生成邀请”，不重新分配地址。
+6. 粘贴 REPLY → `Pair`/`SubmitReply` → 连接中 → 成功进入 Connected；失败进入该 peer 的 Failed 行。
+
+加入方：
+
+1. 粘贴连接 INVITE；本机地址已在配置阶段固定，不匹配时提示邀请方用同一预留地址重新生成，不改本机地址。
+2. 生成 REPLY（一次性）并发送；等待对方确认；无应用层超时，用户可取消。
+
+- 取消配对**保留预留**；重新配对可复用同一地址。
+- 比较码跟随现有 core/CLI 行为自动确认，不要求人工比对，不显示 6 位码；比较码只在诊断可见。
+- 插件/WebView 重建后，一次性文本无法从快照恢复；按类型提供“重新生成连接邀请 / 重新粘贴连接邀请 / 取消预留并重新邀请 / 重新粘贴凭证”，或返回主控台。未提交的输入框内容如实标为丢失。
+
+#### 18.7.6 修改/删除配置与诊断
+
+- `已配置 · 未启动` 提供“修改配置”：v1 只改本机显示名（不是身份），其他字段只读；保存写 `config.toml`。运行中不允许改配置，需先停止网络。
+- “删除配置”二次确认后删除 `config.toml`，回到未配置；`reservations.toml` **不自动删除**，对话框明确说明，清理入口放在诊断覆盖层（二次确认）。删除不触碰日志。
+- 诊断覆盖层：引擎状态、peer 状态/统计/丢弃计数、有效 MTU、`event_seq`、`instance_id`、版本、数据/日志路径、导出诊断包、清理遗留预留文件。错误详情与敏感文本沿用 CLI 脱敏；不显示 INVITE/REPLY/凭证/nonce。
+
+#### 18.7.7 关闭、托盘与通知（017 决策）
+
+- **无托盘常驻**：v0.2 不提供托盘图标、托盘菜单、最小化到托盘或后台运行。
+- **关闭 = 二次确认后停止并退出引擎**：运行中/重连中/成员失败时，关闭窗口弹出“停止网络并退出？将断开所有成员、删除虚拟网卡与路由。”；确认后发 `stop`、等待引擎退出、再退出 GUI；取消则保持运行。已停止/未配置时直接退出；向导有未提交输入时二次确认丢弃。
+- **v0.2 不做开机自启/自动连接**：不写 Run 键、启动文件夹或计划任务；不做自动重连网络。
+- v0.2 不使用系统 toast/托盘气泡作为状态通道；连接、断开、失败都在应用内呈现。系统 toast 至多作为后续独立增强，不作为状态机或验收的一部分。
+- 单实例：第二个 GUI 只聚焦已有窗口；窗口恢复不重新拉起引擎。
+
+#### 18.7.8 重建、恢复与引擎生命周期
+
+- Tauri WebView 重载而 GUI 进程仍在：引擎仍在；重新 `subscribe()` 拿快照+事件流，按 `event_seq` 对账；缺口则重新订阅。若 GUI 进程崩溃：引擎按管道断开/GUI 进程退出路径清理并退出；重新打开应用后应为“已配置 · 未启动”，下次启动重新 UAC 并清理残留适配器。
+- 恢复先进入“恢复中”，对账完成前禁用操作；`instance_id` 变化视为新引擎，重置基线。
+- 快照恢复引擎/成员/预留状态，但**不恢复一次性文本**；恢复完成后回到主控台或提供 §18.7.5 的再生成动作。
+- v1 不支持 GUI 重新附着到仍存活的引擎；若引擎尚在退出，按 §18.2.3 提示稍候。
+
+### 18.8 打包、安装与卸载
+
+#### 18.8.1 安装器形态
+
+- 只产出 **NSIS 单 `setup.exe`**（Tauri 2 bundler）；不出 MSI、不出 ARM64、不出便携 zip。目标 x86_64、Windows 10/11。
+- `installMode: "currentUser"`：安装不需要管理员；Wintun 仍在运行时由 UAC 引擎创建，安装器不碰 TUN。
+- **全新安装不预填默认路径**：目录页必须由用户显式选择/输入；离开时校验非空、非盘符根、非 UNC、可写（试写临时文件），不通过则留在页面并提示；取消安装不改动系统。
+- 升级/覆盖安装预填用户上次选择的路径（Tauri 注册表记录），允许修改；已有安装走 Tauri 的“重装/卸载”页面，不静默覆盖。
+- 实现基于上游 NSIS 模板小改：空默认路径 + 目录页 leave 校验 + 引擎运行检查 hook；记录上游版本，Tauri 升级时复核。NSIS 空目录页的具体表现标【未验证】。
+- 路径支持空格/中文（NSIS Unicode）；不做机器级安装；不写 `ProgramData`、`HKLM` 或机器级配置；受保护的安装路径由安装器拒绝/警告。
+
+#### 18.8.2 WebView2
+
+- `webviewInstallMode: downloadBootstrapper`（默认）：缺失时联网下载并由微软安装 Evergreen Runtime；Win11 自带，部分 Win10 需补。
+- 这是明确接受的系统级例外；不采用 `fixedRuntime`（约 +180 MB、自行承担补丁）、`offlineInstaller`（约 +127 MB）或 `skip`。
+- 干净 Win10 缺 WebView2 时联网安装；离线失败必须给出明确错误与手动安装指引，不能静默失败。
+- 安装器语言 `SimpChinese` + `English`，按系统语言自动选择；显示 GPL-2.0 许可证页与 Wintun Prebuilt Binaries License。
+
+#### 18.8.3 引擎、Wintun 与文件布局
+
+- Tauri sidecar 安装时去掉 target triple，`net-engine.exe` 与 `p2p-net.exe` 同目录（用户选择的安装目录）。
+- `wintun.dll`、`wintun-LICENSE.txt` 与 notice 放同一安装目录，由安装器/卸载器管理；引擎用完整路径 `LoadLibraryExW` 加载，`SetDefaultDllDirectories` 仅作兜底；不写 `System32`、不放临时目录、不依赖 `PATH`/CWD。
+- 首次创建适配器时 Wintun 把已签名内核驱动装进 Windows DriverStore（安装过程短暂使用临时目录解包）；这是 Windows TUN 的必需系统落点，不是应用文件乱放。
+- 许可证：项目 GPL-2.0-only；随包附带 Wintun Prebuilt Binaries License 全文与第三方 notice；Tailscale 的 BSD-3 参考如复制代码需保留版权/许可 notice；不复制 GPL-3.0 代码。
+- 不安装常驻服务、不建计划任务；驱动/适配器生命周期跟随引擎。
+
+#### 18.8.4 安装/升级/卸载时的引擎运行
+
+- 在 `NSIS_HOOK_PREINSTALL` / `NSIS_HOOK_PREUNINSTALL` 追加 `CheckIfAppIsRunning "$INSTDIR\net-engine.exe"`。
+- 引擎运行时**不强杀**（提权进程，per-user 安装器无权限）；提示“请先在 p2p-net 中停止网络，等待引擎退出后重试”，然后中止安装/卸载。
+- GUI 在运行时允许 Restart Manager 关闭（同用户、可关闭），或提示用户关闭。
+- 升级手动下载新 setup、同目录覆盖；不做自动更新/静默更新。
+
+#### 18.8.5 卸载与彻底清理
+
+- 默认保留用户配置/数据目录；应用目录与 `logs` 删除。
+- 卸载提供**默认勾选的“彻底清理（需要管理员）”**，触发一次 UAC。清理由安装器调用 `net-engine.exe --cleanup --tun-name <name>` 执行（`--cleanup` 不建管道、不启动数据面，只做适配器/驱动清理）：
+  1. 确认引擎未运行；运行中则中止并提示。
+  2. 只删除 p2p-net 自己的适配器（按 `tun_name` + 确定性 GUID/tunnel type 限定）。
+  3. 若系统没有其他 Wintun 适配器，调用 Wintun 驱动卸载 API（如 `WintunDeleteDriver`）移除驱动包。
+  4. 有其他 Wintun 用户（WireGuard/Tailscale 等）或删除失败 → 只删自己的适配器、保留共享驱动并明确提示；绝不 force 删除别人的驱动。
+  5. 删除应用目录与日志；配置/数据目录保留。
+- 用户取消 UAC：仍删除应用文件，驱动/适配器保留，卸载器说明如何手动清理（设备管理器 / `pnputil`）；不假装已清干净。
+- 残留适配器：正常停止时引擎已删除；崩溃残留按 §18.5.2 在下次引擎启动时限定清理；彻底清理覆盖卸载场景。
+- 不删除 `HKCU\Software\p2p-net\DataDir` 与数据目录；若数据目录位于安装目录内（默认 `<install>\data`），卸载器必须跳过该子目录，不随应用目录删除。彻底删除数据需用户手动删目录（卸载器说明路径）。
+
+#### 18.8.6 代码签名与发布物
+
+- v0.2 **不签名**：发布页明确 SmartScreen“未知发布者”警告，提供 `SHA256SUMS` 与校验命令；不自签名冒充可信。
+- 构建配置保留 `signCommand`/证书入口；将来拿到证书时，Tauri 会同时签主程序与 sidecar（覆盖 `net-engine.exe`）；UAC 发布者名称依赖引擎签名。
+- Release 资产：`p2p-net-v0.2.0-windows-x64-setup.exe`（CI 从 Tauri 默认名重命名）+ `SHA256SUMS` + 简短发布说明；版本号以 §18.9 为准。
+- 不做自动更新/内置升级器。
+
+### 18.9 版本路线与文档（019 决策）
+
+- **版本**：Windows GUI = **v0.2.0**；Android = **v0.3.0**；桌面 TUI 后置，不排入 v0.2/v0.3 的交付承诺；Linux CLI 保持 v0.1.x。
+- 版本号是**产品/发布**版本，不要求所有 crate 同步；Linux CLI 的 `--version` 不得因 Windows v0.2 构建而宣称 Linux v0.2。实现时明确各 crate 版本与发布资产的对应关系。
+- **规格阶段不宣称已实现**：在本节的真机验收写入 `docs/STATUS.md` 前，所有平台表只能写“规格已定，未实现/计划中”，不得写“支持/可用/已发布”，不得提供 Windows 下载或安装命令。
+- 文档改动清单：
+
+| 文档 | 必须怎么改 | 禁止 |
+| --- | --- | --- |
+| `docs/SPEC.md` | 标题/状态改为“v0.1 已发布 + v0.2 规格”；新增本节；§4.1 布局、§12.1 边界、§14 路线、§16 风险、§17 交付约定同步 | 把 §18 写成已实现；删改 v0.1 行为 |
+| `README.md` | 状态横幅、项目简介的界面路线、平台与路线表改为 v0.2 Windows 规划、v0.3 Android、TUI 后置 | 提供 Windows 下载/安装命令；宣称可用 |
+| `docs/ARCHITECTURE.md` | 平台路线、结构（net-engine/gui）、不变量（普通权限 GUI + 提权引擎、无服务/托盘、不接管默认路由） | 宣称 Windows 已验证 |
+| `docs/STATUS.md` | 新增“Windows v0.2 GUI 规格（仅规格，未实现）”条目；列出未验证项与验收归属 | 写“Windows 可用/已发布” |
+| `AGENTS.md` | v0.2 Windows GUI 的入口与不变量；保留 v0.1 CLI 不变量 | 把 GUI 写成已交付 |
+| `docs/ARTIFACTS.md` | 平台矩阵加“v0.2 Windows（规划，未构建）”说明与预期资产名 | 生成/命名未构建的资产为已发布 |
+
+- Tag/Release 只在实现完成且 §18.11 真机验收通过后创建 `v0.2.0`；资产名按 §18.8.6。文档先行只记录计划，不提前打 tag。
+
+### 18.10 实现布局与里程碑
+
+实现票在规格锁定后进入 `p2p-net/issues/`，按以下顺序拆分；每张票必须保持 Linux 现有测试全绿。
+
+| 里程碑 | 内容 | 退出条件 |
+| --- | --- | --- |
+| W0 | `net-core` 平台拆分、`embedded` facade、`MockTunProvider`、序号/快照/订阅、`UiError`；`control-socket` 门控；Linux CLI 不回归 | Linux `fmt/clippy/test --workspace` 全绿；facade 单测与 mock 集成测试通过 |
+| W1 | `WintunProvider`：DLL 加载、适配器 open-first/清理、地址/DAD/MTU/路由、`TunHandle` 清理；Windows 目标编译 | Windows CI 编译/clippy；纯数据结构单测；真机驱动/地址/路由归 W5 |
+| W2 | `net-engine`：启动参数、互斥量、命名管道/DACL/标签、Hello/帧、preflight、生命周期、日志 | Windows CI 管道/互斥量/帧测试（无需提权）；Linux 不构建或 target-gated |
+| W3 | Tauri GUI：数据目录、配置 API、状态机/页面、UAC 拉起、诊断、关闭流程；mock 引擎测试 | 前端/状态机测试；Windows 构建；UAC/真机归 W5 |
+| W4 | NSIS 打包：setup.exe、路径页、WebView2、sidecar/wintun 布局、安装/卸载 hook、SHA256 | Windows CI bundle + 安装/卸载 smoke；未签名产物校验 |
+| W5 | Win10/11 x64 ↔ Linux v0.1.0 真机验收；记录 `docs/STATUS.md` | §18.11 全部必测项通过；未执行项明确“未验证” |
+
+- W1/W2 可在 W0 后并行；W3 依赖 W0 与 mock 引擎；W4 依赖 W2/W3；W5 最后。
+- 不得用 Linux CI/netns/loopback/mock 代替 W5；W5 的每一步只在真实 Win10/11 主机执行。
+
+### 18.11 验收门槛
+
+#### 18.11.1 自动化门禁（开发门禁，不是验收）
+
+- Linux：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；v0.1 既有用例不得回归。
+- Windows CI（`windows-latest`，无需提权）：`cargo check/clippy/test`；`cargo build --target x86_64-pc-windows-msvc`；管道帧/握手/超长行/断开用 `tokio::io::duplex`；命名管道创建/连接/ACL/断连、命名互斥量、参数解析、引擎 + mock 数据面的进程级集成；Tauri bundle、NSIS 安装/卸载 smoke、sidecar 与 `wintun.dll` 布局、未签名产物校验、SHA256 生成。
+- 自动化门禁不安装真实 Wintun 驱动、不触发 UAC、不验证默认路由/DNS；这些只能在真机验收。
+- **CI、netns、loopback、虚拟机、WSL、模拟器与 mock 一律不能冒充下面的真机验收。**
+
+#### 18.11.2 真机验收矩阵（Windows 子集）
+
+环境：**真实 Windows 10（22H2/19045）x64 与真实 Windows 11 x64 各一台，配真实 Linux x86_64 主机与已发布的 v0.1.0 二进制**；不使用虚拟机/WSL。至少一条 LAN 路径、一条家庭 NAT 路径；两个方向的角色互换都要测。
+
+每个 Windows 版本都必须通过下列核心项：
+
+1. **安装与首次启动**：全新安装强制手选路径；空格/中文路径可用；不可写路径被拒；升级预填上次路径；首次启动选择数据目录并写入 HKCU；未选择前不能配置/启动。
+2. **配置互操作**：Windows 创建 / Linux 加入，以及 Linux 创建 / Windows 加入；`p2pjoin1:`→`p2pack1:`→`INVITE`→`REPLY` 全链路；ping、TCP、UDP 双向通。
+3. **跨平台预留**：Windows `reserve` → Linux `config init` 加入 → 回执 → Windows `reserve ack` → 连接；反向同样。
+4. **文件互通**：Windows 写出的 `config.toml` 被 Linux `p2p-net config check` 读取，反向同样；`reservations.toml` 通过实际预留/引擎读取流程验证可解析（CLI 若无直接检查命令，不伪造检查入口）；默认值一致；只按“可解析、不承诺迁移”记录。
+5. **编码与路径**：数据目录含空格/中文；`label` 含中文；Windows hostname 在 Linux `peers` 中按同一规则显示；带 BOM 的配置被拒绝，GUI 写出无 BOM，CRLF 可解析。
+6. **文件权限**：提权引擎写过的文件停止后中完整性 GUI 仍可读写；其他本地用户不可读写（ACL 等价 0600）。
+7. **初始 `.1` 离线预留**：无 peer 时引擎停止也能 `reserve`/`ack`；启动后补播成功。
+8. **UAC 与 preflight**：取消 UAC 回到“需要管理员授权”且配置不变；引擎 preflight 失败给出明确原因；UAC 后失败不自动重试。
+9. **停止/退出清理**：正常停止、关闭窗口确认后，Wintun 适配器与 `10.77.0.0/24` 路由消失；默认路由与 DNS 前后不变；物理网络不受影响。
+10. **崩溃与残留**：引擎 `taskkill /F` 后 GUI 显示“引擎错误”；GUI 崩溃后引擎应随管道断开清理，重新打开应用显示“已配置 · 未启动”；下次启动按限定范围清理残留适配器；地址簿与预留保留，会话必须重新配对。
+11. **MTU 与包路径**：`GetIpInterfaceEntry` 读回 MTU 1160；大于有效 MTU 的包被丢弃/按 ICMP 处理，不崩溃、不黑洞；TCP/UDP 实际可用。
+12. **重连边界**：拔网/对端崩溃约 30 s 进入 `Reconnecting`；60 s 窗口到期进入 `Failed`；手动重新配对后恢复；优雅退出秒级自动离线。
+13. **单实例**：第二个 GUI 只聚焦已有窗口；引擎退出期间再次启动提示“正在退出”，不连接/不强杀。
+14. **无直连路径**：防火墙阻断时明确 `NoDirectPath`，无中继/TURN/代理回退。
+15. **关闭行为**：运行中关闭 → 二次确认；取消保持运行；确认停止引擎并退出；已停止关闭直接退出；无托盘、无开机自启、无后台常驻。
+16. **诊断脱敏**：导出诊断包可打开；不含 INVITE/REPLY/凭证/nonce/密钥/公网地址；日志与 UI 文案一致脱敏。
+
+安装/卸载项（两个 Windows 版本都要做）：
+
+17. 引擎运行时安装/卸载被拒并提示；GUI 运行时可被关闭或提示。
+18. 彻底清理：只有 p2p-net 适配器时删驱动；有其他 Wintun 适配器时保留共享驱动；删除失败明确提示；取消 UAC 后应用文件删除、驱动/适配器保留并说明手动清理。
+19. 干净 Win10 缺 WebView2 时联网安装；离线失败提示与文档一致。
+20. 未签名 SmartScreen 提示与发布页/文档一致；`SHA256SUMS` 校验通过。
+21. **Windows 防火墙**：首次启动引擎时记录防火墙提示/规则行为；允许后 LAN 直连可用，阻止时明确失败/降级，不静默。
+
+- 每个 Windows 版本都要覆盖 1–18、20–21；第 19 项在干净 Win10 上必做（Win11 预装 WebView2，记录即可）。NAT 至少每个版本一次；LAN 与 NAT 的角色方向都要覆盖。
+- 记录：日期、Windows build、硬件/网络类型、命令、脱敏日志、结果；写入 `docs/STATUS.md`。未执行项不得勾选；部分通过写“部分通过”。
+- 通过 = 上述必测项全部有真机证据；未通过项明确列出，不得用“自动化已覆盖”替代。
+
+#### 18.11.3 不属于验收
+
+- Android v0.3、macOS、Windows CLI/TUI、Wi-Fi↔蜂窝切换、Always-on VPN、自动更新、ARM64、MSI、便携包。
+- 性能/吞吐基准（只记录观察值，不作为 v0.2 门槛）。
+
+### 18.12 未验证项
+
+以下全部【未验证】，由 §18.11 真机验收覆盖；在写入 `docs/STATUS.md` 前不得对用户宣称可用。
+
+| 项 | 风险/说明 | 验证点 |
+| --- | --- | --- |
+| `p2p-sdk` 的 Windows 构建与 UDP/QUIC 行为 | SDK 主要在 Linux 验证；Windows socket/网络行为未确认 | Windows CI 编译 + 真机配对/数据面 |
+| Wintun 首次加载与驱动安装 | 驱动安装需要管理员/SYSTEM；已装驱动后是否仍需提升未确认 | Win10/11 干净机，非提升 vs 提升各跑一次，记录错误码 |
+| 适配器 open-first/残留清理 | 崩溃后适配器残留；GUID/tunnel type 能否可靠识别“自己的”适配器 | `taskkill /F` 后重启；检查 `Get-NetAdapter`/Wintun 设备；确认不删他人适配器 |
+| 确定性 GUID 与 NLA | 是否避免重复“网络位置”/防火墙配置文件漂移 | 重复启动观察 NLA；不同 `tun_name` 是否不同 GUID |
+| 地址与 DAD | `DadTransmits=0`/optimistic DAD 的实际可用时间 | 创建地址后轮询 `DadState`；记录到 Preferred 的耗时 |
+| MTU 1160 实际生效 | `tun` crate 注释与 `SetIpInterfaceEntry` 实现冲突 | `GetIpInterfaceEntry` 读回；`netsh interface ipv4 show subinterfaces`；TCP MSS |
+| 只加 /24 路由 | 默认路由/DNS/物理网卡不受影响；NLA/防火墙是否变化 | `route print`/`Get-NetRoute`、`Get-DnsClientServerAddress` 前后对比 |
+| 多实例与 Wintun 重命名 | 互斥量、open-first、create 冲突时的行为 | 同时启动两个引擎；检查退出码、适配器名、`DeviceBusy` |
+| Windows 防火墙/NLA | 引擎 UDP 监听是否触发防火墙提示/规则；新增适配器是否触发“网络位置”变化 | 首次启动记录提示/规则；允许/阻止两种路径；观察 NLA |
+| UAC 拉起 | `ShellExecuteExW` 的进程句柄等待权限、`ERROR_CANCELLED` 实际错误码 | 取消/允许各跑一次；记录 `GetLastError` 与退出码 |
+| over-the-shoulder 提升 | 标准用户 + 管理员凭据时 DACL/SID/会话/写盘 impersonation | 标准用户账户实测；确认 GUI 能读写、其他用户不能 |
+| 命名管道安全 | 强制标签 Medium、tokio 命名管道对安全属性/`PIPE_REJECT_REMOTE_CLIENTS` 的支持 | 中完整性 GUI 连接高完整性引擎；非授权进程连接被拒 |
+| WebView2 | 干净 Win10 缺失时的 downloadBootstrapper；离线失败 | 卸载 WebView2 后跑安装器；断网安装 |
+| NSIS 空目录页 | 空默认路径 + leave 校验 + 引擎运行 hook 的实际表现 | 全新安装/升级/卸载各跑一次；空格/中文/不可写路径 |
+| 卸载彻底清理 | 只删自己的适配器；共享驱动保留；取消 UAC 的行为 | 有/无其他 Wintun 适配器两种环境；取消 UAC |
+| 文件 ACL/完整性 | 提权引擎写过的文件能否被中完整性 GUI 读写 | 停止后 GUI 修改显示名/删除配置；另一本地用户读取被拒 |
+| GUI/引擎崩溃检测 | 管道断开/GUI 进程句柄能否可靠触发清理 | GUI 崩溃、引擎崩溃、`taskkill /F` 各一次 |
+| WebView 重载恢复 | `snapshot + event_seq` 对账、一次性文本丢失提示 | 重载 WebView；检查恢复动作与 seq 缺口 |
+| Tauri sidecar/单实例 | sidecar 路径解析、单实例插件、Windows 构建 | Windows CI + 真机启动第二个 GUI |
+| `wintun.dll` 签名校验 | Authenticode 签名者 WireGuard LLC；SHA256 与打包一致 | 构建期校验 + 真机加载 |
+| 性能/资源 | WebView2 + 引擎 + Wintun 的 CPU/内存/吞吐 | 记录观察值；不作为 v0.2 门槛 |
+| Windows 10 vs 11 体验差异 | NLA/网络位置、计量连接、通知等 | 两个版本分别走查 UI 与安装流程 |

@@ -1,6 +1,9 @@
-# p2p-net v0.1 实现票
+# p2p-net 实现票
 
 本目录是 `docs/SPEC.md` 的实现任务图。票不是步骤清单：每张票有 `blocked_by` / `blocks`，只有依赖全部关闭后才能开工；同一时刻可并行处理 frontier 上的票。
+
+- 001–051：v0.1 Linux x86_64 CLI（已发布）。
+- 052–064：v0.2 Windows 10/11 x64 GUI（SPEC §18）。当前仅规格，尚未实现；Android v0.3 不在此列。
 
 ## 约定
 
@@ -64,6 +67,36 @@
 | [049](049-crash-detection-latency.md) | 修复：崩溃断链检测时延（rc.11） |
 | [050](050-reconnect-boundary-and-terminal.md) | 设计：重连能力边界与终止出口（rc.11） |
 | [051](051-release-v0.1.0.md) | 发布 v0.1.0（仅 Linux x86_64） |
+
+## v0.2 Windows 里程碑映射
+
+| 票 | 里程碑 | 依赖 |
+| --- | --- | --- |
+| [052](052-net-core-platform-split.md) | 预因子：平台面拆分 | 无 |
+| [053](053-embedded-engine-facade.md) | 预因子：Engine facade/序号/快照 | 052 |
+| [054](054-wintun-provider.md) | Wintun provider + TUN 自检 | 053 |
+| [055](055-net-engine-ipc.md) | net-engine + 命名管道（mock TUN） | 053 |
+| [056](056-windows-first-end-to-end.md) | 首个 Windows 真实端到端（headless） | 054、055 |
+| [057](057-tauri-config-wizard.md) | GUI：数据目录 + 配置向导 | 052、053 |
+| [058](058-tauri-start-stop-uac.md) | GUI：启动/停止 + UAC + 运行面板 | 056、057 |
+| [059](059-tauri-pairing.md) | GUI：添加成员/配对/peer 行 | 058 |
+| [060](060-tauri-recovery-diagnostics.md) | GUI：边界状态/恢复/诊断/离线预留 | 059 |
+| [061](061-nsis-installer.md) | NSIS 安装包（基础） | 054、058 |
+| [062](062-uninstall-thorough-cleanup.md) | 卸载彻底清理 + 共享驱动保护 | 061 |
+| [063](063-windows-acceptance.md) | Win10/11 ↔ Linux 真机验收 | 059、060、062 |
+| [064](064-release-v0.2.0.md) | v0.2.0 发布与文档收口 | 063 |
+
+依赖图（frontier 从上到下）：
+
+```text
+052 ─► 053 ─┬─► 054 ─┐
+            └─► 055 ─┴─► 056 ─► 058 ─┬─► 059 ─► 060 ─┐
+052+053 ─────► 057 ─────────────┘      └─► 061 ─► 062 ─┴─► 063 ─► 064
+```
+
+- 052–056 是可并行的预因子/平台路径；057 可与 054–056 并行。
+- 061 可在 058 后与 059/060 并行；063 必须等 059、060、062 全部关闭。
+- CI 可以验证构建、单测、mock 与安装/卸载 smoke；真机证据只认 SPEC §18.11 的真实 Windows 10/11 x64 ↔ Linux v0.1.0。
 
 ## SDK 基线
 

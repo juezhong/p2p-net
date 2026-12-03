@@ -18,9 +18,16 @@ v0.1 只发布 Linux x86_64：
 > `glibc ≥ 2.38`。更老的发行版（如 Ubuntu 20.04/22.04）请使用
 > `linux-x86_64-musl`；它是静态链接，已验证可在旧 glibc 主机直接运行。
 
-Android/Windows/macOS 不在 v0.1 范围。Android 需要 v0.2 的 VpnService App
+Android/Windows/macOS 不在 v0.1 范围。Android 需要 v0.3 的 VpnService App
 （系统下发 TUN fd，不依赖 root 或 Termux TUN）；shell/ADB/Shizuku 的
 uid 2000 没有 `CAP_NET_ADMIN`，不能创建 TUN。
+
+### 1.1 v0.2 Windows（规划，未构建）
+
+Windows v0.2 计划产出 **单个 NSIS `setup.exe`**，不是上面的裸二进制命名：
+`p2p-net-v0.2.0-windows-x64-setup.exe` + `SHA256SUMS` + 发布说明；包内含
+`p2p-net.exe`、`net-engine.exe`、`wintun.dll` 与第三方许可证。**当前没有 Windows
+构建产物，未发布，不可下载；详细契约见 `docs/SPEC.md` §18。**
 
 ## 2. 命名格式
 
@@ -33,6 +40,7 @@ uid 2000 没有 `CAP_NET_ADMIN`，不能创建 TUN。
 - `<semver>`：tag 去掉前缀 `v`，如 `0.1.0-rc.1`。
 - `<platform>`：`linux`；`<arch>`：`x86_64`；`<libc>`：`gnu` 或 `musl`。
 - 全小写，字段用 `-`。
+- Windows v0.2 使用安装包命名（§1.1），不套用上述裸二进制格式。
 
 ## 3. 产物内容
 

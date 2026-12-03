@@ -2,7 +2,7 @@
 
 安全 P2P 虚拟网络（L3 TUN / 游戏）
 
-> **状态：v0.1.0 正式发布，仅支持 Linux x86_64；同 commit 的 v0.1.0-rc.11 prerelease 同步。** v0.1.0 新增约 30 秒的崩溃断链检测与 60 秒重连终止窗口（对端引擎重启后需重新配对）；rc.10 已完成重复退出自动离线、丢包计数与日志降噪。Android/Windows/macOS 未发布；真实 NAT、三机介绍与崩溃/重连真机时延仍待票 015。Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0>。
+> **状态：v0.1.0 正式发布，仅支持 Linux x86_64；同 commit 的 v0.1.0-rc.11 prerelease 同步。** v0.1.0 新增约 30 秒的崩溃断链检测与 60 秒重连终止窗口（对端引擎重启后需重新配对）；rc.10 已完成重复退出自动离线、丢包计数与日志降噪。**Windows v0.2 GUI 规格已定（[SPEC §18](docs/SPEC.md)），尚未实现、未构建、未在 Windows 真机验证；当前没有 Windows 安装包可下载。** Android v0.3 计划中；macOS 未发布。真实 NAT、三机介绍与崩溃/重连真机时延仍待票 015。Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0>。
 
 ## 项目简介
 
@@ -12,7 +12,7 @@ p2p-net 在 Linux x86_64 上提供两节点起步、目标 2–5 台（硬上限
 - **手工建立成员关系**：首次配对由用户在两台机器间交换 INVITE/REPLY；已连接成员可通过已认证控制流介绍新成员，介绍人只单跳转发配对信令，不转发任何数据。
 - **端到端加密**：业务数据只在成员之间直连，信任与会话由 SDK 的 mTLS 和会话认证建立。
 
-界面按版本交付：v0.1 CLI；v0.2 Android 自有 VpnService App；v0.3 桌面 TUI/GUI。三种桌面界面共享同一 `net-core`。
+界面按版本交付：v0.1 Linux CLI（已发布）；v0.2 Windows 10/11 x64 GUI（规格已定，未实现）；v0.3 Android 自有 VpnService App；桌面 TUI 后置。所有界面共享同一 `net-core`。
 
 ## 核心特性
 
@@ -21,7 +21,7 @@ p2p-net 在 Linux x86_64 上提供两节点起步、目标 2–5 台（硬上限
 - **地址预留**：配置阶段的 `reserve` / `reserve ack` 生成短凭证与回执，地址跨进程持久化；没有自动过期、租约或定时回收。
 - **可读的选择列表**：裸 `invite`/`disconnect` 始终列出候选并要求显式选择，不设默认项；支持本机 peer 显示名寻址。
 - **可靠的离开与重连边界**：优雅退出会向所有已连接 peer 发送 `GoingAway`；对端崩溃/拔网约 30 秒检出并进入“重连中”；bootstrap 丢失后最多再尝试 60 秒，仍无新连接则进入可操作的“失败”状态，不伪造离线通知、不自动重新配对。
-- **按需运行、单二进制**：不提供常驻服务或服务管理器 unit；TUN、路由与控制 socket 仅在运行期间存在，退出时清理。
+- **按需运行**：Linux v0.1 为单二进制；Windows v0.2 计划由普通权限 GUI + 按需 UAC 的提权引擎组成。都不提供常驻服务或服务管理器 unit；TUN、路由与控制通道仅在运行期间存在，退出时清理。
 - **规模与地址**：2–5 台目标，硬上限 8 个 peer；固定 `/24` 虚拟子网，地址从 `.2` 递增到 `.254`，`.1` 固定；TUN MTU 1160。
 
 ## 平台与路线
@@ -29,11 +29,11 @@ p2p-net 在 Linux x86_64 上提供两节点起步、目标 2–5 台（硬上限
 | 版本 | 平台 / 界面 | 状态 |
 | --- | --- | --- |
 | v0.1 | Linux x86_64，CLI | 已发布 `v0.1.0` |
-| v0.2 | Android，自有 VpnService App | 计划中 |
-| v0.3 | 桌面 TUI/GUI | 计划中 |
-| 后续 | Windows / macOS | 计划中 |
+| v0.2 | Windows 10/11 x86_64，Tauri 2 GUI | 规格已定，未实现；无安装包 |
+| v0.3 | Android，自有 VpnService App | 计划中 |
+| 后续 | 桌面 TUI；macOS | 计划中 |
 
-v0.1 仅支持 Linux x86_64；需要 `/dev/net/tun` 与 `CAP_NET_ADMIN`。Android 版本将使用自有 VpnService App，不依赖 root、Termux TUN 或 `CAP_NET_ADMIN`。L2/TAP、以太网广播、LAN 自动发现不在 v0.1 范围内。
+v0.1 仅支持 Linux x86_64；需要 `/dev/net/tun` 与 `CAP_NET_ADMIN`。Windows v0.2 计划使用普通权限 GUI + 按需 UAC 的 `net-engine.exe` 提权引擎 + Wintun，详见 [SPEC §18](docs/SPEC.md)；在该节真机验收完成前，Windows 不可下载、不可安装、不可宣称可用。Android v0.3 将使用自有 VpnService App，不依赖 root、Termux TUN 或 `CAP_NET_ADMIN`。L2/TAP、以太网广播、LAN 自动发现不在承诺范围内。
 
 ## 安装与启动
 

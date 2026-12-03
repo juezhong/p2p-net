@@ -1,6 +1,15 @@
 # p2p-net 状态交接
 
-> 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
+> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows GUI 仅规格、未实现。更新时间：**2026-12-03**。
+
+## 2026-12-03：Windows v0.2 GUI 规格（仅规格，未实现）
+
+- 新增 `docs/SPEC.md` §18：Windows 10/11 x86_64 GUI 的唯一实现规格；覆盖进程与引擎 IPC、可嵌入 `net-core` API、Wintun/地址/MTU/路由、配置与数据目录、UI 状态机、NSIS 打包/安装/卸载、验收门槛与未验证项。
+- 版本路线：Windows GUI = **v0.2.0**；Android = **v0.3.0**；桌面 TUI 后置。README/SPEC/ARCHITECTURE/AGENTS/ARTIFACTS 的平台表已改为“v0.2 规格已定、未实现”，不提供 Windows 下载或安装指引。
+- 017 决策：无托盘常驻；关闭窗口二次确认后停止并退出引擎；v0.2 不做开机自启/自动连接；不使用系统 toast 作为状态通道。
+- 未实现：仓库中没有 `net-engine`/`gui` 业务代码，没有 Windows 构建产物，没有 UAC/Wintun/IPC/安装包的真机证据。所有 Windows 行为均为【未验证】。
+- 实现票：052–064 已按 tracer-bullet 拆分并进入 `issues/`（052–056 平台/引擎/首个端到端，057–060 GUI，061–062 安装/卸载，063 真机验收，064 发布）；Android 未拆。
+- 验收归属：SPEC §18.11；只接受真实 Windows 10/11 x64 与真实 Linux v0.1.0 的配对证据；CI/netns/loopback/虚拟机/WSL/mock 不替代。Android v0.3 不在本次范围。
 
 ## 2026-12-03：v0.1.0 正式发布（仅 Linux x86_64）
 
