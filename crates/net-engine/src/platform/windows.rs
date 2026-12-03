@@ -329,7 +329,10 @@ impl PipeSecurity {
     /// DACL limited to the GUI caller SID and SYSTEM, mandatory label Medium.
     pub fn for_gui_sid(gui_sid: &str) -> io::Result<Self> {
         let _ = enable_privilege("SeSecurityPrivilege");
-        let sddl = format!("D:(A;;GA;;;{SDDL_LOCAL_SYSTEM})(A;;GA;;;{gui_sid})S:(ML;;NW;;;ME)");
+        // The GUI gets read/write, not GENERIC_ALL: FILE_CREATE_PIPE_INSTANCE
+        // must stay with the engine so the client cannot squat a second
+        // instance of the same random pipe name.
+        let sddl = format!("D:(A;;GA;;;{SDDL_LOCAL_SYSTEM})(A;;GRGW;;;{gui_sid})S:(ML;;NW;;;ME)");
         let descriptor = sddl_to_descriptor(&sddl)?;
         let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
