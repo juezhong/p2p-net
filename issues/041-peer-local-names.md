@@ -1,7 +1,7 @@
 ---
 id: 041
 title: 本机可设置 peer 显示名并用名称寻址
-status: open
+status: closed
 blocked_by: []
 blocks: [042, 043]
 assignee: Claude Code
@@ -66,3 +66,10 @@ peer 10.77.0.2: 已关闭
 
 - 依赖票 039 的 `display_name` 与净化工具；与票 040/042 配套，真实双机验证归票 015。
 - 不新增配置格式：继续使用 `[[peers]] label`；不引入持久身份。
+
+## Resolution
+
+- 分支：`feat/041-peer-names`；提交 `40de0a8`（改名命令与原子持久化）、`87e7f2c`（名称寻址与显示）、`31c032f`（文档）；合并 `aa00bde` 合入 `feat/v0.1-rc9`。评审修复 `fef4f52`/`f75d75f` 随 `9c0b053` 合入。
+- 结果：新增 `Command::RenamePeer { peer, label }`、交互 `peers rename <IP|名称> <新名称>`/`--clear` 与非交互同义命令；仅允许已配置 peer，`sanitize_display_name` 去空白、拒绝空/控制字符、截断 64 字符并拒绝 IP 形名称；经 `write_peers_atomic` 原子写回 `[[peers]] label`，写盘失败报错且内存不变。`invite`/`disconnect`/`pair` 目标先按 IP、再按实时 `QueryStatus` 的 `display_name` 精确解析；重名报歧义并列出 IP，零匹配给 `peers` 提示；候选/选择列表统一显示 `IP (名称)`。名称只在本机显示/输入寻址，不广播、不进入信任/路由/地址/成员判定。`Roster.names` 只通告本机 hostname，本地别名不再转发；票 039 已增补说明。
+- 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；最终唯一用例 540，0 failed / 0 ignored（含改名持久化/非法名称/写盘失败/重名/实时快照解析/显示）。
+- 残余：真实双机与跨重启的改名持久化、重名歧义、名称寻址未验证，归票 015；`reserve cancel`/`reserve forget` 仍只接受 IP；`Roster.names` 不再转发第三方名称，属票 041 的本地别名隔离取舍。

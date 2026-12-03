@@ -1,7 +1,7 @@
 ---
 id: 042
 title: 断开与邀请改为显式候选选择，取消默认复用
-status: open
+status: closed
 blocked_by: [040, 041]
 blocks: [043]
 assignee: Claude Code
@@ -78,3 +78,10 @@ p2p-net> disconnect
 - **修订票 038**：本票取代票 038 的“裸 `invite` 单候选自动复用”和“`Connected`/`Reconnecting` 候选二次确认后重新配对”两段语义。候选解析、选择与错误提示以本票“目标”为准；票 038 的预留优先来源、只读 `QueryInviteCandidates` 与 `Pair { CreateInvite }` 复核机制保留。
 - 依赖 040 的自动离线与 041 的名称/实时快照解析；真实双机回归归票 015。
 - 本票不引入自动重连、应用层超时或默认选择。
+
+## Resolution
+
+- 分支：`feat/042-explicit-selection`；提交 `526c4ae`（候选按会话状态过滤）、`aa04736`（CLI 显式选择）、`e5a3ffb`/`eafe7e2`（文档与修订说明）；合并 `015c09c` 合入 `feat/v0.1-rc9`。评审修复 `0c9b47b`/`fef4f52` 随 `9c0b053` 合入。
+- 结果：裸 `invite` 始终编号列出候选（序号 + IP + 名称 + 类型/状态），即使一个也要求显式选择；空行取消、非法序号不选。候选排除 `Pairing`/`Connecting`/`Connected`/`Reconnecting`，保留预留优先与不混列。裸 `disconnect` 使用实时 `QueryStatus`，只列 `Connecting`/`Connected`/`Reconnecting`/`Failed` 与 `unpersisted_peers`，单个也需显式选择；零会话与全活动均有独立可操作错误。删除 `confirm_connected_candidate`/`confirm_reconnect` 与单候选自动复用；显式 `invite <IP|名称>` 指向活动会话仍返回 `AlreadyConnected`，CLI 只给精确 `disconnect` 提示、不自动断开。全 `Pairing` 时改为提示显式 `invite <IP>` 或等待，不再指向裸 `disconnect`。
+- 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；最终唯一用例 540，0 failed / 0 ignored（含单候选强制选择、活动候选过滤、活动/未持久化断开选择、全 Pairing 错误、显式活动邀请不自动断开）。
+- 残余：真实双机上的活动会话清理、`Reconnecting` 显式断开、候选选择交互归票 015；`Command::CreateNewInvite` 旧兼容路径仍允许覆盖进行中的 `Pairing` 且保留单候选自动复用，新 CLI 不使用。

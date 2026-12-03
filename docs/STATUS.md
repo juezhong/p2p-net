@@ -2,9 +2,19 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
 
-## 2026-12-03：rc.9 评审修复（`fix/rc9-review`，未发布）
+## 2026-12-03：票 040–042 完成（`feat/v0.1-rc9`，rc.9 待发布）
 
-- 基线：集成分支 `feat/v0.1-rc9` @ `015c09c`（票 040/041/042 已合入）；本分支未推送、未发布；真实双机验收仍归票 015，不把本轮自动化算作双机验证。
+- 集成分支 `feat/v0.1-rc9` tip `9c0b053`（评审修复合并）：040 合并 `5eaeb5d`、041 合并 `aa00bde`、042 合并 `015c09c`、评审修复合并 `9c0b053`。未推送、未创建 tag/Release；发布归票 043，真实双机/三机验收归票 015。
+- 票 040（优雅退出自动离线）：`ControlBody::GoingAway { reason }`（`shutdown`/`disconnect`，不可转发、协议版本仍为 1）；`Stop`/SIGINT/SIGTERM 与 `disconnect`/`disconnect --all` 向每个已连接 peer 逐一通告；接收端自动关闭 link/控制通道并停止重连，`PeerStatus.remote_left`/`Event::PeerLeft` 接入状态与前台事件流；之后可直接裸 `invite`。best-effort 发送单条 500 ms、整体约 2 s。
+- 票 041（本机名称）：`peers rename <IP|名称> <新名称>`/`--clear`（交互 + 非交互），持久化 `[[peers]] label`；`invite`/`disconnect`/`pair` 接受唯一显示名，重名报歧义并列出 IP，解析使用实时 `QueryStatus` 快照；名称仅为本地显示/输入别名，不广播、不参与信任/路由/地址/成员判定。`Roster.names` 只通告本机 hostname，本地别名不再转发。
+- 票 042（显式候选选择，修订票 038）：裸 `invite` 始终列出候选（序号 + IP + 名称 + 状态/类型），单个也需选择，活动会话不是候选；裸 `disconnect` 只列活动会话（含已连接但未持久化）并要求显式选择；删除单候选自动复用与“已连接候选二次确认”。显式 `invite <IP|名称>` 指向活动会话仍返回 `AlreadyConnected`，只提示精确 `disconnect` 命令，不自动断开；全 `Pairing` 时提示显式 `invite <IP>` 或等待。
+- 评审修复：抽取共享 `resolve_target`/改名文案；`SessionState` 的 active/invite/legacy-invite/disconnectable 分类集中到 `net-core::domain`；裸 `disconnect` 补入 `unpersisted_peers`；全 `Pairing` 邀请错误不再指向裸 `disconnect`；文档同步票 039/040/041。
+- 自动化（Linux x86_64，先 `source ../env.sh`）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **540**（net-core 单元 384、net-cli 单元 127、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 5），0 failed / 0 ignored。票 040–042 已关闭。
+- 残余：交互菜单不订阅事件流，`PeerLeft`/离线状态在下一次 `status`/`peers`/空行刷新时显示；rc.8 及更早对端会忽略 `GoingAway`；真实双机/三机、跨重启改名、活动会话清理仍归票 015。
+
+## 2026-12-03：rc.9 评审修复（已合并 `9c0b053`）
+
+- 基线：集成分支 `feat/v0.1-rc9` @ `015c09c`（票 040/041/042 已合入）；修复分支已合并为 `9c0b053`，未发布；真实双机验收仍归票 015，不把本轮自动化算作双机验证。
 - 规格修复：
   - 全部可邀请目标都在 `Pairing` 时，裸 `invite`/`QueryInviteCandidates` 不再提示裸 `disconnect`（该列表不含 `Pairing`）。错误改为提示用显式 `invite <IP>` 重新发起（actor 允许替换进行中的配对）或等待配对结束；混合状态同时保留断开活动会话与配对说明。`Pairing` 仍不是候选、也不进裸 `disconnect` 列表。
   - 裸 `disconnect` 在活动会话之外补入 `StatusSnapshot::unpersisted_peers`（已连接但地址簿写盘失败）。快照只携带其地址、不携带会话状态，故明确标注“已连接但未持久化”；仍要求显式编号选择，不自动断开。

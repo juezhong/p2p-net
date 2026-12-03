@@ -1,7 +1,7 @@
 ---
 id: 040
 title: 优雅退出向对端通告离线并自动关闭会话
-status: open
+status: closed
 blocked_by: []
 blocks: [042, 043]
 assignee: Claude Code
@@ -73,3 +73,10 @@ p2p-net> invite
 
 - 与票 041/042 配套：041 提供名称，042 处理重新邀请活动会话的交互；本票只负责“优雅离开的自动关闭”。
 - 不改变“无自动重连/无私钥持久身份”的 v0.1 边界；真实双机验证仍归票 015。
+
+## Resolution
+
+- 分支：`feat/040-going-away`；提交 `b73edee`（`GoingAway` 控制消息、发送/接收、状态与 CLI 文案）；合并 `5eaeb5d` 合入 `feat/v0.1-rc9`。评审修复 `0c9b47b`/`f75d75f` 随 `9c0b053` 合入。
+- 结果：新增 `ControlBody::GoingAway { reason }`（`shutdown`/`disconnect`，serde 缺省 `shutdown`；不可转发、无 session_id、协议版本仍为 1）。`Stop`/SIGINT/SIGTERM 在关闭链路前向每个已认证控制流各发一条 `shutdown`；`disconnect <peer>` 发 `disconnect`；`disconnect --all` 对每个活动 peer 各发一条。接收端校验直连与目标后立即关闭 link/控制通道/介绍状态，置 `Closed` 并记录 `remote_left`，后续 SDK `Reconnecting` 不会复活；之后可直接裸 `invite`。`PeerStatus.remote_left`（serde default）与 `Event::PeerLeft` 已接入 `peers`/`status`/前台事件流。best-effort 发送单条 500 ms、整体约 2 s，失败只记日志。
+- 测试：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；最终唯一用例 540，0 failed / 0 ignored（含收发、拒绝、序列化兼容、两节点 mock 自动关闭）。
+- 残余：真实双机/三机未验证，归票 015；rc.8 及更早对端会按 malformed 丢弃 `GoingAway`，自动关闭不跨版本保证；交互菜单不订阅事件流，`PeerLeft` 与离线状态在下一次 `status`/`peers`/空行刷新时显示（核心会话关闭不依赖 UI）。
