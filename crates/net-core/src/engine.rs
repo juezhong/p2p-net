@@ -8,7 +8,7 @@
 //! that task alternates between draining the queue into `try_send` and
 //! forwarding `recv` results to the shared [`PacketSink`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -68,9 +68,17 @@ struct DataPlaneShared {
     sink: Arc<dyn PacketSink>,
     events: broadcast::Sender<Event>,
     peers: Mutex<HashMap<VirtualIp, PeerRuntime>>,
+    /// Addresses that belong to the address book (configured peers, active
+    /// reservations, and every peer that ever entered the data plane).
+    ///
+    /// Used only to explain a drop: a packet to one of these addresses while
+    /// no runtime exists is a peer-offline drop, not an unknown address.
+    known_addresses: Mutex<HashSet<VirtualIp>>,
     stop: watch::Sender<bool>,
-    /// Data-plane-wide counter: an unknown destination has no peer to charge.
-    drop_unknown_destination: AtomicU64,
+    /// Data-plane-wide counter: the destination is not in the address book.
+    drop_unknown_address: AtomicU64,
+    /// Data-plane-wide counter: a known peer address has no active session.
+    drop_peer_offline: AtomicU64,
     /// Data-plane-wide counter: an invalid packet has no peer to charge.
     drop_invalid: AtomicU64,
 }
@@ -136,6 +144,7 @@ impl PacketQueue {
 impl DataPlaneHandle {
     /// Attach (or replace) the link for `peer`.
     pub fn add_peer(&self, peer: VirtualIp, link: Box<dyn PacketLink>) {
+        self.remember_address(peer);
         let initial_state = *link.subscribe_state().borrow();
         let link_stats = link.stats();
         let max_packet_size = link.max_packet_size();
@@ -204,12 +213,31 @@ impl DataPlaneHandle {
         peers.get(&peer).map(|runtime| *lock(&runtime.stats))
     }
 
-    /// Total packets dropped because no peer matched the destination.
+    /// Total packets dropped because the destination is not in the address
+    /// book (configured peers, known reservations and previously seen peers).
     ///
-    /// Unknown destinations have no peer, so this counter is data-plane-wide
+    /// Unknown addresses have no peer, so this counter is data-plane-wide
     /// rather than part of any one [`LinkStats`].
-    pub fn drop_unknown_destination(&self) -> u64 {
-        self.inner.drop_unknown_destination.load(Ordering::Relaxed)
+    pub fn drop_unknown_address(&self) -> u64 {
+        self.inner.drop_unknown_address.load(Ordering::Relaxed)
+    }
+
+    /// Total packets dropped because a known peer address has no active
+    /// session (idle, pairing, closed or failed).
+    ///
+    /// These drops have no live link to charge, so the counter is
+    /// data-plane-wide rather than part of any one [`LinkStats`].
+    pub fn drop_peer_offline(&self) -> u64 {
+        self.inner.drop_peer_offline.load(Ordering::Relaxed)
+    }
+
+    /// Add `peer` to the address book used for drop classification.
+    ///
+    /// The actor calls this for configured peers, active reservations and
+    /// roster members so a packet to a known-but-offline address is reported
+    /// as a peer-offline drop rather than an unknown address.
+    pub fn remember_address(&self, peer: VirtualIp) {
+        lock(&self.inner.known_addresses).insert(peer);
     }
 
     /// Total packets dropped because they were not valid IPv4.
@@ -259,13 +287,16 @@ pub fn spawn_data_plane(
     events: broadcast::Sender<Event>,
 ) -> DataPlaneHandle {
     let (stop, _stop_rx) = watch::channel(false);
+    let known_addresses = config.peers.iter().map(|peer| peer.virtual_ip).collect();
     let shared = Arc::new(DataPlaneShared {
         config: config.clone(),
         sink,
         events,
         peers: Mutex::new(HashMap::new()),
+        known_addresses: Mutex::new(known_addresses),
         stop,
-        drop_unknown_destination: AtomicU64::new(0),
+        drop_unknown_address: AtomicU64::new(0),
+        drop_peer_offline: AtomicU64::new(0),
         drop_invalid: AtomicU64::new(0),
     });
 
@@ -325,9 +356,7 @@ fn route_ingress(shared: &DataPlaneShared, packet: Bytes) {
     let destination = match VirtualIp::new(header.destination) {
         Ok(destination) => destination,
         Err(_) => {
-            shared
-                .drop_unknown_destination
-                .fetch_add(1, Ordering::Relaxed);
+            shared.drop_unknown_address.fetch_add(1, Ordering::Relaxed);
             return;
         }
     };
@@ -335,16 +364,16 @@ fn route_ingress(shared: &DataPlaneShared, packet: Bytes) {
     let peers = lock(&shared.peers);
     let Some(runtime) = peers.get(&destination) else {
         drop(peers);
-        shared
-            .drop_unknown_destination
-            .fetch_add(1, Ordering::Relaxed);
+        if lock(&shared.known_addresses).contains(&destination) {
+            shared.drop_peer_offline.fetch_add(1, Ordering::Relaxed);
+        } else {
+            shared.drop_unknown_address.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     };
     if !runtime.alive.load(Ordering::Acquire) {
         drop(peers);
-        shared
-            .drop_unknown_destination
-            .fetch_add(1, Ordering::Relaxed);
+        shared.drop_peer_offline.fetch_add(1, Ordering::Relaxed);
         return;
     }
 
@@ -1055,6 +1084,10 @@ mod tests {
         assert_eq!(written_2[0].len(), 50);
         assert_eq!(plane_1.stats(peer).unwrap().sent_packets, 1);
         assert_eq!(plane_2.stats(local).unwrap().received_packets, 1);
+        assert_eq!(plane_1.drop_unknown_address(), 0);
+        assert_eq!(plane_1.drop_peer_offline(), 0);
+        assert_eq!(plane_2.drop_unknown_address(), 0);
+        assert_eq!(plane_2.drop_peer_offline(), 0);
 
         io_2.inject(ipv4_packet(peer, local, 10));
         let written_1 = wait_written(&io_1, 1).await;
@@ -1082,19 +1115,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_destination_is_dropped() {
+    async fn a_remembered_address_without_a_runtime_counts_peer_offline() {
+        let config_1 = config(LOCAL, 1160, &[]);
+        let io = MockIo::new();
+        let (plane, _events) = plane(&config_1, &io);
+        // The actor remembers active reservations and validated roster members
+        // that have not connected yet.
+        plane.remember_address(vip("10.77.0.6"));
+
+        io.inject(ipv4_packet(vip(LOCAL), vip("10.77.0.6"), 10));
+        wait_for(|| plane.drop_peer_offline() >= 1).await;
+        assert_eq!(
+            plane.drop_unknown_address(),
+            0,
+            "a remembered address is known even without a session"
+        );
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unknown_address_is_dropped_but_not_counted_as_peer_offline() {
         let config_1 = config(LOCAL, 1160, &[PEER]);
         let io = MockIo::new();
         let (plane, _events) = plane(&config_1, &io);
         let (link, _peer_link, _controls, _peer_controls) = MockLink::pair(1160);
         plane.add_peer(vip(PEER), Box::new(link));
 
+        // 10.77.0.3 is a valid /24 host address but is not in the address book
+        // and has no configured peer.
         io.inject(ipv4_packet(vip(LOCAL), vip("10.77.0.3"), 10));
-        wait_for(|| plane.drop_unknown_destination() >= 1).await;
+        wait_for(|| plane.drop_unknown_address() >= 1).await;
+        assert_eq!(
+            plane.drop_peer_offline(),
+            0,
+            "an address outside the address book is not a peer-offline drop"
+        );
 
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(io.written().is_empty());
         assert_eq!(plane.stats(vip(PEER)).unwrap().sent_packets, 0);
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn configured_peer_without_a_session_counts_peer_offline() {
+        let config_1 = config(LOCAL, 1160, &[PEER]);
+        let io = MockIo::new();
+        let (plane, _events) = plane(&config_1, &io);
+
+        // The peer is configured but has no runtime yet (Idle/pairing/closed).
+        io.inject(ipv4_packet(vip(LOCAL), vip(PEER), 10));
+        wait_for(|| plane.drop_peer_offline() >= 1).await;
+        assert_eq!(
+            plane.drop_unknown_address(),
+            0,
+            "a configured peer address must not be reported as unknown"
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(io.written().is_empty());
+        assert!(
+            plane.stats(vip(PEER)).is_none(),
+            "no link exists to charge per-peer counters"
+        );
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_removed_peer_remains_known_and_counts_peer_offline() {
+        let config_1 = config(LOCAL, 1160, &[]);
+        let io = MockIo::new();
+        let (plane, _events) = plane(&config_1, &io);
+        let (link, _peer_link, _controls, _peer_controls) = MockLink::pair(1160);
+        plane.add_peer(vip("10.77.0.5"), Box::new(link));
+        plane.remove_peer(vip("10.77.0.5"));
+
+        io.inject(ipv4_packet(vip(LOCAL), vip("10.77.0.5"), 10));
+        wait_for(|| plane.drop_peer_offline() >= 1).await;
+        assert_eq!(
+            plane.drop_unknown_address(),
+            0,
+            "an address that entered the data plane stays known after removal"
+        );
         plane.shutdown().await;
     }
 
@@ -1330,6 +1432,12 @@ mod tests {
 
         io_1.inject(ipv4_packet(local, peer, 10));
         yield_until(|| plane_1.stats(peer).unwrap().drop_reconnecting == 1).await;
+        assert_eq!(
+            plane_1.drop_unknown_address(),
+            0,
+            "a reconnect-buffer drop is neither unknown-address nor offline"
+        );
+        assert_eq!(plane_1.drop_peer_offline(), 0);
 
         controls_1.reconnect();
         wait_for_state(&mut events_1, SessionState::Connected).await;

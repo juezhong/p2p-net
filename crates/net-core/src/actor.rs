@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -74,6 +75,37 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+/// Random identifier of this engine instance, embedded in every control
+/// `msg_id` (ticket 044).
+///
+/// Message counters reset on every process start, so an id such as
+/// `"{virtual_ip}-{counter}"` would repeat across restarts and be rejected as
+/// a replay by peers that still remember the previous session. Sixteen random
+/// bytes from `/dev/urandom` (the same dependency-free source used for join
+/// nonces) keep ids unique per engine instance; `msg_id` remains an opaque
+/// string and the control protocol version stays 1.
+fn random_instance_id() -> String {
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes))
+        .is_err()
+    {
+        // Defensive fallback only (OS randomness unavailable): mix several
+        // restart-changing sources, never just a pid or a timestamp.
+        static FALLBACK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let sequence = u128::from(FALLBACK_SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        let pid = u128::from(std::process::id());
+        let mixed =
+            nanos ^ pid.wrapping_shl(64) ^ sequence.wrapping_shl(96) ^ nanos.rotate_left(29);
+        bytes.copy_from_slice(&mixed.to_be_bytes());
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// One in-flight pairing session, abstracted so tests can replace the SDK.
@@ -322,8 +354,14 @@ pub struct StatusSnapshot {
     /// reservations" (ticket 033).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reservation_error: Option<String>,
-    /// Data-plane-wide count of packets with no known destination.
-    pub drop_unknown_destination: u64,
+    /// Data-plane-wide count of packets whose destination is not in the
+    /// address book (ticket 046).
+    #[serde(default)]
+    pub drop_unknown_address: u64,
+    /// Data-plane-wide count of packets to a known peer address that has no
+    /// active session (ticket 046).
+    #[serde(default)]
+    pub drop_peer_offline: u64,
     /// Data-plane-wide count of malformed packets (SPEC §5.3).
     #[serde(default)]
     pub drop_invalid: u64,
@@ -447,6 +485,15 @@ impl ActorHandle {
             None => (ReservationBook::new(), None),
         };
         let reservations_synced = reservation_path.is_none();
+        // Seed drop classification with the committed address book and every
+        // active reservation, so pings to a known-but-offline address are
+        // reported as peer-offline drops from the first packet (ticket 046).
+        for peer in &config.peers {
+            data_plane.remember_address(peer.virtual_ip);
+        }
+        for peer in reservations.active_assigned() {
+            data_plane.remember_address(peer);
+        }
         let actor = Actor {
             config,
             hostname: hostname.and_then(|name| crate::sys::sanitize_display_name(&name)),
@@ -475,6 +522,7 @@ impl ActorHandle {
             intro_stats: IntroductionStatus::default(),
             intro_attempts: HashMap::new(),
             intro_next_at: HashMap::new(),
+            instance_id: random_instance_id(),
             message_counter: 1,
         };
         tokio::spawn(async move {
@@ -869,7 +917,11 @@ struct Actor {
     intro_attempts: HashMap<VirtualIp, u32>,
     /// Earliest time the next automatic attempt may start.
     intro_next_at: HashMap<VirtualIp, Instant>,
-    /// Sender-unique message id sequence.
+    /// Random id of this engine start (ticket 044). It is embedded in every
+    /// control `msg_id` so counters that reset on restart cannot collide with a
+    /// previous instance's ids.
+    instance_id: String,
+    /// Sender-unique message id sequence within this engine instance.
     message_counter: u64,
 }
 
@@ -897,6 +949,7 @@ impl Actor {
                 message = self.commands.recv() => match message {
                     Some(ActorMessage::Execute { command, reply }) => {
                         self.handle_command(command, reply).await;
+                        self.sync_known_addresses();
                     }
                     Some(ActorMessage::Shutdown { reply }) => {
                         self.shutdown_engine().await;
@@ -911,6 +964,7 @@ impl Actor {
                 feedback = self.feedback_rx.recv() => {
                     if let Some(feedback) = feedback {
                         self.handle_feedback(feedback).await;
+                        self.sync_known_addresses();
                     }
                 }
                 event = self.engine_events.recv() => match event {
@@ -1638,12 +1692,18 @@ impl Actor {
     /// connected mesh, and later peers receive the same snapshot on connect.
     /// While a pending conflict is unresolved, conflicting local entries are
     /// withheld rather than published (ticket 035 fails closed).
+    ///
+    /// An entry assigned to `peer` is skipped: that address is about to (or
+    /// already did) become the peer's persisted address, and the peer rejects
+    /// it as "assigns this node's own address" (ticket 048). The entry itself
+    /// is untouched; promotion/cleanup stays with `prune_persisted`.
     async fn send_reservation_snapshot(&mut self, peer: VirtualIp) {
         let suppress_pending = self.reservation_error.is_some();
         let entries: Vec<Reservation> = self
             .reservations
             .entries()
             .iter()
+            .filter(|entry| entry.assigned != peer)
             .filter(|entry| !(suppress_pending && entry.owner && entry.pending_broadcast))
             .cloned()
             .collect();
@@ -2999,6 +3059,15 @@ impl Actor {
     async fn handle_control(&mut self, channel_from: VirtualIp, message: ControlMessage) {
         if !self.dedup.record(message.from, &message.msg_id) {
             self.intro_stats.replays = self.intro_stats.replays.saturating_add(1);
+            debug!(
+                peer = %message.from,
+                channel_from = %channel_from,
+                msg_id = %message.msg_id,
+                replays = self.intro_stats.replays,
+                event = "control_replay_dropped",
+                category = "introduction",
+                "dropped a replayed control message"
+            );
             return;
         }
         let self_ip = self.config.virtual_ip;
@@ -3771,7 +3840,14 @@ impl Actor {
     }
 
     fn next_message(&mut self, to: VirtualIp, body: ControlBody) -> ControlMessage {
-        let id = format!("{}-{}", self.config.virtual_ip, self.message_counter);
+        // Unique per engine instance: the counter may restart at 1 after a
+        // process restart, but the random instance component does not repeat
+        // (ticket 044). `msg_id` stays an opaque string; protocol version 1 is
+        // unchanged and old peers only compare ids for replay detection.
+        let id = format!(
+            "{}/{}-{}",
+            self.config.virtual_ip, self.instance_id, self.message_counter
+        );
         self.message_counter = self.message_counter.saturating_add(1);
         ControlMessage::new(id, self.config.virtual_ip, to, body)
     }
@@ -3869,6 +3945,10 @@ impl Actor {
 
     /// Keep the peer's control receiver pumping into the actor feedback queue.
     fn attach_control(&mut self, peer: VirtualIp, control: Arc<dyn ControlTransport>) {
+        // A new authenticated channel starts a fresh replay history for this
+        // peer (ticket 044). The instance-unique `msg_id` is the primary fix;
+        // dropping the previous channel's records is defense in depth.
+        self.dedup.clear_peer(peer);
         if let Some(mut incoming) = control.take_incoming() {
             let feedback = self.feedback_tx.clone();
             tokio::spawn(async move {
@@ -3963,6 +4043,30 @@ impl Actor {
         }
     }
 
+    /// Keep the data plane's drop-classification address book current
+    /// (ticket 046).
+    ///
+    /// Configured peers, active reservations and addresses advertised in
+    /// validated rosters count as known. The data plane never resolves a
+    /// destination against this set for forwarding; it only separates
+    /// "unknown address" from "known peer with no active session".
+    fn sync_known_addresses(&self) {
+        let Some(plane) = self.data_plane.as_ref() else {
+            return;
+        };
+        for peer in &self.config.peers {
+            plane.remember_address(peer.virtual_ip);
+        }
+        for peer in self.reservations.active_assigned() {
+            plane.remember_address(peer);
+        }
+        for roster in self.rosters.values() {
+            for peer in roster {
+                plane.remember_address(*peer);
+            }
+        }
+    }
+
     fn status(&self) -> StatusSnapshot {
         let peers = self
             .config
@@ -4033,10 +4137,15 @@ impl Actor {
             config_path: self.config_path.clone(),
             reservations,
             reservation_error: self.reservation_error.clone(),
-            drop_unknown_destination: self
+            drop_unknown_address: self
                 .data_plane
                 .as_ref()
-                .map(DataPlaneHandle::drop_unknown_destination)
+                .map(DataPlaneHandle::drop_unknown_address)
+                .unwrap_or(0),
+            drop_peer_offline: self
+                .data_plane
+                .as_ref()
+                .map(DataPlaneHandle::drop_peer_offline)
                 .unwrap_or(0),
             drop_invalid: self
                 .data_plane
@@ -5846,7 +5955,8 @@ level = "debug"
         assert_eq!(status.peers[0].state, SessionState::Idle);
         assert_eq!(status.peers[0].generation, None);
         assert_eq!(status.peers[0].rtt_ms, None);
-        assert_eq!(status.drop_unknown_destination, 0);
+        assert_eq!(status.drop_unknown_address, 0);
+        assert_eq!(status.drop_peer_offline, 0);
         assert_eq!(status.drop_invalid, 0);
 
         let json = serde_json::to_string(&status).expect("snapshot is serializable");
@@ -6911,6 +7021,34 @@ level = "debug"
         assert_eq!(decoded.peers[0].remote_left, None);
     }
 
+    #[test]
+    fn old_status_json_with_the_lumped_drop_counter_still_deserializes() {
+        let (actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let mut legacy = serde_json::to_value(actor.status()).expect("serialize status");
+        let object = legacy.as_object_mut().expect("snapshot object");
+        object.remove("drop_unknown_address");
+        object.remove("drop_peer_offline");
+        object.insert(
+            "drop_unknown_destination".to_string(),
+            serde_json::json!(17),
+        );
+        legacy["peers"][0]["stats"]
+            .as_object_mut()
+            .expect("stats object")
+            .insert("drop_unknown_destination".to_string(), serde_json::json!(3));
+
+        let decoded: StatusSnapshot =
+            serde_json::from_value(legacy).expect("pre-ticket-046 snapshot decodes");
+        assert_eq!(
+            decoded.drop_unknown_address, 0,
+            "a missing split counter defaults to zero"
+        );
+        assert_eq!(
+            decoded.drop_peer_offline, 0,
+            "a missing split counter defaults to zero"
+        );
+    }
+
     fn ipv4_packet(source: VirtualIp, destination: VirtualIp, payload_len: usize) -> bytes::Bytes {
         let total = 20 + payload_len;
         let mut packet = vec![0u8; total];
@@ -7148,6 +7286,7 @@ level = "debug"
             intro_stats: IntroductionStatus::default(),
             intro_attempts: HashMap::new(),
             intro_next_at: HashMap::new(),
+            instance_id: random_instance_id(),
             message_counter: 1,
         };
         (actor, events_rx)
@@ -8051,6 +8190,59 @@ level = "debug"
     }
 
     #[tokio::test]
+    async fn snapshot_skips_the_address_assigned_to_its_recipient() {
+        let dir = unique_dir("snapshot-own-address");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        for (assigned, nonce) in [
+            (ip("10.77.0.2"), [1; crate::reservation::NONCE_LEN]),
+            (ip("10.77.0.3"), [2; crate::reservation::NONCE_LEN]),
+        ] {
+            actor
+                .commit_owner_entry(Reservation::new(
+                    ip("10.77.0.1"),
+                    assigned,
+                    nonce.into(),
+                    ReservationState::Offered,
+                    true,
+                    1,
+                    0,
+                ))
+                .expect("persist reservation");
+        }
+        let before = load_book(&path);
+
+        let net = Arc::new(MockNet::default());
+        let peer = ip("10.77.0.2");
+        let peer_side = MockControlTransport::new(Arc::clone(&net), peer, ip("10.77.0.1"));
+        let mut peer_incoming = peer_side.take_incoming().expect("peer receiver");
+        actor.controls.insert(
+            peer,
+            MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), peer),
+        );
+
+        actor.send_reservation_snapshot(peer).await;
+
+        let mut seen = Vec::new();
+        while let Ok(message) = peer_incoming.try_recv() {
+            if let ControlBody::AddressReservation { assigned, .. } = message.body {
+                seen.push(assigned);
+            }
+        }
+        // Ticket 048: a peer never receives a reservation for its own address;
+        // it would reject it as `assigns this node's own address`. Every other
+        // entry still goes out, and the book is unchanged.
+        assert_eq!(seen, vec![ip("10.77.0.3")]);
+        assert_eq!(
+            load_book(&path),
+            before,
+            "sending a snapshot must not change reservation state"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn startup_rebroadcasts_a_pending_offline_reservation_and_clears_the_marker() {
         let dir = unique_dir("pending-startup");
         let path = dir.join("config.toml");
@@ -8592,6 +8784,232 @@ updated_at = 1
             "a duplicate (from, msg_id) is a replay, not a rejection"
         );
         assert_eq!(actor.intro_stats.rejected, 0);
+    }
+
+    #[test]
+    fn control_message_ids_carry_a_distinct_component_per_engine_instance() {
+        let (mut first, _first_events) = bare_actor(test_config("10.77.0.1", &[]));
+        let (mut second, _second_events) = bare_actor(test_config("10.77.0.1", &[]));
+        let message = |actor: &mut Actor| {
+            actor.next_message(
+                ip("10.77.0.2"),
+                ControlBody::GoingAway {
+                    reason: GoingAwayReason::Shutdown,
+                },
+            )
+        };
+
+        let first_id = message(&mut first);
+        let second_id = message(&mut second);
+        let instance_of = |message: &ControlMessage| {
+            message
+                .msg_id
+                .split_once('/')
+                .expect("msg_id carries the instance after a slash")
+                .1
+                .rsplit_once('-')
+                .expect("msg_id ends with the counter")
+                .0
+                .to_string()
+        };
+
+        assert!(first_id.msg_id.starts_with("10.77.0.1/"), "{first_id:?}");
+        assert!(first_id.msg_id.ends_with("-1"), "{first_id:?}");
+        assert!(second_id.msg_id.ends_with("-1"), "{second_id:?}");
+        assert_ne!(
+            instance_of(&first_id),
+            instance_of(&second_id),
+            "each engine start must use a fresh instance id"
+        );
+        assert_ne!(first_id.msg_id, second_id.msg_id);
+        // The id is still opaque: the protocol version is unchanged.
+        assert_eq!(first_id.version, 1);
+    }
+
+    #[tokio::test]
+    async fn same_counter_from_a_new_sender_instance_is_accepted_and_merged() {
+        let self_ip = ip("10.77.0.1");
+        let peer = ip("10.77.0.2");
+        let newcomer = ip("10.77.0.3");
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let restarted_roster = |instance: &str, epoch: u64| {
+            ControlMessage::new(
+                format!("10.77.0.2/{instance}-1"),
+                peer,
+                self_ip,
+                ControlBody::Roster {
+                    members: vec![self_ip, peer, newcomer],
+                    epoch,
+                    names: BTreeMap::new(),
+                },
+            )
+        };
+
+        actor
+            .handle_control(peer, restarted_roster("aaaa", 1))
+            .await;
+        assert_eq!(actor.intro_stats.replays, 0);
+        // Counter reset (both id suffixes are `-1`) but a new instance: accept.
+        actor
+            .handle_control(peer, restarted_roster("bbbb", 2))
+            .await;
+        assert_eq!(
+            actor.intro_stats.replays, 0,
+            "a new sender instance with a reset counter is not a replay"
+        );
+        assert!(
+            actor
+                .config
+                .peers
+                .iter()
+                .any(|known| known.virtual_ip == newcomer),
+            "the restarted roster must be merged"
+        );
+
+        // The same instance resending the same id is still a replay.
+        actor
+            .handle_control(peer, restarted_roster("bbbb", 2))
+            .await;
+        assert_eq!(actor.intro_stats.replays, 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_authenticated_control_channel_clears_that_peers_replay_history() {
+        let self_ip = ip("10.77.0.1");
+        let peer = ip("10.77.0.2");
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let roster = ControlMessage::new(
+            "10.77.0.2/aaaa-1",
+            peer,
+            self_ip,
+            ControlBody::Roster {
+                members: vec![self_ip, peer],
+                epoch: 1,
+                names: BTreeMap::new(),
+            },
+        );
+
+        actor.handle_control(peer, roster.clone()).await;
+        actor.handle_control(peer, roster.clone()).await;
+        assert_eq!(actor.intro_stats.replays, 1);
+
+        // A fresh authenticated channel makes the defensive cleanup forget the
+        // old channel's ids; this complements, and does not replace, the
+        // instance-unique msg_id.
+        let net = Arc::new(MockNet::default());
+        actor.attach_control(peer, MockControlTransport::new(net, peer, self_ip));
+        actor.handle_control(peer, roster).await;
+        assert_eq!(
+            actor.intro_stats.replays, 1,
+            "old ids from the previous channel are forgotten"
+        );
+    }
+
+    #[tokio::test]
+    async fn restarted_sender_with_a_reset_counter_still_produces_peer_left() {
+        let self_ip = ip("10.77.0.1");
+        let peer = ip("10.77.0.2");
+        let newcomer = ip("10.77.0.3");
+        let (mut actor, mut events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+
+        // First session: the peer is connected, then leaves gracefully.
+        actor.sessions.records.insert(
+            peer,
+            PeerRecord {
+                state: SessionState::Connected,
+                ..PeerRecord::idle()
+            },
+        );
+
+        // First session: instance "aaaa", Roster at counter 1, leave at 2.
+        actor
+            .handle_control(
+                peer,
+                ControlMessage::new(
+                    "10.77.0.2/aaaa-1",
+                    peer,
+                    self_ip,
+                    ControlBody::Roster {
+                        members: vec![self_ip, peer],
+                        epoch: 1,
+                        names: BTreeMap::new(),
+                    },
+                ),
+            )
+            .await;
+        actor
+            .handle_control(
+                peer,
+                ControlMessage::new(
+                    "10.77.0.2/aaaa-2",
+                    peer,
+                    self_ip,
+                    ControlBody::GoingAway {
+                        reason: GoingAwayReason::Shutdown,
+                    },
+                ),
+            )
+            .await;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::PeerLeft { peer: left, .. }) if left == peer
+        ));
+
+        // The sender restarted: reconnect on a new authenticated channel with a
+        // fresh instance id and the counter back at 1.
+        actor.sessions.records.insert(
+            peer,
+            PeerRecord {
+                state: SessionState::Connected,
+                ..PeerRecord::idle()
+            },
+        );
+        let net = Arc::new(MockNet::default());
+        actor.attach_control(peer, MockControlTransport::new(net, peer, self_ip));
+        actor
+            .handle_control(
+                peer,
+                ControlMessage::new(
+                    "10.77.0.2/bbbb-1",
+                    peer,
+                    self_ip,
+                    ControlBody::Roster {
+                        members: vec![self_ip, peer, newcomer],
+                        epoch: 2,
+                        names: BTreeMap::new(),
+                    },
+                ),
+            )
+            .await;
+        assert!(
+            actor
+                .config
+                .peers
+                .iter()
+                .any(|known| known.virtual_ip == newcomer),
+            "the restarted roster must be merged, not treated as a replay"
+        );
+
+        actor
+            .handle_control(
+                peer,
+                ControlMessage::new(
+                    "10.77.0.2/bbbb-2",
+                    peer,
+                    self_ip,
+                    ControlBody::GoingAway {
+                        reason: GoingAwayReason::Shutdown,
+                    },
+                ),
+            )
+            .await;
+        let peer_left = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, Event::PeerLeft { peer: left, .. } if left == peer));
+        assert!(peer_left, "the restarted GoingAway must close the session");
+        assert_eq!(
+            actor.intro_stats.replays, 0,
+            "no legitimate restart message may be dropped as a replay"
+        );
     }
 
     #[tokio::test]
