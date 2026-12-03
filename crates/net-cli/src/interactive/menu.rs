@@ -104,7 +104,8 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         usage: "invite [IP|名称]",
-        description: "优先复用活跃预留；没有预留时列出已配置成员；不分配新地址",
+        description:
+            "裸 invite 始终列出候选并显式选择；invite <IP|名称> 复用该地址；活动会话需先 disconnect",
     },
     CommandEntry {
         usage: "join",
@@ -135,8 +136,8 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
         description: "本机删除一条孤儿远程预留（需确认；--yes 跳过）",
     },
     CommandEntry {
-        usage: "disconnect <IP|名称> | --all",
-        description: "断开一个 peer（IP 或本机名称）或全部 peer",
+        usage: "disconnect [<IP|名称> | --all]",
+        description: "裸 disconnect 从活动会话列表显式选择；也可指定 peer 或断开全部",
     },
     CommandEntry {
         usage: "doctor",
@@ -347,7 +348,10 @@ pub(super) fn help_text() -> String {
         text.push_str(&format!("  {:<32} {}\n", entry.usage, entry.description));
     }
     text.push_str(
-        "提示：`invite` 为连接阶段，复用配置中的地址或已确认的地址预留，不分配新地址；`invite <IP>` 显式选择地址；`join` 粘贴一次 INVITE。\n",
+        "提示：裸 `invite` 为连接阶段，始终列出候选（IP + 名称 + 类型/状态）并要求显式选择，不自动复用、不设默认，空行取消；`invite <IP|名称>` 显式复用该地址；活动会话不在候选内，需先 `disconnect`。`join` 粘贴一次 INVITE。\n",
+    );
+    text.push_str(
+        "裸 `disconnect` 同样始终列出当前活动会话（连接中/已连接/重连中/失败）并要求显式选择，单个也要选；空行取消，`disconnect --all` 断开全部。\n",
     );
     text.push_str(
         "配置阶段地址预留：`reserve` 新建（本机已有活跃本地预留时不重复分配）；`reserve new` 显式为另一个加入方新建；`reserve ack` 交互粘贴回执，`reserve ack <回执>` 内联粘贴并保留回执原始大小写；`reserve list` 查看；`reserve cancel <IP>` 显式释放；`reserve forget <邀请方> <IP> [--yes]` 仅删除本机远程孤儿预留。\n",
@@ -702,8 +706,10 @@ mod tests {
             "reserve cancel <IP>",
             "reserve forget <邀请方> <IP> [--yes]",
             "config [path|show|init] | path | show",
-            "disconnect <IP|名称>",
+            "disconnect [<IP|名称> | --all]",
             "--all",
+            "始终列出候选",
+            "显式选择",
         ] {
             assert!(help.contains(needle), "help missing {needle:?}:\n{help}");
         }
