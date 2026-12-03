@@ -394,6 +394,18 @@ impl AppService {
         }
     }
 
+    /// The configured local virtual IP, loaded from the confirmed data
+    /// directory. Used by the joiner flow to reject an INVITE for another
+    /// address before sending anything (ticket 059).
+    pub fn local_virtual_ip(&self) -> Result<VirtualIp, UiError> {
+        let data_dir = self.confirmed_data_dir()?;
+        let config_path = data_dir.join(CONFIG_FILE);
+        if !config_path.exists() {
+            return Err(not_configured());
+        }
+        Ok(self.api.load(&config_path)?.virtual_ip)
+    }
+
     /// Build the engine launch context from the confirmed configuration
     /// (ticket 058). Fails without a data directory or a readable config.
     pub fn launch_context(
@@ -1094,6 +1106,28 @@ mod tests {
 
         let snapshot = fixture.service.delete_config().expect("delete invalid");
         assert_eq!(snapshot.phase, PHASE_UNCONFIGURED);
+    }
+
+    #[test]
+    fn local_virtual_ip_requires_a_configured_network() {
+        let fixture = fixture("local-ip");
+        fixture.confirm();
+        assert_eq!(
+            fixture
+                .service
+                .local_virtual_ip()
+                .expect_err("no config")
+                .code,
+            "config.not_configured"
+        );
+        fixture
+            .service
+            .create_network("home", "Alice")
+            .expect("create");
+        assert_eq!(
+            fixture.service.local_virtual_ip().expect("local ip"),
+            "10.77.0.1".parse().unwrap()
+        );
     }
 
     #[test]

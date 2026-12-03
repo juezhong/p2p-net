@@ -7,9 +7,15 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use net_core::config::VirtualIp;
+use net_core::embedded::CommandResult;
 use net_core::error::UiError;
 use p2p_net_gui_core::app::{AppSnapshot, DataDirCheck, Diagnostics, JoinOutcome};
 use p2p_net_gui_core::engine::EngineView;
+use p2p_net_gui_core::pairing::{
+    is_retryable_reply_error, parse_reserve_mode, PairingBackend, PairingService,
+};
+use serde::Serialize;
 use tauri::{AppHandle, State};
 
 use crate::engine_runtime::EngineRuntime;
@@ -52,6 +58,60 @@ fn task_error(error: impl std::fmt::Display) -> UiError {
         "GUI 内部任务失败",
         Some(error.to_string()),
     )
+}
+
+/// Result of one add-member/pairing command: the fresh engine view plus a
+/// business error (if any). One-time texts never appear here; they arrive on
+/// the `engine-event` stream only.
+#[derive(Debug, Clone, Serialize)]
+pub struct PairingCommandResponse {
+    /// Fresh engine view (peer rows, reservations, phase).
+    pub view: EngineView,
+    /// Business error, if the command failed; the view is still fresh.
+    pub error: Option<UiError>,
+    /// Whether pasting the REPLY again may succeed (text errors only).
+    pub retryable: bool,
+}
+
+fn parse_peer(peer: &str) -> Result<VirtualIp, UiError> {
+    peer.trim().parse().map_err(|_| {
+        UiError::new(
+            "pairing.invalid_peer",
+            "pairing",
+            "成员地址无效",
+            Some(peer.to_string()),
+        )
+    })
+}
+
+fn pairing(state: &AppState) -> PairingService {
+    let runtime: Arc<EngineRuntime> = Arc::clone(state.engine());
+    let backend: Arc<dyn PairingBackend> = runtime;
+    PairingService::new(backend)
+}
+
+async fn local_virtual_ip(state: &AppState) -> Result<VirtualIp, UiError> {
+    let service = state.engine().service();
+    run_blocking(move || service.local_virtual_ip()).await?
+}
+
+async fn finish_pairing(
+    app: &AppHandle,
+    state: &AppState,
+    result: Result<CommandResult, UiError>,
+) -> Result<PairingCommandResponse, UiError> {
+    let result = result?;
+    let retryable = result.error.as_ref().is_some_and(is_retryable_reply_error);
+    let view = match state.engine().refresh_view(app).await {
+        Ok(view) => view,
+        Err(_) if result.error.is_some() => state.engine().view(),
+        Err(error) => return Err(error),
+    };
+    Ok(PairingCommandResponse {
+        view,
+        error: result.error,
+        retryable,
+    })
 }
 
 async fn run_blocking<T, F>(task: F) -> Result<T, UiError>
@@ -179,6 +239,115 @@ pub async fn dismiss_engine_notice(
 #[tauri::command(rename_all = "snake_case")]
 pub fn set_wizard_dirty(state: State<'_, AppState>, dirty: bool) {
     state.set_wizard_dirty(dirty);
+}
+
+/// Re-query engine status after an event that changed peers or reservations.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn refresh_engine_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EngineView, UiError> {
+    state.engine().refresh_view(&app).await
+}
+
+/// Config-stage reservation for the inviter (`bare` or explicit `new`).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reserve_member(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<PairingCommandResponse, UiError> {
+    let mode = parse_reserve_mode(&mode)?;
+    let result = pairing(state.inner()).reserve(mode).await;
+    finish_pairing(&app, state.inner(), result).await
+}
+
+/// Acknowledge a `p2pack1:` receipt for the explicitly selected reservation.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn ack_member_receipt(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    receipt: String,
+    reservation: String,
+) -> Result<PairingCommandResponse, UiError> {
+    let expected = parse_peer(&reservation)?;
+    let local_ip = local_virtual_ip(state.inner()).await?;
+    let result = pairing(state.inner())
+        .acknowledge(&receipt, expected, local_ip)
+        .await;
+    finish_pairing(&app, state.inner(), result).await
+}
+
+/// Generate a connection INVITE for an existing address (never allocates).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn create_member_invite(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer: String,
+) -> Result<PairingCommandResponse, UiError> {
+    let peer = parse_peer(&peer)?;
+    let result = pairing(state.inner()).create_invite(peer).await;
+    finish_pairing(&app, state.inner(), result).await
+}
+
+/// Joiner: validate the INVITE against this node's address, then join and
+/// auto-confirm.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn join_member_invite(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    invite: String,
+) -> Result<PairingCommandResponse, UiError> {
+    let local_ip = local_virtual_ip(state.inner()).await?;
+    let result = pairing(state.inner()).join_invite(&invite, local_ip).await;
+    finish_pairing(&app, state.inner(), result).await
+}
+
+/// Inviter: submit the REPLY, then auto-confirm the comparison code.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn submit_member_reply(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer: String,
+    reply: String,
+) -> Result<PairingCommandResponse, UiError> {
+    let peer = parse_peer(&peer)?;
+    let result = pairing(state.inner()).submit_reply(peer, &reply).await;
+    finish_pairing(&app, state.inner(), result).await
+}
+
+/// Cancel one in-progress pairing; the reservation is retained.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn cancel_member_pairing(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer: String,
+) -> Result<PairingCommandResponse, UiError> {
+    let peer = parse_peer(&peer)?;
+    let result = pairing(state.inner()).cancel_pairing(peer).await;
+    finish_pairing(&app, state.inner(), result).await
+}
+
+/// Close exactly one peer session (row-level, already confirmed in the UI).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn disconnect_peer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer: String,
+) -> Result<PairingCommandResponse, UiError> {
+    let peer = parse_peer(&peer)?;
+    let result = pairing(state.inner()).disconnect(peer).await;
+    finish_pairing(&app, state.inner(), result).await
+}
+
+/// Close every peer session, keeping the engine and TUN alive.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn disconnect_all_peers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PairingCommandResponse, UiError> {
+    let result = pairing(state.inner()).disconnect_all().await;
+    finish_pairing(&app, state.inner(), result).await
 }
 
 /// User confirmed closing: stop a live engine, then exit.

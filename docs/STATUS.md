@@ -1,6 +1,16 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片与票 058 的启动/停止、UAC 与运行面板源码（均未真机验证）；跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
+> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片、票 058 的启动/停止、UAC 与运行面板，以及票 059 的添加成员/配对与 peer 行源码（均未真机验证）；跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
+
+## 2026-12-03：票 059 GUI 添加成员、配对与 peer 行（仅有源码；真机未验证）
+
+- 有源码（`gui/core/src/pairing.rs` + `gui/src/model.ts`）：添加成员入口为“邀请新成员 / 粘贴连接邀请”显式二选一，无默认；“高级：手动配对”仅作逃生口。邀请方显式选择预留（只有一条也必须点选）或新建（`ReserveNew`）；`p2pjoin1:` 来自 `JoinCredential` 事件；粘贴 `p2pack1:` 时先解码并校验地址归属（回执地址必须等于所选预留，且邀请方必须是本机）再发 `ReserveAck`；连接 INVITE 来自 `PairingPrompt::Invite` 事件，可按同一预留重新生成；粘贴 REPLY 发 `Pair`/`SubmitReply` 后自动 `Confirm { accept: true }`。
+- 加入方：粘贴 `p2pnet1:` 连接 INVITE，`gui/core` 用 `decode_envelope` 校验本机固定地址与地址簿，不匹配时提示邀请方用同一预留地址重新生成，不修改本机地址；`JoinInvite` 成功后自动 `Confirm`；无应用层超时，用户可取消。取消只发 `CancelPairing`，保留预留。
+- peer 行：后端 `PeerRow` 提供 `idle/pairing/connecting/connected/reconnecting/failed/closed`、IP/显示名、RTT、收发包/字节、丢弃合计、有效 MTU、`last_failure`、`remote_left`、未持久化标记与行内动作（重新配对/取消配对/断开）；断开与断开全部均二次确认。`SessionOverview` 只细化运行面板标题，单个 peer 的 `Failed/Reconnecting` 不改变全局 `running` 阶段，也不进入“引擎错误”。
+- 一次性文本：`p2pjoin1:`/`p2pack1:`/INVITE/REPLY 只经 `engine-event` 进入前端，不进入 `AppSnapshot`/`EngineStatusSummary`/落盘；`event_seq` 缺口或 `instance_id` 变化时清空并显示“一次性文本已丢失”，仅连接阶段提供“重新生成连接邀请”，凭证阶段明确无法恢复（完整动作归 060）。WebView 重建后若引擎仍有 `pairing/connecting` peer，如实提示文本已丢失。
+- 后端命令（复用同一 `SessionHandle`，不新开管道）：`refresh_engine_status`、`reserve_member`、`ack_member_receipt`、`create_member_invite`、`join_member_invite`、`submit_member_reply`、`cancel_member_pairing`、`disconnect_peer`、`disconnect_all_peers`。`EngineStatusSummary` 新增 `peers/reservations/overview`；诊断与快照不出现一次性文本。
+- 测试：`p2p-net-gui-core` 81 项（新增 19 项配对/peer 行 + `local_virtual_ip`；mock 后端覆盖 reserve/ack 归属校验/生成邀请/JoinInvite→Confirm/SubmitReply→Confirm/可重试错误/取消与断开）；前端 vitest 46 项（新增 19 项：显式选择、一次性事件、比较码不显示、丢失提示、peer 总览、确认框、字段校验）；`cargo fmt`、Linux `clippy`、Windows-GNU `clippy --workspace --all-targets` 通过。
+- **真机未执行（不得勾选）**：真实 Windows↔Linux v0.1.0 的 `p2pjoin1:`→`p2pack1:`→`INVITE`→`REPLY` 双向链路、真实 SDK 打洞/UDP/QUIC、Wintun 数据面、TUN 上 ping/TCP/UDP、真实断线/重连/重新配对、UAC 后的实际 GUI 操作均未验证。归 063（最终 21 项）与 015。
 
 ## 2026-12-03：票 058 GUI 启动/停止、UAC 与运行面板（仅有源码；真机未验证）
 

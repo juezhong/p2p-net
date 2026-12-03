@@ -22,6 +22,10 @@ use net_core::error::UiError;
 use net_core::ipc::PIPE_PROTOCOL_VERSION;
 use serde::Serialize;
 
+use crate::pairing::{
+    peer_rows, reservation_rows, session_overview, PeerRow, ReservationRow, SessionOverview,
+};
+
 /// How long the GUI waits for the engine process to exit after `stop`.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -99,11 +103,19 @@ pub struct EngineStatusSummary {
     pub drop_peer_offline: u64,
     /// Malformed packets.
     pub drop_invalid: u64,
+    /// Peer rows with per-row state, statistics and allowed actions.
+    pub peers: Vec<PeerRow>,
+    /// Engine-reported reservations (add-member selection).
+    pub reservations: Vec<ReservationRow>,
+    /// Running-console overview; a single failed peer never escalates the
+    /// global engine phase (SPEC §18.7.2).
+    pub overview: SessionOverview,
 }
 
 impl From<&EngineSnapshot> for EngineStatusSummary {
     fn from(snapshot: &EngineSnapshot) -> Self {
         let status = &snapshot.status;
+        let peers = peer_rows(snapshot);
         Self {
             engine_state: status.engine.as_str().to_string(),
             peer_total: status.peers.len(),
@@ -116,6 +128,9 @@ impl From<&EngineSnapshot> for EngineStatusSummary {
             drop_unknown_address: status.drop_unknown_address,
             drop_peer_offline: status.drop_peer_offline,
             drop_invalid: status.drop_invalid,
+            overview: session_overview(&peers),
+            reservations: reservation_rows(snapshot),
+            peers,
         }
     }
 }
@@ -931,6 +946,14 @@ mod tests {
         assert_eq!(summary.peer_total, 3);
         assert_eq!(summary.peer_connected, 1);
         assert_eq!(summary.drop_invalid, 5);
+        assert_eq!(summary.peers.len(), 3);
+        assert_eq!(summary.peers[0].state, "connected");
+        assert_eq!(
+            summary.peers[1].actions,
+            vec![crate::pairing::PeerAction::Reprime]
+        );
+        assert_eq!(summary.overview, crate::pairing::SessionOverview::Connected);
+        assert!(summary.reservations.is_empty());
     }
 
     fn snapshot(peers: usize, seq: u64) -> EngineSnapshot {

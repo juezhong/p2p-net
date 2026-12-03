@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use net_core::domain::Command;
+use net_core::embedded::CommandResult;
 use net_core::error::UiError;
 use p2p_net_gui_core::app::{AppService, AppSnapshot, Diagnostics};
 use p2p_net_gui_core::engine::{
@@ -25,6 +26,7 @@ use p2p_net_gui_core::gui_log::GuiLog;
 use p2p_net_gui_core::ipc_client::{
     self, ConnectedSession, PipeConnector, SessionEnd, SessionEvent, SessionHandle,
 };
+use p2p_net_gui_core::pairing::PairingBackend;
 use p2p_net_gui_core::platform::{self, RandomSource};
 use tauri::{AppHandle, Emitter};
 
@@ -147,6 +149,63 @@ impl EngineRuntime {
         let mut diagnostics = self.service.diagnostics();
         diagnostics.engine = view;
         diagnostics
+    }
+
+    /// Clone of the single live pipe session, if the engine is running.
+    fn session_handle(&self) -> Result<SessionHandle, UiError> {
+        self.lock().session.clone().ok_or_else(not_running)
+    }
+
+    /// Send one business command over the existing pipe. Never opens a second
+    /// connection (SPEC §18.3.1).
+    pub async fn send_command(&self, command: Command) -> Result<CommandResult, UiError> {
+        self.session_handle()?.request(command).await
+    }
+
+    /// Re-query `QueryStatus`, merge the snapshot into the global view and
+    /// notify the frontend. Used after every add-member/pairing command so
+    /// peer rows and reservations are fresh without a separate poll.
+    pub async fn refresh_view(self: &Arc<Self>, app: &AppHandle) -> Result<EngineView, UiError> {
+        let session = self.session_handle()?;
+        for _ in 0..20 {
+            match session.request(Command::QueryStatus).await {
+                Ok(result) => {
+                    if let Some(error) = result.error {
+                        return Err(error);
+                    }
+                    let Some(snapshot) = result.snapshot else {
+                        return Err(UiError::new(
+                            "ipc.protocol_mismatch",
+                            "ipc",
+                            "QueryStatus 没有返回快照",
+                            None,
+                        ));
+                    };
+                    {
+                        let mut state = self.lock();
+                        // The process may have exited while the request was in
+                        // flight; never resurrect a stopped view.
+                        if state.session.is_some() {
+                            state.machine.apply_snapshot(&snapshot);
+                        } else {
+                            return Err(not_running());
+                        }
+                    }
+                    self.emit(app);
+                    return Ok(self.view());
+                }
+                Err(error) if error.code == "ipc.busy" => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(UiError::new(
+            "ipc.busy",
+            "ipc",
+            "引擎请求繁忙，请稍后重试",
+            None,
+        ))
     }
 
     /// Close decision for the window event handler.
@@ -730,5 +789,16 @@ impl EngineRuntime {
         ) {
             let _ = self.stop(app).await;
         }
+    }
+}
+
+fn not_running() -> UiError {
+    UiError::new("engine.not_running", "engine", "引擎未运行", None)
+}
+
+#[async_trait::async_trait]
+impl PairingBackend for EngineRuntime {
+    async fn request(&self, command: Command) -> Result<CommandResult, UiError> {
+        self.send_command(command).await
     }
 }
