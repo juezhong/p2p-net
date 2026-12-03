@@ -30,7 +30,7 @@ use crate::platform::windows::{
     acquire_instance_mutex, client_identity, create_pipe, is_elevated, random_instance_id,
     GuiProcess, PipeSecurity,
 };
-use crate::preflight::directory_is_writable;
+use crate::preflight::writable_directories;
 use crate::session::{handshake, ClientIdentity, HandshakeExpectations, SessionHandler};
 use crate::{
     EXIT_ALREADY_RUNNING, EXIT_GUI_ABSENT, EXIT_IPC, EXIT_NOT_ELEVATED, EXIT_PREFLIGHT,
@@ -454,30 +454,7 @@ fn post_uac_preflight(
     }
 
     provider.preflight(config).map_err(|error| error.ui())?;
-
-    let data_dir_writable = directory_is_writable(&args.data_dir).unwrap_or(false);
-    if !data_dir_writable {
-        return Err(UiError::new(
-            "data_dir.not_writable",
-            "data_dir",
-            "数据目录不可写",
-            Some(args.data_dir.to_string_lossy().into_owned()),
-        ));
-    }
-    let config_dir = args
-        .config
-        .parent()
-        .ok_or_else(|| UiError::new("config.io", "config", "配置文件没有父目录", None))?;
-    let config_writable = directory_is_writable(config_dir).unwrap_or(false);
-    if !config_writable {
-        return Err(UiError::new(
-            "config.io",
-            "config",
-            "配置目录不可写",
-            Some(config_dir.to_string_lossy().into_owned()),
-        ));
-    }
-    Ok(())
+    writable_directories(&args.config, &args.data_dir, &args.log_dir)
 }
 
 async fn gui_exit_watcher(gui: Arc<GuiProcess>, exited: watch::Sender<bool>) {

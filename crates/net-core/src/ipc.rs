@@ -285,6 +285,121 @@ pub fn parse_client_line(line: &[u8]) -> Result<ClientFrame, FrameError> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Client-side encoding and decoding (GUI and the test-only headless harness)
+// ---------------------------------------------------------------------------
+
+/// The GUI's `stop` frame (SPEC §18.3.2).
+pub const STOP_FRAME: &str = "{\"type\":\"stop\"}\n";
+
+/// Encode the client `hello` frame as one JSON line (without `\n`).
+pub fn encode_hello(nonce: &str, gui_pid: u32, protocol_version: u32) -> String {
+    #[derive(Serialize)]
+    struct HelloOut<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        nonce: &'a str,
+        gui_pid: u32,
+        protocol_version: u32,
+    }
+    serde_json::to_string(&HelloOut {
+        kind: "hello",
+        nonce,
+        gui_pid,
+        protocol_version,
+    })
+    .expect("hello frame is always serializable")
+}
+
+/// Encode one business command as a `{"command": …}` request line (no `\n`).
+pub fn encode_command(command: &Command) -> Result<String, FrameError> {
+    #[derive(Serialize)]
+    struct RequestOut<'a> {
+        command: &'a Command,
+    }
+    serde_json::to_string(&RequestOut { command }).map_err(FrameError::Json)
+}
+
+/// Owned view of a decoded `UiError`, used by the client-side decoder.
+///
+/// This mirrors the `UiError` wire shape for callers that only display it; the
+/// protocol crate's own type is deserializable too, so the view stays small.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UiErrorView {
+    /// Stable machine-readable code.
+    pub code: String,
+    /// Coarse category.
+    pub category: String,
+    /// Display text.
+    pub message_zh: String,
+    /// Optional folded detail (already redacted).
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+impl fmt::Display for UiErrorView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message_zh)?;
+        if let Some(detail) = &self.detail {
+            write!(f, "（{detail}）")?;
+        }
+        Ok(())
+    }
+}
+
+/// A parsed engine → client frame.
+///
+/// This is the client-side counterpart of [`ServerFrame`]; the GUI and the
+/// headless harness decode through the same `type` discriminant and payloads.
+#[allow(clippy::large_enum_variant)] // decoded wire frames are short-lived
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMessage {
+    /// Handshake response.
+    HelloAck {
+        /// Negotiated protocol version.
+        protocol_version: u32,
+        /// Engine package version.
+        engine_version: String,
+        /// 32-hex engine instance id.
+        instance_id: String,
+    },
+    /// One command result (never contains events).
+    Response {
+        /// `true` when the command succeeded.
+        ok: bool,
+        /// Stable UI error, if the command failed.
+        #[serde(default)]
+        error: Option<UiErrorView>,
+        /// Status snapshot, only for `QueryStatus`.
+        #[serde(default)]
+        snapshot: Option<EngineSnapshot>,
+        /// Invite candidates, only for `QueryInviteCandidates`.
+        #[serde(default)]
+        invite_candidates: Option<Vec<InviteCandidate>>,
+        /// Sequence of the last event produced by the command.
+        #[serde(default)]
+        event_seq: Option<Seq>,
+    },
+    /// One sequenced event.
+    Event {
+        /// Decimal-string sequence number.
+        seq: Seq,
+        /// Event payload.
+        event: Event,
+    },
+    /// Fatal engine-side error.
+    Fatal {
+        /// Stable UI error.
+        error: UiErrorView,
+    },
+}
+
+/// Decode one engine line into a [`ServerMessage`].
+pub fn parse_server_message(line: &[u8]) -> Result<ServerMessage, FrameError> {
+    serde_json::from_slice(line).map_err(FrameError::Json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
