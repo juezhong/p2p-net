@@ -2,7 +2,7 @@
 id: 015
 title: 真实多机手工验收（rc.10）
 status: open
-blocked_by: [047]
+blocked_by: []
 blocks: []
 assignee: 用户
 ---
@@ -22,16 +22,17 @@ assignee: 用户
 5. **地址预留**：同一邀请方连续为新成员 `reserve`，确认 `.2/.3/.4` 顺序分配；`invite` 只复用地址、不分配新地址；配对取消/失败不释放预留，也没有自动过期/租约；离线 `reserve` 仅限初始 `.1` 且尚无 peer；已有 peer 的节点必须启动引擎并完成 roster/预留同步后才能分配。
 6. **三节点介绍**：B、C 分别与 A 手工配对后，确认 B-C 自动建链（无需人工交换 B/C 的 INVITE/REPLY），B-C 直接 `ping`；断开 A 后 B-C 仍直连；确认 A 未转发业务数据。
 7. **地址不匹配**：加入方始终使用 `config init` 写入的本机地址；INVITE 的地址簿不包含本机地址时，确认错误提示让邀请方使用同一预留地址重新生成 INVITE，且不会自动修改本机配置。仅在尚未加入（peer 表为空）时可用 `config set-address <ADDR>` 纠正。
-8. **优雅退出自动离线**：B 正常 `quit` 停止引擎后，所有已连接 peer 都应自动关闭该会话并停止重连；A 在下一次 `status`/`peers`/空行刷新时看到“对端已离线（可 invite 重新配对）”，**不需要先手动 `disconnect`**，裸 `invite` 的候选列表中出现 `.2`。**必须重复一次**：重新 `invite`/`join` 建立第二次会话后，B 再次正常 `quit`，A 仍须在秒级内自动离线，不得停在 `Reconnecting`（rc.9 的实际缺陷）。A 主动 `disconnect 10.77.0.2` 时，B 也应自动关闭并显示“对端已断开本连接”。对端崩溃/拔网仍应停留在 `Reconnecting`，不得误判为离线。
+8. **优雅退出自动离线**：B 正常 `quit` 停止引擎后，所有已连接 peer 都应自动关闭该会话并停止重连；A 在下一次 `status`/`peers`/空行刷新时看到“对端已离线（可 invite 重新配对）”，**不需要先手动 `disconnect`**，裸 `invite` 的候选列表中出现 `.2`。**必须重复一次**：重新 `invite`/`join` 建立第二次会话后，B 再次正常 `quit`，A 仍须在秒级内自动离线，不得停在 `Reconnecting`（rc.9 的实际缺陷）。A 主动 `disconnect 10.77.0.2` 时，B 也应自动关闭并显示“对端已断开本连接”。对端崩溃/拔网不得误判为“对端已离线”，应在可接受时限内进入 `Reconnecting`；当前检测时限与终止出口分别见票 049/050。
 9. **本机名称**：`peers rename 10.77.0.2 老王`（或 `peers rename <旧名> 老王`）后，`peers`/`status`/候选列表显示 `10.77.0.2 (老王)`；`invite 老王`、`disconnect 老王` 与使用 IP 等价；重启引擎后名称仍在；对方看到的名字不受影响。构造两个同名 peer，确认命令解析报歧义并列出 IP，不静默选择；`peers rename ... --clear` 后回退为无名称（对端下次 roster 可能重新填入 hostname）。
 10. **显式候选选择**：配置 5 个成员时，裸 `invite` 必须列出 5 个带 IP + 名称 + 类型的编号项，不选就不连接，不存在默认项；空行取消。裸 `disconnect` 只列当前活动会话（Connected/Reconnecting/Connecting/失败/已连接但未持久化），即使只有一个也要求选择；空行取消且不断开。活动会话不出现在 `invite` 候选；显式 `invite <活动 peer>` 返回 `AlreadyConnected`，只提示精确的 `disconnect <IP|名称>`，不会自动断开。
 11. **NoDirectPath**：防火墙丢弃两端 UDP，确认 `NoDirectPath`（退出码 4），无中继回退。
-12. **拔网/切网**：进入 `Reconnecting`，恢复后 `Connected` 且 `session_generation` 递增；无法恢复时明确 `Failed`。
+12. **拔网/切网**：进入 `Reconnecting`，恢复后 `Connected` 且 `session_generation` 递增；无法恢复时明确 `Failed`。对端引擎重启后的恢复语义按票 050 的结论验收。
 13. **超大包**：`ping -s 1400 -M do`，不崩溃、不黑洞，检查计数。
 14. **清理**：路由/DNS 未变；SIGINT/SIGTERM 后 TUN、路由、控制 socket 无残留。
 
 ## 验收
 
+- 2026-12-03 rc.10 真机进展（Ubuntu ↔ Fedora，LAN）：用户完成两次 `quit` 后对端秒级自动离线、A 主动 `disconnect` 后 B 自动关闭、重建会话与名称/候选选择（通过）；`SIGKILL` 对照暴露票 049，`Reconnecting` 的实际恢复边界待票 050。其余步骤尚未执行，不得勾选。
 - 把日期、内核、网络类型、命令、脱敏日志、结果写回 `docs/STATUS.md` §7；未执行项不得勾选。
 - 任何失败单独开票，附最小复现与日志；**不得用 CI、netns 或 loopback 结果替代真实多机证据**。
 - rc.9 真实双机验收发现了票 044–046 三类缺陷；修复并入 rc.10 后，本票按 rc.10 重新执行。rc.9 已合并到 `main`（merge `bc6336f`），但不再作为本票的验收基线。

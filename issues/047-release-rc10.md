@@ -1,7 +1,7 @@
 ---
 id: 047
 title: v0.1.0-rc.10 构建与发布
-status: open
+status: closed
 blocked_by: [044, 045, 046, 048]
 blocks: [015]
 assignee: Claude Code
@@ -31,3 +31,12 @@ assignee: Claude Code
 ## 备注
 
 - 发布流程、资产命名与校验方式沿用票 043（rc.9）。
+
+## Resolution
+
+- 分支与合并：`feat/v0.1-rc10`（tip `ef06fb9`）合入 `main`，merge `778b9ed`；`main`、`feat/v0.1-rc10` 与 tag `v0.1.0-rc.10` 均已推送。
+- Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.10>（prerelease）；run `47060255293` 成功（gnu/musl build + publish）。
+- 资产：`binarys/net/rc.10/`，`sha256sum -c SHA256SUMS` 全部 OK；musl 为 static-pie，`--version` 为 `p2p-net 0.1.0`。SHA256：musl `b0dd3ee0eb7c63dfc10670ad439181f0ab445b4e5a81870182b5d83c7cd9c36e`，gnu `6ec307dc792a016859c2bf603c06d27de06e45e511023eaa0e44c3d5365f87ca`。
+- 用户真机验证（Ubuntu ↔ Fedora，LAN）：两次会话分别 `quit` 后对端均在秒级自动离线；A 主动 `disconnect` 后 B 自动关闭；`invite`/`join` 重建会话、名称与显式候选选择正常；首次连接无预留自地址 WARN，正常连接/停止无 UDP demux ERROR。
+- 顺序偏差：按用户当日授权，先合并 `main`、再打 tag 发布，未按本票第 1 条“先 prerelease、真机确认后再合并”。
+- 遗留：对端 `SIGKILL` 后的检测延迟转票 049；`Reconnecting` 的能力边界与终止出口转票 050；真实多机/三机、NAT、NoDirectPath 仍归票 015。不把本轮双机主路径写成全部验收通过。

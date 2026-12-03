@@ -2,7 +2,7 @@
 
 安全 P2P 虚拟网络（L3 TUN / 游戏）
 
-> **状态：v0.1.0-rc.9 已发布（prerelease）；rc.8 双机实测通过；三机介绍、真实 NAT 与 rc.9 双机行为仍待票 015 验收。** rc.9 新增优雅退出自动离线、本机 peer 名称与名称寻址、断开/邀请的显式候选选择；Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.9>。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
+> **状态：v0.1.0-rc.10 已发布（prerelease）并合并 `main`；rc.10 双机主路径实测通过，崩溃检测与重连边界转票 049/050，三机介绍、真实 NAT 与其余验收仍待票 015。** rc.10 修复重复退出不广播、退出后约 120 秒才判定离线、丢包计数误导与日志噪声；Release：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.10>。实现依据见 [docs/SPEC.md](docs/SPEC.md)，任务图见 [issues/](issues/)，验收细节与未验证项见 [docs/STATUS.md](docs/STATUS.md)。上手顺序：[AGENTS.md](AGENTS.md) → [docs/WORKFLOW.md](docs/WORKFLOW.md) → [docs/STATUS.md](docs/STATUS.md) → [docs/SPEC.md](docs/SPEC.md)。
 
 ## 产品目标
 
@@ -98,7 +98,7 @@ sudo p2p-net --config /data/p2p-net/config.toml
 从 GitHub Release 下载对应产物。`musl` 为静态链接，不依赖目标机 glibc：
 
 ```bash
-VERSION=v0.1.0-rc.9   # 最新已发布版本（prerelease）
+VERSION=v0.1.0-rc.10   # 最新已发布版本（prerelease）
 # 较新的发行版（glibc ≥ 2.38；旧发行版请用下面的 musl）
 curl -LO "https://github.com/juezhong/p2p-net/releases/download/${VERSION}/p2p-net-${VERSION}-linux-x86_64-gnu"
 # 任意 Linux x86_64（静态，推荐）

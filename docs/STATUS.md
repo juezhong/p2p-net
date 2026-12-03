@@ -2,9 +2,18 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
 
-## 2026-12-03：rc.10 修复实现与两轴评审（`feat/v0.1-rc10`，未发布）
+## 2026-12-03：v0.1.0-rc.10 发布（已合并 `main`）
 
-- 集成分支 `feat/v0.1-rc10`：票 044 合并 `ca84b3a`、票 046 合并 `d309406`、票 048 合并 `7770dc6`、票 045 合并 `342f9d9`、两轴评审修复合并 `59080d1`、actor/CLI 级 netns 用例合并 `f2f69c2`、短临时目录修复合并 `1c3daa3`、关闭提交 `745ba4d`（此后还有文档 SHA 引用修正）。未推送、未打 tag；发布归票 047，真实双机验收归票 015。
+- tag `v0.1.0-rc.10` → `778b9ed`（merge `feat/v0.1-rc10`，父提交 `ef06fb9`）；`main`、`feat/v0.1-rc10` 与 tag 均已推送。Release run `47060255293` 成功（gnu/musl build + publish）。
+- Release（prerelease）：<https://github.com/juezhong/p2p-net/releases/tag/v0.1.0-rc.10>。
+- 资产已下载到 `binarys/net/rc.10/`，`sha256sum -c SHA256SUMS` 全部 OK；musl 为 static-pie，`--version` 为 `p2p-net 0.1.0`。SHA256：musl `b0dd3ee0eb7c63dfc10670ad439181f0ab445b4e5a81870182b5d83c7cd9c36e`，gnu `6ec307dc792a016859c2bf603c06d27de06e45e511023eaa0e44c3d5365f87ca`。
+- 用户真机双机验证（2026-12-03，Ubuntu ↔ Fedora，LAN）：重复 `quit` 后对端秒级自动离线（含第二次会话）、A 主动 `disconnect` 后 B 自动关闭、`invite`/`join` 重建会话、名称与显式候选选择均正常；首次连接日志未再出现预留自地址 WARN，正常连接/停止未再出现 UDP demux ERROR；已配置 peer 离线期间的 ping 计入“对端离线”，`未知地址` 不再随已配置 peer 增长。
+- 同一轮真机验证暴露两项待办，转 rc.11：票 049（对端引擎被 SIGKILL 后，A 在观察窗口内始终显示“已连接”，按 SDK 默认 120 秒 idle timeout 才可能转 `Reconnecting`）与票 050（`Reconnecting` 只覆盖同一引擎会话内的传输恢复；对端引擎重启后无法自动恢复，却会无限退避、长期显示“重连中”）。票 015 继续跟踪真实多机/三机、NAT、NoDirectPath 与崩溃/重连。
+- 票 044–048 与票 047 已关闭。本次按用户授权先合并、再打 tag 发布，与票 047 原写的“先 prerelease 后合并”顺序不同。
+
+## 2026-12-03：rc.10 修复实现与两轴评审（`feat/v0.1-rc10`，已随 rc.10 发布）
+
+- 集成分支 `feat/v0.1-rc10`：票 044 合并 `ca84b3a`、票 046 合并 `d309406`、票 048 合并 `7770dc6`、票 045 合并 `342f9d9`、两轴评审修复合并 `59080d1`、actor/CLI 级 netns 用例合并 `f2f69c2`、短临时目录修复合并 `1c3daa3`、关闭提交 `745ba4d`（此后还有文档 SHA 引用修正）。已随 rc.10 发布（见上一条）；真实多机验收归票 015。
 - 票 044（控制消息 ID 跨实例唯一）：`msg_id` 改为 `{virtual_ip}/{128bit 实例}-{counter}`；`ControlDedup::clear_peer` 在新已认证通道建立时清理该 peer 旧记录；重放拒绝可观测（`status`/`doctor` 显示 `introduction.replays`）。修复“B 重启后第二次 GoingAway/Roster 被当作重放丢弃”。
 - 票 045（退出可靠投递与快速离线）：发送端在既有退出预算内加有界 flush（最多 150 ms + 100 ms）；接收端用 bootstrap QUIC 的 `ApplicationClosed(code 0)` 兜底为 `LinkState::RemoteLeft`，并新增仅本地使用的 `GoingAwayReason::RemoteClosed`（显示“对端已关闭本连接（未收到原因）”），崩溃/拔网仍 `Reconnecting`。新增 `crates/net-cli/tests/netns_actor.rs`（userns/netns + veth + 真实 `p2p-net run` + 控制 socket，约 10s）：两次正常退出均在约 2.1s 内自动离线且不 Reconnecting，重连后第二次退出同样生效，SIGKILL 3s 内不误判为 PeerLeft；SIGKILL→Reconnecting 的 120s 转换由 engine 单测覆盖，真实双机归票 015。
 - 票 046（丢包计数拆分）：`drop_unknown_address` 与 `drop_peer_offline` 取代单一 `drop_unknown_destination`（serde default，旧 JSON 可解码）；CLI 分开展示并注明累计口径，重连缓冲丢弃不再暗示链路质量，“发送”标注为交给链路而非对端收到。
