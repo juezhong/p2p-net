@@ -77,6 +77,13 @@ impl MockControls {
         self.state.send_replace(LinkState::Failed { generation });
     }
 
+    /// Exhaust the reconnect terminal window (ticket 050).
+    pub fn exhaust_reconnect_window(&self) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        self.state
+            .send_replace(LinkState::ReconnectExhausted { generation });
+    }
+
     /// Change the largest packet this link accepts.
     pub fn set_max_packet_size(&self, size: usize) {
         self.max_packet_size.store(size, Ordering::SeqCst);

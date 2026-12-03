@@ -50,7 +50,7 @@
 | Peer | 另一个已配对节点；由虚拟 IP 唯一标识。 |
 | 显示名（display name / 本机名称） | 仅用于本机 `status`/`peers`/邀请候选展示及命令输入寻址的 peer 别名（如 OS hostname，或用户用 `peers rename` 写入的 `[[peers]] label`）；允许重名，**不是身份**，不参与信任、路由、地址分配或成员判定。改名只写本机配置，不广播、不改变对端视图、不进入凭证/INVITE/REPLY。 |
 | 会话 | 本端与某个 peer 之间的一条 SDK 认证 QUIC 连接及其托管生命周期。 |
-| 优雅离开（GoingAway） | 已认证控制流上的直接通告：发送方正常退出（`shutdown`）或用户显式断开（`disconnect`）该会话。接收方立即关闭该会话并停止重连，可直接重新 `invite`；不转发、不改变信任/地址簿/预留。崩溃或断网不是优雅离开，仍进入 `Reconnecting`。 |
+| 优雅离开（GoingAway） | 已认证控制流上的直接通告：发送方正常退出（`shutdown`）或用户显式断开（`disconnect`）该会话。接收方立即关闭该会话并停止重连，可直接重新 `invite`；不转发、不改变信任/地址簿/预留。崩溃或断网不是优雅离开，仍进入 `Reconnecting`；若 bootstrap QUIC 以非优雅原因结束且 60 秒内没有恢复，则进入终止态 `Failed`（§9.4）。 |
 | 链路（Link） | `net-core` 对“可收发 IP 包的数据通道”的抽象；v0.1 唯一实现是 QUIC DATAGRAM。 |
 | DATAGRAM | RFC 9221 的不可靠 QUIC 数据报；不重传、不保证顺序、受拥塞控制。 |
 | 配对 | 交换 INVITE/REPLY、建立互信并拿到直连候选的流程；分为手工配对与介绍配对。 |
@@ -97,7 +97,7 @@
 - 用户主动 `disconnect`：只关闭该 peer 的会话，TUN 与其他 peer 不受影响。
 - `run` 退出：停止接受新连接，关闭全部会话，关闭 TUN fd（内核删除接口与路由），删除控制 socket。
 - 异常退出：依赖 RAII guard + `SIGINT`/`SIGTERM` 处理；仍有残留时，下次启动检测同名接口并报错，不静默接管。
-- 底层链路断开不等于退出：TUN 保持，状态进入 `Reconnecting`，由 SDK managed link 重连。
+- 底层链路断开不等于退出：TUN 保持，状态进入 `Reconnecting`，由 SDK managed link 在同一引擎会话内重连。若 bootstrap QUIC 已非优雅关闭且 60 秒内没有新的 `Connected` generation，则进入终止态 `Failed` 并停止重试；此时需手动重新配对（§9.4）。
 
 ### 3.4 明确不做
 
@@ -208,7 +208,7 @@ PacketLink::recv → 校验长度 → 写入 TUN
 ### 5.5 拥塞、缓冲与丢包
 
 - 拥塞控制使用 quinn 默认 Cubic；不启用实验性 BBR。
-- DATAGRAM 发送缓冲 64 KiB、接收缓冲 256 KiB，通过 `TransportTuning` 在 `connect_transport_with_tuning` 时注入；其余 tuning 字段保持 SDK 默认。注入失败按 `TransportTuning` 错误处理，不静默回退。
+- DATAGRAM 发送缓冲 64 KiB、接收缓冲 256 KiB，通过 `TransportTuning` 在 `connect_transport_with_tuning` 时注入；同时按 §9.4/票 049 设置 `keep_alive_interval = 10 s` 与 `max_idle_timeout = 30 s`，用于在约 30 秒内发现非优雅断链。其余 tuning 字段保持 SDK 默认。注入或 `validate()` 失败按 `TransportTuning` 错误处理，不静默回退。
 - 不使用 `send_datagram_wait`；实时流量只允许非阻塞发送，队列满即丢。
 - 不做 FEC/冗余；丢包统计用于诊断，不用于恢复。
 - `max_datagram_size() == None` 时视为链路不可用，报 `DatagramUnsupported`，不尝试 Stream 回退。
@@ -286,6 +286,7 @@ pub enum Event {
     IntroductionSucceeded { peer: VirtualIp, introducer: VirtualIp, session_id: String },
     IntroductionFailed { peer: VirtualIp, introducer: VirtualIp, session_id: String, error: NetError },
     PeerLeft { peer: VirtualIp, reason: GoingAwayReason }, // 对端优雅离开，本端已自动关闭会话
+    PeerFailure { peer: VirtualIp, error: NetError }, // 终态失败的特定原因（票 050；仅重连耗尽）
     LinkStats { peer: VirtualIp, stats: LinkStats },
     Error(NetError),
     Log(LogRecord),
@@ -297,6 +298,7 @@ pub enum Event {
 - `Event` 必须可序列化（CLI `--json` 与未来 GUI 复用），不含 SDK 类型。介绍事件的 `session_id` 带 `serde(default)`，旧 JSON 缺少该字段时按空串解码。
 - 票 040：`Event::PeerLeft { peer, reason }` 在收到合法 `GoingAway` 时广播（`reason` 为 `shutdown`/`disconnect`；票 045 的关闭码兜底另用仅本地的 `remote_closed`）。`PeerStatus` 增加可选 `remote_left: Option<GoingAwayReason>`（`serde(default)`，旧快照仍可解码）；本地 `disconnect`、新配对、重连成功时清除。
 - 票 046：`StatusSnapshot` 用 `drop_unknown_address`/`drop_peer_offline` 取代原来的单一 `drop_unknown_destination`（两者均 `serde(default)`，旧快照仍可解码）。`LinkStats` 移除从未使用的每 peer `drop_unknown_destination`；每 peer 保留 `drop_reconnecting`。
+- 票 050：`Event::PeerFailure { peer, error }` 在重连终止窗口耗尽时与 `PeerState { Failed }` 一起广播，且**只**用于 `Transport(ReconnectExhausted)`；其它终态失败（`LinkClosed`/`MtuTooSmall`/`DatagramUnsupported`）仍只有 `Event::Error`。它不是 `PeerLeft`，不携带优雅离开原因。`PeerStatus` 增加可选 `last_failure: Option<NetError>`（`serde(default, skip_serializing_if = "Option::is_none")`，旧快照仍可解码）；只由该事件写入，新配对、新 `Connected`、本地 `disconnect` 或会话关闭时清除。
 
 ### 6.3 PacketLink 抽象
 
@@ -361,10 +363,12 @@ Idle ──Pair──▶ Pairing ──成功──▶ Connecting ──认证�
                                         Connected ──链路断──▶ Reconnecting
                                         Reconnecting ──重连成功──▶ Connected
                                         Reconnecting ──认证失败/会话关闭──▶ Failed
+                                        Reconnecting ──bootstrap 丢失后 60s 无新 Connected──▶ Failed
                                         Connected/Reconnecting ──已认证 GoingAway──▶ Closed
 ```
 
-- `Failed` 是终态（对该 peer），只能由用户重新 `Pair` 或 `Disconnect` 清除。SDK managed link 自身无限退避重连，因此 `Reconnecting` 不会因“重试次数”自动变成 `Failed`；只有 SDK 报告 `AuthenticationFailed`/`Stopped` 或用户关闭会话时进入 `Failed`。
+- `Failed` 是终态（对该 peer），只能由用户重新 `Pair` 或 `Disconnect` 清除。`Reconnecting` 只覆盖**同一引擎会话内**的传输短暂中断，不承诺跨对端引擎重启自动恢复。SDK managed link 自身继续无限退避重连；`net-core` 不会因重试次数进入 `Failed`，但在该 peer 的 **bootstrap QUIC** 以非优雅原因结束（不是应用关闭码 0）后启动 **60 秒本地终止窗口**：窗口内没有新的 `Connected` generation 时，把 peer 置为 `Failed` 并停止重试（`Transport(ReconnectExhausted)`，退出码 6）。SDK 报告 `AuthenticationFailed`/`Stopped` 仍立即进入 `Failed`；用户也可随时 `disconnect` 终止重连。
+- 终止窗口是本地会话管理策略，不是配对/连接阶段的应用层超时；它不伪造 `GoingAway`/`PeerLeft`，不声称“对端已离线”，不改变地址、预留或配置，也不自动重新配对。对端引擎重启后用户可直接 `invite`/`join` 重新配对：`Failed` peer 仍是裸 `invite` 候选（必要时先 `disconnect` 清理，§8.1/§9.4）。
 - 进入 `Connected` 的前提：SDK 链路已认证，且 `max_datagram_size()` 为 `Some`。
 - `Reconnecting` 由 SDK managed link 驱动；core 只观察状态，不自己重拨。
 - 状态迁移全部产生 `PeerState` 事件；UI 不推断状态。
@@ -378,13 +382,14 @@ pub enum NetError {
     Tun(TunError),              // Permission/DeviceBusy/Io
     Route(RouteError),          // 添加/删除失败
     Pairing(PairingError),      // Rejected/CodeMismatch/InvalidText/Conflict/PeerMismatch/NoActiveSession/NotReady/AlreadyConnected/NotConnected
-    Transport(TransportError),  // NoDirectPath/DatagramUnsupported/LinkClosed
+    Transport(TransportError),  // NoDirectPath/DatagramUnsupported/LinkClosed/MtuTooSmall/ReconnectExhausted
     Packet(PacketError),        // TooLarge/UnknownDestination
     Internal(String),
 }
 ```
 
 - SDK 0.2.0 提供明确的 `DirectPeerError::NoDirectPath`：仅当 ICE 从未提名候选对且没有已认证 QUIC 时返回。`net-core` 必须直接映射该变体；其余 `DirectPeerError` 按类别映射（`ManualSignal` → `Pairing`，socket/QUIC 故障 → `Transport`），不得把所有连接失败都报成 `NoDirectPath`。
+- 票 050：`TransportError::ReconnectExhausted` 表示 bootstrap QUIC 非优雅丢失后终止窗口到期且没有新的 `Connected` generation；映射退出码 6，文案提示对端不可达或可能已重启、需重新配对。它不是优雅离开，不产生 `PeerLeft`。
 - 错误必须携带可展示原因与稳定类别；UI 展示“类别 + 原因”，不展示公网地址（除非 `--verbose`）。
 
 ## 7. Linux TUN 与路由生命周期
@@ -455,7 +460,7 @@ ip route add 10.77.0.0/24 dev p2pnet0
   - 候选**排除** `Pairing`/`Connecting`/`Connected`/`Reconnecting` 的活动会话，也排除与活动会话同址的预留；这些目标只能先通过裸 `disconnect` 的活动会话列表显式清理，不得把活动 peer 放进候选让用户“重新邀请”。
   - 仅有 `Offered`（尚未回执）的预留**不是候选**，提示先 `reserve ack`。所有已配置 peer 都在活动会话且没有可用预留时，返回可操作错误，提示先裸 `disconnect` 从活动列表中选择要断开的 peer 再 `invite`；真正零候选时说明新成员先 `reserve`/`reserve ack`、已有成员先写入配置或显式 `invite <IP>`。选择阶段不修改 `reservations.toml`/`config.toml`、不启动配对会话、**绝不自动分配新地址**。
   - 同一地址的重复邀请复用同一预留/配置地址，不产生新分配。`status`/`peers` 把未确认的预留单列并标注“未上线/未持久化”，不得与已持久化 peer 混淆；已配置但未连接的 peer 显示“已配置、当前未连接（可 invite 重新配对）”。
-- **重新配对已有 peer（票 042）**：正常优雅退出后对端会话由票 040 自动关闭为 `Closed`，可直接裸 `invite` 并在候选列表中显式选择；崩溃/断网留下的 `Reconnecting` 不是候选，须先用裸 `disconnect` 从活动会话列表中显式清理。`invite <IP>` 显式复用配置中的原地址（活动会话返回 `AlreadyConnected`）。两种方式都不分配新地址；离线或全部重启后也可使用，用于重启/重入/重新信任。
+- **重新配对已有 peer（票 042）**：正常优雅退出后对端会话由票 040 自动关闭为 `Closed`，可直接裸 `invite` 并在候选列表中显式选择；崩溃/断网留下的 `Reconnecting` 不是候选，须先用裸 `disconnect` 从活动会话列表中显式清理。终止窗口耗尽后的 `Failed` 与 `Closed`/`Idle` 一样是裸 `invite` 候选，可直接重新配对，必要时先 `disconnect` 清理。`invite <IP>` 显式复用配置中的原地址（活动会话返回 `AlreadyConnected`）。两种方式都不分配新地址；离线或全部重启后也可使用，用于重启/重入/重新信任。
 - 加入方不得自行推导或重新分配：`join` 始终使用本机 `config init` 写入的地址。连接阶段 INVITE 不再携带 `assigned_ip`；`join` 校验 INVITE 的邀请方 `ip` 与本机已知 peer/地址簿一致、roster 同 /24 去重且包含邀请方与本机地址。旧版 INVITE（含 `assigned_ip`）仍可解码；其值与配置不一致时返回可操作错误，说明“连接阶段不分配地址，请让邀请方使用同一预留地址重新 `invite`”，**绝不建议加入方改号**（§9.1）。
 - `config init` 创建方只写 `.1` 与空 peer 表。加入方在 `config init` 粘贴邀请方生成的短入网凭证（`p2pjoin1:`，格式见 §9.1）：`assigned` 写为本机 `virtual_ip`，roster 去重并去掉自身后写为 peer 表；随后打印 `p2pack1:` 短回执让加入方回传。加入方**不需要知道或输入 IP**。配置阶段只写本地配置，不连接、不建立信任。保留 `config init --address ADDR` 作为脚本兼容（只写地址与空 peer 表），以及 `config set-address ADDR`（仅在 peer 表为空、尚未加入时纠正地址；已有 peer 时拒绝）。不粘贴、不保存 SDK INVITE。
 - v0.1 不做 DHCP、不做主动冲突探测；启动时只做本地配置校验。邀请串行由用户保证；程序仍在 join/配对阶段检测地址冲突（同一地址、`PeerIsSelf`、roster 不一致），明确报错并提示重新生成邀请，不静默改号。两端配置相同虚拟 IP 时，配对阶段检测并拒绝（连接前报 `PairingError::Conflict`）。
@@ -588,11 +593,18 @@ level = "info"        # error|warn|info|debug
 - 票 046：超过 50 ms 缓冲后的丢弃计入每 peer 的 `drop_reconnecting`，它是**本地重连策略**计数，不是网络丢包、链路质量或对端丢失指标；它单独展示，不与队列满/过大/非法等本地丢弃混为“丢包”。每 peer 统计在 `generation` 变化时重置；数据面全局的 `drop_unknown_address`/`drop_peer_offline` 自引擎启动累计。
 - 发往已配置/已知但当前没有活动会话的地址的包计入全局 `drop_peer_offline`；地址不在地址簿时才计入 `drop_unknown_address`。`sent_packets` 只表示已交给链路，不代表对端已收到。
 - 重连使用 SDK 当前行为（bootstrap 的旧远端地址）；NAT 映射变化导致失败属于已知风险，v0.1 不自行修复。
-- SDK 的 managed link 无限退避重连，`net-core` 不自行重拨、不设次数上限。只有 SDK 报告认证失败/停止（`ManagedLinkPhase::AuthenticationFailed`/`Stopped`）时进入 `Failed`（`Transport(LinkClosed)` 或 `NoDirectPath`）；用户可随时 `disconnect` 终止重连。
-- **优雅离开与故障的区分（票 040/045）**：对端正常退出或显式断开时，本端在已认证控制流上收到 `GoingAway`，立即 `Closed` 并停止重连；对端崩溃、拔网或丢包仍没有该消息，继续按 `Reconnecting` 处理。没有新增保活、心跳或应用层超时；发送端的退出清理等待上限（每 peer 500 ms、整体约 2 s）只用于递送通告，不是连接/配对超时。
+- SDK 的 managed link 在单个引擎会话内无限退避重连，`net-core` 不自行重拨、不设次数上限；可恢复的是同一引擎会话内的短暂路径故障（路径抖动、managed link 辅助连接短暂断开而 bootstrap 仍存活等）。SDK 报告认证失败/停止（`ManagedLinkPhase::AuthenticationFailed`/`Stopped`）时立即进入 `Failed`（`Transport(LinkClosed)` 或 `NoDirectPath`）；用户可随时 `disconnect` 终止重连。
+- **有界终止窗口（票 050）**：对端引擎重启、重新配对或换监听端口后，本端旧的重拨目标与内存凭据不再匹配，SDK 的重拨不会成功。为避免长期显示“重连中”并暗示一个不会发生的自动恢复，当该 peer 的 **bootstrap QUIC** 以非优雅原因结束（不是应用关闭码 0）时，`net-core` 把“bootstrap 已丢失”永久记录在该链路生命周期内，并使用可重新布防的 `RECONNECT_TERMINAL_WINDOW = 60s` 本地终止窗口：
+  - bootstrap 丢失时若 SDK 已处于 `Reconnecting`，立即从丢失时刻起布防 60 秒窗口；若当时仍为 `Connected`，则在之后观察到 `Reconnecting` 时布防；
+  - 出现**更新的** `Connected` generation（`session_generation` 递增）表示同一引擎会话内恢复，解除当前窗口但保留“bootstrap 已丢失”事实；之后再次进入 `Reconnecting` 会重新布防一个新的 60 秒窗口，不会永久失去终止能力；
+  - 窗口到期时：若 peer 已为 `Connected`，仅防御性解除窗口；否则（`Connecting`/`Reconnecting`/`AuthenticationFailed`/`Stopped`）把该 peer 置为 `Failed` 并停止重试，错误为 `Transport(ReconnectExhausted)`（退出码 6，文案提示对端不可达或可能已重启、可直接 invite 重新配对）；
+  - bootstrap QUIC 以应用关闭码 0 正常结束仍按票 045 立即 `Closed`（`remote_left = remote_closed`），不等待窗口。
+  终止窗口只读取 bootstrap 关闭原因并计时，不新增保活、心跳或配对超时；它是本地会话管理策略，不是连接/配对阶段的应用层超时。终止时**不得**伪造 `GoingAway`/`PeerLeft`，不得声称对端离线，不改变地址簿/预留/配置，也不自动重新配对。`Failed` peer 仍是裸 `invite` 候选；用户可直接裸 `invite`/`invite <IP>`/`join` 重新配对（必要时先 `disconnect` 清理）即可恢复。
+- **非优雅断链的检测上限（票 049）**：对端崩溃（如 `SIGKILL`）或拔网不发关闭帧，本端只能在 QUIC 空闲超时到期后判定链路断开。`transport_tuning()` 把 SDK 默认的 `max_idle_timeout` 从 120 s 调为 **30 s**，并显式设置 `keep_alive_interval = 10 s`（SDK 校验要求 idle ≥ 30 s 且 ≥ 3×keepalive）；该配置同时作用于 bootstrap QUIC 与 managed link。因此非优雅断链通常在最后一次收到对端数据约 30 s 后被检测并进入 `Reconnecting`，**不是立即检测，也不是应用层配对/连接超时**。链路很卡但仍在传输时可能被本地策略更早判为 `Reconnecting`；这仅改变本地“发现断链”的时机，不改变数据面转发、队列或重连缓冲语义。票 050 的 60 秒终止窗口从 bootstrap QUIC 的非优雅关闭时刻起算，与 049 的检测时延叠加后，`SIGKILL` 到终态通常约 90 秒。
+- **优雅离开与故障的区分（票 040/045/049/050）**：对端正常退出或显式断开时，本端在已认证控制流上收到 `GoingAway`，立即 `Closed` 并停止重连；该路径不等 idle timeout，也不受票 049 的 30 s 空闲判定影响。对端崩溃、拔网或丢包没有该消息，先在约 30 s 后进入 `Reconnecting`；若票 050 的终止窗口到期仍无新的 `Connected` generation，则转 `Failed`。不新增应用层心跳或配对/连接超时；保活与空闲判定由 SDK 传输层 `TransportTuning` 配置（见上一条）。发送端的退出清理等待上限（每 peer 500 ms、整体约 2 s）只用于递送通告，不是连接/配对超时。
 - **有界 flush（票 045）**：`GoingAway` 仍为 best-effort。所有写入完成后，发送端在既有整体预算内保留至多 150 ms 的 flush 窗口，再关闭 managed link 与 endpoint；SDK 公开 API 没有“关闭帧已发出”的 future，因此在 `AuthenticatedQuicLink::shutdown` 返回后再保留至多 100 ms，让 quinn 驱动有机会发出 `GoingAway` 流数据与 CONNECTION_CLOSE。这是投递窗口，不是应用层超时，也不改变“配对/连接无应用层超时”的约定；停止总时长增加有界且很小。
 - **关闭码兜底（票 045）**：若 `GoingAway` 丢失，接收端在 SDK 会话的 **bootstrap QUIC** 以应用关闭码 0 结束时，视为对端优雅离开：关闭该 peer 会话、设置 `remote_left = remote_closed`（通用原因，见下）、广播 `PeerLeft`，不进入重连。不能使用 managed link 自身的 `Connection::close_reason()`：SDK worker 在发布 `Reconnecting` 前会先本地 `shutdown` 该连接，把远端关闭原因覆盖为 `LocallyClosed`（loopback 测试已确认）。bootstrap QUIC 不会在本端被本地关闭，因此其关闭原因可可靠区分“对端主动结束会话”（码 0）与超时/传输错误/重置（保持 `Reconnecting`）。该判定只读取关闭原因，不引入新的超时或心跳；崩溃、拔网仍按 `Reconnecting`。
-  - **已知限制**：quinn 的 `ConnectionRef::drop` 隐式关闭同样使用应用关闭码 0 与空 reason，因此干净 drop 或 panic unwind 也可能被判为优雅离开。`SIGKILL`、拔网没有关闭帧，仍为 `Reconnecting`；把“有码 0 关闭帧的干净关闭”按离线处理是有意取舍，避免重新引入 120 秒假 `Connected` 窗口，不额外叠加脆弱的时序启发式。
+  - **已知限制**：quinn 的 `ConnectionRef::drop` 隐式关闭同样使用应用关闭码 0 与空 reason，因此干净 drop 或 panic unwind 也可能被判为优雅离开。`SIGKILL`、拔网没有关闭帧，仍为 `Reconnecting`；把“有码 0 关闭帧的干净关闭”按离线处理是有意取舍，避免重新引入长时间假 `Connected` 窗口（票 049 已把该窗口收紧到约 30 s），不额外叠加脆弱的时序启发式。
   - **原因语义**：关闭码本身无法区分 `shutdown` 与 `disconnect`，因此兜底路径使用仅本地产生的 `remote_closed`，CLI 显示“对端已关闭本连接（未收到原因）”，不得把 disconnect 误报成 shutdown。该原因不写入控制线，只出现在本地事件/状态快照。
 
 ### 9.5 断开语义
@@ -824,7 +836,7 @@ p2p-net doctor [--config PATH]
 1. LAN 直连配对 → 双向 ping → TCP（iperf3）→ UDP。
 2. 至少一种 NAT（家庭路由）下配对成功。
 3. 防火墙阻断时 `NoDirectPath`，无中继回退。
-4. 拔网/切网后进入 `Reconnecting`，恢复后 `Connected`；失败时明确 `Failed`。
+4. 拔网/切网后进入 `Reconnecting`，恢复后 `Connected`；失败时明确 `Failed`。非优雅断链（拔网/崩溃）由 QUIC idle timeout 检测，当前约 30 s；优雅 `quit`/`disconnect` 仍在秒级自动离线。
 5. 发送大于有效 MTU 的包：被丢弃/ICMP 处理，不崩溃、不黑洞。
 6. 默认路由与 DNS 未变；退出后 `ip link`/`ip route` 无残留。
 7. 同时 3 台 full mesh 互通：A-B、A-C 手工配对后，B-C 由介绍配对自动建链并 `ping` 通；断开 A 后 B-C 数据仍直连可用。
