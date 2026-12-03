@@ -2,6 +2,16 @@
 
 > 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows GUI 仅规格、未实现。更新时间：**2026-12-03**。
 
+## 2026-12-03：票 055 net-engine 进程与命名管道（仅有源码，未交付 Windows 功能）
+
+- 有源码：`net-engine` 现在解析完整启动参数（`--pipe/--nonce/--gui-pid/--protocol-version/--config/--data-dir/--log-dir`）；`--version` 不检查提权。路径检查拒绝相对/UNC/reparse point/符号链接/错误文件类型（退出 2）。启动顺序：参数/路径 → 提权自检（10）→ 加载配置（互斥量名需要 `tun_name`，失败 2）→ `Global\p2p-net-<tun_name>`（12）→ 带 DACL/Medium 标签的命名管道（`PIPE_REJECT_REMOTE_CLIENTS`，单实例）→ 30 s 内单连接（15）→ 客户端 PID/SID/会话 + `hello` 校验（13）→ `hello_ack`（含 `instance_id`）→ UAC 后 preflight（失败发 `fatal`，11）→ `Engine::start` 即运行 → 服务。
+- 协议（056/058 必须遵循）：UTF-8 JSON Lines，单行 64 KiB；客户端帧 `hello`、`{"command":…}`（复用 `ControlRequest` 形状）、`stop`；引擎帧 `hello_ack`、`response`、`event`、`fatal`。`response` 含 `ok/error/snapshot/invite_candidates/event_seq` 且**不携带 events**；`event.seq` 与 `event_seq` 均为十进制字符串；协议版本精确匹配 1。同一时刻一条在途请求；`stop` 由服务端拦截并回 `ok` 后走清理，不入 `Engine::send`。
+- 生命周期：持 GUI 进程句柄（`SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION`）与唯一连接；`stop`、管道断开、GUI 退出均 `Engine::shutdown` 后退出 0；无自动重拉/托盘/服务。事件流意外关闭发 `fatal engine.runtime_fatal` 并以 14 退出。`hello_ack.instance_id` 是引擎进程 id（32 hex），`QueryStatus` 快照在 IPC 层归一化为同一 id。
+- 安全边界：管道 DACL 仅 GUI 调用者 SID + SYSTEM，SACL 显式 Medium（`S:(ML;;NW;;;ME)`）；best-effort 启用 `SeCreateGlobalPrivilege`/`SeSecurityPrivilege`。日志写 `<log-dir>/engine-<ts>-<pid>.log`，5 MiB 轮转、保留 5 个、沿用 `Redaction`，并 best-effort 授予 GUI SID 读权限。
+- 测试：`tokio::io::duplex` 覆盖帧/握手/超长行/断开/事件转发/stop/GUI 退出/运行时致命（45 个 net-engine 单元用例）；跨平台 CLI 参数与退出码 9 个集成用例。Windows 专属单测覆盖管道 DACL/Medium 标签、客户端身份、断连、互斥量冲突、日志 ACL；`tests/windows_engine.rs`（`--features test-tun`）用真实 `net-engine.exe` + mock TUN 走完握手、`QueryStatus`/`QueryInviteCandidates`、`stop`、断连、退出 10/12/15。
+- 自动化（Linux）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；net-core 454、net-engine 45+9、net-cli 既有用例无回归。Windows 代理：`x86_64-pc-windows-gnu` 的 `cargo check -p net-engine` 与 `cargo clippy -p net-engine --all-targets --features test-tun -- -D warnings` 通过。CI `windows-check` 扩展为 MSVC check/clippy/test（带 `test-tun`）。
+- Windows-CI-only（本机未运行）：真实命名管道创建/连接/DACL 查询、互斥量 `ERROR_ALREADY_EXISTS`、客户端 token SID/会话、`GetNamedPipeClientProcessId`、GUI 进程退出轮询、日志 `SetFileSecurityW`、MSVC 编译与进程级 mock-TUN 生命周期。真机-only：真实 UAC 拉起/over-the-shoulder、真实 Wintun、DACL 在跨用户场景的实际拒绝、安装目录受保护路径、GUI 实际读写引擎日志。归 056/063。
+
 ## 2026-12-03：票 054 Wintun provider 与 Windows TUN 自检（仅有源码，未交付 Windows 功能）
 
 - 有源码：`net-core` 的 Windows 占位已替换为真实 `WintunProvider`（实现 `embedded::TunProvider`）；新增平台无关 `tun::wintun_policy`（UUIDv5 GUID、路由冲突判定、DLL SHA256 解码、适配器归属判定），因此纯策略可在 Linux/CI 单测。
