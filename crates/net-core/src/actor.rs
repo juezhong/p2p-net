@@ -1631,12 +1631,18 @@ impl Actor {
     /// connected mesh, and later peers receive the same snapshot on connect.
     /// While a pending conflict is unresolved, conflicting local entries are
     /// withheld rather than published (ticket 035 fails closed).
+    ///
+    /// An entry assigned to `peer` is skipped: that address is about to (or
+    /// already did) become the peer's persisted address, and the peer rejects
+    /// it as "assigns this node's own address" (ticket 048). The entry itself
+    /// is untouched; promotion/cleanup stays with `prune_persisted`.
     async fn send_reservation_snapshot(&mut self, peer: VirtualIp) {
         let suppress_pending = self.reservation_error.is_some();
         let entries: Vec<Reservation> = self
             .reservations
             .entries()
             .iter()
+            .filter(|entry| entry.assigned != peer)
             .filter(|entry| !(suppress_pending && entry.owner && entry.pending_broadcast))
             .cloned()
             .collect();
@@ -8007,6 +8013,59 @@ level = "debug"
         assert_eq!(
             seen,
             vec![(ip("10.77.0.1"), ip("10.77.0.3"), ReservationState::Offered)]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn snapshot_skips_the_address_assigned_to_its_recipient() {
+        let dir = unique_dir("snapshot-own-address");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &[]);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        for (assigned, nonce) in [
+            (ip("10.77.0.2"), [1; crate::reservation::NONCE_LEN]),
+            (ip("10.77.0.3"), [2; crate::reservation::NONCE_LEN]),
+        ] {
+            actor
+                .commit_owner_entry(Reservation::new(
+                    ip("10.77.0.1"),
+                    assigned,
+                    nonce.into(),
+                    ReservationState::Offered,
+                    true,
+                    1,
+                    0,
+                ))
+                .expect("persist reservation");
+        }
+        let before = load_book(&path);
+
+        let net = Arc::new(MockNet::default());
+        let peer = ip("10.77.0.2");
+        let peer_side = MockControlTransport::new(Arc::clone(&net), peer, ip("10.77.0.1"));
+        let mut peer_incoming = peer_side.take_incoming().expect("peer receiver");
+        actor.controls.insert(
+            peer,
+            MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), peer),
+        );
+
+        actor.send_reservation_snapshot(peer).await;
+
+        let mut seen = Vec::new();
+        while let Ok(message) = peer_incoming.try_recv() {
+            if let ControlBody::AddressReservation { assigned, .. } = message.body {
+                seen.push(assigned);
+            }
+        }
+        // Ticket 048: a peer never receives a reservation for its own address;
+        // it would reject it as `assigns this node's own address`. Every other
+        // entry still goes out, and the book is unchanged.
+        assert_eq!(seen, vec![ip("10.77.0.3")]);
+        assert_eq!(
+            load_book(&path),
+            before,
+            "sending a snapshot must not change reservation state"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
