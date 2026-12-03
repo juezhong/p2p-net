@@ -439,8 +439,19 @@ impl ClientCallerIdentity {
     /// Must run on one thread with no `.await` between the calls, because
     /// `ImpersonateNamedPipeClient` installs a thread token.
     pub fn capture(pipe: &NamedPipeServer) -> io::Result<Self> {
-        // SAFETY: `pipe` is a connected server handle owned by the caller.
-        let ok = unsafe { ImpersonateNamedPipeClient(pipe.as_raw_handle() as HANDLE) };
+        Self::capture_handle(pipe.as_raw_handle())
+    }
+
+    /// Capture the token of a pipe whose client has already written data.
+    ///
+    /// Windows only lets the server impersonate after it has read the client's
+    /// first message, so the handshake calls this after reading `hello`.
+    pub fn capture_handle(pipe: std::os::windows::io::RawHandle) -> io::Result<Self> {
+        // Impersonating a named-pipe client requires SeImpersonatePrivilege.
+        // It is present but disabled on an elevated administrator token.
+        let _ = enable_privilege("SeImpersonatePrivilege");
+        // SAFETY: `pipe` is a live connected server handle owned by the caller.
+        let ok = unsafe { ImpersonateNamedPipeClient(pipe as HANDLE) };
         if ok == 0 {
             return Err(last_os_error());
         }

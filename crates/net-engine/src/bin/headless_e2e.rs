@@ -573,11 +573,20 @@ mod windows_impl {
             std::process::id(),
             pipe
         );
-        let child = command.spawn().map_err(|error| {
+        let mut child = command.spawn().map_err(|error| {
             HarnessError::Message(format!("spawn {}: {error}", engine.display()))
         })?;
         let pipe = connect_pipe(&pipe, CONNECT_TIMEOUT).await?;
-        let client = Client::handshake(pipe, &nonce).await?;
+        let client = match Client::handshake(pipe, &nonce).await {
+            Ok(client) => client,
+            Err(error) => {
+                eprintln!("[harness] handshake failed: {error}");
+                print_engine_log(log_dir);
+                eprintln!("[harness] engine status: {:?}", child.try_wait());
+                let _ = child.kill();
+                return Err(error);
+            }
+        };
         Ok((client, Some(child)))
     }
 
@@ -972,6 +981,39 @@ mod windows_impl {
             ),
             PairingPrompt::ComparisonCode { peer, code } => {
                 println!("\n[harness] comparison code for {peer}: {code} (auto-confirmed)")
+            }
+        }
+    }
+
+    /// Surface the engine's own log when the handshake fails, so a Windows CI
+    /// failure names the engine-side error instead of only "pipe closed".
+    fn print_engine_log(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().starts_with("engine-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        if let Some(path) = files.last() {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                eprintln!("[harness] engine log tail ({}):", path.display());
+                for line in text
+                    .lines()
+                    .rev()
+                    .take(25)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
+                    eprintln!("  {line}");
+                }
             }
         }
     }

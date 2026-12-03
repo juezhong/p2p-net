@@ -170,13 +170,15 @@ pub struct Session<S> {
 ///
 /// `client_identity` is the OS identity of the connected process. It is
 /// compared with the launch arguments; a mismatch is a handshake failure.
-pub async fn handshake<S>(
+pub async fn handshake<S, F>(
     stream: S,
     expectations: &HandshakeExpectations,
     client_identity: &ClientIdentity,
+    after_hello: F,
 ) -> Result<Session<S>, SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce() -> Result<(), String>,
 {
     let (read_half, write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
@@ -192,6 +194,10 @@ where
         _ => return Err(SessionError::handshake("first frame must be hello")),
     };
     validate_hello(&hello, expectations, client_identity)?;
+    // The client has now written and we have read its hello. Windows can
+    // impersonate it only after that first read (SPEC §18.6.3); the engine
+    // captures the caller token here, before acknowledging the handshake.
+    after_hello().map_err(SessionError::handshake)?;
 
     let mut session = Session {
         reader,
@@ -644,7 +650,7 @@ mod tests {
         let (gui_tx, gui_rx) = watch::channel(false);
         let (event_tx, event_rx) = broadcast::channel(16);
         let task = tokio::spawn(async move {
-            let session = handshake(server, &expectations(), &identity()).await?;
+            let session = handshake(server, &expectations(), &identity(), || Ok(())).await?;
             session.serve(handler, event_rx, gui_rx).await
         });
         let (read_half, mut write_half) = tokio::io::split(client);
@@ -678,10 +684,11 @@ mod tests {
     #[tokio::test]
     async fn handshake_rejects_a_wrong_nonce() {
         let (mut client, server) = tokio::io::duplex(1 << 16);
-        let task =
-            tokio::spawn(
-                async move { handshake(server, &expectations(), &identity()).await.err() },
-            );
+        let task = tokio::spawn(async move {
+            handshake(server, &expectations(), &identity(), || Ok(()))
+                .await
+                .err()
+        });
         client
             .write_all(&hello_line("ffffffffffffffffffffffffffffffff", 4242, 1))
             .await
@@ -693,10 +700,11 @@ mod tests {
     #[tokio::test]
     async fn handshake_rejects_a_protocol_mismatch() {
         let (mut client, server) = tokio::io::duplex(1 << 16);
-        let task =
-            tokio::spawn(
-                async move { handshake(server, &expectations(), &identity()).await.err() },
-            );
+        let task = tokio::spawn(async move {
+            handshake(server, &expectations(), &identity(), || Ok(()))
+                .await
+                .err()
+        });
         client
             .write_all(&hello_line(NONCE, 4242, 2))
             .await
@@ -711,10 +719,11 @@ mod tests {
     #[tokio::test]
     async fn handshake_rejects_a_pid_or_identity_mismatch() {
         let (mut client, server) = tokio::io::duplex(1 << 16);
-        let task =
-            tokio::spawn(
-                async move { handshake(server, &expectations(), &identity()).await.err() },
-            );
+        let task = tokio::spawn(async move {
+            handshake(server, &expectations(), &identity(), || Ok(()))
+                .await
+                .err()
+        });
         client
             .write_all(&hello_line(NONCE, 9999, 1))
             .await
@@ -731,8 +740,11 @@ mod tests {
             sid: "S-1-5-21-9".into(),
             ..identity()
         };
-        let task =
-            tokio::spawn(async move { handshake(server, &expectations(), &wrong).await.err() });
+        let task = tokio::spawn(async move {
+            handshake(server, &expectations(), &wrong, || Ok(()))
+                .await
+                .err()
+        });
         client
             .write_all(&hello_line(NONCE, 4242, 1))
             .await
@@ -748,10 +760,11 @@ mod tests {
     #[tokio::test]
     async fn handshake_rejects_an_oversized_line() {
         let (mut client, server) = tokio::io::duplex(crate::protocol::MAX_LINE_BYTES + 32);
-        let task =
-            tokio::spawn(
-                async move { handshake(server, &expectations(), &identity()).await.err() },
-            );
+        let task = tokio::spawn(async move {
+            handshake(server, &expectations(), &identity(), || Ok(()))
+                .await
+                .err()
+        });
         tokio::spawn(async move {
             let payload = vec![b'x'; crate::protocol::MAX_LINE_BYTES + 1];
             let _ = client.write_all(&payload).await;

@@ -11,6 +11,7 @@
 //! *post-UAC* preflight below re-checks elevation, the Wintun provider and the
 //! writable directories (exit 11).
 
+use std::os::windows::io::AsRawHandle;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -291,23 +292,6 @@ async fn run_async(
         }
     };
 
-    // Capture the GUI caller's impersonation token now, while the connected
-    // pipe is still available. Runtime config/reservation writes then run as
-    // the GUI user (SPEC §18.6.3). Without it the engine refuses to continue
-    // rather than writing user files with the administrator identity.
-    let caller = match ClientCallerIdentity::capture(&pipe) {
-        Ok(caller) => Arc::new(caller),
-        Err(error) => {
-            error!(
-                event = "engine_impersonation_failed",
-                category = "ipc",
-                error = %error,
-                "cannot capture the pipe client impersonation token"
-            );
-            return exit(EXIT_IPC);
-        }
-    };
-
     let instance_id = match random_instance_id() {
         Ok(instance_id) => instance_id,
         Err(error) => {
@@ -329,14 +313,44 @@ async fn run_async(
         gui_sid: gui_identity.sid.clone(),
         gui_session: gui_identity.session,
     };
-    let mut session = match handshake(pipe, &expectations, &client).await {
-        Ok(session) => session,
-        Err(error) => {
+    // The caller token cannot be captured until the client has written its
+    // first frame, so the handshake captures it right after reading `hello`
+    // and before sending `hello_ack` (SPEC §18.6.3).
+    let pipe_handle = pipe.as_raw_handle();
+    let mut caller_slot: Option<Arc<ClientCallerIdentity>> = None;
+    let mut session =
+        match handshake(
+            pipe,
+            &expectations,
+            &client,
+            || match ClientCallerIdentity::capture_handle(pipe_handle) {
+                Ok(captured) => {
+                    caller_slot = Some(Arc::new(captured));
+                    Ok(())
+                }
+                Err(error) => Err(format!("capture caller token: {error}")),
+            },
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                error!(
+                    event = "engine_handshake_failed",
+                    category = "ipc",
+                    error = %error,
+                    "pipe handshake failed"
+                );
+                return exit(EXIT_IPC);
+            }
+        };
+    let caller = match caller_slot {
+        Some(caller) => caller,
+        None => {
             error!(
-                event = "engine_handshake_failed",
+                event = "engine_impersonation_failed",
                 category = "ipc",
-                error = %error,
-                "pipe handshake failed"
+                "handshake completed without a caller token"
             );
             return exit(EXIT_IPC);
         }
