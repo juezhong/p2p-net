@@ -30,9 +30,15 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tracing::warn;
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiCallClassInstaller, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
+    SetupDiGetClassDevsExW, SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceRegistryPropertyW,
+    SetupDiSetClassInstallParamsW, DIF_REMOVE, DI_REMOVEDEVICE_GLOBAL, GUID_DEVCLASS_NET, HDEVINFO,
+    SPDRP_DEVICEDESC, SP_CLASSINSTALL_HEADER, SP_DEVINFO_DATA, SP_REMOVEDEVICE_PARAMS,
+};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS,
-    NO_ERROR,
+    GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS,
+    ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, GetIpForwardEntry2,
@@ -59,9 +65,11 @@ use crate::embedded::{TunHandle, TunProvider};
 use crate::error::{NetError, RouteError, TunError};
 use crate::io::{PacketSink, PacketSource};
 use crate::tun::wintun_policy::{
-    decode_sha256_hex, derive_adapter_guid, existing_route_disposition, is_in_virtual_subnet,
-    is_our_adapter, ExistingRoute, VIRTUAL_SUBNET_NETWORK, VIRTUAL_SUBNET_PREFIX_LEN,
-    WINTUN_DLL_FILENAME, WINTUN_DLL_SHA256_HEX, WINTUN_RING_CAPACITY, WINTUN_TUNNEL_TYPE,
+    count_other_wintun_devices, decode_sha256_hex, derive_adapter_guid, driver_cleanup_decision,
+    existing_route_disposition, is_in_virtual_subnet, is_our_adapter, is_our_cleanup_device,
+    parse_wintun_instance_guid, DriverCleanup, ExistingRoute, VIRTUAL_SUBNET_NETWORK,
+    VIRTUAL_SUBNET_PREFIX_LEN, WINTUN_DLL_FILENAME, WINTUN_DLL_SHA256_HEX, WINTUN_RING_CAPACITY,
+    WINTUN_TUNNEL_TYPE,
 };
 
 /// How long the address may take to reach `Preferred` (SPEC §18.5.3).
@@ -484,6 +492,328 @@ fn open_owned_adapter(wintun: &Wintun, config: &NetworkConfig) -> Result<Arc<Ada
         return Err(NetError::Tun(TunError::DeviceBusy));
     }
     Ok(adapter)
+}
+
+// ---------------------------------------------------------------------------
+// Uninstall thorough cleanup (ticket 062, SPEC §18.8.5)
+// ---------------------------------------------------------------------------
+
+/// Software-device enumerator Wintun uses on Windows 10/11.
+///
+/// Wintun also supports `ROOT\Wintun` on Windows 7, which v0.2 does not
+/// support; cleanup deliberately enumerates only the modern enumerator.
+const WINTUN_DEVICE_ENUMERATOR: &str = r"SWD\Wintun";
+
+/// Outcome for p2p-net's own adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterCleanupOutcome {
+    /// No adapter with the configured TUN name and deterministic GUID exists.
+    Absent,
+    /// The adapter was removed.
+    Removed,
+}
+
+/// What one `--cleanup` run did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupReport {
+    /// Whether p2p-net's adapter was absent or removed.
+    pub adapter: AdapterCleanupOutcome,
+    /// Wintun devices left behind for other products.
+    pub other_wintun_adapters: usize,
+    /// Whether the shared Wintun driver package was uninstalled.
+    pub driver_removed: bool,
+}
+
+/// Remove p2p-net's adapter and, only when no other Wintun adapters exist,
+/// uninstall the shared driver (SPEC §18.8.5).
+///
+/// This never enumerates-and-deletes all Wintun adapters: a device is removed
+/// only when the deterministic GUID and the `P2PNet Tunnel` description both
+/// match, and the live adapter can be opened by the configured name with no
+/// active session. Anything ambiguous fails without deleting.
+pub fn cleanup_installation(tun_name: &str) -> Result<CleanupReport, NetError> {
+    let expected_guid = derive_adapter_guid(tun_name);
+    let dll_path = default_dll_path()?;
+    let wintun = load_wintun(&dll_path)?;
+
+    let devices = WintunDeviceSet::enumerate()?;
+    let other_wintun_adapters = count_other_wintun_devices(
+        devices.devices.iter().map(|device| device.guid),
+        expected_guid,
+    );
+
+    let adapter = match devices.find(expected_guid) {
+        Some(device) => {
+            let description = device.description.clone();
+            if !is_our_cleanup_device(device.guid, expected_guid, &description) {
+                return Err(cleanup_refused(format!(
+                    "Wintun device {{{:032x}}} has unexpected tunnel description {description:?}; \
+                     refusing to delete it. Remove it manually in Device Manager if it is p2p-net's.",
+                    expected_guid
+                )));
+            }
+            // The GUID+description pair proves this is the device; opening by
+            // name additionally proves the configured name still matches and
+            // lets us prove no session is active before removal.
+            let adapter = Adapter::open(&wintun, tun_name).map_err(|error| {
+                cleanup_refused(format!(
+                    "p2p-net adapter {tun_name} exists but could not be opened ({error}); \
+                     run --cleanup elevated and stop any engine first"
+                ))
+            })?;
+            let actual_name = adapter.get_name().unwrap_or_default();
+            if !is_our_adapter(&actual_name, tun_name, adapter.get_guid(), expected_guid) {
+                drop(adapter);
+                return Err(NetError::Tun(TunError::DeviceBusy));
+            }
+            match adapter.start_session(WINTUN_RING_CAPACITY) {
+                Ok(probe) => drop(probe),
+                Err(_) => {
+                    drop(adapter);
+                    return Err(NetError::Tun(TunError::DeviceBusy));
+                }
+            }
+            // Dropping an *opened* Wintun handle does not delete the device,
+            // so remove the device instance explicitly with SetupAPI.
+            drop(adapter);
+            devices.remove(expected_guid)?;
+            if WintunDeviceSet::enumerate()?.find(expected_guid).is_some() {
+                return Err(cleanup_refused(format!(
+                    "p2p-net adapter {tun_name} survived removal; remove it in Device Manager"
+                )));
+            }
+            AdapterCleanupOutcome::Removed
+        }
+        None => {
+            // No device with our deterministic GUID. If an adapter with the
+            // configured name still opens it belongs to something else (or a
+            // different GUID) and is left untouched.
+            if let Ok(adapter) = Adapter::open(&wintun, tun_name) {
+                let actual_guid = adapter.get_guid();
+                drop(adapter);
+                if actual_guid == expected_guid {
+                    return Err(cleanup_refused(format!(
+                        "adapter {tun_name} has the expected GUID but was not found in the \
+                         Wintun device set; refusing to delete"
+                    )));
+                }
+            }
+            AdapterCleanupOutcome::Absent
+        }
+    };
+
+    let driver_removed = match driver_cleanup_decision(other_wintun_adapters) {
+        DriverCleanup::KeepSharedDriver { .. } => false,
+        DriverCleanup::RemoveDriver => {
+            // SAFETY: `wintun` is the SHA256/Authenticode-verified official DLL
+            // loaded above, and `WintunDeleteDriver` takes no pointers.
+            let ok = unsafe { wintun.WintunDeleteDriver() };
+            if ok == 0 {
+                return Err(cleanup_io("WintunDeleteDriver"));
+            }
+            true
+        }
+    };
+
+    Ok(CleanupReport {
+        adapter,
+        other_wintun_adapters,
+        driver_removed,
+    })
+}
+
+/// One device in the Wintun software-device enumerator.
+struct WintunDevice {
+    guid: u128,
+    description: String,
+    info: SP_DEVINFO_DATA,
+}
+
+/// Owns the SetupAPI device-information set used for enumeration and removal.
+struct WintunDeviceSet {
+    handle: HDEVINFO,
+    devices: Vec<WintunDevice>,
+}
+
+impl WintunDeviceSet {
+    fn enumerate() -> Result<Self, NetError> {
+        let enumerator = wide(WINTUN_DEVICE_ENUMERATOR);
+        // SAFETY: plain SetupAPI call; all pointers are valid for the call and
+        // the class GUID is the static network class.
+        let handle = unsafe {
+            SetupDiGetClassDevsExW(
+                &GUID_DEVCLASS_NET,
+                enumerator.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if handle == -1isize {
+            return Err(cleanup_io("SetupDiGetClassDevsExW"));
+        }
+        let mut devices = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut info = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `info` is the documented out structure and `handle` is a
+            // live device-information set.
+            let ok = unsafe { SetupDiEnumDeviceInfo(handle, index, &mut info) };
+            index += 1;
+            if ok == 0 {
+                // SAFETY: plain GetLastError.
+                let error = unsafe { GetLastError() };
+                if error == ERROR_NO_MORE_ITEMS {
+                    break;
+                }
+                continue;
+            }
+            let Some(instance_id) = device_instance_id(handle, &info) else {
+                continue;
+            };
+            let Some(guid) = parse_wintun_instance_guid(&instance_id) else {
+                continue;
+            };
+            let description = device_description(handle, &info).unwrap_or_default();
+            devices.push(WintunDevice {
+                guid,
+                description,
+                info,
+            });
+        }
+        Ok(Self { handle, devices })
+    }
+
+    fn find(&self, guid: u128) -> Option<&WintunDevice> {
+        self.devices.iter().find(|device| device.guid == guid)
+    }
+
+    /// Remove one device instance with `DIF_REMOVE` (the same operation
+    /// Wintun's `WintunCloseAdapter` uses for adapters it created).
+    fn remove(&self, guid: u128) -> Result<(), NetError> {
+        let device = self.find(guid).ok_or_else(|| {
+            cleanup_refused(format!(
+                "Wintun device {{{guid:032x}}} disappeared before removal"
+            ))
+        })?;
+        let params = SP_REMOVEDEVICE_PARAMS {
+            ClassInstallHeader: SP_CLASSINSTALL_HEADER {
+                // Wintun's own `AdapterRemoveInstance` sets the header size,
+                // not the size of the enclosing params structure.
+                cbSize: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
+                InstallFunction: DIF_REMOVE,
+            },
+            Scope: DI_REMOVEDEVICE_GLOBAL,
+            HwProfile: 0,
+        };
+        // SAFETY: `params` matches the declared size and `device.info` belongs
+        // to `self.handle`.
+        let ok = unsafe {
+            SetupDiSetClassInstallParamsW(
+                self.handle,
+                &device.info,
+                &params.ClassInstallHeader,
+                std::mem::size_of::<SP_REMOVEDEVICE_PARAMS>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(cleanup_io("SetupDiSetClassInstallParamsW(DIF_REMOVE)"));
+        }
+        // SAFETY: same handle/device pair as above.
+        let ok = unsafe { SetupDiCallClassInstaller(DIF_REMOVE, self.handle, &device.info) };
+        if ok == 0 {
+            return Err(cleanup_io("SetupDiCallClassInstaller(DIF_REMOVE)"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WintunDeviceSet {
+    fn drop(&mut self) {
+        // SAFETY: `handle` was returned by SetupDiGetClassDevsExW and is owned
+        // by this set.
+        unsafe {
+            SetupDiDestroyDeviceInfoList(self.handle);
+        }
+    }
+}
+
+fn device_instance_id(handle: HDEVINFO, info: &SP_DEVINFO_DATA) -> Option<String> {
+    let mut required = 0u32;
+    // SAFETY: an empty buffer is the documented way to query the size; the
+    // call returns FALSE and sets `required`.
+    unsafe {
+        SetupDiGetDeviceInstanceIdW(handle, info, std::ptr::null_mut(), 0, &mut required);
+    }
+    if required == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; required as usize];
+    // SAFETY: the buffer is at least `required` UTF-16 units.
+    let ok = unsafe {
+        SetupDiGetDeviceInstanceIdW(handle, info, buffer.as_mut_ptr(), required, &mut required)
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some(utf16_units(&buffer))
+}
+
+fn device_description(handle: HDEVINFO, info: &SP_DEVINFO_DATA) -> Option<String> {
+    let mut buffer = [0u8; 1024];
+    let mut property_type = 0u32;
+    let mut required = 0u32;
+    // SAFETY: the buffer is writable for its length and `info` belongs to the
+    // set; SPDRP_DEVICEDESC is a REG_SZ.
+    let ok = unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            handle,
+            info,
+            SPDRP_DEVICEDESC,
+            &mut property_type,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            &mut required,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let units: Vec<u16> = buffer
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn utf16_units(units: &[u16]) -> String {
+    let len = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..len])
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn cleanup_io(operation: &str) -> NetError {
+    let error = std::io::Error::last_os_error();
+    cleanup_refused(format!(
+        "{operation} failed: {error}; if an adapter remains, remove it in Device Manager \
+         or with pnputil"
+    ))
+}
+
+fn cleanup_refused(message: impl Into<String>) -> NetError {
+    NetError::Tun(TunError::Io(message.into()))
 }
 
 /// Disable duplicate address detection for the interface, then add the address
