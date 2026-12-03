@@ -284,8 +284,10 @@ fn print_event(event: &Event, redaction: &Redaction) {
             );
         }
         // Pairing text is printed exactly once by the `pair` client, and
-        // periodic link statistics are surfaced by `status`.
-        Event::LinkStats { .. } | Event::PairingPrompt(_) => {}
+        // periodic link statistics are surfaced by `status`. `PeerFailure` is
+        // carried for `status`; the matching `Error` above already prints it,
+        // so it must not be duplicated (ticket 050).
+        Event::LinkStats { .. } | Event::PairingPrompt(_) | Event::PeerFailure { .. } => {}
         // The short credential is printed once by `reserve`; it is never
         // logged by the foreground engine.
         Event::JoinCredential { .. } => {}

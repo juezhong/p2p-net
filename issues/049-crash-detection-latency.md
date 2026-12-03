@@ -1,7 +1,7 @@
 ---
 id: 049
 title: 对端崩溃后检测过慢：SIGKILL 后仍长时间显示已连接
-status: open
+status: closed
 blocked_by: []
 blocks: []
 assignee: Claude Code
@@ -63,3 +63,11 @@ peer 10.77.0.2 (fedora-vm): 已连接 generation=1 rtt=3.00ms mtu=1160（手工�
 - 更短的 idle timeout 会让“链路很卡但还活着”的连接更早进入 `Reconnecting`；这是本地判定策略，不改变数据面转发、队列或重连缓冲语义。
 - 与票 050 协调：本票只把“发现断链”变快，不改变“多久放弃重连”；两者可分别实现，但真机验收应一起执行。
 - 现有 `netns_actor` 只断言 SIGKILL 后 3 秒内不误判为 `PeerLeft`，没有断言何时进入 `Reconnecting`；本票补齐该断言。
+
+## Resolution
+
+- 分支与合并：`feat/049-crash-detection`（core `4a2baa8`、netns `8aad5f2`、文档 `cebc5d5`）；合并 `feat/v0.1-rc11` 为 `21219c1`；两轴评审修复后集成 tip `9f745c2`。
+- 实现：`transport_tuning()` 在 DATAGRAM 缓冲之外设置 `keep_alive_interval = 10s`、`max_idle_timeout = 30s`；`Pairing::connect` 同时用于 bootstrap QUIC 与 managed link。未修改/复制 `p2p-sdk`，未新增应用层心跳或配对/连接超时。
+- 测试：`sdk_link` 单测断言精确值与 SDK `validate()` 边界；`netns_actor` 在 SIGKILL 后 **31.99s** 实际观察到 `Reconnecting`（40s 预算），前 3s 不误判、无 `PeerLeft`；两次 `SIGTERM` 约 2.1s 自动离线且不进入重连。
+- 验证：集成分支 `9f745c2` 上 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **586**，0 failed / 0 ignored；`netns_actor` 实际执行 111.65s。
+- 残余：真实双机检测时延未测，归票 015；30s idle 会让极差但仍传输的链路更早进入 `Reconnecting`（本地判定策略，不改变数据面）。

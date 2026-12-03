@@ -10,7 +10,7 @@ use net_core::control::{
     default_socket_path, ControlRequest, ControlResponse, MAX_CONTROL_LINE_BYTES,
 };
 use net_core::domain::{Command, Event, PairAction, PairingPrompt, SessionState};
-use net_core::error::NetError;
+use net_core::error::{NetError, TransportError};
 use net_core::reservation::{ReservationState, ReserveMode};
 
 use crate::labels::{
@@ -606,6 +606,19 @@ fn peer_state_line(peer: &PeerStatus) -> String {
     if peer.state == SessionState::Idle {
         return format!("{headline}: 已配置、当前未连接（可 invite 重新配对）");
     }
+    // Ticket 050: the engine stopped retrying after the bootstrap was lost.
+    // Explain the actionable next step; this is not a verified "peer left".
+    if peer.state == SessionState::Failed
+        && matches!(
+            peer.last_failure.as_ref(),
+            Some(NetError::Transport(TransportError::ReconnectExhausted))
+        )
+    {
+        return format!(
+            "{headline}: 已配置、当前未连接（重连已终止：对端不可达或可能已重启，\
+             可直接 invite 重新配对（必要时先 disconnect 清理））"
+        );
+    }
     if peer.state != SessionState::Connected {
         return format!(
             "{headline}: 已配置、当前未连接（{}）",
@@ -842,6 +855,7 @@ mod tests {
                     control_available: false,
                     display_name: None,
                     remote_left: None,
+                    last_failure: None,
                 },
                 PeerStatus {
                     peer: vip("10.77.0.3"),
@@ -854,6 +868,7 @@ mod tests {
                     control_available: false,
                     display_name: None,
                     remote_left: None,
+                    last_failure: None,
                 },
             ],
             unpersisted_peers: Vec::new(),
@@ -920,6 +935,44 @@ mod tests {
                 "peer 10.77.0.3: 已配置、当前未连接（对端已断开本连接，可 invite 重新配对）"
             ),
             "an explicit disconnect must render its own reason: {report}"
+        );
+    }
+
+    #[test]
+    fn peers_report_explains_reconnect_exhaustion_as_actionable() {
+        let mut snapshot = snapshot();
+        snapshot.peers[1].state = SessionState::Failed;
+        snapshot.peers[1].last_failure =
+            Some(NetError::Transport(TransportError::ReconnectExhausted));
+
+        let report = peers_report(&snapshot);
+        assert!(
+            report.contains("重连已终止"),
+            "the line must say the reconnect stopped: {report}"
+        );
+        assert!(
+            report.contains("对端不可达或可能已重启"),
+            "it must describe the likely cause: {report}"
+        );
+        assert!(
+            report.contains("可直接 invite 重新配对（必要时先 disconnect 清理）"),
+            "it must match the real invite-candidate behaviour: {report}"
+        );
+        assert!(
+            !report.contains("对端已离线"),
+            "it must not claim a graceful leave: {report}"
+        );
+
+        // Other terminal reasons keep the existing generic rendering.
+        snapshot.peers[1].last_failure = Some(NetError::Transport(TransportError::LinkClosed));
+        let report = peers_report(&snapshot);
+        assert!(
+            !report.contains("重连已终止"),
+            "only reconnect exhaustion gets the new text: {report}"
+        );
+        assert!(
+            report.contains("peer 10.77.0.3: 已配置、当前未连接"),
+            "the generic failed line stays: {report}"
         );
     }
 

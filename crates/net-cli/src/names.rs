@@ -75,6 +75,7 @@ mod tests {
             control_available: false,
             display_name: name.map(ToString::to_string),
             remote_left: None,
+            last_failure: None,
         }
     }
 

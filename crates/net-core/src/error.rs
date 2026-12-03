@@ -222,6 +222,15 @@ pub enum TransportError {
     /// The effective MTU is below the v0.1 minimum.
     #[error("effective MTU is below 576 bytes")]
     MtuTooSmall,
+    /// The bootstrap QUIC was lost and no new authenticated generation arrived
+    /// within the terminal window (ticket 050, SPEC §9.4).
+    ///
+    /// This does not mean the peer deliberately left: the engine stops
+    /// retrying a session that can no longer recover without a manual
+    /// re-pair. The user-visible text must say the peer may be unreachable or
+    /// restarted and that pairing again is required.
+    #[error("对端不可达或可能已重启，需要重新配对")]
+    ReconnectExhausted,
 }
 
 /// Per-packet routing errors. These map to exit code 6.
@@ -333,6 +342,7 @@ mod tests {
             (NetError::Transport(TransportError::LinkClosed), 6),
             (NetError::Transport(TransportError::DatagramUnsupported), 6),
             (NetError::Transport(TransportError::MtuTooSmall), 6),
+            (NetError::Transport(TransportError::ReconnectExhausted), 6),
             (NetError::Packet(PacketError::TooLarge), 6),
             (NetError::Internal("boom".into()), 7),
         ]

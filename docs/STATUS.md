@@ -2,6 +2,40 @@
 
 > 本文件是 v0.1 状态的权威记录。更新时间：**2026-12-03**。
 
+## 2026-12-03：rc.11 集成分支完成（`feat/v0.1-rc11`，未发布）
+
+- 集成分支 tip `9f745c2`：049 合并 `21219c1`、050 合并 `cf13ecd`、两轴评审修复合并 `9f745c2`。未推送、未发布、未合并 `main`。
+- 票 049/050 已关闭；586 唯一用例、fmt/clippy 全绿；`netns_actor` 实际 111.65s（SIGKILL 后 31.99s `Reconnecting`，再 66.06s `Failed(reconnect_exhausted)`；重启 B 不配对 4s 保持 Failed；重新配对后 Connected；两次 SIGTERM 约 2.1s 自动离线）。
+- 未验证：真实双机的崩溃检测时延、重启/重新配对、NAT/三机仍归票 015；不以 netns/CI 替代。30s idle 让极差但仍在传输的链路更早进入 `Reconnecting`，属本地判定策略，不改变数据面语义。
+
+## 2026-12-03：rc.11 两轴评审修复（`feat/rc11-review-fixes`，已合并 `9f745c2`）
+
+- 终止窗口改为“永久记录 bootstrap 丢失 + 可重新布防 deadline”：丢失时若已 `Reconnecting` 立即布防 60s；更新的 `Connected` generation 只解除当前窗口；之后再次 `Reconnecting` 重新布防；到期时 `Connected` 防御性解除，其余阶段（`Connecting`/`Reconnecting`/`AuthenticationFailed`/`Stopped`）进入 `ReconnectExhausted`。修复旧实现可能在非 `Reconnecting` 阶段到期后永久失防的问题。
+- `Event::PeerFailure` 只用于 `Transport(ReconnectExhausted)`；`LinkClosed`/`MtuTooSmall`/`DatagramUnsupported` 不再写 `last_failure`，仍只发 `PeerState(Failed)`/`Event::Error`。测试专用 `MockControls::exhaust` 重命名为 `exhaust_reconnect_window`。
+- CLI 文案改为“可直接 invite 重新配对（必要时先 disconnect 清理）”，与 SPEC §8.1/§9.4 的 Failed 候选行为一致；SPEC §5.5/§6.2/§6.4/§6.5/§8.1/§9.4 已同步。
+- `netns_actor` 新增：A 到达 `Failed(reconnect_exhausted)` 后重启 B 但不配对，A 保持 Failed 4s 且无 Connected/PeerLeft；随后重新 invite/join 恢复 Connected。
+- 自动化（Linux x86_64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **586**（net-core 单元 418、net-cli 单元 137、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`quic_loopback` 6、`netns_actor` 1），0 failed / 0 ignored。`netns_actor` 实际 **111.65s**：两次 SIGTERM 约 2.1s 离线；SIGKILL 后 **31.99s** 进入 Reconnecting，再 **66.06s** 进入 `Failed(reconnect_exhausted)`；重启不配对观察 4s；重新配对后 session 4 connected。
+- 未声称：真实双机证据仍归票 015；票 050 未关闭。
+
+## 2026-12-03：rc.11 票 050 重连终止窗口（`feat/050-reconnect-terminal`，已合并 `cf13ecd`）
+
+- 规格先行：`docs/SPEC.md` §6.4/§9.4 明确 `Reconnecting` 只承诺**同一引擎会话内**的传输短暂恢复；对端引擎重启、重新配对或换端口不会自动恢复，需要手动重新配对。新增 60 秒本地终止窗口。
+- 实现：`sdk_link` 的 monitor 在 **bootstrap QUIC 非优雅关闭**（非应用关闭码 0）时启动 `RECONNECT_TERMINAL_WINDOW = 60s`；窗口内出现新的 `Connected` generation 则取消；到期仍为 `Reconnecting` 时产生新的 `LinkState::ReconnectExhausted`，不伪造 `PeerLeft`。优雅关闭（码 0）仍立即 `RemoteLeft`。（评审修复后改为永久记录丢失 + 可重新布防 deadline，见上一条。）
+- 终态映射：`LinkState::ReconnectExhausted` → `SessionState::Failed`，错误为新增的 `TransportError::ReconnectExhausted`（提示“对端不可达或可能已重启，需要重新配对”，退出码 6）。地址、预留、配置与信任不变，不自动重新配对。
+- 可操作状态：`PeerStatus` 新增可选 `last_failure: Option<NetError>`（serde default，旧 JSON 可解码），由引擎新增的 `Event::PeerFailure` 写入（仅重连耗尽；其它终态失败不写），新配对/新 `Connected`/本地 `disconnect` 清除；`status`/`peers` 对携带 `ReconnectExhausted` 的 `Failed` peer 显示“重连已终止：对端不可达或可能已重启，可直接 invite 重新配对（必要时先 disconnect 清理）”。`Failed` peer 仍是裸 `invite` 候选。
+- 测试：窗口判定纯函数（含 Connected 取消、非 Reconnecting 不终止）、`LinkState` serde、`ReconnectExhausted` → `Failed` + 特定错误、`PeerFailure`/不产生 `PeerLeft`、status JSON 缺失字段兼容、CLI 文案；`netns_actor` 扩展为 SIGKILL 后等待 `Reconnecting`（票 049 的 30s 检测）再断言 60s 内进入 `Failed(reconnect_exhausted)`、无 `PeerLeft`、仍为 `invite` 候选。评审修复后补充“重启不配对不虚假恢复 + 重新配对成功”。
+- 自动化（Linux x86_64，`feat/v0.1-rc11` @ `cf13ecd`，含票 049/050）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **586**，0 failed / 0 ignored；`netns_actor` 真实执行 **111.65s**：两次 `SIGTERM` 约 2.1s 自动离线且不 Reconnecting，`SIGKILL` 后 **31.99s** 进入 `Reconnecting`，再经 **66.06s** 进入 `Failed(reconnect_exhausted)`（60s 窗口 + 轮询/状态传播），期间无 `PeerLeft`、地址/预留不变、peer 重新出现在裸 `invite` 候选；重启 B 不配对保持 Failed 4s，重新 `invite`/`join` 后恢复 Connected。
+- 未声称：真实双机重启/重新配对证据仍归票 015；票 050 未关闭。
+
+## 2026-12-03：rc.11 票 049 崩溃检测加速（`feat/049-crash-detection`，已合并 `21219c1`）
+
+- 基线：集成分支 `feat/v0.1-rc11` @ `4f1ac5d`；实现分支 `feat/049-crash-detection`，core 提交 `4a2baa8` 及本分支后续提交。未推送、未合并、未发布；票 049 由编排方在合并后关闭。
+- 变更：`transport_tuning()` 在既有 DATAGRAM 缓冲之外设置 `keep_alive_interval = 10 s`、`max_idle_timeout = 30 s`（SDK 校验要求 idle ≥ 30 s 且 ≥ 3×keepalive）。该函数由 `Pairing::connect` 用于 bootstrap QUIC 与 managed link，因此两侧共享同一传输判定。未修改/复制 `p2p-sdk`，未新增应用层心跳或配对/连接超时。优雅退出仍由 `GoingAway` 或应用关闭码 0 在秒级处理，不等 idle timeout。
+- 测试：`sdk_link` 单测断言精确值 10 s/30 s 并调用 SDK `validate()` 验证边界；`netns_actor` 第 3 个会话扩展为在 `SIGKILL` 后于 40 s 预算内实际观察到 `Reconnecting`（本次 32.0 s），期间及之后未出现 `PeerLeft`/`Closed`/`remote_left`，保留“前 3 s 不误判”的保证；两次优雅 `SIGTERM` 仍在约 2.1 s 自动离线且不进入 `Reconnecting`。
+- 自动化（Linux x86_64）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；唯一用例 **569**（net-core 单元 402、net-cli 单元 136、`config_check` 4、`config_commands` 16、`cleanup`/`run_dry_run`/`netns_e2e`/`tun_kernel` 各 1、`netns_actor` 1（实际运行约 41 s）、`quic_loopback` 6），0 failed / 0 ignored。两个 netns 测试均真实执行，未跳过。
+- 文档：SPEC §9.4 记录检测上限（QUIC idle timeout 30 s + 10 s keepalive，非应用层超时；优雅退出不受影响）与 §12.2 第 4 项；README 同步该边界。
+- 未验证/残余：本轮只有自动化与 netns 证据，**没有新的真实双机测量**；真机时延与跨网络抖动取舍仍归票 015。更短的 idle 会让“链路很卡但仍在传输”的连接更早进入 `Reconnecting`（本地判定策略，不改变数据面语义）。对端引擎重启后的自动恢复仍属票 050。
+
 ## 2026-12-03：v0.1.0-rc.10 发布（已合并 `main`）
 
 - tag `v0.1.0-rc.10` → `778b9ed`（merge `feat/v0.1-rc10`，父提交 `ef06fb9`）；`main`、`feat/v0.1-rc10` 与 tag 均已推送。Release run `47060255293` 成功（gnu/musl build + publish）。
