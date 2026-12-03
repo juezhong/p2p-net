@@ -624,6 +624,15 @@ impl PacketLink for QuicDatagramLink {
 /// uses the same code for the auxiliary link. Timeouts, transport errors,
 /// connection resets and local closes are failures, so they keep the
 /// reconnecting semantics.
+///
+/// Known limitation (ticket 045 review): quinn's `ConnectionRef::drop`
+/// implicit close also uses application code 0 with an empty reason. A clean
+/// drop or panic unwind can therefore look exactly like a deliberate leave and
+/// be classified as `RemoteLeft`. We accept that trade-off: `SIGKILL` and a
+/// pulled cable emit no close frame at all and still produce `Reconnecting`.
+/// The alternative — an ordering/timing heuristic on top of the close reason —
+/// would be fragile and could silently reintroduce the 120 s false
+/// `Connected` window this fallback exists to remove.
 fn is_graceful_remote_close(reason: Option<&ConnectionError>) -> bool {
     matches!(
         reason,

@@ -43,6 +43,10 @@ pub enum LinkState {
     /// This is not a path failure: the peer ended the session on purpose, so
     /// the engine closes the session instead of entering [`Self::Reconnecting`]
     /// (ticket 045, SPEC §9.4). `generation` is the last connected generation.
+    ///
+    /// The code-0 fallback cannot tell a deliberate leave from an implicit
+    /// close on drop, and cannot tell shutdown from disconnect; the engine
+    /// records the generic `GoingAwayReason::RemoteClosed` for it.
     RemoteLeft {
         /// Generation of the last connected link.
         generation: u64,
