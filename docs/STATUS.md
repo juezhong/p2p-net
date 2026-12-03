@@ -1,6 +1,18 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片、票 058 的启动/停止、UAC 与运行面板，以及票 059 的添加成员/配对与 peer 行源码（均未真机验证）；跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
+> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片、票 058 的启动/停止、UAC 与运行面板、票 059 的添加成员/配对与 peer 行，以及票 060 的边界状态/恢复/诊断导出/离线预留源码（均未真机验证）；跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
+
+## 2026-12-03：票 060 GUI 边界状态、恢复、诊断导出与离线预留（仅有源码；真机未验证）
+
+- 引擎错误页：崩溃/失联/UAC 后 preflight/IPC 失败均进入 `engine_error`，显示稳定 `UiError`（code/category/message/detail）与引擎进程退出码；主操作“查看详情”，次操作“重启引擎（再次 UAC）/退出/诊断”；不自动重拉。`EngineView` 新增 `exit_code`，崩溃/致命帧后仍保留具体错误并记录退出码，重启或干净停止清零。
+- UAC：取消（`ERROR_CANCELLED` 1223）进入“需要管理员授权”，显示原因与错误码，主操作“重新请求授权”，次操作“查看原因/返回主控台”；其它 `ShellExecuteExW` 失败进入引擎错误并带 Win32 错误详情。两条路径都不改配置、不写管理员配置。
+- 恢复：WebView 重建且引擎仍运行时，前端进入“恢复中”，用 `recover_session` 的 `QueryStatus`（snapshot + `event_seq`）对账；对账完成前禁用操作。事件缺口/Lagged 由同一 `SessionHandle` 重新取快照，不重放；`instance_id` 变化重置基线。恢复后一次性文本不还原，按类型给出且仅给出一个正确动作：丢失 `p2pjoin1:` →“取消预留并重新邀请”（引擎运行）；丢失连接 INVITE →“重新生成连接邀请”；丢失 REPLY →“重新粘贴连接邀请”；丢失回执输入 →“重新粘贴凭证”。未提交输入不恢复。
+- 离线预留：`ConfigApi::reserve_offline/acknowledge_offline` 仅在**初始 `10.77.0.1` 且 peers 为空、引擎 `stopped`** 时由普通权限 GUI 调用，无 UAC，写 `Offered`/`Acknowledged` 且 `pending_broadcast=true`；`p2pjoin1:` 只经命令响应显示一次，不落盘。其它节点/已有成员/引擎未停止时返回 `pairing.engine_required` 或 `engine.not_running`，UI 同步禁用并给理由。启动引擎后由既有 core 启动路径补播 pending 预留（既有 actor 测试覆盖）。
+- 删除/清理：删除配置仍只删 `config.toml`，保留 `reservations.toml`；诊断覆盖层新增“清理遗留预留文件…”（二次确认，仅引擎停止时可用），并显示本机预留摘要与损坏预留文件错误（fail-closed）。
+- 诊断：覆盖层显示引擎阶段/退出码/PID/版本、`instance_id`、`event_seq`、peer 状态/收发/丢弃/有效 MTU、配置摘要、数据/日志路径与只读引擎日志尾部；新增“导出诊断包…”（用户选择绝对 zip 路径）。导出内容为 GUI+引擎日志、脱敏 `config.toml`、不含 nonce 的预留摘要、OS/架构与诊断摘要；再次脱敏 IPv4/端口、`p2pjoin1:`/`p2pack1:`/`p2pnet1:` 文本与长 hex（nonce/实例 id），不含 INVITE/REPLY、凭证、nonce、密钥或公网地址。
+- 关闭/单实例边界沿用 017/058：UAC 弹窗中忽略应用内关闭；运行/启动/停止中二次确认后停止再退出；引擎错误二次确认并提示残留；已停止直接退出；单实例仅聚焦；无托盘/后台/开机自启。引擎尚在退出时再次启动继续返回“引擎正在退出，请稍候重试”。
+- 测试：`p2p-net-gui-core` **93** 项（新增引擎退出码、离线预留/回执 gate 与损坏 fail-closed、清理预留、诊断包内容/脱敏/CRC、显式 `ReserveCancel`）；前端 vitest **56** 项（新增恢复状态禁用、离线可用性、丢失文本四类动作、WebView 重建推断、连接阶段引擎门控、退出码/清理确认）。自动化全绿：根 workspace `fmt`/`clippy -D warnings`/`cargo test`（**691** 通过），GUI `core` Linux clippy/test、`npm run build`/`npm test`，Windows-GNU `clippy --workspace --all-targets`（core + src-tauri）通过。
+- **真机未执行（不得勾选）**：真实 UAC 取消/其它 Win32 失败、引擎崩溃（`taskkill /F`）与 GUI 崩溃后重开、HKCU/文件 ACL、WebView 实际重载与 `recover_session`、诊断 zip 在真实 Windows 上的实际内容/可打开性、真实离线预留后启动补播、单实例/关闭确认均未验证；归 063。Linux 无法构建 Tauri 运行时，`tauri build`/NSIS 仍未执行。
 
 ## 2026-12-03：票 059 GUI 添加成员、配对与 peer 行（仅有源码；真机未验证）
 
