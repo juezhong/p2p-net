@@ -17,7 +17,10 @@
 //!   transport-level reconnect — A must enter the terminal `Failed` state with
 //!   `last_failure = reconnect_exhausted` after the 60 s window, without ever
 //!   fabricating `PeerLeft`, and list B as a bare `invite` candidate again
-//!   (ticket 050).
+//!   (ticket 050);
+//! * restarting B **without** a new pairing must not revive A from `Failed`
+//!   (no false `Connected`, no `PeerLeft`), and a fresh manual `invite`/`join`
+//!   must still reach `Connected` (ticket 050 acceptance 5).
 //!
 //! Missing tools or a denied user namespace is an explicit SKIP, never a fake
 //! pass. A `SIGKILL`ed peer sends no close frame, so ticket 049 tunes the QUIC
@@ -81,6 +84,9 @@ const POST_RECONNECT_WINDOW: Duration = Duration::from_secs(2);
 /// Ticket 050: after `Reconnecting`, the local 60 s terminal window must end in
 /// `Failed(reconnect_exhausted)` (allow slack for polling and propagation).
 const TERMINAL_WINDOW_BUDGET: Duration = Duration::from_secs(90);
+/// Ticket 050 acceptance 5: after B restarts without a new pairing, A must
+/// stay `Failed` for at least this long instead of falsely recovering.
+const NO_FALSE_RECOVERY_WINDOW: Duration = Duration::from_secs(4);
 /// Budget for an engine process to exit after a signal.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Budget for TUN/route/socket cleanup after a process exits.
@@ -258,7 +264,19 @@ fn orchestrate(harness: &mut Harness, dir: &Path, deadline: Instant) -> Result<(
     eprintln!("netns actor: session 3 connected");
     crash_stop_b(harness, dir, pid_b, deadline)?;
 
-    // A still stops cleanly after its peer crashed and leaves no residue.
+    // Ticket 050 acceptance 5: restart B's engine WITHOUT any new pairing. A
+    // must not mistake the new bootstrap endpoint for a recovery of the old
+    // session: it stays `Failed(reconnect_exhausted)` and never fabricates a
+    // `PeerLeft`.
+    restart_b(harness, &exe, pid_b, dir, &config_b, &runtime_b, deadline)?;
+    observe_no_false_recovery(dir, deadline)?;
+
+    // A fresh manual pairing with the restarted engine must still work.
+    pair_nodes(dir, deadline)?;
+    wait_for_connected(dir, deadline)?;
+    eprintln!("netns actor: session 4 re-paired after the terminal state");
+
+    // A still stops cleanly after its peer restarted and re-paired.
     graceful_stop_a(harness, dir, pid_a)?;
 
     // Deleting either veth end destroys both; the holder namespaces must
@@ -810,6 +828,49 @@ fn wait_for_terminal_after_reconnecting(dir: &Path, deadline: Instant) -> Result
         }
         std::thread::sleep(STATUS_POLL);
     }
+}
+
+/// Ticket 050 acceptance 5: after B's engine restarts without a new pairing,
+/// A must stay in its terminal `Failed(reconnect_exhausted)` state. A false
+/// `Connected` would mean the transport-level reconnect "recovered" into a
+/// session that no longer exists; a `Closed`/`remote_left` would fabricate a
+/// graceful leave.
+fn observe_no_false_recovery(dir: &Path, deadline: Instant) -> Result<(), String> {
+    let runtime = dir.join("runtime-a");
+    let started = Instant::now();
+    let until = deadline.min(started + NO_FALSE_RECOVERY_WINDOW);
+    loop {
+        let view = query_peer(&runtime, VIRTUAL_IP_B)?;
+        if view.state == "connected" {
+            return Err(format!(
+                "A falsely returned to `Connected` after B restarted without pairing: {view:?}"
+            ));
+        }
+        if view.state == "closed" || view.remote_left.is_some() {
+            return Err(format!(
+                "A fabricated a graceful leave when B restarted without pairing: {view:?}"
+            ));
+        }
+        if view.state != "failed" {
+            return Err(format!(
+                "A left the terminal `Failed` state while B restarted without pairing: {view:?}"
+            ));
+        }
+        if view.last_failure.as_deref() != Some("reconnect_exhausted") {
+            return Err(format!(
+                "A lost its terminal failure reason while B restarted without pairing: {view:?}"
+            ));
+        }
+        if Instant::now() >= until {
+            break;
+        }
+        std::thread::sleep(STATUS_POLL);
+    }
+    eprintln!(
+        "netns actor: B restarted without pairing; A stayed Failed(reconnect_exhausted) \
+         for {NO_FALSE_RECOVERY_WINDOW:?} and never faked Connected/PeerLeft"
+    );
+    Ok(())
 }
 
 /// Ask the engine for bare-`invite` candidates over the real control socket.
