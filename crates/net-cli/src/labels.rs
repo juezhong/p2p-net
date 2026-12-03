@@ -80,21 +80,29 @@ pub fn engine_state_zh(state: EngineState) -> &'static str {
     }
 }
 
-/// Why a peer gracefully left, as shown in the `peers`/`status` state line
-/// (ticket 040).
-pub fn going_away_state_zh(reason: GoingAwayReason) -> &'static str {
+/// The one Chinese reason phrase for a graceful leave, shared by every
+/// ticket-040 surface so the two reasons never drift apart.
+fn going_away_reason_zh(reason: GoingAwayReason) -> &'static str {
     match reason {
-        GoingAwayReason::Shutdown => "对端已离线，可 invite 重新配对",
-        GoingAwayReason::Disconnect => "对端已断开本连接，可 invite 重新配对",
+        GoingAwayReason::Shutdown => "对端已离线",
+        GoingAwayReason::Disconnect => "对端已断开本连接",
     }
 }
 
+/// The reason suffix used by the `peers`/`status` state line (ticket 040).
+///
+/// This is a full phrase, not a bare state name: the caller wraps it as
+/// “已配置、当前未连接（…）”.
+pub fn going_away_state_text_zh(reason: GoingAwayReason) -> String {
+    format!("{}，可 invite 重新配对", going_away_reason_zh(reason))
+}
+
 /// Event text for [`net_core::domain::Event::PeerLeft`] (ticket 040).
-pub fn peer_left_event_zh(reason: GoingAwayReason) -> &'static str {
-    match reason {
-        GoingAwayReason::Shutdown => "对端已离线，会话已自动关闭（可直接 invite 重新配对）",
-        GoingAwayReason::Disconnect => "对端已断开本连接，会话已自动关闭（可直接 invite 重新配对）",
-    }
+pub fn peer_left_event_zh(reason: GoingAwayReason) -> String {
+    format!(
+        "{}，会话已自动关闭（可直接 invite 重新配对）",
+        going_away_reason_zh(reason)
+    )
 }
 
 #[cfg(test)]
@@ -112,12 +120,17 @@ mod tests {
             "对端已断开本连接，会话已自动关闭（可直接 invite 重新配对）"
         );
         assert_eq!(
-            going_away_state_zh(GoingAwayReason::Shutdown),
+            going_away_state_text_zh(GoingAwayReason::Shutdown),
             "对端已离线，可 invite 重新配对"
         );
         assert_eq!(
-            going_away_state_zh(GoingAwayReason::Disconnect),
+            going_away_state_text_zh(GoingAwayReason::Disconnect),
             "对端已断开本连接，可 invite 重新配对"
         );
+        // Both surfaces must derive from the same reason phrase.
+        assert!(peer_left_event_zh(GoingAwayReason::Shutdown)
+            .starts_with(going_away_reason_zh(GoingAwayReason::Shutdown)));
+        assert!(going_away_state_text_zh(GoingAwayReason::Disconnect)
+            .starts_with(going_away_reason_zh(GoingAwayReason::Disconnect)));
     }
 }
