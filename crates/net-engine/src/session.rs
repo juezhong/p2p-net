@@ -303,12 +303,21 @@ where
                         break;
                     }
                     Err(error) => {
-                        warn!(
-                            event = "session_reader_error",
-                            error = %error,
-                            "frame read failed; ending the session"
-                        );
-                        let _ = frame_tx.send(Err(error)).await;
+                        if frame_error_is_disconnect(&error) {
+                            info!(
+                                event = "session_reader_eof",
+                                error = %error,
+                                "client closed the pipe; ending the session"
+                            );
+                            let _ = frame_tx.send(Ok(ClientFrame::Eof)).await;
+                        } else {
+                            warn!(
+                                event = "session_reader_error",
+                                error = %error,
+                                "frame read failed; ending the session"
+                            );
+                            let _ = frame_tx.send(Err(error)).await;
+                        }
                         break;
                     }
                 }
@@ -421,7 +430,12 @@ where
                         })
                     }
                     Some(Err(error)) => {
-                        return Err(protocol_violation(writer, &error.to_string()).await)
+                        // An I/O failure means the pipe is gone; writing a
+                        // fatal frame would only block on a dead handle.
+                        if let FrameError::Io(io_error) = &error {
+                            return Err(SessionError::io(io_error.to_string()));
+                        }
+                        return Err(protocol_violation(writer, &error.to_string()).await);
                     }
                 }
             }
@@ -513,6 +527,27 @@ async fn write_event<W: AsyncWrite + Unpin>(
         },
     )
     .await
+}
+
+/// True when a frame read failed because the peer closed the pipe.
+///
+/// Windows named-pipe reads surface a client disconnect as `BrokenPipe`
+/// (109), `ERROR_NO_DATA` (232) or `ERROR_PIPE_NOT_CONNECTED` (233) instead of
+/// a clean EOF; both forms are the documented disconnect path.
+fn frame_error_is_disconnect(error: &FrameError) -> bool {
+    match error {
+        FrameError::UnexpectedEof => true,
+        FrameError::Io(io_error) => {
+            matches!(
+                io_error.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionReset
+            ) || matches!(io_error.raw_os_error(), Some(109) | Some(232) | Some(233))
+        }
+        _ => false,
+    }
 }
 
 async fn protocol_violation<W: AsyncWrite + Unpin>(writer: &mut W, detail: &str) -> SessionError {
