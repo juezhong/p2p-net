@@ -18,7 +18,8 @@
 - 配对：08:26:54 `pairing_started`（Manual）→ 比较码自动确认 → 08:27:15 `peer connected`（`duration_ms=20788`，`session_generation=1`）；对端 `10.77.0.2` 写入 `config.toml`，`label=liyunfeng`（证明引擎以 GUI 调用者身份写用户文件成功）。
 - 停止/清理：08:30:10 对端 `GoingAway(shutdown)` → peer closed；08:30:24 `stop` → `session_end Ok(Stop)` → `engine_stopping` → `engine_stopped`；GUI `engine process exited code=0 phase=stopped`。用户观察虚拟适配器/网络消失。
 - 已知噪声（非失败）：停机关闭传输时 SDK 输出两条 `ERROR I/O error: UDP demultiplexer shut down`；进程退出码仍为 0，后续在日志层过滤/降级。
-- **仍未验证（063 不得通过）**：真实 Windows 10 22H2/19045；LAN 与家庭 NAT 各至少一次；Windows 创建/Linux 加入与 Linux 创建/Windows 加入双向角色；TUN 上 ping/TCP/UDP；MTU 读回、默认路由/DNS 前后不变；`taskkill /F`/GUI 崩溃残留清理；单实例、60 s 重连窗口、`NoDirectPath`、诊断包脱敏、安装/卸载彻底清理、干净 Win10 WebView2 离线、SmartScreen/SHA256、Windows 防火墙。对端操作系统与网络类型本日志未记录，需补充。
+- **仍未验证（063 不得通过）**：真实 Windows 10 22H2/19045；LAN 与家庭 NAT 各至少一次；Windows 创建/Linux 加入与 Linux 创建/Windows 加入双向角色；TUN 上 ping/TCP/UDP；MTU 读回、默认路由/DNS 前后不变；`taskkill /F`/GUI 崩溃残留清理；单实例、60 s 重连窗口、`NoDirectPath`、诊断包脱敏、安装/卸载彻底清理、干净 Win10 WebView2 离线、SmartScreen/SHA256、Windows 防火墙。
+- 用户补充（2026-12-04）：对端为 **Linux x86_64 的 rc.11**（发布记录中 rc.11 与 v0.1.0 指向同一 commit `2f4361e`；最终证据仍建议用正式 v0.1.0 资产）；网络为**同一局域网**，暂无 NAT 设备；TUN 上 `ping 10.77.0.2` 通（ICMP，已证明数据面双向可达），TCP/UDP 未测；停止后用户确认 Wintun 适配器与 `10.77.0.0/24` 路由消失；默认路由/DNS 尚未做前后对比，Win10 机器后续可测。
 
 ## 2026-12-03：首个 Windows CI 运行（47135037225）的测试/打包缺陷修复
 
