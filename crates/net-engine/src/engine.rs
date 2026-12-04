@@ -428,6 +428,7 @@ async fn run_async(
         instance_id: instance_id.clone(),
     });
     let end = session.serve(handler, events, exit_rx).await;
+    info!(event = "engine_session_ended", outcome = ?end, "session ended");
     engine.shutdown().await;
 
     match end {

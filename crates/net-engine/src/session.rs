@@ -15,7 +15,7 @@ use net_core::embedded::{CommandResult, SequencedEvent};
 use net_core::error::UiError;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
 use tokio::sync::{broadcast, mpsc, watch};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::protocol::{
     parse_client_line, read_frame_line, write_frame, ClientFrame, CommandRequest, FrameError,
@@ -295,10 +295,19 @@ where
                         }
                     }
                     Ok(None) => {
+                        info!(
+                            event = "session_reader_eof",
+                            "client closed the pipe; ending the session"
+                        );
                         let _ = frame_tx.send(Ok(ClientFrame::Eof)).await;
                         break;
                     }
                     Err(error) => {
+                        warn!(
+                            event = "session_reader_error",
+                            error = %error,
+                            "frame read failed; ending the session"
+                        );
                         let _ = frame_tx.send(Err(error)).await;
                         break;
                     }
@@ -314,6 +323,7 @@ where
             &mut writer,
         )
         .await;
+        info!(event = "session_end", outcome = ?result, "session loop returned");
         reader_task.abort();
         result
     }
