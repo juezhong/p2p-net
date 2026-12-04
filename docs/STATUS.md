@@ -1,6 +1,6 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片、票 058 的启动/停止、UAC 与运行面板、票 059 的添加成员/配对与 peer 行、票 060 的边界状态/恢复/诊断导出/离线预留、票 061 的 NSIS 安装包配置/hook/CI，以及票 062 的卸载彻底清理与共享 Wintun 驱动保护。CI 已构建并在 Windows 11 真机安装测试；首次启动暴露 `tun.address_not_ready`（已修复，待复测）。跨平台配对仍未有真机证据。更新时间：**2026-12-04**。
+> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片、票 058 的启动/停止、UAC 与运行面板、票 059 的添加成员/配对与 peer 行、票 060 的边界状态/恢复/诊断导出/离线预留、票 061 的 NSIS 安装包配置/hook/CI，以及票 062 的卸载彻底清理与共享 Wintun 驱动保护。已在 Windows 11 真机完成一次启动与单次手工配对（Windows 创建/Linux 加入，LAN），并取得一轮场景 A 的 TUN/MTU/ICMP 证据；场景 B、NAT、Windows 10、崩溃/安装卸载等仍未验证，063 未通过。更新时间：**2026-12-04**。
 
 ## 2026-12-04：Windows 11 真机首次启动测试（失败证据与修复，待复测）
 
@@ -20,6 +20,21 @@
 - 已知噪声（非失败）：停机关闭传输时 SDK 输出两条 `ERROR I/O error: UDP demultiplexer shut down`；进程退出码仍为 0，后续在日志层过滤/降级。
 - **仍未验证（063 不得通过）**：真实 Windows 10 22H2/19045；LAN 与家庭 NAT 各至少一次；Windows 创建/Linux 加入与 Linux 创建/Windows 加入双向角色；TUN 上 ping/TCP/UDP；MTU 读回、默认路由/DNS 前后不变；`taskkill /F`/GUI 崩溃残留清理；单实例、60 s 重连窗口、`NoDirectPath`、诊断包脱敏、安装/卸载彻底清理、干净 Win10 WebView2 离线、SmartScreen/SHA256、Windows 防火墙。
 - 用户补充（2026-12-04）：对端为 **Linux x86_64 的 rc.11**（发布记录中 rc.11 与 v0.1.0 指向同一 commit `2f4361e`；最终证据仍建议用正式 v0.1.0 资产）；网络为**同一局域网**，暂无 NAT 设备；TUN 上 `ping 10.77.0.2` 通（ICMP，已证明数据面双向可达），TCP/UDP 未测；停止后用户确认 Wintun 适配器与 `10.77.0.0/24` 路由消失；默认路由/DNS 尚未做前后对比，Win10 机器后续可测。
+
+## 2026-12-04：场景 A 证据包（Windows 创建 / Linux 加入；部分通过，063 仍未通过）
+
+- 来源：用户提交的 `p2p-evidence.zip`（Windows）与 `binarys/net/rc.11/p2p-evidence/`（Linux）；采集时间约 18:01–18:09。
+- 版本：Windows GUI `0.2.0`，`net-engine 0.1.0 (protocol 1)`；Linux 对端仍为 rc.11 二进制（自报 `p2p-net 0.1.0`），内核 `5.4.0-150-generic`。证据未记录对应的 CI run/commit，不能据此认定构建身份。
+- 环境记录：Windows `Get-ComputerInfo` 返回 `Windows 10 Home China / version 2009 / build 26200`；build 26200 实际属于 Windows 11 25H2，产品名串是系统自身返回值。Windows 默认路由为 `0.0.0.0/0 via 192.168.4.1`（ifIndex 17）。Linux `eth0` 为 `192.168.1.130/24`、默认网关 `192.168.1.1`，接口显示为 `eth0@if2`（veth 特征）。**两端不在同一 /24，且 Linux 接口呈容器网络特征**；这是否满足 063 的“同一 LAN、真实 Linux 主机”尚需用户确认，未确认前按未满足处理。
+- 已验证（有文件）：
+  - Windows：TUN `p2pnet0`（ifIndex 53）地址 `10.77.0.1/24`、`AddressState=Preferred`、MTU 1160；只有 `10.77.0.0/24` 直连路由与本地 /32，无默认路由；TUN 无 DNS。基线默认路由仍经物理网络 `192.168.4.1`。
+  - Linux：`p2pnet0` 地址 `10.77.0.2/24`、MTU 1160、`10.77.0.0/24` 直连路由，带 `UP` 标志。
+  - 数据面（ICMP）：Windows `ping 10.77.0.2 -f -l 1100 -n 3` 3/3 通过（约 2 ms）；`-l 1400` 返回“需要拆分数据包但是设置 DF”，与 MTU 1160 的预期一致。说明场景 A 的隧道已建立并能双向承载 IPv4 报文。
+- 未取得证据（不得勾选）：
+  - Linux 侧超 MTU 测试未成功：`ping -M do` 报 `invalid option -- 'M'`（该机 ping 不支持此参数），`mtu-1100.txt` 为空；属工具限制，不是产品结论。
+  - 本证据包没有 ping/TCP/UDP 结果文件，没有停止后的适配器/路由清理与默认路由/DNS 前后对比，也没有配对日志。
+  - 场景 B（Linux 创建 / Windows 加入）、NAT、Windows 10、崩溃/`taskkill`、单实例、关闭确认、30/60 s 重连、`NoDirectPath`、诊断脱敏、安装/卸载彻底清理、WebView2、SmartScreen/SHA256、Windows 防火墙均无本轮证据。
+- 结论：场景 A 的 TUN/地址/MTU/路由基线与 ICMP 数据面在 LAN 上**部分通过**；063 **不通过**。用户决定本轮不做场景 B，因此“Windows 作为加入方（粘贴 `p2pjoin1:`/INVITE、生成 `p2pack1:`/REPLY）”这条真机路径仍完全未验证。
 
 ## 2026-12-03：首个 Windows CI 运行（47135037225）的测试/打包缺陷修复
 

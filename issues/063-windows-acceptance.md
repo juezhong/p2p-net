@@ -60,3 +60,4 @@ sha256sum -c SHA256SUMS
 ## 备注
 
 - 本票是 v0.2 的 Gate；未通过前 064 不得打 tag/Release。
+- 双端采集/判定脚本：`scripts/acceptance/`（Windows PowerShell + Linux bash，使用说明见该目录 README）。脚本只采集与判定，配对仍走 GUI/CLI。
