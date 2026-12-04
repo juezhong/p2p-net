@@ -29,10 +29,10 @@ use crate::args::{self, Cli, EngineArgs, PIPE_NAME_PREFIX};
 use crate::logging;
 use crate::platform::windows::{
     acquire_instance_mutex, client_identity, create_pipe, is_elevated, random_instance_id,
-    ClientCallerIdentity, GuiProcess, PipeSecurity,
+    ClientCallerIdentity, GuiProcess, PipeLiveness, PipeSecurity,
 };
 use crate::preflight::writable_directories;
-use crate::session::{handshake, ClientIdentity, HandshakeExpectations, SessionHandler};
+use crate::session::{handshake, ClientIdentity, HandshakeExpectations, ServeEnd, SessionHandler};
 use crate::{
     EXIT_ALREADY_RUNNING, EXIT_GUI_ABSENT, EXIT_IPC, EXIT_NOT_ELEVATED, EXIT_PREFLIGHT,
     EXIT_RUNTIME_FATAL, EXIT_USAGE, PIPE_PROTOCOL_VERSION,
@@ -292,6 +292,22 @@ async fn run_async(
         }
     };
 
+    // Tokio's Windows pipe read does not reliably report a client close as
+    // EOF; poll a duplicated handle so a GUI crash/pipe drop always ends the
+    // session and lets the engine clean up (SPEC §18.2.3).
+    let liveness = match PipeLiveness::new(&pipe) {
+        Ok(liveness) => liveness,
+        Err(error) => {
+            error!(
+                event = "engine_pipe_liveness_failed",
+                category = "ipc",
+                error = %error,
+                "cannot duplicate the pipe handle for disconnect detection"
+            );
+            return exit(EXIT_IPC);
+        }
+    };
+
     let instance_id = match random_instance_id() {
         Ok(instance_id) => instance_id,
         Err(error) => {
@@ -427,7 +443,30 @@ async fn run_async(
         handle,
         instance_id: instance_id.clone(),
     });
-    let end = session.serve(handler, events, exit_rx).await;
+    let end = {
+        let (pipe_down_tx, pipe_down_rx) = watch::channel(false);
+        let probe = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if !liveness.is_connected() {
+                    let _ = pipe_down_tx.send(true);
+                    return;
+                }
+            }
+        });
+        let end = tokio::select! {
+            end = session.serve(handler, events, exit_rx) => end,
+            _ = wait_for_gui_exit(pipe_down_rx) => {
+                info!(
+                    event = "engine_pipe_disconnected",
+                    "pipe liveness probe detected a client disconnect"
+                );
+                Ok(ServeEnd::Disconnect)
+            }
+        };
+        probe.abort();
+        end
+    };
     info!(event = "engine_session_ended", outcome = ?end, "session ended");
     engine.shutdown().await;
 

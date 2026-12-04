@@ -18,8 +18,9 @@ use std::ptr::{null, null_mut};
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-    ERROR_NOT_ALL_ASSIGNED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, DuplicateHandle, GetLastError, LocalFree, DUPLICATE_SAME_ACCESS,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_NOT_ALL_ASSIGNED, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -38,7 +39,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient};
+use windows_sys::Win32::System::Pipes::{
+    GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, PeekNamedPipe,
+};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken,
     OpenThreadToken, SetThreadToken, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -281,6 +284,73 @@ impl Drop for GuiProcess {
 // ---------------------------------------------------------------------------
 // Single-instance mutex
 // ---------------------------------------------------------------------------
+
+/// Duplicated server handle used to detect a pipe disconnect.
+///
+/// Tokio's Windows named-pipe read does not always surface a client close as
+/// EOF, so the engine polls `PeekNamedPipe`; the duplicate keeps the handle
+/// valid even while the session's split halves are being dropped.
+pub struct PipeLiveness {
+    handle: HANDLE,
+}
+
+// SAFETY: a duplicated pipe HANDLE is a kernel handle usable from any thread.
+unsafe impl Send for PipeLiveness {}
+unsafe impl Sync for PipeLiveness {}
+
+impl PipeLiveness {
+    /// Duplicate the connected server handle.
+    pub fn new(pipe: &NamedPipeServer) -> io::Result<Self> {
+        let process = unsafe { GetCurrentProcess() };
+        let mut duplicate: HANDLE = null_mut();
+        // SAFETY: the source handle is live; `duplicate` is a valid out ptr.
+        let ok = unsafe {
+            DuplicateHandle(
+                process,
+                pipe.as_raw_handle() as HANDLE,
+                process,
+                &mut duplicate,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == 0 {
+            return Err(last_os_error());
+        }
+        Ok(Self { handle: duplicate })
+    }
+
+    /// `false` only on the documented Windows disconnect errors.
+    pub fn is_connected(&self) -> bool {
+        let mut available = 0u32;
+        // SAFETY: the handle is owned and the out pointer is valid.
+        let ok = unsafe {
+            PeekNamedPipe(
+                self.handle,
+                null_mut(),
+                0,
+                null_mut(),
+                &mut available,
+                null_mut(),
+            )
+        };
+        if ok != 0 {
+            return true;
+        }
+        !matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(109) | Some(232) | Some(233)
+        )
+    }
+}
+
+impl Drop for PipeLiveness {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned by this value.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
 
 /// Held `Global\p2p-net-<tun_name>` mutex; dropping closes the handle.
 pub struct InstanceMutex {
