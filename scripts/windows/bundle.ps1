@@ -102,7 +102,13 @@ Copy-Item -LiteralPath $setup.FullName -Destination $assetPath -Force
 
 $hash = (Get-FileHash -Algorithm SHA256 -Path $assetPath).Hash.ToLowerInvariant()
 $sumsPath = Join-Path $distDir 'SHA256SUMS'
-Set-Content -LiteralPath $sumsPath -Value "$hash  $assetName" -Encoding ASCII
+# LF, not PowerShell's default CRLF, so the documented Linux
+# `sha256sum -c SHA256SUMS` works too.
+[System.IO.File]::WriteAllText(
+    $sumsPath,
+    "$hash  $assetName`n",
+    [System.Text.Encoding]::ASCII
+)
 
 Write-Host "Built $assetPath"
 Write-Host "Wrote $sumsPath"
