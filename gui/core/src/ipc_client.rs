@@ -26,7 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 /// How long one request may wait for its response.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the GUI waits for `hello_ack` after connecting.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -805,7 +805,7 @@ mod tests {
     #[test]
     fn protocol_version_and_timeouts_are_the_documented_values() {
         assert_eq!(PIPE_PROTOCOL_VERSION, 1);
-        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(30));
         assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(5));
     }
 }

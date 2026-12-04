@@ -1,6 +1,14 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片、票 058 的启动/停止、UAC 与运行面板、票 059 的添加成员/配对与 peer 行、票 060 的边界状态/恢复/诊断导出/离线预留、票 061 的 NSIS 安装包配置/hook/CI，以及票 062 的卸载彻底清理与共享 Wintun 驱动保护（均未真机验证；未构建 setup.exe）；跨平台配对仍未有真机证据。更新时间：**2026-12-03**。
+> 本文件是版本状态的权威记录：v0.1 已发布；v0.2 Windows 已有票 053–056 的 Engine/Wintun/IPC 与首个端到端 harness、票 057 的配置 GUI 切片、票 058 的启动/停止、UAC 与运行面板、票 059 的添加成员/配对与 peer 行、票 060 的边界状态/恢复/诊断导出/离线预留、票 061 的 NSIS 安装包配置/hook/CI，以及票 062 的卸载彻底清理与共享 Wintun 驱动保护。CI 已构建并在 Windows 11 真机安装测试；首次启动暴露 `tun.address_not_ready`（已修复，待复测）。跨平台配对仍未有真机证据。更新时间：**2026-12-04**。
+
+## 2026-12-04：Windows 11 真机首次启动测试（失败证据与修复，待复测）
+
+- 环境：真实 Windows 11 x64；安装路径 `C:\...\Downloads\<新建目录>`（纯英文、含空格路径未测）；NSIS 安装成功；首次启动选择数据目录、创建 `10.77.0.1/24` 配置成功；点“启动网络”后 UAC 授权成功，Wintun 适配器短暂出现后消失。
+- 现象：GUI 日志 `engine handshake ok` 后 5 s 报 `[ipc.timeout] 等待引擎响应超时`，引擎进程退出码 11；两次重试相同。引擎日志：`Engine::start failed ... code="tun.address_not_ready" error=TUN error: TUN address did not become preferred within 5 seconds`。
+- 根因：`WintunProvider::open` 在 `start_session` **之前**配置地址；无 session 时 Wintun 链路处于断开状态，DAD 无法完成，地址一直 `Tentative`。同时 GUI 的请求超时为 5 s，短于驱动首次加载/启动所需时间，导致先把引擎启动误报成 IPC 超时。
+- 修复：`open` 先 `start_session` 拉起链路，再 `configure_address`/`configure_mtu`/路由；`MIB_UNICASTIPADDRESS_ROW` 创建时显式 `DadState = IpDadStatePreferred`；地址超时日志记录最后的 `DadState`；GUI `REQUEST_TIMEOUT` 由 5 s 提高到 30 s（与引擎 30 s 接受窗口一致）。文档同步本记录。
+- 未验证：上述修复**尚未在真机复测**；Wintun 驱动装载、地址/DAD、MTU 读回、路由与默认路由/DNS 不变、跨平台配对仍归 063。此条目只记录一次真实失败与对应代码修改，不构成通过证据。
 
 ## 2026-12-03：首个 Windows CI 运行（47135037225）的测试/打包缺陷修复
 

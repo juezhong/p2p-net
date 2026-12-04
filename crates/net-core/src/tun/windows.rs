@@ -248,15 +248,19 @@ impl TunProvider for WintunProvider {
         let adapter = open_owned_adapter(&wintun, config)?;
         let luid = adapter.get_luid();
 
-        // Any failure before the handle is returned drops `adapter`, which
-        // closes (and for created adapters removes) the adapter; the route
-        // guard removes a route that was already installed.
-        configure_address(luid, config.virtual_ip.get())?;
-        configure_mtu(luid, config.mtu)?;
-        let route = RouteGuard::install(luid)?;
+        // Wintun brings the link up only while a session is open. Start it
+        // before adding the address, otherwise DAD never leaves `Tentative`
+        // and `configure_address` times out (SPEC §18.5.3 step 1).
         let session = adapter
             .start_session(WINTUN_RING_CAPACITY)
             .map_err(map_session_error)?;
+
+        // Any failure before the handle is returned drops `session` and
+        // `adapter` (closing/removing a created adapter); the route guard
+        // removes a route that was already installed.
+        configure_address(luid, config.virtual_ip.get())?;
+        configure_mtu(luid, config.mtu)?;
+        let route = RouteGuard::install(luid)?;
 
         let shared = Arc::new(WintunShared {
             route: Some(route),
@@ -882,6 +886,11 @@ fn configure_address(luid: NET_LUID_LH, address: Ipv4Addr) -> Result<(), NetErro
             return Err(map_tun_status("GetUnicastIpAddressEntry", status));
         }
         if Instant::now() >= deadline {
+            tracing::error!(
+                event = "tun_address_not_ready",
+                dad_state = probe.DadState,
+                "virtual address did not reach Preferred within the timeout"
+            );
             return Err(NetError::Tun(TunError::AddressNotReady));
         }
         std::thread::sleep(ADDRESS_POLL_INTERVAL);
@@ -932,6 +941,10 @@ fn unicast_row(luid: NET_LUID_LH, address: Ipv4Addr) -> MIB_UNICASTIPADDRESS_ROW
     row.SuffixOrigin = IpSuffixOriginManual;
     row.ValidLifetime = u32::MAX;
     row.PreferredLifetime = u32::MAX;
+    // Some Windows builds keep a manually-created address `Tentative` until
+    // DAD completes even with DadTransmits=0; seeding Preferred makes the
+    // virtual subnet usable immediately.
+    row.DadState = IpDadStatePreferred;
     row
 }
 
