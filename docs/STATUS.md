@@ -10,6 +10,16 @@
 - 修复：`open` 先 `start_session` 拉起链路，再 `configure_address`/`configure_mtu`/路由；`MIB_UNICASTIPADDRESS_ROW` 创建时显式 `DadState = IpDadStatePreferred`；地址超时日志记录最后的 `DadState`；GUI `REQUEST_TIMEOUT` 由 5 s 提高到 30 s（与引擎 30 s 接受窗口一致）。文档同步本记录。
 - 未验证：上述修复**尚未在真机复测**；Wintun 驱动装载、地址/DAD、MTU 读回、路由与默认路由/DNS 不变、跨平台配对仍归 063。此条目只记录一次真实失败与对应代码修改，不构成通过证据。
 
+## 2026-12-04：Windows 11 真机复测：启动与单次手工配对成功（部分证据；063 仍未通过）
+
+- 环境/安装：真实 Windows 11 x64；使用 CI run `47279165186`（commit `be5e684`）的 `setup.exe` 覆盖安装；安装路径为 C 盘 `Downloads` 下新建纯英文目录（含空格/中文路径未覆盖）。
+- 首次启动/配置：数据目录选择成功；创建 `10.77.0.1/24`、MTU 1160、TUN `p2pnet0`；`config.toml` 无 BOM。
+- 启动：UAC 授权；GUI 日志 `engine handshake ok` → `engine running`；引擎日志 `engine_started`/`engine_running`（`event_seq=1`），**未再出现 `tun.address_not_ready`**；用户观察 Wintun 虚拟网络保持存在。
+- 配对：08:26:54 `pairing_started`（Manual）→ 比较码自动确认 → 08:27:15 `peer connected`（`duration_ms=20788`，`session_generation=1`）；对端 `10.77.0.2` 写入 `config.toml`，`label=liyunfeng`（证明引擎以 GUI 调用者身份写用户文件成功）。
+- 停止/清理：08:30:10 对端 `GoingAway(shutdown)` → peer closed；08:30:24 `stop` → `session_end Ok(Stop)` → `engine_stopping` → `engine_stopped`；GUI `engine process exited code=0 phase=stopped`。用户观察虚拟适配器/网络消失。
+- 已知噪声（非失败）：停机关闭传输时 SDK 输出两条 `ERROR I/O error: UDP demultiplexer shut down`；进程退出码仍为 0，后续在日志层过滤/降级。
+- **仍未验证（063 不得通过）**：真实 Windows 10 22H2/19045；LAN 与家庭 NAT 各至少一次；Windows 创建/Linux 加入与 Linux 创建/Windows 加入双向角色；TUN 上 ping/TCP/UDP；MTU 读回、默认路由/DNS 前后不变；`taskkill /F`/GUI 崩溃残留清理；单实例、60 s 重连窗口、`NoDirectPath`、诊断包脱敏、安装/卸载彻底清理、干净 Win10 WebView2 离线、SmartScreen/SHA256、Windows 防火墙。对端操作系统与网络类型本日志未记录，需补充。
+
 ## 2026-12-03：首个 Windows CI 运行（47135037225）的测试/打包缺陷修复
 
 - 事实：`feat/windows-v0.2`（tip `315533c`）首个 Windows CI 运行中 **MSVC 构建成功**，仅 3 个测试/打包缺陷失败；修复后尚未在 `windows-latest` 重跑，不得视为 Windows 已验证。
