@@ -798,6 +798,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn pipe_liveness_detects_a_client_close() {
+        let identity = identity_for_process(std::process::id()).expect("identity");
+        let security = PipeSecurity::for_gui_sid(&identity.sid).expect("security");
+        let name = unique_pipe_name();
+        let server = create_pipe(&name, &security).expect("create pipe");
+        let liveness = PipeLiveness::new(&server).expect("duplicate");
+        let client = ClientOptions::new()
+            .security_qos_flags(windows_sys::Win32::Storage::FileSystem::SECURITY_IMPERSONATION)
+            .open(&name)
+            .expect("client open");
+        server.connect().await.expect("connect");
+        assert!(liveness.is_connected(), "connected while the client lives");
+        drop(client);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!liveness.is_connected(), "client close is observed");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn client_identity_matches_the_connecting_process() {
         let identity = identity_for_process(std::process::id()).expect("identity");
         let security = PipeSecurity::for_gui_sid(&identity.sid).expect("security");
