@@ -446,12 +446,9 @@ async fn run_async(
     let end = {
         let (pipe_down_tx, pipe_down_rx) = watch::channel(false);
         let probe = tokio::spawn(async move {
-            info!(event = "engine_pipe_probe_started");
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                let connected = liveness.is_connected();
-                info!(event = "engine_pipe_probe", connected);
-                if !connected {
+                if !liveness.is_connected() {
                     let _ = pipe_down_tx.send(true);
                     return;
                 }

@@ -312,21 +312,49 @@ async fn engine_serves_a_business_command_and_stops() {
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn pipe_disconnect_cleans_up_and_exits_zero() {
-    let fixture = Fixture::new("disconnect");
-    let pid = std::process::id();
-    let mut child = fixture.spawn_engine(pid);
-    let mut client = PipeClient::connect(&fixture.pipe).await.expect("connect");
-    client
-        .handshake(&fixture.nonce, pid)
-        .await
-        .expect("handshake");
-    drop(client);
+/// Helper process for the GUI-exit test: connect, handshake, then exit.
+///
+/// libtest runs this as a normal test when the env vars are absent.
+#[test]
+fn gui_helper_connects_and_exits() {
+    let Ok(pipe) = std::env::var("P2P_TEST_GUI_HELPER_PIPE") else {
+        return;
+    };
+    let nonce =
+        std::env::var("P2P_TEST_GUI_HELPER_NONCE").expect("helper nonce environment variable");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("helper runtime");
+    runtime.block_on(async {
+        let mut client = PipeClient::connect(&pipe).await.expect("helper connect");
+        client
+            .handshake(&nonce, std::process::id())
+            .await
+            .expect("helper handshake");
+    });
+    // Dropping the client and returning exits this process, which is the
+    // GUI-crash signal the engine watches (SPEC §18.2.3).
+}
 
-    let status = wait_for_exit(&mut child, Duration::from_secs(20))
+#[tokio::test(flavor = "current_thread")]
+async fn gui_exit_cleans_up_and_exits_zero() {
+    let fixture = Fixture::new("gui-exit");
+    let helper_exe = std::env::current_exe().expect("test executable");
+    let mut helper = Command::new(helper_exe)
+        .args(["--exact", "gui_helper_connects_and_exits", "--nocapture"])
+        .env("P2P_TEST_GUI_HELPER_PIPE", &fixture.pipe)
+        .env("P2P_TEST_GUI_HELPER_NONCE", &fixture.nonce)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn GUI helper");
+
+    let mut child = fixture.spawn_engine(helper.id());
+    let status = wait_for_exit(&mut child, Duration::from_secs(30))
         .unwrap_or_else(|| panic!("engine did not exit; logs: {}", log_tail(&fixture.log_dir)));
-    assert_eq!(exit_code(status), 0, "disconnect is a clean exit");
+    let _ = helper.wait();
+    assert_eq!(exit_code(status), 0, "GUI exit is a clean shutdown");
 }
 
 #[tokio::test(flavor = "current_thread")]
