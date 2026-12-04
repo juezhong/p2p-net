@@ -124,7 +124,10 @@ impl PipeClient {
     async fn connect(name: &str) -> io::Result<Self> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let client = loop {
-            match ClientOptions::new().open(name) {
+            match ClientOptions::new()
+                .security_qos_flags(windows_sys::Win32::Storage::FileSystem::SECURITY_IMPERSONATION)
+                .open(name)
+            {
                 Ok(client) => break client,
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound

@@ -733,7 +733,10 @@ mod tests {
         let security = PipeSecurity::for_gui_sid(&identity.sid).expect("security");
         let name = unique_pipe_name();
         let server = create_pipe(&name, &security).expect("create pipe");
-        let client = ClientOptions::new().open(&name).expect("client open");
+        let client = ClientOptions::new()
+            .security_qos_flags(windows_sys::Win32::Storage::FileSystem::SECURITY_IMPERSONATION)
+            .open(&name)
+            .expect("client open");
         server.connect().await.expect("connect");
         let observed = client_identity(&server).expect("client identity");
         assert_eq!(observed.pid, std::process::id());
@@ -748,7 +751,10 @@ mod tests {
         let security = PipeSecurity::for_gui_sid(&identity.sid).expect("security");
         let name = unique_pipe_name();
         let mut server = create_pipe(&name, &security).expect("create pipe");
-        let client = ClientOptions::new().open(&name).expect("client open");
+        let client = ClientOptions::new()
+            .security_qos_flags(windows_sys::Win32::Storage::FileSystem::SECURITY_IMPERSONATION)
+            .open(&name)
+            .expect("client open");
         server.connect().await.expect("connect");
         drop(client);
         let mut buffer = [0u8; 1];
