@@ -5,7 +5,10 @@
 ## 2026-12-07：`v0.2.0` 发布
 
 - 维护者确认：**Windows 10 x64 与 Windows 11 x64 均已在本机验证可安装、启动、配对和使用**；据此签收 063 并执行 064。
-- 发布：tag `v0.2.0`；同一 Release 提供 `p2p-net-v0.2.0-windows-x64-setup.exe` 与既有 Linux `v0.1.0` 的 gnu/musl 两个二进制，附 `SHA256SUMS`。
+- 发布：tag `v0.2.0`（commit `9ebc809`），Release <https://github.com/juezhong/p2p-net/releases/tag/v0.2.0>；同一 Release 提供：
+  - `p2p-net-v0.2.0-windows-x64-setup.exe`，SHA256 `6195ab7c0336d9df5b94f097ad005d14be672d775f91266ca5a80fed31d40aa4`（Windows CI run `47724974420`）；
+  - Linux `p2p-net-v0.1.0-linux-x86_64-gnu`（`d7c8daaf…c138a`）、`-musl`（`8fab9b2f…d369`），与 v0.1.0 发布同一组二进制；
+  - 合并的 `SHA256SUMS`。
 - 版本：GUI `0.2.0`；`net-engine` 调整为 `0.2.0 (protocol 1)`；Linux CLI 保持 `0.1.0`，不随 Windows 版本改名。
 - 范围与限制：仅 Windows 10/11 x64 与 Linux x86_64；安装包未签名（SmartScreen 提示未知发布者）；无自动更新；不常驻后台/无托盘/无开机自启。
 - 证据说明：下方 2026-12-04 的“场景 A 证据包”是逐文件留存的真机记录；场景 B、NAT、崩溃、安装卸载等项由维护者真机签收，未逐项留存日志。早前小节中的“未验证/063 未通过”表述是当时状态，不代表 `v0.2.0` 的发布结论。
