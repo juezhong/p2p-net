@@ -1,7 +1,7 @@
 ---
 id: 064
 title: v0.2.0 发布与文档收口
-status: open
+status: closed
 blocked_by: [063]
 blocks: []
 assignee: Claude Code
@@ -48,3 +48,9 @@ p2p-net --version
 ## 备注
 
 - 只增不改：v0.2 发布后再改 wire/配置需另立版本。
+
+## Resolution
+
+- 2026-12-07 创建 `v0.2.0` tag 与 GitHub Release；Windows `setup.exe` 与 Linux v0.1.0 的 gnu/musl 二进制同页提供，附 `SHA256SUMS`。
+- README/SPEC/STATUS/ARCHITECTURE/ARTIFACTS/AGENTS 已从“规格已定、未实现”收口为“已发布”；Android 仍标计划中。
+- 版本对应：GUI `0.2.0`、`net-engine 0.2.0 (protocol 1)`、Linux CLI `0.1.0`。

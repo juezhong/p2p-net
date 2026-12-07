@@ -11,7 +11,7 @@
 - **SDK 负责穿透与身份**：ICE/STUN/NAT、QUIC、mTLS 与会话认证、诊断全部由 `p2p-sdk` 提供；本仓库不复制这些实现。
 - **core 与界面解耦**：Linux CLI 通过 `net-core` 的 Command/Event；Windows GUI 只链配置面并通过本机管道与提权引擎交互；任何界面都不接触 quinn/SDK 类型。
 - **不接管默认路由**：只添加虚拟子网路由；不修改 DNS，不启用转发。
-- **Windows 权限与生命周期（v0.2 规划）**：GUI 普通权限；只有 UAC 拉起的短生命周期 `net-engine.exe` 持有 Wintun/地址/路由与运行时；无常驻服务、无托盘/后台、无开机自启；默认路由与 DNS 不变。当前仅规格，未实现。
+- **Windows 权限与生命周期（v0.2 已发布）**：GUI 普通权限；只有 UAC 拉起的短生命周期 `net-engine.exe` 持有 Wintun/地址/路由与运行时；无常驻服务、无托盘/后台、无开机自启；默认路由与 DNS 不变。已在 Windows 10/11 x64 实机启用。
 
 ## 结构
 
@@ -24,13 +24,13 @@ TUN (net-core::tun) ⇄ 包路由/泵 (net-core::engine) ⇄ PacketLink (net-cor
         （Roster / PairOffer / PairAnswer / AddressReservation）
         —— 承载 roster、配对信令与地址预留；`ttl` 为跳数，不是时间；不承载业务数据
 
-Windows v0.2（规划）：Tauri GUI（普通权限，只链配置面）
+Windows v0.2：Tauri GUI（普通权限，只链配置面）
         ⇄ 命名管道 JSON Lines ⇄ net-engine.exe（提权，net-core 运行时 + Wintun）
 ```
 
 - `net-core`：配置、TUN 生命周期、虚拟 IP/路由、peer 会话、数据面包路径、诊断、可嵌入 facade。
 - `net-cli`：v0.1 Linux CLI；参数解析与 Event 渲染。
-- v0.2（规格已定，未实现）：`net-engine`（Windows x64 提权 sidecar，唯一运行时）+ `gui/`（Tauri 2 普通权限 GUI，只链配置面）。
+- v0.2（已发布 `v0.2.0`）：`net-engine`（Windows x64 提权 sidecar，唯一运行时）+ `gui/`（Tauri 2 普通权限 GUI，只链配置面）。
 - 后续：`android/`（v0.3，自有 VpnService App + JNI core）、桌面 TUI。
 
 ## 数据面
@@ -43,7 +43,7 @@ Windows v0.2（规划）：Tauri GUI（普通权限，只链配置面）
 ## 平台路线
 
 - v0.1：Linux x86_64 ↔ Linux x86_64，CLI（已发布）。
-- v0.2：Windows 10/11 x86_64 GUI（Tauri 2 Web 前端 + 普通权限 GUI + 按需 UAC 的 `net-engine.exe` 提权 sidecar + Wintun）。**当前只有规格（SPEC §18），未实现、未在 Windows 真机验证。**
+- v0.2：Windows 10/11 x86_64 GUI（Tauri 2 Web 前端 + 普通权限 GUI + 按需 UAC 的 `net-engine.exe` 提权 sidecar + Wintun）。**已按 SPEC §18 实现并在 Windows 10/11 x64 完成真机验证，`v0.2.0` 已发布。**
 - v0.3：p2p-net 自有 Android VpnService App（Tauri 移动端 + Kotlin 插件 + JNI core；Compose 仅作退路），无 root、无 Termux TUN。
 - 桌面 TUI 后置；macOS 未排期。
 

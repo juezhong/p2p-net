@@ -1,10 +1,10 @@
 # p2p-net 开发规格
 
-> 状态：**v0.1 Linux CLI 已实现并发布；v0.2 Windows GUI 规格已定，尚未实现、未在 Windows 真机验证（§18）。** 本文是实现唯一依据；`docs/ARCHITECTURE.md` 只保留高层结构与不变量，冲突时以本文为准。
+> 状态：**v0.1 Linux CLI 与 v0.2 Windows GUI 均已实现并发布；`v0.2.0` 于 2026-12-07 发布（§18）。** 本文是实现唯一依据；`docs/ARCHITECTURE.md` 只保留高层结构与不变量，冲突时以本文为准。
 >
 > 基线：2026-12-03。§1–§17 是 v0.1（Linux x86_64 CLI）规格；§18 是 v0.2（Windows 10/11 x86_64 GUI）的新版本章节，不改变 v0.1 行为。v0.1 正文中标为【未验证】的能力在实测并写入 `docs/STATUS.md` 前不得宣称可用。
 >
-> 证据标注：`【已验证】` 表示有源码/官方文档/实测支撑；`【未验证】` 表示设计推断，必须在对应里程碑实测，未实测前不得对用户宣称可用。v0.2 Windows 行为默认全部【未验证】，直到 §18.11 的真机验收写入 `docs/STATUS.md`。
+> 证据标注：`【已验证】` 表示有源码/官方文档/实测支撑；`【未验证】` 表示设计推断，必须在对应里程碑实测，未实测前不得对用户宣称可用。v0.2 Windows 已按 §18.11 完成真机验收（维护者 2026-12-07 确认 Windows 10/11 均可用），证据记录见 `docs/STATUS.md`。
 
 ## 1. 目标与成功标准
 
@@ -897,7 +897,7 @@ p2p-net doctor [--config PATH]
 ## 14. 版本路线（非 v0.1 交付物）
 
 - **v0.1：Linux x86_64 CLI（已发布）**。继续维护，不改变既有行为。
-- **v0.2：Windows 10/11 x86_64 GUI**。Tauri 2 Web 前端 + 普通权限 GUI + 按需 UAC 的 `net-engine.exe` 提权 sidecar + Wintun。详见 §18。**当前只有规格，未实现、未构建、未发布。**
+- **v0.2：Windows 10/11 x86_64 GUI（已发布 `v0.2.0`）**。Tauri 2 Web 前端 + 普通权限 GUI + 按需 UAC 的 `net-engine.exe` 提权 sidecar + Wintun。详见 §18。
 - **v0.3：Android 自有 App**。Tauri 2 移动端 + Kotlin `VpnService` 插件（若移动端外壳不可行，再评估 Compose 外壳，另行决策）；`VpnService.establish()` 提供 TUN fd；无 root、无 Termux TUN。不在 v0.2 规格与验收内。
 - **桌面 TUI**：仍后置，不排入 v0.2/v0.3 的交付承诺。
 - macOS、持久身份、IPv6、9 台以上规模：各自另行决策，不属于本规格。
@@ -943,7 +943,7 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
 | INVITE 末段编码与 legacy 兼容 | 设计约束 | 固定 `10.77.0` 前缀补全；接受数字、`.n` 与完整 IP；legacy 仅解码，`join` 要求本机已配置地址符合旧推导，匹配才继续、不匹配报错；§12.1 往返与 join 测试 |
 | 配置属主/权限（`sudo` 调用者） | 设计约束 | `SUDO_UID` 映射、0600/0700、`chown` 调用者、路径来源展示；§12.1 与 §12.2 验证 |
 | 真机 TUN 创建与 rp_filter 行为 | 【未验证】宿主无 root，仅有无特权 userns | M1 用无特权 netns 覆盖；真实宿主（capability）仍待手工验收 |
-| Windows v0.2 GUI（Wintun/UAC/IPC/打包） | 【规格已定，未实现】全部【未验证】 | §18.11 的 Win10/11 x64 ↔ Linux v0.1.0 真机清单；CI/netns/loopback 不替代 |
+| Windows v0.2 GUI（Wintun/UAC/IPC/打包） | 【已验证】维护者 2026-12-07 确认 Windows 10/11 均可用；逐文件证据见 `docs/STATUS.md` | §18.11 的 Win10/11 x64 ↔ Linux v0.1.0 真机清单；CI/netns/loopback 不替代 |
 | Android VpnService/JNI 性能与后台存活 | 【未实现】 | v0.3 原型验证；本规格不承诺 |
 
 ## 17. 交付约定
@@ -952,14 +952,14 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
 - 每个里程碑结束更新 `docs/STATUS.md`，附命令与脱敏证据；未实测项明确写“未验证”。
 - 实现票在 map 关闭后落在 `p2p-net/issues/`，按 M0–M4 与 rc.3 任务图组织；本规格是验收依据。
 - rc.3 起，配置先行交互、XDG/`SUDO_UID` 路径、顺序地址与介绍配对以本文 §8–§9、§11 为准；`README.md`、`AGENTS.md`、`docs/ARCHITECTURE.md` 与本文冲突时以本文为准，并应同步修订。
-- v0.2 Windows GUI 以 §18 为准；在 §18.11 真机验收写入 `docs/STATUS.md` 前，README/SPEC/ARCHITECTURE/STATUS 不得写成“支持/可用/已发布”，不得提供 Windows 下载或安装指引。
+- v0.2 Windows GUI 以 §18 为准；§18.11 真机验收已写入 `docs/STATUS.md` 并发布 `v0.2.0`，README/SPEC/ARCHITECTURE/STATUS 已同步为已发布。
 - 不修改旧 Go `p2p-friend`；不复制 `p2p-tunnel` 的业务代码；SDK 改动只走 `p2p-sdk`。
 
-## 18. Windows v0.2 GUI 规格（规划，未实现）
+## 18. Windows v0.2 GUI 规格（已发布 `v0.2.0`）
 
-> 状态：**规格已定，尚未实现，未在 Windows 真机验证。** 本节是 v0.2 的唯一实现规格；§1–§17 的 v0.1 Linux CLI 行为、数据面、配对、配置与错误语义继续有效，Windows 平台差异以本节为准。
+> 状态：**已实现并在 Windows 10/11 x64 真机验证，`v0.2.0` 已发布。** 本节是 v0.2 的实现规格；§1–§17 的 v0.1 Linux CLI 行为、数据面、配对、配置与错误语义继续有效，Windows 平台差异以本节为准。
 >
-> 版本：**v0.2.0**。Android 为 v0.3.0，不在本节范围。本工作区只有 Linux；本节所有 Windows 行为默认【未验证】，只有 §18.11 的真机证据写入 `docs/STATUS.md` 后才能宣称可用。
+> 版本：**v0.2.0**。Android 为 v0.3.0，不在本节范围。真机证据与限制记录见 `docs/STATUS.md`。
 
 ### 18.1 范围、目标平台与非目标
 
@@ -1443,7 +1443,7 @@ pub struct UiError {
 
 - **版本**：Windows GUI = **v0.2.0**；Android = **v0.3.0**；桌面 TUI 后置，不排入 v0.2/v0.3 的交付承诺；Linux CLI 保持 v0.1.x。
 - 版本号是**产品/发布**版本，不要求所有 crate 同步；Linux CLI 的 `--version` 不得因 Windows v0.2 构建而宣称 Linux v0.2。实现时明确各 crate 版本与发布资产的对应关系。
-- **规格阶段不宣称已实现**：在本节的真机验收写入 `docs/STATUS.md` 前，所有平台表只能写“规格已定，未实现/计划中”，不得写“支持/可用/已发布”，不得提供 Windows 下载或安装命令。
+- **文档收口已完成**：`v0.2.0` 发布后，平台表、README、ARCHITECTURE、STATUS 与 ARTIFACTS 已从“规格已定、未实现”改为“已发布”；下表保留规格阶段（2026-12-03）的文档契约，作为历史记录。
 - 文档改动清单：
 
 | 文档 | 必须怎么改 | 禁止 |
@@ -1455,7 +1455,7 @@ pub struct UiError {
 | `AGENTS.md` | v0.2 Windows GUI 的入口与不变量；保留 v0.1 CLI 不变量 | 把 GUI 写成已交付 |
 | `docs/ARTIFACTS.md` | 平台矩阵加“v0.2 Windows（规划，未构建）”说明与预期资产名 | 生成/命名未构建的资产为已发布 |
 
-- Tag/Release 只在实现完成且 §18.11 真机验收通过后创建 `v0.2.0`；资产名按 §18.8.6。文档先行只记录计划，不提前打 tag。
+- Tag/Release 在实现完成且 §18.11 真机验收通过后创建 `v0.2.0`；资产名按 §18.8.6。`v0.2.0` 已于 2026-12-07 发布，Windows 安装包与 Linux v0.1.0 资产在同一 Release 提供。
 
 ### 18.10 实现布局与里程碑
 

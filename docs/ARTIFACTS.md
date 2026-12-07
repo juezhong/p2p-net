@@ -18,23 +18,26 @@ v0.1 只发布 Linux x86_64：
 > `glibc ≥ 2.38`。更老的发行版（如 Ubuntu 20.04/22.04）请使用
 > `linux-x86_64-musl`；它是静态链接，已验证可在旧 glibc 主机直接运行。
 
-Android/Windows/macOS 不在 v0.1 范围。Android 需要 v0.3 的 VpnService App
-（系统下发 TUN fd，不依赖 root 或 Termux TUN）；shell/ADB/Shizuku 的
-uid 2000 没有 `CAP_NET_ADMIN`，不能创建 TUN。
+Android/Windows/macOS 不在 v0.1 范围。Windows 由 v0.2 单独提供安装包（§1.1）；
+Android 需要 v0.3 的 VpnService App（系统下发 TUN fd，不依赖 root 或 Termux TUN）；
+shell/ADB/Shizuku 的 uid 2000 没有 `CAP_NET_ADMIN`，不能创建 TUN。
 
-### 1.1 v0.2 Windows（规划，未构建）
+### 1.1 v0.2 Windows（已发布 `v0.2.0`）
 
-Windows v0.2 计划产出 **单个 NSIS `setup.exe`**，不是上面的裸二进制命名：
+Windows v0.2 使用 **单个 NSIS `setup.exe`**，不是上面的裸二进制命名：
 `p2p-net-v0.2.0-windows-x64-setup.exe` + `SHA256SUMS` + 发布说明；包内含
-`p2p-net.exe`、`net-engine.exe`、`wintun.dll` 与第三方许可证。**当前没有 Windows
-构建产物，未发布，不可下载；详细契约见 `docs/SPEC.md` §18。**
+`p2p-net.exe`、`net-engine.exe`、`wintun.dll` 与第三方许可证。详细契约见
+`docs/SPEC.md` §18。
+
+`v0.2.0` Release 同时提供 Linux v0.1.0 的两个既有二进制，保持命名为
+`p2p-net-v0.1.0-linux-x86_64-gnu` / `p2p-net-v0.1.0-linux-x86_64-musl`；Linux CLI
+版本不随 Windows v0.2 改名。
 
 构建入口是 Windows 上的 `scripts/windows/bundle.ps1`（先运行
 `scripts/windows/vendor-wintun.ps1` 校验并放置官方 Wintun DLL/许可证），
-CI 任务 `windows-nsis` 只做 bundle、布局、静默安装/卸载与 SHA256 smoke。
-v0.2 **未签名**：发布说明必须写明 SmartScreen 会显示“未知发布者”，并提供
-`SHA256SUMS` 校验命令；不得把未签名产物描述为受信任发布者。tag/Release 仅在
-SPEC §18.11 真机验收通过后创建。
+CI 任务 `windows-nsis` 做 bundle、布局、静默安装/卸载与 SHA256 smoke。
+v0.2 **未签名**：发布说明写明 SmartScreen 会显示“未知发布者”，并提供
+`SHA256SUMS` 校验命令；不把未签名产物描述为受信任发布者。
 
 ## 2. 命名格式
 

@@ -1,6 +1,8 @@
 [package]
 name = "net-engine"
-version.workspace = true
+# Product version follows the Windows v0.2.0 release (SPEC §18.9); net-cli and
+# net-core stay on the Linux v0.1.x line.
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

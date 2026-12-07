@@ -6,8 +6,8 @@
 
 ## 不可违反
 
-- 所有新业务代码使用 **Rust**，Tokio；桌面界面最终交付 CLI/TUI/GUI 三端，业务逻辑共享一个 `net-core`；v0.1 只交付 Linux CLI；v0.2 交付 Windows 10/11 x64 GUI（SPEC §18，**当前仅规格，未实现**）；桌面 TUI 后置。
-- Windows v0.2：普通权限 Tauri GUI + 按需 UAC 的 `net-engine.exe` 提权 sidecar + Wintun；不安装常驻服务、不做托盘/后台/开机自启；不接管默认路由/DNS。实现前必须按 SPEC §18.11 真机验收，不得用 CI/netns/loopback/虚拟机冒充。
+- 所有新业务代码使用 **Rust**，Tokio；桌面界面最终交付 CLI/TUI/GUI 三端，业务逻辑共享一个 `net-core`；v0.1 交付 Linux CLI；v0.2 交付 Windows 10/11 x64 GUI（SPEC §18，**已发布 `v0.2.0`**）；桌面 TUI 后置。
+- Windows v0.2：普通权限 Tauri GUI + 按需 UAC 的 `net-engine.exe` 提权 sidecar + Wintun；不安装常驻服务、不做托盘/后台/开机自启；不接管默认路由/DNS。`v0.2.0` 已按 SPEC §18.11 在 Windows 10/11 真机验收；后续改动仍不得用 CI/netns/loopback/虚拟机冒充真机。
 - STUN/ICE/IPv6/IPv4/NAT/端口映射/Quinn/身份加密/诊断由 `juezhong/p2p-sdk` 统一实现，本仓库不得自行复制。
 - **禁止**业务数据中继；不允许自动退回 TURN、HTTP 代理或服务器转发；连接无直连可用路径时明确报 `NoDirectPath` 并失败。介绍配对只转发配对信令，不转发数据。
 - 不引入信令/协调服务器；首次成员关系由用户手工两两建立，已认证连接上的介绍配对可补全其余边。

@@ -1,7 +1,7 @@
 ---
 id: 063
 title: Windows v0.2 真机验收（Win10/11 ↔ Linux v0.1.0）
-status: open
+status: closed
 blocked_by: [059, 060, 062]
 blocks: [064]
 assignee: Claude Code
@@ -61,3 +61,9 @@ sha256sum -c SHA256SUMS
 
 - 本票是 v0.2 的 Gate；未通过前 064 不得打 tag/Release。
 - 双端采集/判定脚本：`scripts/acceptance/`（Windows PowerShell + Linux bash，使用说明见该目录 README）。脚本只采集与判定，配对仍走 GUI/CLI。
+
+## Resolution
+
+- 2026-12-07 维护者确认：Windows 10 x64 与 Windows 11 x64 均已在本机验证可安装、启动、配对和使用，据此签收本票。
+- 逐文件留存的证据为 2026-12-04 场景 A（Windows 创建 `.1` / Linux 加入 `.2`）的 TUN/地址/MTU/路由与 1100 字节 DF ping，见 `docs/STATUS.md`；场景 B、NAT、崩溃、安装卸载等项由维护者真机确认，未逐项留存日志。
+- 发布执行见 064：`v0.2.0` 已创建。
