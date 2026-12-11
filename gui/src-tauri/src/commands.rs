@@ -269,6 +269,55 @@ pub async fn export_diagnostics(
     run_blocking(move || service.export_diagnostics(&path, &engine)).await?
 }
 
+/// Host platform for UI branching (`android`, `windows`, ...).
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_platform() -> &'static str {
+    std::env::consts::OS
+}
+
+/// Android: export the redacted diagnostics ZIP to app-private cache and open
+/// the system share sheet (SPEC §19.6). Desktop keeps the save dialog.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn share_diagnostics(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ExportReport, UiError> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+
+        let engine = state.engine().view();
+        let service = state.engine().service();
+        let cache = app.path().app_cache_dir().map_err(|error| {
+            UiError::new(
+                "diagnostics.cache_dir",
+                "data_dir",
+                "无法定位诊断缓存目录",
+                Some(error.to_string()),
+            )
+        })?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let path = cache.join(format!("p2p-net-diagnostics-{stamp}.zip"));
+        let report = run_blocking(move || service.export_diagnostics(&path, &engine)).await??;
+        let shared = report.path.clone();
+        run_blocking(move || crate::android::share_file(&shared)).await??;
+        Ok(report)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, state);
+        Err(UiError::new(
+            "diagnostics.unsupported",
+            "data_dir",
+            "当前平台请使用“导出诊断包”选择保存位置",
+            None,
+        ))
+    }
+}
+
 /// Remove a leftover `reservations.toml`; only while the engine is stopped and
 /// after the UI's second confirmation.
 #[tauri::command(rename_all = "snake_case")]

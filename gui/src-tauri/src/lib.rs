@@ -164,6 +164,8 @@ pub fn run() {
             commands::get_diagnostics,
             commands::recover_session,
             commands::export_diagnostics,
+            commands::share_diagnostics,
+            commands::get_platform,
             commands::clear_reservations,
             commands::start_network,
             commands::stop_network,

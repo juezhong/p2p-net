@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
-use jni::objects::{GlobalRef, JObject, JString};
+use jni::objects::{GlobalRef, JObject, JString, JValue};
 use jni::{JNIEnv, JavaVM};
 use net_core::config::NetworkConfig;
 use net_core::embedded::{TunHandle, TunProvider};
@@ -36,7 +36,7 @@ const ENGINE_INSTANCE_CHANGED: &str = "engine-instance-changed";
 /// The Activity captured in `MainActivity.onCreate`.
 static ACTIVITY: OnceLock<Arc<Mutex<GlobalRef>>> = OnceLock::new();
 /// The JVM used to re-attach background threads.
-static VM: OnceLock<JavaVM> = OnceLock::new();
+static VM: OnceLock<Arc<JavaVM>> = OnceLock::new();
 /// The one runtime the service callbacks drive.
 static RUNTIME: OnceLock<Arc<AndroidRuntime>> = OnceLock::new();
 
@@ -90,8 +90,8 @@ pub fn runtime_handle() -> Option<Arc<AndroidRuntime>> {
 }
 
 /// The Activity and JVM captured by `nativeAttach`, if available.
-pub fn endpoint() -> Option<(JavaVM, Arc<Mutex<GlobalRef>>)> {
-    Some((VM.get()?.clone(), Arc::clone(ACTIVITY.get()?)))
+pub fn endpoint() -> Option<(Arc<JavaVM>, Arc<Mutex<GlobalRef>>)> {
+    Some((Arc::clone(VM.get()?), Arc::clone(ACTIVITY.get()?)))
 }
 
 fn runtime() -> Option<Arc<AndroidRuntime>> {
@@ -108,7 +108,7 @@ fn read_string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> String {
 /// `MainActivity.onCreate` registers the Activity and JVM.
 #[no_mangle]
 pub extern "system" fn Java_com_p2pnet_android_MainActivity_nativeAttach(
-    mut env: JNIEnv,
+    env: JNIEnv,
     this: JObject,
 ) {
     if ACTIVITY.get().is_some() {
@@ -118,7 +118,7 @@ pub extern "system" fn Java_com_p2pnet_android_MainActivity_nativeAttach(
     let Ok(reference) = env.new_global_ref(&this) else {
         return;
     };
-    let _ = VM.set(vm);
+    let _ = VM.set(Arc::new(vm));
     let _ = ACTIVITY.set(Arc::new(Mutex::new(reference)));
 }
 
@@ -181,6 +181,53 @@ pub extern "system" fn Java_com_p2pnet_android_P2pVpnService_nativeRevoked(
     }
 }
 
+/// Ask the Activity to open the system share sheet for an app-private file.
+pub fn share_file(path: &str) -> Result<(), UiError> {
+    let (vm, activity) = endpoint().ok_or_else(|| {
+        UiError::new(
+            "vpn.no_activity",
+            "engine",
+            "Android 界面尚未就绪，请重试",
+            None,
+        )
+    })?;
+    let mut env = vm.attach_current_thread().map_err(|error| {
+        UiError::new(
+            "vpn.jni",
+            "engine",
+            "无法连接 Android 运行时",
+            Some(error.to_string()),
+        )
+    })?;
+    let path = env.new_string(path).map_err(|error| {
+        UiError::new(
+            "vpn.jni",
+            "engine",
+            "无法传递诊断包路径",
+            Some(error.to_string()),
+        )
+    })?;
+    let argument = JObject::from(path);
+    let activity = activity
+        .lock()
+        .map_err(|_| UiError::new("vpn.jni", "engine", "Android 运行时已失效", None))?;
+    env.call_method(
+        activity.as_obj(),
+        "shareFile",
+        "(Ljava/lang/String;)V",
+        &[JValue::Object(&argument)],
+    )
+    .map_err(|error| {
+        UiError::new(
+            "diagnostics.share_failed",
+            "data_dir",
+            "无法打开系统分享面板",
+            Some(error.to_string()),
+        )
+    })?;
+    Ok(())
+}
+
 /// TUN provider over the `VpnService` fd (SPEC §19.3).
 pub struct FdTunProvider {
     fd: i32,
@@ -203,7 +250,9 @@ impl TunProvider for FdTunProvider {
         // SAFETY: `detachFd()` transferred ownership to Rust; this is the only
         // `OwnedFd` created from it.
         let owned = unsafe { OwnedFd::from_raw_fd(self.fd) };
-        let async_fd = AsyncFd::new(owned).map_err(|error| {
+        // SAFETY: `owned` owns the descriptor for the whole registration and
+        // the AsyncFd is dropped before the fd is closed.
+        let async_fd = unsafe { AsyncFd::register(owned) }.map_err(|error| {
             NetError::Internal(format!("register VpnService fd with AsyncFd: {error}"))
         })?;
         let shared = Arc::new(async_fd);

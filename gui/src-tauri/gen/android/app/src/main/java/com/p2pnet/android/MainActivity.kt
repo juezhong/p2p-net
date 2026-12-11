@@ -6,6 +6,8 @@ import android.os.Bundle
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import java.io.File
 
 class MainActivity : TauriActivity() {
   private var pendingAddress: String? = null
@@ -53,6 +55,19 @@ class MainActivity : TauriActivity() {
   /** Called from Rust over JNI. */
   fun stopVpnService() {
     stopService(Intent(this, P2pVpnService::class.java))
+  }
+
+  /** Called from Rust over JNI: share an app-private diagnostics ZIP. */
+  fun shareFile(path: String) {
+    runOnUiThread {
+      val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", File(path))
+      val send = Intent(Intent.ACTION_SEND).apply {
+        type = "application/zip"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      startActivity(Intent.createChooser(send, getString(R.string.diagnostics_share_title)))
+    }
   }
 
   private fun startVpnServiceNow() {

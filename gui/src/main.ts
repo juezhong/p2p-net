@@ -76,6 +76,9 @@ if (!rootElement) {
 const root: HTMLDivElement = rootElement;
 
 let model: Model = initialModel();
+// Set once at bootstrap; Android uses app-private storage and the share sheet
+// instead of the desktop save dialog (SPEC §19.6).
+let platform = "windows";
 
 function esc(value: string): string {
   return value.replace(
@@ -1146,6 +1149,14 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     }
     case "export-diagnostics":
       await withBusy(async () => {
+        if (platform === "android") {
+          const report = await api.shareDiagnostics();
+          model = setNotice(
+            model,
+            `诊断包已生成：${report.entries} 个文件，${report.bytes} 字节。请在系统分享面板中选择目标。`,
+          );
+          return;
+        }
         const picked = await api.pickDiagnosticsPath();
         if (!picked) {
           return;
@@ -1580,6 +1591,7 @@ root.addEventListener("click", (event) => {
 
 async function bootstrap(): Promise<void> {
   try {
+    platform = await api.platform();
     await api.onCloseConfirmRequested((payload) => {
       model = setCloseConfirmOpen(
         model,

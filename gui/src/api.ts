@@ -98,6 +98,16 @@ export const api = {
     return invoke<ExportReport>("export_diagnostics", { destination });
   },
 
+  /** Android: write the ZIP to app-private cache and open the system share sheet. */
+  shareDiagnostics(): Promise<ExportReport> {
+    return invoke<ExportReport>("share_diagnostics");
+  },
+
+  /** Host platform (`android`, `windows`, `linux`, ...). */
+  platform(): Promise<string> {
+    return invoke<string>("get_platform");
+  },
+
   clearReservations(): Promise<AppSnapshot> {
     return invoke<AppSnapshot>("clear_reservations");
   },
