@@ -166,6 +166,7 @@ pub fn run() {
             commands::export_diagnostics,
             commands::share_diagnostics,
             commands::get_platform,
+            commands::get_local_network_status,
             commands::clear_reservations,
             commands::start_network,
             commands::stop_network,

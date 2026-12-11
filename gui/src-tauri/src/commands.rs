@@ -269,6 +269,12 @@ pub async fn export_diagnostics(
     run_blocking(move || service.export_diagnostics(&path, &engine)).await?
 }
 
+/// Whether same-LAN direct connections are available (Android 17 permission).
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_local_network_status(state: State<'_, AppState>) -> bool {
+    state.engine().local_network_available()
+}
+
 /// Host platform for UI branching (`android`, `windows`, ...).
 #[tauri::command(rename_all = "snake_case")]
 pub fn get_platform() -> &'static str {

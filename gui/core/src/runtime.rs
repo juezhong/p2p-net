@@ -96,6 +96,15 @@ pub trait GuiRuntime: Send + Sync {
     /// Stop for window close (never blocks longer than one stop timeout).
     async fn stop_for_close(&self);
 
+    /// Whether same-LAN direct connections are available.
+    ///
+    /// Desktop always has them; Android returns the current
+    /// `ACCESS_LOCAL_NETWORK` state so the UI can restore its banner after a
+    /// WebView rebuild (SPEC §19.5).
+    fn local_network_available(&self) -> bool {
+        true
+    }
+
     /// The command backend the pairing sequences run against.
     fn pairing_backend(self: Arc<Self>) -> Arc<dyn PairingBackend>;
 }

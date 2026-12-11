@@ -108,6 +108,11 @@ export const api = {
     return invoke<string>("get_platform");
   },
 
+  /** Whether same-LAN direct connections are available. */
+  localNetworkStatus(): Promise<boolean> {
+    return invoke<boolean>("get_local_network_status");
+  },
+
   clearReservations(): Promise<AppSnapshot> {
     return invoke<AppSnapshot>("clear_reservations");
   },

@@ -286,7 +286,22 @@ impl AndroidRuntime {
 
     /// A start failure reported by the Kotlin service (consent denied, no fd).
     pub fn fail_with(&self, code: &str, message: &str) {
-        self.fail(UiError::new(code, "engine", message, None));
+        let error = UiError::new(code, "engine", message, None);
+        if code == "vpn.denied" {
+            // Denial is a user choice, not an engine crash (SPEC §19.5).
+            {
+                let mut state = self.lock();
+                state.phase = EnginePhase::Stopped;
+                state.message = Some(error);
+                state.engine = None;
+                state.handle = None;
+                state.status = None;
+                state.instance_id = None;
+            }
+            self.emit();
+            return;
+        }
+        self.fail(error);
         self.activity_stop_vpn();
     }
 
@@ -479,6 +494,10 @@ impl GuiRuntime for AndroidRuntime {
         ) {
             let _ = self.stop().await;
         }
+    }
+
+    fn local_network_available(&self) -> bool {
+        self.lock().local_network
     }
 
     fn pairing_backend(self: Arc<Self>) -> Arc<dyn PairingBackend> {

@@ -1603,6 +1603,7 @@ root.addEventListener("click", (event) => {
 async function bootstrap(): Promise<void> {
   try {
     platform = await api.platform();
+    localNetworkDenied = !(await api.localNetworkStatus());
     await api.onCloseConfirmRequested((payload) => {
       model = setCloseConfirmOpen(
         model,
