@@ -22,6 +22,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use p2p_net_gui_core::app::{AppService, AppSnapshot, Diagnostics};
 use p2p_net_gui_core::engine::{self, CloseAction, EnginePhase, EngineStatusSummary, EngineView};
+use p2p_net_gui_core::gui_log::GuiLog;
 use p2p_net_gui_core::pairing::PairingBackend;
 use p2p_net_gui_core::runtime::{GuiRuntime, RuntimeEvents};
 
@@ -46,13 +47,18 @@ pub struct AndroidRuntime {
     state: Arc<Mutex<State>>,
     // Replaceable: a rebuilt WebView brings a new AppHandle (SPEC §19.2).
     events: Arc<Mutex<Arc<dyn RuntimeEvents>>>,
+    log: Option<GuiLog>,
 }
 
 impl AndroidRuntime {
     /// Build the runtime. The Activity/JVM are resolved lazily from
     /// `nativeAttach`, because Tauri setup runs before `MainActivity.onCreate`
     /// finishes (SPEC §19.2).
-    pub fn new(service: Arc<AppService>, events: Arc<dyn RuntimeEvents>) -> Self {
+    pub fn new(
+        service: Arc<AppService>,
+        events: Arc<dyn RuntimeEvents>,
+        log: Option<GuiLog>,
+    ) -> Self {
         Self {
             service,
             state: Arc::new(Mutex::new(State {
@@ -66,6 +72,19 @@ impl AndroidRuntime {
                 local_network: true,
             })),
             events: Arc::new(Mutex::new(events)),
+            log,
+        }
+    }
+
+    fn log_info(&self, message: &str) {
+        if let Some(log) = &self.log {
+            log.info(message);
+        }
+    }
+
+    fn log_error(&self, message: &str) {
+        if let Some(log) = &self.log {
+            log.error(message);
         }
     }
 
@@ -200,6 +219,7 @@ impl AndroidRuntime {
         let options = EngineOptions::new()
             .with_config_store(Arc::new(FileConfigStore::new(config_path)))
             .with_hostname(hostname);
+        self.log_info("android engine starting");
         match Engine::start(config, FdTunProvider::new(fd), options).await {
             Ok(engine) => {
                 let handle = engine.handle();
@@ -214,10 +234,12 @@ impl AndroidRuntime {
                     state.instance_id = Some(snapshot.instance_id.clone());
                     state.status = Some(EngineStatusSummary::from(&snapshot));
                 }
+                self.log_info("android engine running");
                 self.emit();
                 self.spawn_event_pump(receiver);
             }
             Err(error) => {
+                self.log_error(&format!("android engine start failed: {error}"));
                 self.fail(error.ui());
                 self.activity_stop_vpn();
             }
@@ -458,11 +480,13 @@ impl GuiRuntime for AndroidRuntime {
             }
             state.engine.take()
         };
+        self.log_info("android engine stopping");
         self.emit();
         if let Some(engine) = engine {
             engine.shutdown().await;
         }
         self.activity_stop_vpn();
+        self.log_info("android engine stopped");
         {
             let mut state = self.lock();
             state.handle = None;

@@ -19,7 +19,6 @@ use std::sync::Arc;
 use p2p_net_gui_core::app::AppService;
 use p2p_net_gui_core::data_dir::RealDataDirFs;
 use p2p_net_gui_core::engine::CloseAction;
-#[cfg(not(target_os = "android"))]
 use p2p_net_gui_core::gui_log::GuiLog;
 use p2p_net_gui_core::runtime::{GuiRuntime, RuntimeEvents};
 #[cfg(not(target_os = "android"))]
@@ -105,11 +104,13 @@ fn build_android_runtime(app: &tauri::App, events: Arc<dyn RuntimeEvents>) -> Ar
         data_dir.join("logs"),
         env!("CARGO_PKG_VERSION"),
     ));
+    let log = GuiLog::open(&data_dir.join("logs")).ok();
     let runtime = match android::runtime_handle() {
         Some(runtime) => runtime,
         None => android::install_runtime(Arc::new(android_runtime::AndroidRuntime::new(
             service,
             Arc::clone(&events),
+            log,
         ))),
     };
     // A rebuilt WebView has a new AppHandle; retarget events at it.
