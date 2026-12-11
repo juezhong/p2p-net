@@ -247,7 +247,7 @@ impl AndroidRuntime {
     pub fn disconnect_requested(&self) {
         let runtime = self.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = GuiRuntime::stop(runtime.as_ref()).await;
+            let _ = GuiRuntime::stop(&runtime).await;
         });
     }
 
@@ -256,7 +256,7 @@ impl AndroidRuntime {
     pub fn network_changed(&self) {
         let runtime = self.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = GuiRuntime::refresh_view(runtime.as_ref()).await;
+            let _ = GuiRuntime::refresh_view(&runtime).await;
         });
     }
 
