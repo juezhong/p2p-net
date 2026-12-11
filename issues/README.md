@@ -3,7 +3,8 @@
 本目录是 `docs/SPEC.md` 的实现任务图。票不是步骤清单：每张票有 `blocked_by` / `blocks`，只有依赖全部关闭后才能开工；同一时刻可并行处理 frontier 上的票。
 
 - 001–051：v0.1 Linux x86_64 CLI（已发布）。
-- 052–064：v0.2 Windows 10/11 x64 GUI（SPEC §18）。052–062 的源码已合入 `feat/windows-v0.2`，但**尚未在真实 Windows 真机验收**；063/064 仍阻塞于真机验收。Android v0.3 不在此列。
+- 052–064：v0.2 Windows 10/11 x64 GUI（已发布 `v0.2.0`）。
+- 065–077：v0.3 Android 17 arm64-v8a App（规格已定，未实现；见 SPEC §19）。
 
 ## 约定
 
@@ -98,6 +99,36 @@
 - 061 可在 058 后与 059/060 并行；063 必须等 059、060、062 全部关闭。
 - CI 可以验证构建、单测、mock 与安装/卸载 smoke；真机证据只认 SPEC §18.11 的真实 Windows 10/11 x64 ↔ Linux v0.1.0。
 - 截至 2026-12-03：052/053 已关闭；054–062 为 `in-progress`（源码合并、真机验收未执行）；063（真机验收）与 064（发布）保持 open。没有 Windows 真机证据，按 SPEC §18.9 不得创建 tag/Release。
+
+## v0.3 Android 里程碑映射
+
+| 票 | 里程碑 | 依赖 |
+| --- | --- | --- |
+| [065](065-platform-neutral-gui-runtime.md) | 平台中立 GUI runtime 接缝（预因子） | 无 |
+| [066](066-android-shell-and-config-wizard.md) | Android 空壳与配置向导 | 065 |
+| [067](067-android-ci-and-signing.md) | Android CI 构建与签名基线 | 066 |
+| [068](068-android-vpnservice-tun-fd.md) | 启动 VPN 与 TUN fd | 066 |
+| [069](069-android-in-process-engine.md) | Android 进程内引擎接入 | 068 |
+| [070](070-android-pairing-control-plane.md) | Android 配置与配对控制面 | 069 |
+| [071](071-android-first-peer-ping.md) | Android 首连与 ping | 070 |
+| [072](072-android-multipeer-tcp-udp-mtu.md) | Android 多成员、TCP/UDP 与 MTU | 071 |
+| [073](073-android-background-lifecycle.md) | Android 后台生命周期 | 071 |
+| [074](074-android-permissions-network-switch.md) | Android 权限与网络切换 | 071 |
+| [075](075-android-diagnostics-export.md) | Android 诊断导出 | 071 |
+| [076](076-android-17-acceptance.md) | Android 17 真机验收 | 067、072–075 |
+| [077](077-release-v0.3.0.md) | Android `v0.3.0` 发布 | 076 |
+
+依赖图：
+
+```text
+065 → 066 → {067, 068}
+068 → 069 → 070 → 071
+071 → {072, 073, 074, 075}
+{067, 072, 073, 074, 075} → 076 → 077
+```
+
+- 065–075 可部分并行；076 必须等 067 与 072–075 全部关闭；077 必须等 076 真机通过。
+- 真机证据只认 SPEC §19.11 的 Android 17 arm64-v8a 真机清单；不做模拟器，Android 14–16 标“未在真机验证”。
 
 ## SDK 基线
 

@@ -1,8 +1,8 @@
 # p2p-net 开发规格
 
-> 状态：**v0.1 Linux CLI 与 v0.2 Windows GUI 均已实现并发布；`v0.2.0` 于 2026-12-07 发布（§18）。** 本文是实现唯一依据；`docs/ARCHITECTURE.md` 只保留高层结构与不变量，冲突时以本文为准。
+> 状态：**v0.1 Linux CLI 与 v0.2 Windows GUI 均已实现并发布；`v0.2.0` 于 2026-12-07 发布（§18）。v0.3 Android 规格已定、尚未实现（§19）。** 本文是实现唯一依据；`docs/ARCHITECTURE.md` 只保留高层结构与不变量，冲突时以本文为准。
 >
-> 基线：2026-12-03。§1–§17 是 v0.1（Linux x86_64 CLI）规格；§18 是 v0.2（Windows 10/11 x86_64 GUI）的新版本章节，不改变 v0.1 行为。v0.1 正文中标为【未验证】的能力在实测并写入 `docs/STATUS.md` 前不得宣称可用。
+> 基线：2026-12-03。§1–§17 是 v0.1（Linux x86_64 CLI）规格；§18 是 v0.2（Windows 10/11 x86_64 GUI）的新版本章节；§19 是 v0.3（Android 17 arm64-v8a App）的规格章节，均不改变 v0.1 行为。v0.1 正文中标为【未验证】的能力在实测并写入 `docs/STATUS.md` 前不得宣称可用。
 >
 > 证据标注：`【已验证】` 表示有源码/官方文档/实测支撑；`【未验证】` 表示设计推断，必须在对应里程碑实测，未实测前不得对用户宣称可用。v0.2 Windows 已按 §18.11 完成真机验收（维护者 2026-12-07 确认 Windows 10/11 均可用），证据记录见 `docs/STATUS.md`。
 
@@ -898,7 +898,7 @@ p2p-net doctor [--config PATH]
 
 - **v0.1：Linux x86_64 CLI（已发布）**。继续维护，不改变既有行为。
 - **v0.2：Windows 10/11 x86_64 GUI（已发布 `v0.2.0`）**。Tauri 2 Web 前端 + 普通权限 GUI + 按需 UAC 的 `net-engine.exe` 提权 sidecar + Wintun。详见 §18。
-- **v0.3：Android 自有 App**。Tauri 2 移动端 + Kotlin `VpnService` 插件（若移动端外壳不可行，再评估 Compose 外壳，另行决策）；`VpnService.establish()` 提供 TUN fd；无 root、无 Termux TUN。不在 v0.2 规格与验收内。
+- **v0.3：Android 自有 App（规格已定，未实现，未真机验证）**。Tauri 2.13 移动端复用 `gui/src` + Kotlin `VpnService`（`specialUse` 前台服务）+ 进程内 Rust `net-core` 经 JNI；`VpnService.establish()` 提供 TUN fd；无 root、无 Termux TUN。详见 §19。
 - **桌面 TUI**：仍后置，不排入 v0.2/v0.3 的交付承诺。
 - macOS、持久身份、IPv6、9 台以上规模：各自另行决策，不属于本规格。
 
@@ -944,7 +944,7 @@ v0.1 依赖的 SDK 改动已在本地分支实现（ADR-0004，`p2p-sdk/docs/dec
 | 配置属主/权限（`sudo` 调用者） | 设计约束 | `SUDO_UID` 映射、0600/0700、`chown` 调用者、路径来源展示；§12.1 与 §12.2 验证 |
 | 真机 TUN 创建与 rp_filter 行为 | 【未验证】宿主无 root，仅有无特权 userns | M1 用无特权 netns 覆盖；真实宿主（capability）仍待手工验收 |
 | Windows v0.2 GUI（Wintun/UAC/IPC/打包） | 【已验证】维护者 2026-12-07 确认 Windows 10/11 均可用；逐文件证据见 `docs/STATUS.md` | §18.11 的 Win10/11 x64 ↔ Linux v0.1.0 真机清单；CI/netns/loopback 不替代 |
-| Android VpnService/JNI 性能与后台存活 | 【未实现】 | v0.3 原型验证；本规格不承诺 |
+| Android VpnService/JNI 性能与后台存活 | 【未验证】 | §19 已定规格；实现票 065–073 与 Android 17 真机验收覆盖；未通过前不宣称可用 |
 
 ## 17. 交付约定
 
@@ -1550,3 +1550,214 @@ pub struct UiError {
 | `wintun.dll` 签名校验 | Authenticode 签名者 WireGuard LLC；SHA256 与打包一致 | 构建期校验 + 真机加载 |
 | 性能/资源 | WebView2 + 引擎 + Wintun 的 CPU/内存/吞吐 | 记录观察值；不作为 v0.2 门槛 |
 | Windows 10 vs 11 体验差异 | NLA/网络位置、计量连接、通知等 | 两个版本分别走查 UI 与安装流程 |
+
+## 19. Android v0.3 App 规格（规格已定，未实现）
+
+> 状态：**规格已定，尚未实现，未在真机验收。** 本节是 v0.3 的实现规格；§1–§17 的 v0.1 行为、数据面、配对、配置与错误语义继续有效，Android 平台差异以本节为准；本节不改变 §18 的 Windows v0.2 行为。
+>
+> 版本：**v0.3.0**。目标设备：Android 17（API 37）arm64-v8a 真机；`minSdk 26`；不做模拟器，Android 14–16 不宣称通过。真机证据与限制记录在 `docs/STATUS.md`。在本节验收通过前，不得提供 Android 下载、打 `v0.3.0` tag 或宣称可用。
+
+### 19.1 范围、目标平台与非目标
+
+- **目标平台**：Android 17（API 37）arm64-v8a 手机；`compileSdk = 37`、`targetSdk = 37`、`minSdk = 26`；只发 `arm64-v8a`，不做 `x86_64`、不做模拟器。Android 14–16 只保证“不宣称”：未在真机验证，不作为发布依据。
+- **交付形态**：Tauri 2.13 移动端 App，复用 `gui/src` 的同一套 Web 前端与交互状态机；Kotlin `VpnService`（`specialUse` 前台服务）提供 TUN fd；Rust `net-core` 进程内引擎经 JNI 运行；无 root、无 Termux TUN。
+- **交互基准**：与 Linux v0.1.0 CLI、Windows v0.2.0 GUI 对等；不新增简化流程，不改变配置 schema、wire 版本、配对/地址语义与错误模型。
+- **数据面**：只做 L3；只加 `10.77.0.0/24` split route；不接管默认路由与 DNS；不允许中继/TURN/HTTP 代理/信令。
+- **非目标**：Always-on VPN、开机自启、进程被杀后的自动恢复承诺、per-app VPN、Play Store/企业分发/自动更新、默认路由/全隧道、root/Termux、IPv6、L2/TAP、广播/组播、LAN 自动发现、超过 8 peer、持久身份、macOS、桌面 TUI、二维码/文件导入。
+- **SDK 边界**：不修改 `p2p-sdk` 的默认 features、网关映射或 rustls 配置；PCP/NAT-PMP/UPnP 保持启用。Android 只通过平台层（VpnService、权限、工程/打包）适配。
+
+### 19.2 架构与进程边界
+
+```text
+Activity / Tauri WebView（gui/src，同一套状态机与页面）
+        │ Tauri commands / events
+        ▼
+gui/core 平台中立命令层 + runtime trait
+        │
+        ▼
+Rust net-core embedded::Engine（进程单例）
+        │  JNI：start/stop/command/snapshot/events
+        ▼
+Kotlin VpnService（specialUse 前台服务）
+        │  Builder → establish() → detachFd()
+        ▼
+TUN fd → Rust OwnedFd → AsyncFd（预期）/ 阻塞线程 + mpsc（后备）
+```
+
+- **引擎归属**：引擎是进程单例，Rust 持有；`VpnService` 持有 VPN 生命周期；UI 只附着查询，不拥有引擎或 fd。
+- **fd 所有权**：`detachFd()` 后 fd 完全归 Rust `OwnedFd`，Java 不得再 `close()`；Rust Drop fd 即关闭接口、系统恢复网络。
+- **事件模型**：UI 重载/WebView 重建后重新订阅，并用 `snapshot + event_seq` 对账；不得假设事件不丢、不得依赖旧 WebView 的 JS 状态。
+- **无 Windows sidecar**：Android 不启动 `net-engine.exe`、不使用命名管道、不涉及 UAC；`gui/core` 的 Windows runtime 与 Android runtime 是同一 trait 的两个实现。
+- **单实例**：同一 App 只允许一个引擎；重复点启动、快速停止/启动必须串行化，不产生两个 `VpnService`/两个引擎。
+
+### 19.3 VpnService、fd 与数据面
+
+`VpnService.Builder` 只做以下配置：
+
+- `addAddress(10.77.0.<本机地址>/24)`；地址来自 `config.toml`，与 Linux/Windows 相同。
+- `addRoute("10.77.0.0", 24)`，**只加这一条**；不调用 `addRoute("0.0.0.0", 0)`，不设置 `addDnsServer`。
+- `setMtu(1160)`；读缓冲不小于 MTU。
+- `allowFamily(AF_INET6)`：让 IPv6 走底层网络，而不是被 VPN 黑洞。
+- `addDisallowedApplication(<自身包名>)`：App 自身的 QUIC/STUN/PCP/NAT-PMP/UPnP socket 全部绕过 VPN。
+- `setBlocking(false)`；`establish()` 返回 `ParcelFileDescriptor` 后 `detachFd()`。
+
+fd 读写：
+
+- 预期 Tokio `AsyncFd` 可直接注册该 fd；若真机不可用，后备为 `setBlocking(true)` + 专用阻塞线程 + `mpsc`，用 `poll(timeout)` 而不是无限阻塞 read，便于取消。
+- 读写按包语义处理；部分写（short write）按错误处理，不按字节流循环补齐。
+- 停止顺序：先停数据面 → Drop fd → `stopForeground`/`stopSelf`；`onRevoke` 走同一停止路径；fd 已关闭时忽略 `EBADF`。
+
+防环与网关映射：
+
+- v1 用 **split route + `addDisallowedApplication(self)`** 防环，不做逐 socket `protect()`。
+- **PCP/NAT-PMP/UPnP 网关映射保持启用**；不设置 Android 专用禁用开关，不修改 `p2p-sdk`。这些是共享 SDK 能力，Windows/Linux 与其他组件继续使用。
+- Android 上网关识别必须解析**物理默认网关**，不能把 VPN 网关当成映射目标；若 `netdev` 在 VPN 存在时判断不到，按 SDK 现有失败路径回退（映射不可用），而不是全局禁用。
+- `SocketProtector` 只作为后备：真机出现回环，或未来接管默认路由/全隧道时才在 `p2p-sdk` 开票实施。
+
+### 19.4 生命周期与前台服务
+
+- **Service 声明**：独立 `VpnService`，`android:permission="android.permission.BIND_VPN_SERVICE"`、`android:exported="false"`、`android:foregroundServiceType="specialUse"`，带 `android.net.VpnService` intent filter 与 `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` property。
+- **权限**：`INTERNET`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、`POST_NOTIFICATIONS`、`BIND_VPN_SERVICE`；target 37 另声明 `ACCESS_LOCAL_NETWORK`。
+- **启动顺序**：Activity 可见 → 用户点“启动” → `VpnService.prepare()` 授权 → 权限检查（`ACCESS_LOCAL_NETWORK`、通知）→ `startForegroundService` → Service `startForeground`（API 34+ 带 `FOREGROUND_SERVICE_TYPE_SPECIAL_USE`，以下用两参数）→ `establish()` → `detachFd()` → JNI 启动引擎。
+- **通知**：低重要性渠道、`setOngoing(true)`、`setOnlyAlertOnce(true)`、`CATEGORY_SERVICE`；content intent 打开 MainActivity；“断开”操作调用引擎停止。`POST_NOTIFICATIONS` 拒绝不阻断 FGS，UI 说明通知不可见但系统任务管理器仍显示。
+- **任务划掉**：前台服务保活，VPN 继续；系统重建 Activity 时用 `RunEvent::ActivityRequested` 重附着，前端重新订阅并 `snapshot + event_seq` 对账。若启用 FGS 保活，处理 `RunEvent::ExitRequested` 并 `api.prevent_exit()`。
+- **系统杀进程**：VPN 结束，不自动恢复；下次打开显示“未运行”，用户手动启动并按配置重新配对。`START_STICKY` 只作 best-effort：服务重启但无 fd/配置时明确进入未运行状态，不假装仍在运行。
+- **授权撤销/被其他 VPN 取代**：`onRevoke` 停止隧道、清理状态、显示未运行；系统已有其他 VPN 时不强行接管。
+
+### 19.5 权限与网络切换
+
+- **VPN 授权**：`VpnService.prepare()` 返回 Intent 时启动授权页；拒绝 → 不启动；撤销 → 停止并显示未运行。授权是 appop `ACTIVATE_VPN`，进程死亡但未撤销时，新 Service 可在无 Activity 时重新 `establish()`。
+- **`ACCESS_LOCAL_NETWORK`**：启动前在 Android 17 上请求；拒绝 → **允许启动**，但主界面持续显示“同 LAN 直连不可用”的降级态，并映射稳定 `UiError.code`；公网路径仍可尝试。授权/撤销后重新评估，不静默失败。
+- **`POST_NOTIFICATIONS`**：不是启动 FGS 的前置条件；拒绝 → 一次性提示，不阻断。
+- **网络切换**：用 `ConnectivityManager.NetworkCallback` 监听默认网络变化；切换时重建 socket/会话，peer 行显示重连中。`setUnderlyingNetworks` 只在显式 `Network.bindSocket` 时使用；不把它当作路由修复。v0.3 支持基本 Wi-Fi↔蜂窝切换，不承诺无缝不中断。
+- **其他网络边界**：多网卡、快速切换、IPv4 子网冲突只做基本处理；不支持的场景明确报错/降级，不静默。
+
+### 19.6 配置、凭证与诊断
+
+- **数据目录**：App 私有 `filesDir`（无用户选择）；`config.toml`/`reservations.toml` schema 与 Linux/Windows 完全一致，无 Android 专属字段。
+- **配置先行**：首次启动在 App 内完成创建/加入、地址、peer 命名；先配置、后启动；有配置可直接启动。
+- **邀请凭证**：首发只做**粘贴 + 剪贴板建议**；不做二维码、不做文件导入。`p2pjoin1:`/`p2pnet1:` 解析与 CLI 完全一致。
+- **诊断导出**：ZIP 写到 App 私有缓存，用 `FileProvider` + `ACTION_SEND` 分享；脱敏复用 `net-core::redact`；日志轮转与大小上限在实现票中定。
+- **卸载/清除数据**：删除 App 私有配置、日志与凭证；不做跨卸载保留，不写外部共享存储。
+
+### 19.7 UI 与交互
+
+- **复用**：同一套状态机与页面（`gui/src`），不新增产品流程；移动端只做响应式与平台适配。
+- **布局**：手机竖屏单列，底部主操作区；不锁方向；平板/横屏只保证不崩，不承诺专门布局。
+- **返回键**：首页 → `moveTaskToBack`（VPN 继续）；配置/配对/诊断等子页 → 返回上一状态。
+- **权限状态**：局域网权限拒绝 → 主界面持续降级提示；通知拒绝 → 一次性提示；VPN 授权拒绝/撤销 → 明确的未运行状态。
+- **删除 Windows 专属 UI**：数据目录选择、UAC 提示、WebView2、卸载彻底清理；不显示为禁用项。
+- **输入**：`adjustResize`、`visualViewport`/safe-area inset、中文 IME 组合输入；配对码/地址输入不被键盘遮挡。
+
+### 19.8 工程结构与构建
+
+- **同一工程**：保留 `gui/` Tauri workspace，`gui/src-tauri` 同时构建 Windows 与 Android；`gui/core` 提供平台中立 runtime trait 与命令处理。
+- **平台门控**：`tauri-plugin-single-instance` 仅桌面启用；`tauri-plugin-dialog` 的目录选择/保存按平台实现；`ActivityRequested` 用 callback 形式的 `run()`；动态窗口 label 进 capability wildcard。
+- **Android runtime**：JNI 调 `net_core::embedded::Engine` + `TunProvider` + Android `GuiSettings`；不启 sidecar，不复用命名管道。
+- **`gen/android`**：提交需要手改的 `app/build.gradle.kts`、`AndroidManifest.xml`、`gradle.properties`、`res/**`；忽略 `build/`、`.gradle/`、生成的 `assets/tauri.conf.json`、`jniLibs/**/*.so`。`minSdk` 必须在首次 `tauri android init` 前设为 26。
+- **MSRV**：`gui/` 的 `rust-version` 随 Tauri 2.13 升到 1.92；Linux 根 workspace 不受影响。
+- **回归**：Windows CI 继续构建/测试，作为 v0.2 不回归的门禁；Android CI 独立。
+
+### 19.9 打包、签名与分发
+
+- **产物**：只发 `arm64-v8a` APK（不发 AAB、不发 `x86_64`、不做模拟器）；自签名侧载。
+- **CI 工具链**：JDK 17、Android SDK `platforms;android-37.0`、Build-Tools `37.0.0`、NDK `29.0.13846066`、runner `ubuntu-24.04`；只构建 `aarch64-linux-android`。
+- **签名**：release keystore 生成一次；私钥 base64 存 GitHub Actions secret `ANDROID_KEYSTORE_BASE64`，解码到 `$RUNNER_TEMP`；仓库只提交公开证书/指纹。本地开发用 debug 签名；PR 构建 debug（无需 secret），tag 时由 CI 用 release key 签名。
+- **版本**：`versionCode = 1`、`versionName = 0.3.0`、`applicationId = com.p2pnet.android`。
+- **校验**：`zipalign -c -P 16 -v 4` 在 `apksigner` 之前；`apksigner verify --verbose --print-certs` 并比对指纹；解包后对每个 `.so` 跑 `llvm-readelf -Wl`，要求 `align >= 2**14`。
+- **资产**：`p2p-net-v0.3.0-android-arm64.apk` + `SHA256SUMS`；Release notes 明确“自签名、侧载、Android 17 真机验证、Android 14–16 未真机验证”。
+- **密钥丢失**：无法以同一包名覆盖更新；只能卸载旧版（丢数据）或换包名。文档必须写明。
+
+### 19.10 实现票图
+
+规格锁定后，实现票进入 `p2p-net/issues/`，按以下依赖推进：
+
+| 票 | 内容 | 依赖 |
+| --- | --- | --- |
+| 065 | 平台中立 GUI runtime 接缝（预因子） | 无 |
+| 066 | Android 空壳与配置向导 | 065 |
+| 067 | Android CI 构建与签名基线 | 066 |
+| 068 | 启动 VPN 与 TUN fd | 066 |
+| 069 | Android 进程内引擎接入 | 068 |
+| 070 | Android 配置与配对控制面 | 069 |
+| 071 | Android 首连与 ping | 070 |
+| 072 | Android 多成员、TCP/UDP 与 MTU | 071 |
+| 073 | Android 后台生命周期 | 071 |
+| 074 | Android 权限与网络切换 | 071 |
+| 075 | Android 诊断导出 | 071 |
+| 076 | Android 17 真机验收 | 067、072、073、074、075 |
+| 077 | Android `v0.3.0` 发布与文档收口 | 076 |
+
+依赖图：
+
+```text
+065 → 066 → {067, 068}
+068 → 069 → 070 → 071
+071 → {072, 073, 074, 075}
+{067, 072, 073, 074, 075} → 076 → 077
+```
+
+- 065–075 可部分并行；076 必须等 067 与 072–075 全部关闭；077 必须等 076 真机通过。
+- CI 只证明构建/单测/打包；真机证据只认 §19.11 的 Android 17 真机清单。
+
+### 19.11 验收矩阵
+
+#### 19.11.1 环境
+
+- 一台真实 Android 17（API 37）arm64-v8a 手机；不做模拟器。
+- 对端至少覆盖真实 Linux x86_64（v0.1.0）与真实 Windows 10/11 x64（v0.2.0）各一次；LAN 与至少一种 NAT 场景。
+- 记录：日期、设备型号、Android build、网络类型、命令、脱敏日志、结果；未执行不勾选，部分通过写“部分通过”。
+
+#### 19.11.2 必测项
+
+1. 安装、同 key 覆盖升级、卸载；卸载后配置/日志/凭证清理。
+2. 创建网络；加入网络；两个方向都能配对。
+3. 与 Linux CLI 双向 ping/TCP/UDP。
+4. 与 Windows GUI 双向 ping/TCP/UDP。
+5. MTU 1160 生效；1100 字节 DF ping 通过，1400 字节被拒绝。
+6. 只加 `10.77.0.0/24` 路由；默认路由与 DNS 前后不变。
+7. VPN 授权拒绝：不启动；授权撤销：停止并显示未运行。
+8. `ACCESS_LOCAL_NETWORK` 拒绝：允许启动 + 持续降级提示；授权后同 LAN 直连可用；撤销后降级。
+9. `POST_NOTIFICATIONS` 拒绝：FGS 仍运行，通知不可见但任务管理器可见。
+10. 任务划掉后 VPN 继续；重新打开 App 重附着并正确显示状态。
+11. 系统杀进程后 VPN 结束；重新打开显示未运行，可手动重启并重新配对。
+12. Wi-Fi↔蜂窝基本切换：peer 行重连/恢复，不崩溃、不静默丢状态。
+13. 前台服务通知出现；“断开”操作停止 VPN 并清理。
+14. 诊断 ZIP 导出/分享成功；脱敏检查通过。
+15. APK 16 KiB 校验通过；`.so` 对齐；安装启动正常。
+16. 无 root 依赖；不请求 root/Termux。
+
+#### 19.11.3 不属于验收
+
+- Android 14–16 的真机通过声明；模拟器结果；性能/吞吐基准（只记录观察值）。
+- Always-on VPN、开机自启、进程被杀自动恢复、per-app VPN、Play Store、默认路由/全隧道。
+
+### 19.12 未验证项
+
+以下全部【未验证】，由实现票 066–072 与 §19.11 真机验收覆盖；在写入 `docs/STATUS.md` 前不得对用户宣称可用。
+
+| 项 | 风险/说明 | 验证点 |
+| --- | --- | --- |
+| `AsyncFd` 注册 VpnService fd | 理论可 poll，真机未测 | fd 注册、唤醒、取消、关闭 |
+| `detachFd` 读写/短写 | 包语义与 Java/PFD 生命周期 | 双向数据面、short write、EBADF |
+| `specialUse` FGS | Android 14–17 的启动/类型/subtype 行为 | 启动、通知、停止、任务管理器 |
+| `ACCESS_LOCAL_NETWORK` | 拒绝/授权/撤销对同 LAN 的影响 | `pm grant/revoke`、EPERM、公网路径 |
+| 网关映射与网关识别 | 启用 PCP/NAT-PMP/UPnP 后，Android 是否识别物理网关、是否回环 | 严格 NAT、同 LAN、切换、映射创建/撤销 |
+| `addDisallowedApplication(self)` | App 自身 socket 是否完全绕过 VPN | QUIC/STUN/网关映射 socket 路径 |
+| 网络切换 | 重建 socket/会话的时序与恢复 | Wi-Fi↔蜂窝、切换中断开/恢复 |
+| `ActivityRequested` | WebView 重建后的重附着与对账 | 任务划掉后重开、事件缺口 |
+| `START_STICKY` | 无 fd/配置时的重启行为 | 服务重启、状态显示 |
+| 16 KiB 页 | `.so` 对齐与 16K 设备启动 | `llvm-readelf`、`zipalign -P 16`、真机启动 |
+| `aws-lc-sys`/`ring` 构建 | 编译时间、NDK 兼容、`.so` 体积 | CI 构建日志与产物 |
+| `platforms;android-37.0` | AGP `compileSdk 37` 的解析 | 真实 Gradle 构建 |
+| dialog content URI / SAF | 诊断导出与文件选择 | 分享、content URI、写入 |
+| `netdev` Android 权限 | 网卡/网关枚举是否可用 | 真机网络诊断 |
+| Windows v0.2 回归 | 双目标重构是否破坏 Windows | Windows CI + 真机 smoke |
+
+### 19.13 版本、文档与发布门禁
+
+- **版本**：Android App = `v0.3.0`；Windows 保持 `v0.2.0`；Linux CLI 保持 `v0.1.x`；`p2p-sdk` rev 不变。
+- **文档口径**：在 §19.11 真机验收通过前，README/ARCHITECTURE/ARTIFACTS/AGENTS/STATUS 只能写“v0.3 规格已定、实现中/未发布”，不得提供 Android 下载或宣称可用。
+- **发布门禁**：§19.11 必测项在 Android 17 真机全部通过；CI 构建 APK 且 16 KiB/签名校验通过；`docs/STATUS.md` 记录证据；之后才打 `v0.3.0` tag 并创建 Release。
+- **发布说明**：明确自签名、侧载、Android 17 真机验证、Android 14–16 未真机验证；密钥丢失需卸载重装。
+
