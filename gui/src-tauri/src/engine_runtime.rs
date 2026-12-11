@@ -779,7 +779,7 @@ impl EngineRuntime {
             view.phase,
             EnginePhase::Running | EnginePhase::Starting | EnginePhase::Stopping
         ) {
-            self.stop().await;
+            let _ = self.stop().await;
         }
     }
 }
