@@ -105,8 +105,15 @@ fn build_android_runtime(app: &tauri::App, events: Arc<dyn RuntimeEvents>) -> Ar
         data_dir.join("logs"),
         env!("CARGO_PKG_VERSION"),
     ));
-    let runtime = Arc::new(android_runtime::AndroidRuntime::new(service, events));
-    android::install_runtime(Arc::clone(&runtime));
+    let runtime = match android::runtime_handle() {
+        Some(runtime) => runtime,
+        None => android::install_runtime(Arc::new(android_runtime::AndroidRuntime::new(
+            service,
+            Arc::clone(&events),
+        ))),
+    };
+    // A rebuilt WebView has a new AppHandle; retarget events at it.
+    runtime.set_events(events);
     runtime
 }
 
@@ -196,6 +203,16 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running the p2p-net GUI");
+        .build(tauri::generate_context!())
+        .expect("error while building the p2p-net GUI")
+        .run(|_handle, event| {
+            // The foreground service outlives the Activity: swiping the task
+            // away must not tear down the tunnel (SPEC §19.4).
+            #[cfg(target_os = "android")]
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                api.prevent_exit();
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = event;
+        });
 }

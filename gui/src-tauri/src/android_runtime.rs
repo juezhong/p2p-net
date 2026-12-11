@@ -43,7 +43,8 @@ struct State {
 pub struct AndroidRuntime {
     service: Arc<AppService>,
     state: Arc<Mutex<State>>,
-    events: Arc<dyn RuntimeEvents>,
+    // Replaceable: a rebuilt WebView brings a new AppHandle (SPEC §19.2).
+    events: Arc<Mutex<Arc<dyn RuntimeEvents>>>,
 }
 
 impl AndroidRuntime {
@@ -62,7 +63,14 @@ impl AndroidRuntime {
                 instance_id: None,
                 status: None,
             })),
-            events,
+            events: Arc::new(Mutex::new(events)),
+        }
+    }
+
+    /// Point later events at the current shell (after an Activity rebuild).
+    pub fn set_events(&self, events: Arc<dyn RuntimeEvents>) {
+        if let Ok(mut slot) = self.events.lock() {
+            *slot = events;
         }
     }
 
@@ -85,7 +93,22 @@ impl AndroidRuntime {
     }
 
     fn emit(&self) {
-        self.events.engine_changed(&self.view());
+        let view = self.view();
+        if let Ok(events) = self.events.lock() {
+            events.engine_changed(&view);
+        }
+    }
+
+    fn emit_event(&self, event: &SequencedEvent) {
+        if let Ok(events) = self.events.lock() {
+            events.engine_event(event);
+        }
+    }
+
+    fn emit_gap(&self) {
+        if let Ok(events) = self.events.lock() {
+            events.engine_gap(Seq::ZERO, Seq::ZERO);
+        }
     }
 
     /// Ask the Activity to request VPN consent and start the foreground service.
@@ -143,6 +166,12 @@ impl AndroidRuntime {
 
     /// Called by the `VpnService` after `establish()`/`detachFd()`.
     pub async fn start_engine(&self, fd: i32, data_dir: String, hostname: String) {
+        // The GUI-local display name wins over the device model (SPEC §19.6).
+        let hostname = self
+            .service
+            .snapshot()
+            .local_display_name
+            .unwrap_or(hostname);
         let config_path = PathBuf::from(&data_dir).join("config.toml");
         let config = match load_config(&config_path) {
             Ok(config) => config,
@@ -191,11 +220,11 @@ impl AndroidRuntime {
                 match receiver.recv().await {
                     Ok(event) => {
                         runtime.lock().event_seq = event.seq.get().to_string();
-                        runtime.events.engine_event(&event);
+                        runtime.emit_event(&event);
                     }
                     Err(RecvError::Lagged(_)) => {
                         // No replay: the frontend re-baselines with QueryStatus.
-                        runtime.events.engine_gap(Seq::ZERO, Seq::ZERO);
+                        runtime.emit_gap();
                     }
                     Err(RecvError::Closed) => break,
                 }

@@ -77,8 +77,16 @@ impl RuntimeEvents for AndroidEvents {
 }
 
 /// Store the runtime built in `setup`, so service callbacks can reach it.
-pub fn install_runtime(runtime: Arc<AndroidRuntime>) {
-    let _ = RUNTIME.set(runtime);
+///
+/// Activity recreation can run `setup` again; the first runtime wins and the
+/// engine is never duplicated (SPEC §19.2 "单实例").
+pub fn install_runtime(runtime: Arc<AndroidRuntime>) -> Arc<AndroidRuntime> {
+    Arc::clone(RUNTIME.get_or_init(|| runtime))
+}
+
+/// The runtime installed by the first `setup`, if any.
+pub fn runtime_handle() -> Option<Arc<AndroidRuntime>> {
+    RUNTIME.get().map(Arc::clone)
 }
 
 /// The Activity and JVM captured by `nativeAttach`, if available.
@@ -87,7 +95,7 @@ pub fn endpoint() -> Option<(JavaVM, Arc<Mutex<GlobalRef>>)> {
 }
 
 fn runtime() -> Option<Arc<AndroidRuntime>> {
-    RUNTIME.get().map(Arc::clone)
+    runtime_handle()
 }
 
 fn read_string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> String {
