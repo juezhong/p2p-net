@@ -187,6 +187,17 @@ pub extern "system" fn Java_com_p2pnet_android_MainActivity_nativeLocalNetwork(
     }
 }
 
+/// The notification action asked to stop the tunnel.
+#[no_mangle]
+pub extern "system" fn Java_com_p2pnet_android_P2pVpnService_nativeDisconnectRequested(
+    _env: JNIEnv,
+    _this: JObject,
+) {
+    if let Some(runtime) = runtime() {
+        runtime.disconnect_requested();
+    }
+}
+
 /// The default network changed (Wi-Fi↔cellular). The link layer reconnects;
 /// this only re-baselines the UI so peer rows never stay stale (SPEC §19.5).
 #[no_mangle]

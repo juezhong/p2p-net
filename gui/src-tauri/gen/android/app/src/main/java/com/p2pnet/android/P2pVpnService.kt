@@ -32,6 +32,11 @@ class P2pVpnService : VpnService() {
     }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (intent?.action == ACTION_DISCONNECT) {
+      nativeDisconnectRequested()
+      stopSelf()
+      return START_NOT_STICKY
+    }
     createChannel()
     val notification = buildNotification()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -132,6 +137,16 @@ class P2pVpnService : VpnService() {
       .setOngoing(true)
       .setOnlyAlertOnce(true)
       .setCategory(Notification.CATEGORY_SERVICE)
+      .addAction(
+        0,
+        getString(R.string.vpn_action_disconnect),
+        PendingIntent.getService(
+          this,
+          1,
+          Intent(this, P2pVpnService::class.java).setAction(ACTION_DISCONNECT),
+          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        ),
+      )
       .build()
   }
 
@@ -143,9 +158,12 @@ class P2pVpnService : VpnService() {
 
   private external fun nativeNetworkChanged()
 
+  private external fun nativeDisconnectRequested()
+
   companion object {
     const val EXTRA_ADDRESS = "localAddress"
     private const val CHANNEL_ID = "p2p-net-vpn"
+    private const val ACTION_DISCONNECT = "com.p2pnet.android.DISCONNECT"
     private const val NOTIFICATION_ID = 1001
   }
 }

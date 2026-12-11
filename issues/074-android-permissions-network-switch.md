@@ -1,7 +1,7 @@
 ---
 id: 074
 title: Android 权限与网络切换
-status: open
+status: in-progress
 blocked_by: [071]
 blocks: [076]
 assignee:

@@ -1,7 +1,7 @@
 ---
 id: 067
 title: Android CI 构建与签名基线
-status: open
+status: in-progress
 blocked_by: [066]
 blocks: [076]
 assignee:

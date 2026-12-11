@@ -25,6 +25,11 @@ class MainActivity : TauriActivity() {
       }
     }
 
+  private val notificationPermission =
+    registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+      // Denial never blocks the foreground service (SPEC §19.5).
+    }
+
   private val localNetworkPermission =
     registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
       nativeLocalNetwork(granted)
@@ -39,6 +44,11 @@ class MainActivity : TauriActivity() {
     // Registers the Activity and JVM for the Rust runtime (SPEC §19.2).
     nativeAttach()
     reportLocalNetwork()
+    if (Build.VERSION.SDK_INT >= 33 &&
+      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+    ) {
+      notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
 
     // Back never finishes the activity: a running tunnel stays alive in its
     // foreground service, and the configuration wizard keeps its unsubmitted

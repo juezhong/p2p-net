@@ -1,7 +1,7 @@
 ---
 id: 070
 title: Android 配置与配对控制面
-status: open
+status: in-progress
 blocked_by: [069]
 blocks: [071]
 assignee:

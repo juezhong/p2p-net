@@ -1,7 +1,7 @@
 ---
 id: 073
 title: Android 后台生命周期
-status: open
+status: in-progress
 blocked_by: [071]
 blocks: [076]
 assignee:

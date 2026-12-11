@@ -1,7 +1,7 @@
 ---
 id: 071
 title: Android 首连与 ping
-status: open
+status: in-progress
 blocked_by: [070]
 blocks: [072, 073, 074, 075]
 assignee:

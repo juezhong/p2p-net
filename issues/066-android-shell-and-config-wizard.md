@@ -1,7 +1,7 @@
 ---
 id: 066
 title: Android 空壳与配置向导
-status: open
+status: in-progress
 blocked_by: [065]
 blocks: [067, 068]
 assignee:

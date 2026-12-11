@@ -1,7 +1,7 @@
 ---
 id: 075
 title: Android 诊断导出
-status: open
+status: in-progress
 blocked_by: [071]
 blocks: [076]
 assignee:

@@ -243,12 +243,20 @@ impl AndroidRuntime {
         });
     }
 
+    /// The foreground notification's "disconnect" action stops the tunnel.
+    pub fn disconnect_requested(&self) {
+        let runtime = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = GuiRuntime::stop(runtime.as_ref()).await;
+        });
+    }
+
     /// The default network changed; the link layer reconnects on its own and
     /// the UI re-baselines from `QueryStatus`.
     pub fn network_changed(&self) {
         let runtime = self.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = GuiRuntime::refresh_view(&runtime).await;
+            let _ = GuiRuntime::refresh_view(runtime.as_ref()).await;
         });
     }
 
