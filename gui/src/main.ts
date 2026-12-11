@@ -79,6 +79,9 @@ let model: Model = initialModel();
 // Set once at bootstrap; Android uses app-private storage and the share sheet
 // instead of the desktop save dialog (SPEC §19.6).
 let platform = "windows";
+// Android 17 ACCESS_LOCAL_NETWORK denial: start stays allowed, LAN direct
+// connections are unavailable until the user grants it (SPEC §19.5).
+let localNetworkDenied = false;
 
 function esc(value: string): string {
   return value.replace(
@@ -107,6 +110,7 @@ function render(): void {
       }>诊断</button>
     </header>
     ${model.error ? errorBanner(model.error) : ""}
+    ${lanBanner()}
     ${model.notice ? `<div class="banner info" role="status">${esc(model.notice)}</div>` : ""}
     <main class="content">${screenHtml()}</main>
     ${diagnosticsOverlay()}
@@ -118,6 +122,13 @@ function render(): void {
   `;
   syncActions();
   void syncWizardDirty();
+}
+
+function lanBanner(): string {
+  if (!localNetworkDenied) {
+    return "";
+  }
+  return `<div class="banner warn" role="status">同 LAN 直连不可用：未授予“本地网络”权限。公网路径仍可尝试；在系统设置中授权后会恢复。</div>`;
 }
 
 function errorBanner(error: UiError): string {
@@ -1629,6 +1640,10 @@ async function bootstrap(): Promise<void> {
       );
       render();
       scheduleEngineRefresh();
+    });
+    await api.onLocalNetworkChanged((granted: boolean) => {
+      localNetworkDenied = !granted;
+      render();
     });
     await api.onEngineInstanceChanged(() => {
       model = markOneTimeLost(

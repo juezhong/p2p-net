@@ -36,6 +36,7 @@ struct State {
     event_seq: String,
     instance_id: Option<String>,
     status: Option<EngineStatusSummary>,
+    local_network: bool,
 }
 
 /// Android runtime: one engine, one TUN fd, one foreground service.
@@ -62,6 +63,7 @@ impl AndroidRuntime {
                 event_seq: "0".to_string(),
                 instance_id: None,
                 status: None,
+                local_network: true,
             })),
             events: Arc::new(Mutex::new(events)),
         }
@@ -71,6 +73,14 @@ impl AndroidRuntime {
     pub fn set_events(&self, events: Arc<dyn RuntimeEvents>) {
         if let Ok(mut slot) = self.events.lock() {
             *slot = events;
+        }
+    }
+
+    /// Record the Android 17 same-LAN permission state and tell the UI.
+    pub fn set_local_network(&self, granted: bool) {
+        self.lock().local_network = granted;
+        if let Ok(events) = self.events.lock() {
+            events.local_network_changed(granted);
         }
     }
 
@@ -229,6 +239,15 @@ impl AndroidRuntime {
                     Err(RecvError::Closed) => break,
                 }
             }
+        });
+    }
+
+    /// The default network changed; the link layer reconnects on its own and
+    /// the UI re-baselines from `QueryStatus`.
+    pub fn network_changed(&self) {
+        let runtime = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = GuiRuntime::refresh_view(&runtime).await;
         });
     }
 

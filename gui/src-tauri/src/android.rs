@@ -32,6 +32,7 @@ const ENGINE_CHANGED: &str = "engine-changed";
 const ENGINE_EVENT: &str = "engine-event";
 const ENGINE_GAP: &str = "engine-gap";
 const ENGINE_INSTANCE_CHANGED: &str = "engine-instance-changed";
+const LOCAL_NETWORK_CHANGED: &str = "local-network-changed";
 
 /// The Activity captured in `MainActivity.onCreate`.
 static ACTIVITY: OnceLock<Arc<Mutex<GlobalRef>>> = OnceLock::new();
@@ -73,6 +74,10 @@ impl RuntimeEvents for AndroidEvents {
             ENGINE_INSTANCE_CHANGED,
             (instance_id.to_string(), event_seq.get().to_string()),
         );
+    }
+
+    fn local_network_changed(&self, granted: bool) {
+        let _ = self.app.emit(LOCAL_NETWORK_CHANGED, granted);
     }
 }
 
@@ -167,6 +172,30 @@ pub extern "system" fn Java_com_p2pnet_android_P2pVpnService_nativeEngineFailed(
     let message = read_string(&mut env, &message);
     if let Some(runtime) = runtime() {
         runtime.fail_with(&code, &message);
+    }
+}
+
+/// Android 17 same-LAN permission state (granted or revoked).
+#[no_mangle]
+pub extern "system" fn Java_com_p2pnet_android_MainActivity_nativeLocalNetwork(
+    _env: JNIEnv,
+    _this: JObject,
+    granted: jni::sys::jboolean,
+) {
+    if let Some(runtime) = runtime() {
+        runtime.set_local_network(granted != 0);
+    }
+}
+
+/// The default network changed (Wi-Fi↔cellular). The link layer reconnects;
+/// this only re-baselines the UI so peer rows never stay stale (SPEC §19.5).
+#[no_mangle]
+pub extern "system" fn Java_com_p2pnet_android_P2pVpnService_nativeNetworkChanged(
+    _env: JNIEnv,
+    _this: JObject,
+) {
+    if let Some(runtime) = runtime() {
+        runtime.network_changed();
     }
 }
 

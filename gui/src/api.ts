@@ -244,4 +244,10 @@ export const api = {
   onEngineInstanceChanged(handler: () => void): Promise<UnlistenFn> {
     return listen("engine-instance-changed", () => handler());
   },
+
+  onLocalNetworkChanged(handler: (granted: boolean) => void): Promise<UnlistenFn> {
+    return listen<boolean>("local-network-changed", (event) =>
+      handler(event.payload),
+    );
+  },
 };

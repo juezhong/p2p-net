@@ -1,7 +1,10 @@
 package com.p2pnet.android
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -15,11 +18,18 @@ class MainActivity : TauriActivity() {
   private val vpnConsent =
     registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
       if (result.resultCode == RESULT_OK) {
-        startVpnServiceNow()
+        ensureLocalNetworkThenStart()
       } else {
         pendingAddress = null
         nativeVpnDenied("vpn.denied", "用户拒绝 VPN 授权")
       }
+    }
+
+  private val localNetworkPermission =
+    registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      nativeLocalNetwork(granted)
+      // Denial is a degraded state, never a start failure (SPEC §19.5).
+      startVpnServiceNow()
     }
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -28,6 +38,7 @@ class MainActivity : TauriActivity() {
 
     // Registers the Activity and JVM for the Rust runtime (SPEC §19.2).
     nativeAttach()
+    reportLocalNetwork()
 
     // Back never finishes the activity: a running tunnel stays alive in its
     // foreground service, and the configuration wizard keeps its unsubmitted
@@ -39,6 +50,12 @@ class MainActivity : TauriActivity() {
     })
   }
 
+  override fun onResume() {
+    super.onResume()
+    // Permission may have been granted or revoked in system settings.
+    reportLocalNetwork()
+  }
+
   /** Called from Rust over JNI: request consent when needed, then start the service. */
   fun startVpnService(localAddress: String) {
     pendingAddress = localAddress
@@ -47,7 +64,7 @@ class MainActivity : TauriActivity() {
       if (consent != null) {
         vpnConsent.launch(consent)
       } else {
-        startVpnServiceNow()
+        ensureLocalNetworkThenStart()
       }
     }
   }
@@ -70,6 +87,19 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun ensureLocalNetworkThenStart() {
+    if (Build.VERSION.SDK_INT < 37) {
+      startVpnServiceNow()
+      return
+    }
+    if (hasLocalNetwork()) {
+      nativeLocalNetwork(true)
+      startVpnServiceNow()
+      return
+    }
+    localNetworkPermission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+  }
+
   private fun startVpnServiceNow() {
     val address = pendingAddress
     if (address == null) {
@@ -81,7 +111,20 @@ class MainActivity : TauriActivity() {
     )
   }
 
+  private fun hasLocalNetwork(): Boolean =
+    Build.VERSION.SDK_INT < 37 ||
+      checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) ==
+      PackageManager.PERMISSION_GRANTED
+
+  private fun reportLocalNetwork() {
+    if (Build.VERSION.SDK_INT >= 37) {
+      nativeLocalNetwork(hasLocalNetwork())
+    }
+  }
+
   private external fun nativeAttach()
 
   private external fun nativeVpnDenied(code: String, message: String)
+
+  private external fun nativeLocalNetwork(granted: Boolean)
 }

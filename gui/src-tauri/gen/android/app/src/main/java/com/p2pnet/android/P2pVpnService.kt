@@ -4,8 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -17,6 +20,17 @@ import android.system.OsConstants
  * reads and writes it from then on, and dropping it closes the interface.
  */
 class P2pVpnService : VpnService() {
+  private val networkCallback =
+    object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        nativeNetworkChanged()
+      }
+
+      override fun onLost(network: Network) {
+        nativeNetworkChanged()
+      }
+    }
+
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     createChannel()
     val notification = buildNotification()
@@ -61,6 +75,14 @@ class P2pVpnService : VpnService() {
 
     // Ownership transfers to Rust here; Java must never close this fd again.
     val fd = descriptor.detachFd()
+    try {
+      // Re-baseline the UI when the default network changes (SPEC §19.5).
+      (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
+        .registerDefaultNetworkCallback(networkCallback)
+    } catch (_: Exception) {
+      // Without the callback the link layer still reconnects; the UI just
+      // refreshes on the next command.
+    }
     nativeEngineStart(fd, filesDir.absolutePath, Build.MODEL)
     return START_STICKY
   }
@@ -72,6 +94,12 @@ class P2pVpnService : VpnService() {
   }
 
   override fun onDestroy() {
+    try {
+      (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
+        .unregisterNetworkCallback(networkCallback)
+    } catch (_: Exception) {
+      // Already unregistered or never registered.
+    }
     stopForeground(STOP_FOREGROUND_REMOVE)
     super.onDestroy()
   }
@@ -112,6 +140,8 @@ class P2pVpnService : VpnService() {
   private external fun nativeEngineFailed(code: String, message: String)
 
   private external fun nativeRevoked()
+
+  private external fun nativeNetworkChanged()
 
   companion object {
     const val EXTRA_ADDRESS = "localAddress"

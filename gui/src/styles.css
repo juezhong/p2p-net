@@ -434,6 +434,12 @@ code {
   font-size: 12px;
 }
 
+.banner.warn {
+  background: var(--surface-2);
+  border: 1px solid var(--warn);
+  color: var(--warn);
+}
+
 .banner.info {
   background: var(--surface-2);
   border: 1px solid var(--accent);

@@ -38,6 +38,12 @@ pub trait RuntimeEvents: Send + Sync {
     fn engine_gap(&self, expected: Seq, got: Seq);
     /// The engine process instance changed; event baselines reset.
     fn engine_instance_changed(&self, instance_id: &str, event_seq: Seq);
+
+    /// Same-LAN access was granted or revoked (`ACCESS_LOCAL_NETWORK`).
+    ///
+    /// The default ignores it; the Android shell forwards it to the UI so the
+    /// degraded state is visible without blocking the public path (SPEC §19.5).
+    fn local_network_changed(&self, _granted: bool) {}
 }
 
 /// The command surface a Tauri shell drives.
