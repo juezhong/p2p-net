@@ -16,7 +16,7 @@ use jni::objects::{GlobalRef, JObject, JString, JValue};
 use jni::{JNIEnv, JavaVM};
 use net_core::config::NetworkConfig;
 use net_core::embedded::{TunHandle, TunProvider};
-use net_core::error::NetError;
+use net_core::error::{NetError, UiError};
 use net_core::io::{PacketSink, PacketSource};
 use tokio::io::unix::AsyncFd;
 

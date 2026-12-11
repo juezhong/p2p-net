@@ -13,9 +13,14 @@ jobs:
     name: build binaries
     uses: ./.github/workflows/build-binaries.yml
 
+  android:
+    name: build android arm64 apk
+    uses: ./.github/workflows/android.yml
+    secrets: inherit
+
   publish:
     name: publish release
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -34,6 +39,11 @@ jobs:
             platform="${dir#dist/p2p-net-}"
             cp "$dir/p2p-net" "release/p2p-net-${REF}-${platform}"
           done
+          # Android v0.3 (SPEC §19.9): arm64-v8a APK only.
+          if [ -f dist/android-arm64-apk/p2p-net-v0.3.0-android-arm64.apk ]; then
+            cp dist/android-arm64-apk/p2p-net-v0.3.0-android-arm64.apk \
+              "release/p2p-net-${REF}-android-arm64.apk"
+          fi
           ls -l release
           ( cd release && sha256sum * > SHA256SUMS && cat SHA256SUMS )
 

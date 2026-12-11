@@ -9,6 +9,14 @@ name: Android
 
 on:
   workflow_dispatch:
+  workflow_call:
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
   push:
     branches: ["main", "feat/android-v0.3"]
     tags: ["v*"]
@@ -141,7 +149,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: p2p-net-android-arm64
+          name: android-arm64-apk
           path: |
             dist/android/p2p-net-v0.3.0-android-arm64.apk
             dist/android/SHA256SUMS

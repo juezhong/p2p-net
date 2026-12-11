@@ -69,6 +69,18 @@ impl AndroidRuntime {
         }
     }
 
+    /// The Activity/JVM captured by `nativeAttach`.
+    fn endpoint(&self) -> Result<(Arc<JavaVM>, Arc<Mutex<GlobalRef>>), UiError> {
+        crate::android::endpoint().ok_or_else(|| {
+            UiError::new(
+                "vpn.no_activity",
+                "engine",
+                "Android 界面尚未就绪，请重试",
+                None,
+            )
+        })
+    }
+
     /// Point later events at the current shell (after an Activity rebuild).
     pub fn set_events(&self, events: Arc<dyn RuntimeEvents>) {
         if let Ok(mut slot) = self.events.lock() {
@@ -82,17 +94,6 @@ impl AndroidRuntime {
         if let Ok(events) = self.events.lock() {
             events.local_network_changed(granted);
         }
-    }
-
-    fn endpoint(&self) -> Result<(JavaVM, Arc<Mutex<GlobalRef>>), UiError> {
-        crate::android::endpoint().ok_or_else(|| {
-            UiError::new(
-                "vpn.no_activity",
-                "engine",
-                "Android 界面尚未就绪，请重试",
-                None,
-            )
-        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
