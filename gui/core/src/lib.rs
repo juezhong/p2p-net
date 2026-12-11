@@ -5,6 +5,7 @@
 //! on Linux without `webkit2gtk`.
 
 pub mod app;
+pub mod config_runtime;
 pub mod data_dir;
 pub mod diagnostics;
 pub mod engine;

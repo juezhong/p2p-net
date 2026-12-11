@@ -11,7 +11,8 @@ members = ["core", "src-tauri"]
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.85"
+# Tauri 2.13 and its Android target require Rust 1.92 (SPEC §19.8).
+rust-version = "1.92"
 license = "GPL-2.0-only"
 
 [workspace.dependencies]

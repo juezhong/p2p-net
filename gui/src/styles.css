@@ -523,12 +523,52 @@ code {
   gap: 8px;
 }
 
+/* Phone-first layout (SPEC §19.7): single column, keyboard and safe areas. */
 @media (max-width: 640px) {
+  .app {
+    min-height: 100dvh;
+  }
+
+  .topbar {
+    padding: 12px 16px;
+    padding-top: calc(12px + env(safe-area-inset-top));
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .content {
+    padding: 16px 12px calc(28px + env(safe-area-inset-bottom));
+  }
+
+  .card {
+    padding: 18px 16px;
+    border-radius: 0;
+    border-left: 0;
+    border-right: 0;
+    box-shadow: none;
+  }
+
   .role-grid {
     grid-template-columns: 1fr;
   }
 
-  .card {
-    padding: 20px;
+  .summary {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+
+  .summary dt {
+    font-size: 0.82rem;
+  }
+
+  .row-actions {
+    flex-wrap: wrap;
+  }
+
+  /* Avoid the mobile keyboard zooming the page on focus. */
+  input,
+  select,
+  textarea {
+    font-size: 16px;
   }
 }

@@ -6,7 +6,10 @@
 /gui/node_modules/
 /gui/dist/
 /gui/target/
-/gui/src-tauri/gen/
+# Tauri-generated platform projects. `gen/schemas` is fully generated; the
+# Android project is hand-edited and committed (SPEC §19.8). Its build outputs,
+# generated assets and jniLibs are ignored by gen/android/.gitignore.
+/gui/src-tauri/gen/schemas/
 
 # Windows installer packaging inputs/outputs (ticket 061). The official Wintun
 # binary/license are vendored by scripts/windows/vendor-wintun.ps1 with a

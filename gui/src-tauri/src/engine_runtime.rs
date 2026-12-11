@@ -33,8 +33,6 @@ use tauri::{AppHandle, Emitter};
 
 /// Event emitted whenever the engine view changes.
 pub const ENGINE_CHANGED: &str = "engine-changed";
-/// Emitted when a close request needs a confirmation dialog.
-pub const CLOSE_CONFIRM_REQUESTED: &str = "close-confirm-requested";
 /// Emitted for every sequenced engine event (ticket 059 consumes this).
 pub const ENGINE_EVENT: &str = "engine-event";
 /// Emitted when the GUI must re-baseline after an event gap.

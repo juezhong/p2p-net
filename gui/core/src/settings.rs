@@ -144,6 +144,64 @@ impl GuiSettings for UnsupportedSettings {
     }
 }
 
+/// App-private fixed settings (Android, and any shell with no registry).
+///
+/// The data directory is the app's private files directory and cannot be
+/// changed by the user, so `read_data_dir` always answers. The GUI-local
+/// display-name override lives in a small file next to the configuration
+/// (SPEC §19.6); the engine-facing semantics are unchanged.
+pub struct FilesSettings {
+    root: PathBuf,
+}
+
+impl FilesSettings {
+    /// Use `root` as the fixed data directory.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    fn display_name_path(&self) -> PathBuf {
+        self.root.join("gui-display-name.txt")
+    }
+}
+
+impl GuiSettings for FilesSettings {
+    fn read_data_dir(&self) -> io::Result<Option<PathBuf>> {
+        Ok(Some(self.root.clone()))
+    }
+
+    fn write_data_dir(&self, _path: &Path) -> io::Result<()> {
+        // The location is fixed; there is nothing to persist.
+        Ok(())
+    }
+
+    fn read_display_name(&self) -> io::Result<Option<String>> {
+        match std::fs::read_to_string(self.display_name_path()) {
+            Ok(text) => {
+                let trimmed = text.trim();
+                Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn write_display_name(&self, name: Option<&str>) -> io::Result<()> {
+        let path = self.display_name_path();
+        match name {
+            Some(name) => {
+                std::fs::create_dir_all(&self.root)?;
+                std::fs::write(path, name)
+            }
+            None => match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            },
+        }
+    }
+}
+
 /// Choose the platform settings implementation.
 pub fn system_settings() -> std::sync::Arc<dyn GuiSettings> {
     #[cfg(windows)]
@@ -163,3 +221,39 @@ pub const DATA_DIR_VALUE_NAME: &str = "DataDir";
 pub const DISPLAY_NAME_VALUE_NAME: &str = "DisplayName";
 /// Registry subkey shared by all GUI-owned values.
 pub const SETTINGS_SUBKEY: &str = r"Software\p2p-net";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("p2p-net-settings-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn files_settings_use_a_fixed_directory_and_a_display_name_file() {
+        let root = temp_root("display");
+        let settings = FilesSettings::new(root.clone());
+
+        assert_eq!(settings.read_data_dir().unwrap(), Some(root.clone()));
+        assert_eq!(settings.read_display_name().unwrap(), None);
+
+        settings.write_display_name(Some("  张三 ")).unwrap();
+        assert_eq!(
+            settings.read_display_name().unwrap().as_deref(),
+            Some("张三")
+        );
+
+        settings.write_display_name(None).unwrap();
+        assert_eq!(settings.read_display_name().unwrap(), None);
+
+        // The directory is fixed, so a write is a no-op.
+        settings.write_data_dir(Path::new("/elsewhere")).unwrap();
+        assert_eq!(settings.read_data_dir().unwrap(), Some(root.clone()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
