@@ -17,9 +17,10 @@ on:
         required: false
       ANDROID_KEYSTORE_PASSWORD:
         required: false
+  # Tags are handled by release.yml (workflow_call), so one tag builds the
+  # APK once and publishes it with the other platform assets.
   push:
     branches: ["main", "feat/android-v0.3"]
-    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -128,7 +129,7 @@ jobs:
             APK=$(find "$APK_DIR" -name '*.apk' | head -1)
             test -n "$APK" || { echo "no APK produced"; find "$APK_DIR" -type f; exit 1; }
             cp "$APK" "$OUT"
-            "$BUILD_TOOLS/zipalign" -c 4 -v 4 "$OUT"
+            "$BUILD_TOOLS/zipalign" -c -v 4 "$OUT"
           fi
 
           # Every packaged .so must declare 16 KiB page alignment (SPEC §19.9).
