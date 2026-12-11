@@ -1,0 +1,437 @@
+//! Android in-process engine runtime (tickets 068/069, SPEC §19.2–§19.5).
+//!
+//! The `VpnService` owns the Android VPN lifecycle and hands the detached TUN
+//! fd to [`FdTunProvider`]; this runtime owns the `net-core` engine and maps it
+//! onto the same [`GuiRuntime`] seam the Windows sidecar implements. There is
+//! no sidecar, no named pipe and no UAC on Android.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use jni::objects::GlobalRef;
+use jni::JavaVM;
+use net_core::config::load_config;
+use net_core::domain::Command;
+use net_core::embedded::{
+    CommandResult, Engine, EngineHandle, EngineOptions, EngineSnapshot, FileConfigStore, Seq,
+    SequencedEvent,
+};
+use net_core::error::UiError;
+use tokio::sync::broadcast::error::RecvError;
+
+use p2p_net_gui_core::app::{AppService, AppSnapshot, Diagnostics};
+use p2p_net_gui_core::engine::{self, CloseAction, EnginePhase, EngineStatusSummary, EngineView};
+use p2p_net_gui_core::pairing::PairingBackend;
+use p2p_net_gui_core::runtime::{GuiRuntime, RuntimeEvents};
+
+use crate::android::FdTunProvider;
+
+/// Runtime state guarded by one mutex; never held across an `.await`.
+struct State {
+    phase: EnginePhase,
+    message: Option<UiError>,
+    engine: Option<Engine>,
+    handle: Option<EngineHandle>,
+    event_seq: String,
+    instance_id: Option<String>,
+    status: Option<EngineStatusSummary>,
+}
+
+/// Android runtime: one engine, one TUN fd, one foreground service.
+#[derive(Clone)]
+pub struct AndroidRuntime {
+    service: Arc<AppService>,
+    state: Arc<Mutex<State>>,
+    events: Arc<dyn RuntimeEvents>,
+}
+
+impl AndroidRuntime {
+    /// Build the runtime. The Activity/JVM are resolved lazily from
+    /// `nativeAttach`, because Tauri setup runs before `MainActivity.onCreate`
+    /// finishes (SPEC §19.2).
+    pub fn new(service: Arc<AppService>, events: Arc<dyn RuntimeEvents>) -> Self {
+        Self {
+            service,
+            state: Arc::new(Mutex::new(State {
+                phase: EnginePhase::Stopped,
+                message: None,
+                engine: None,
+                handle: None,
+                event_seq: "0".to_string(),
+                instance_id: None,
+                status: None,
+            })),
+            events,
+        }
+    }
+
+    fn endpoint(&self) -> Result<(JavaVM, Arc<Mutex<GlobalRef>>), UiError> {
+        crate::android::endpoint().ok_or_else(|| {
+            UiError::new(
+                "vpn.no_activity",
+                "engine",
+                "Android 界面尚未就绪，请重试",
+                None,
+            )
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn emit(&self) {
+        self.events.engine_changed(&self.view());
+    }
+
+    /// Ask the Activity to request VPN consent and start the foreground service.
+    fn activity_start_vpn(&self, address: &str) -> Result<(), UiError> {
+        let (vm, activity) = self.endpoint()?;
+        let mut env = vm.attach_current_thread().map_err(|error| {
+            UiError::new(
+                "vpn.jni",
+                "engine",
+                "无法连接 Android 运行时",
+                Some(error.to_string()),
+            )
+        })?;
+        let address = env.new_string(address).map_err(|error| {
+            UiError::new(
+                "vpn.jni",
+                "engine",
+                "无法传递本机地址",
+                Some(error.to_string()),
+            )
+        })?;
+        let activity = activity
+            .lock()
+            .map_err(|_| UiError::new("vpn.jni", "engine", "Android 运行时已失效", None))?;
+        let argument = jni::objects::JObject::from(address);
+        env.call_method(
+            activity.as_obj(),
+            "startVpnService",
+            "(Ljava/lang/String;)V",
+            &[jni::objects::JValue::Object(&argument)],
+        )
+        .map_err(|error| {
+            UiError::new(
+                "vpn.start_failed",
+                "engine",
+                "无法启动 VPN 服务",
+                Some(error.to_string()),
+            )
+        })?;
+        Ok(())
+    }
+
+    fn activity_stop_vpn(&self) {
+        let Ok((vm, activity)) = self.endpoint() else {
+            return;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return;
+        };
+        let Ok(activity) = activity.lock() else {
+            return;
+        };
+        let _ = env.call_method(activity.as_obj(), "stopVpnService", "()V", &[]);
+    }
+
+    /// Called by the `VpnService` after `establish()`/`detachFd()`.
+    pub async fn start_engine(&self, fd: i32, data_dir: String, hostname: String) {
+        let config_path = PathBuf::from(&data_dir).join("config.toml");
+        let config = match load_config(&config_path) {
+            Ok(config) => config,
+            Err(error) => {
+                self.fail(UiError::new(
+                    "vpn.config",
+                    "config",
+                    "无法读取配置，请先完成配置向导",
+                    Some(error.to_string()),
+                ));
+                self.activity_stop_vpn();
+                return;
+            }
+        };
+        let options = EngineOptions::new()
+            .with_config_store(Arc::new(FileConfigStore::new(config_path)))
+            .with_hostname(hostname);
+        match Engine::start(config, FdTunProvider::new(fd), options).await {
+            Ok(engine) => {
+                let handle = engine.handle();
+                let (snapshot, receiver) = handle.subscribe().await;
+                {
+                    let mut state = self.lock();
+                    state.engine = Some(engine);
+                    state.handle = Some(handle);
+                    state.phase = EnginePhase::Running;
+                    state.message = None;
+                    state.event_seq = snapshot.event_seq.get().to_string();
+                    state.instance_id = Some(snapshot.instance_id.clone());
+                    state.status = Some(EngineStatusSummary::from(&snapshot));
+                }
+                self.emit();
+                self.spawn_event_pump(receiver);
+            }
+            Err(error) => {
+                self.fail(error.ui());
+                self.activity_stop_vpn();
+            }
+        }
+    }
+
+    fn spawn_event_pump(&self, mut receiver: tokio::sync::broadcast::Receiver<SequencedEvent>) {
+        let runtime = self.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(event) => {
+                        runtime.lock().event_seq = event.seq.get().to_string();
+                        runtime.events.engine_event(&event);
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        // No replay: the frontend re-baselines with QueryStatus.
+                        runtime.events.engine_gap(Seq::ZERO, Seq::ZERO);
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    /// The system revoked the VPN or another VPN took over.
+    pub fn revoked(&self) {
+        let engine = {
+            let mut state = self.lock();
+            state.phase = EnginePhase::Stopping;
+            state.engine.take()
+        };
+        let runtime = self.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(engine) = engine {
+                engine.shutdown().await;
+            }
+            {
+                let mut state = runtime.lock();
+                state.handle = None;
+                state.phase = EnginePhase::Stopped;
+                state.message = None;
+                state.status = None;
+                state.instance_id = None;
+            }
+            runtime.emit();
+        });
+    }
+
+    /// A start failure reported by the Kotlin service (consent denied, no fd).
+    pub fn fail_with(&self, code: &str, message: &str) {
+        self.fail(UiError::new(code, "engine", message, None));
+        self.activity_stop_vpn();
+    }
+
+    fn fail(&self, error: UiError) {
+        {
+            let mut state = self.lock();
+            state.phase = EnginePhase::EngineError;
+            state.message = Some(error);
+            state.engine = None;
+            state.handle = None;
+            state.status = None;
+            state.instance_id = None;
+        }
+        self.emit();
+    }
+}
+
+fn view_from_snapshot(snapshot: &EngineSnapshot) -> EngineView {
+    EngineView {
+        phase: EnginePhase::Running,
+        message: None,
+        engine_pid: None,
+        engine_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        instance_id: Some(snapshot.instance_id.clone()),
+        event_seq: Some(snapshot.event_seq.get().to_string()),
+        exit_code: None,
+        stop_timeout: false,
+        status: Some(EngineStatusSummary::from(snapshot)),
+    }
+}
+
+fn not_running() -> UiError {
+    UiError::new("engine.not_running", "engine", "引擎未运行", None)
+}
+
+#[async_trait]
+impl GuiRuntime for AndroidRuntime {
+    fn view(&self) -> EngineView {
+        let state = self.lock();
+        EngineView {
+            phase: state.phase,
+            message: state.message.clone(),
+            engine_pid: None,
+            engine_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            instance_id: state.instance_id.clone(),
+            event_seq: Some(state.event_seq.clone()),
+            exit_code: None,
+            stop_timeout: false,
+            status: state.status.clone(),
+        }
+    }
+
+    fn phase(&self) -> EnginePhase {
+        self.lock().phase
+    }
+
+    fn service(&self) -> Arc<AppService> {
+        Arc::clone(&self.service)
+    }
+
+    fn app_snapshot(&self) -> AppSnapshot {
+        let view = self.view();
+        let mut snapshot = self.service.snapshot();
+        snapshot.engine = view;
+        snapshot
+    }
+
+    fn diagnostics(&self) -> Diagnostics {
+        let view = self.view();
+        let mut diagnostics = self.service.diagnostics();
+        diagnostics.engine = view;
+        diagnostics
+    }
+
+    fn close_action(&self, wizard_dirty: bool) -> CloseAction {
+        engine::close_action(self.phase(), wizard_dirty)
+    }
+
+    async fn send_command(&self, command: Command) -> Result<CommandResult, UiError> {
+        let handle = self.lock().handle.clone().ok_or_else(not_running)?;
+        Ok(handle.send(command).await)
+    }
+
+    async fn refresh_view(&self) -> Result<EngineView, UiError> {
+        let handle = self.lock().handle.clone().ok_or_else(not_running)?;
+        let result = handle.send(Command::QueryStatus).await;
+        if let Some(error) = result.error {
+            return Err(error);
+        }
+        let snapshot = result.snapshot.ok_or_else(|| {
+            UiError::new(
+                "ipc.protocol_mismatch",
+                "ipc",
+                "QueryStatus 没有返回快照",
+                None,
+            )
+        })?;
+        {
+            let mut state = self.lock();
+            state.status = Some(EngineStatusSummary::from(&snapshot));
+            state.event_seq = snapshot.event_seq.get().to_string();
+            state.instance_id = Some(snapshot.instance_id.clone());
+            if state.phase == EnginePhase::Starting {
+                state.phase = EnginePhase::Running;
+            }
+        }
+        self.emit();
+        Ok(view_from_snapshot(&snapshot))
+    }
+
+    async fn recover_session(&self) -> Result<EngineView, UiError> {
+        self.refresh_view().await
+    }
+
+    async fn start(&self) -> Result<EngineView, UiError> {
+        {
+            let state = self.lock();
+            match state.phase {
+                EnginePhase::Stopping => {
+                    return Err(UiError::new(
+                        "engine.already_running",
+                        "engine",
+                        "引擎正在退出，请稍候重试",
+                        None,
+                    ))
+                }
+                EnginePhase::Starting | EnginePhase::Running => return Ok(self.view()),
+                _ => {}
+            }
+        }
+        let address = self.service.local_virtual_ip()?;
+        {
+            let mut state = self.lock();
+            state.phase = EnginePhase::Starting;
+            state.message = None;
+        }
+        self.emit();
+        if let Err(error) = self.activity_start_vpn(&address.to_string()) {
+            self.fail(error.clone());
+            return Err(error);
+        }
+        Ok(self.view())
+    }
+
+    async fn stop(&self) -> Result<EngineView, UiError> {
+        let engine = {
+            let mut state = self.lock();
+            match state.phase {
+                EnginePhase::Running | EnginePhase::Starting => {
+                    state.phase = EnginePhase::Stopping;
+                }
+                EnginePhase::Stopping => {}
+                _ => return Err(not_running()),
+            }
+            state.engine.take()
+        };
+        self.emit();
+        if let Some(engine) = engine {
+            engine.shutdown().await;
+        }
+        self.activity_stop_vpn();
+        {
+            let mut state = self.lock();
+            state.handle = None;
+            state.phase = EnginePhase::Stopped;
+            state.message = None;
+            state.status = None;
+            state.instance_id = None;
+        }
+        self.emit();
+        Ok(self.view())
+    }
+
+    fn dismiss_notice(&self) -> EngineView {
+        {
+            let mut state = self.lock();
+            state.message = None;
+            if state.phase == EnginePhase::EngineError {
+                state.phase = EnginePhase::Stopped;
+            }
+        }
+        self.emit();
+        self.view()
+    }
+
+    async fn stop_for_close(&self) {
+        if matches!(
+            self.phase(),
+            EnginePhase::Running | EnginePhase::Starting | EnginePhase::Stopping
+        ) {
+            let _ = self.stop().await;
+        }
+    }
+
+    fn pairing_backend(self: Arc<Self>) -> Arc<dyn PairingBackend> {
+        self
+    }
+}
+
+#[async_trait]
+impl PairingBackend for AndroidRuntime {
+    async fn request(&self, command: Command) -> Result<CommandResult, UiError> {
+        self.send_command(command).await
+    }
+}

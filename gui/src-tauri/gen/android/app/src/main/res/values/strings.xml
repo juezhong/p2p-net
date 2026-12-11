@@ -1,4 +1,7 @@
 <resources>
     <string name="app_name">"p2p-net"</string>
     <string name="main_activity_title">"p2p-net"</string>
+    <string name="vpn_channel_name">"p2p-net 网络"</string>
+    <string name="vpn_notification_title">"p2p-net 正在运行"</string>
+    <string name="vpn_notification_text">"私密网络已连接，点按返回应用"</string>
 </resources>

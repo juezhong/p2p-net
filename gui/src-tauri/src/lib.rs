@@ -5,6 +5,10 @@
 //! client live in `p2p-net-gui-core`, where they are unit-tested on Linux.
 //! This crate supplies the OS launcher, the window lifecycle and Tauri commands.
 
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+mod android_runtime;
 mod commands;
 #[cfg(not(target_os = "android"))]
 mod engine_runtime;
@@ -17,9 +21,7 @@ use p2p_net_gui_core::data_dir::RealDataDirFs;
 use p2p_net_gui_core::engine::CloseAction;
 #[cfg(not(target_os = "android"))]
 use p2p_net_gui_core::gui_log::GuiLog;
-use p2p_net_gui_core::runtime::GuiRuntime;
-#[cfg(not(target_os = "android"))]
-use p2p_net_gui_core::runtime::RuntimeEvents;
+use p2p_net_gui_core::runtime::{GuiRuntime, RuntimeEvents};
 #[cfg(not(target_os = "android"))]
 use p2p_net_gui_core::settings::system_settings;
 use serde::Serialize;
@@ -86,9 +88,8 @@ fn build_runtime(events: Arc<dyn RuntimeEvents>) -> Arc<dyn GuiRuntime> {
 /// data-directory page never appears and the existing wizard persists the same
 /// `config.toml`/`reservations.toml` schema as Linux and Windows.
 #[cfg(target_os = "android")]
-fn build_android_runtime(app: &tauri::App) -> Arc<dyn GuiRuntime> {
+fn build_android_runtime(app: &tauri::App, events: Arc<dyn RuntimeEvents>) -> Arc<dyn GuiRuntime> {
     use net_core::embedded::FileConfigApi;
-    use p2p_net_gui_core::config_runtime::ConfigOnlyRuntime;
     use p2p_net_gui_core::settings::FilesSettings;
 
     let data_dir = app
@@ -96,35 +97,46 @@ fn build_android_runtime(app: &tauri::App) -> Arc<dyn GuiRuntime> {
         .app_local_data_dir()
         .unwrap_or_else(|_| PathBuf::from("."));
     let _ = std::fs::create_dir_all(&data_dir);
-    let service = AppService::new(
+    let service = Arc::new(AppService::new(
         Arc::new(FilesSettings::new(data_dir.clone())),
         Arc::new(RealDataDirFs),
         Arc::new(FileConfigApi::new()),
         data_dir.clone(),
         data_dir.join("logs"),
         env!("CARGO_PKG_VERSION"),
-    );
-    Arc::new(ConfigOnlyRuntime::new(Arc::new(service)))
+    ));
+    let runtime = Arc::new(android_runtime::AndroidRuntime::new(service, events));
+    android::install_runtime(Arc::clone(&runtime));
+    runtime
 }
 
 /// Run the GUI.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        // Must be the first plugin: a second launch only focuses the window and
-        // never starts or attaches to an engine (SPEC §18.2.3).
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    // Single-instance is a desktop concern; the crate has no `init` on Android
+    // (SPEC §19.8). Android's Activity `launchMode="singleTask"` covers it.
+    #[cfg(not(target_os = "android"))]
+    let builder =
+        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
-        }))
+        }));
+    #[cfg(target_os = "android")]
+    let builder = tauri::Builder::default();
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // The command layer only sees `Arc<dyn GuiRuntime>` (ticket 065).
             #[cfg(target_os = "android")]
-            let runtime = build_android_runtime(app);
+            let runtime = {
+                let events: Arc<dyn RuntimeEvents> =
+                    Arc::new(android::AndroidEvents::new(app.handle().clone()));
+                build_android_runtime(app, events)
+            };
             #[cfg(not(target_os = "android"))]
             let runtime = {
                 let events: Arc<dyn RuntimeEvents> =

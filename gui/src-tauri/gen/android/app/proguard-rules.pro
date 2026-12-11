@@ -1,3 +1,9 @@
+# JNI entry points (SPEC §19.2). Native methods and the classes Rust reaches
+# by name must keep their names in release builds.
+-keepclasseswithmembernames class com.p2pnet.android.** { native <methods>; }
+-keep class com.p2pnet.android.MainActivity { *; }
+-keep class com.p2pnet.android.P2pVpnService { *; }
+
 # Add project specific ProGuard rules here.
 # You can control the set of applied configuration files using the
 # proguardFiles setting in build.gradle.
