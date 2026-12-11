@@ -15,11 +15,12 @@ use p2p_net_gui_core::app::{self, AppService};
 use p2p_net_gui_core::data_dir::RealDataDirFs;
 use p2p_net_gui_core::engine::CloseAction;
 use p2p_net_gui_core::gui_log::GuiLog;
+use p2p_net_gui_core::runtime::{GuiRuntime, RuntimeEvents};
 use p2p_net_gui_core::settings::system_settings;
 use serde::Serialize;
 use tauri::{Emitter, Manager, WindowEvent};
 
-use crate::engine_runtime::EngineRuntime;
+use crate::engine_runtime::{EngineRuntime, TauriEvents};
 
 /// Payload of `close-confirm-requested`; the frontend renders the dialog.
 #[derive(Clone, Serialize)]
@@ -51,7 +52,7 @@ fn close_confirm(action: CloseAction) -> Option<CloseConfirm> {
 }
 
 /// Build the engine runtime from the executable location.
-fn build_runtime() -> Arc<EngineRuntime> {
+fn build_runtime(events: Arc<dyn RuntimeEvents>) -> Arc<dyn GuiRuntime> {
     let executable = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
     let install = app::install_dir_for_executable(&executable);
     let service = AppService::for_executable(
@@ -61,7 +62,12 @@ fn build_runtime() -> Arc<EngineRuntime> {
         env!("CARGO_PKG_VERSION"),
     );
     let log = GuiLog::open(&install.join("logs")).ok();
-    Arc::new(EngineRuntime::system(Arc::new(service), log, executable))
+    Arc::new(EngineRuntime::system(
+        Arc::new(service),
+        log,
+        executable,
+        events,
+    ))
 }
 
 /// Run the GUI.
@@ -78,7 +84,13 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
-        .manage(commands::AppState::new(build_runtime()))
+        .setup(|app| {
+            // The runtime pushes engine events through the Tauri sink; the
+            // command layer only sees `Arc<dyn GuiRuntime>` (ticket 065).
+            let events: Arc<dyn RuntimeEvents> = Arc::new(TauriEvents::new(app.handle().clone()));
+            app.manage(commands::AppState::new(build_runtime(events)));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_state,
             commands::validate_data_dir,

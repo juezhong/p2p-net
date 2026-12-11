@@ -14,23 +14,21 @@ use p2p_net_gui_core::app::{AppSnapshot, DataDirCheck, Diagnostics, JoinOutcome}
 use p2p_net_gui_core::diagnostics::ExportReport;
 use p2p_net_gui_core::engine::{EnginePhase, EngineView};
 use p2p_net_gui_core::pairing::{
-    is_retryable_reply_error, parse_reserve_mode, validate_receipt_for_reservation, PairingBackend,
-    PairingService,
+    is_retryable_reply_error, parse_reserve_mode, validate_receipt_for_reservation, PairingService,
 };
+use p2p_net_gui_core::runtime::GuiRuntime;
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
-use crate::engine_runtime::EngineRuntime;
-
 /// Managed application state shared by commands and the close handler.
 pub struct AppState {
-    engine: Arc<EngineRuntime>,
+    engine: Arc<dyn GuiRuntime>,
     wizard_dirty: AtomicBool,
 }
 
 impl AppState {
     /// Wrap the engine runtime (which owns the configuration service).
-    pub fn new(engine: Arc<EngineRuntime>) -> Self {
+    pub fn new(engine: Arc<dyn GuiRuntime>) -> Self {
         Self {
             engine,
             wizard_dirty: AtomicBool::new(false),
@@ -48,7 +46,7 @@ impl AppState {
     }
 
     /// Shared engine runtime.
-    pub fn engine(&self) -> &Arc<EngineRuntime> {
+    pub fn engine(&self) -> &Arc<dyn GuiRuntime> {
         &self.engine
     }
 }
@@ -97,8 +95,7 @@ fn parse_peer(peer: &str) -> Result<VirtualIp, UiError> {
 }
 
 fn pairing(state: &AppState) -> PairingService {
-    let runtime: Arc<EngineRuntime> = Arc::clone(state.engine());
-    let backend: Arc<dyn PairingBackend> = runtime;
+    let backend = Arc::clone(state.engine()).pairing_backend();
     PairingService::new(backend)
 }
 
@@ -108,13 +105,12 @@ async fn local_virtual_ip(state: &AppState) -> Result<VirtualIp, UiError> {
 }
 
 async fn finish_pairing(
-    app: &AppHandle,
     state: &AppState,
     result: Result<CommandResult, UiError>,
 ) -> Result<PairingCommandResponse, UiError> {
     let result = result?;
     let retryable = result.error.as_ref().is_some_and(is_retryable_reply_error);
-    let view = match state.engine().refresh_view(app).await {
+    let view = match state.engine().refresh_view().await {
         Ok(view) => view,
         Err(_) if result.error.is_some() => state.engine().view(),
         Err(error) => return Err(error),
@@ -249,11 +245,8 @@ pub async fn get_diagnostics(state: State<'_, AppState>) -> Result<Diagnostics, 
 
 /// Reconcile a rebuilt WebView with the live engine (`snapshot + event_seq`).
 #[tauri::command(rename_all = "snake_case")]
-pub async fn recover_session(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<EngineView, UiError> {
-    state.engine().recover_session(&app).await
+pub async fn recover_session(state: State<'_, AppState>) -> Result<EngineView, UiError> {
+    state.engine().recover_session().await
 }
 
 /// Export the redacted diagnostics ZIP to an absolute user-selected path.
@@ -287,29 +280,20 @@ pub async fn clear_reservations(state: State<'_, AppState>) -> Result<AppSnapsho
 
 /// Start the engine: pre-UAC preflight → UAC → hello → running.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn start_network(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<EngineView, UiError> {
-    state.engine().start(app).await
+pub async fn start_network(state: State<'_, AppState>) -> Result<EngineView, UiError> {
+    state.engine().start().await
 }
 
 /// Stop the engine: `stop` frame, then wait up to 15 s for process exit.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn stop_network(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<EngineView, UiError> {
-    state.engine().stop(&app).await
+pub async fn stop_network(state: State<'_, AppState>) -> Result<EngineView, UiError> {
+    state.engine().stop().await
 }
 
 /// Drop a UAC-cancelled or engine-error notice and return to "已配置".
 #[tauri::command(rename_all = "snake_case")]
-pub async fn dismiss_engine_notice(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<EngineView, UiError> {
-    Ok(state.engine().dismiss_notice(&app))
+pub async fn dismiss_engine_notice(state: State<'_, AppState>) -> Result<EngineView, UiError> {
+    Ok(state.engine().dismiss_notice())
 }
 
 /// Track unsubmitted wizard input for the close handler.
@@ -320,11 +304,8 @@ pub fn set_wizard_dirty(state: State<'_, AppState>, dirty: bool) {
 
 /// Re-query engine status after an event that changed peers or reservations.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn refresh_engine_status(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<EngineView, UiError> {
-    state.engine().refresh_view(&app).await
+pub async fn refresh_engine_status(state: State<'_, AppState>) -> Result<EngineView, UiError> {
+    state.engine().refresh_view().await
 }
 
 /// Config-stage reservation for the inviter (`bare` or explicit `new`).
@@ -334,7 +315,6 @@ pub async fn refresh_engine_status(
 /// other node is refused with an actionable reason.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn reserve_member(
-    app: AppHandle,
     state: State<'_, AppState>,
     mode: String,
 ) -> Result<PairingCommandResponse, UiError> {
@@ -342,7 +322,7 @@ pub async fn reserve_member(
     match state.engine().phase() {
         EnginePhase::Running => {
             let result = pairing(state.inner()).reserve(mode).await;
-            finish_pairing(&app, state.inner(), result).await
+            finish_pairing(state.inner(), result).await
         }
         EnginePhase::Stopped => {
             let service = state.engine().service();
@@ -367,7 +347,6 @@ pub async fn reserve_member(
 /// Acknowledge a `p2pack1:` receipt for the explicitly selected reservation.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn ack_member_receipt(
-    app: AppHandle,
     state: State<'_, AppState>,
     receipt: String,
     reservation: String,
@@ -379,7 +358,7 @@ pub async fn ack_member_receipt(
             let result = pairing(state.inner())
                 .acknowledge(&receipt, expected, local_ip)
                 .await;
-            finish_pairing(&app, state.inner(), result).await
+            finish_pairing(state.inner(), result).await
         }
         EnginePhase::Stopped => {
             // The local gate verifies ownership before any file write; the
@@ -406,93 +385,86 @@ pub async fn ack_member_receipt(
 /// Generate a connection INVITE for an existing address (never allocates).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn create_member_invite(
-    app: AppHandle,
     state: State<'_, AppState>,
     peer: String,
 ) -> Result<PairingCommandResponse, UiError> {
     let peer = parse_peer(&peer)?;
     let result = pairing(state.inner()).create_invite(peer).await;
-    finish_pairing(&app, state.inner(), result).await
+    finish_pairing(state.inner(), result).await
 }
 
 /// Joiner: validate the INVITE against this node's address, then join and
 /// auto-confirm.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn join_member_invite(
-    app: AppHandle,
     state: State<'_, AppState>,
     invite: String,
 ) -> Result<PairingCommandResponse, UiError> {
     let local_ip = local_virtual_ip(state.inner()).await?;
     let result = pairing(state.inner()).join_invite(&invite, local_ip).await;
-    finish_pairing(&app, state.inner(), result).await
+    finish_pairing(state.inner(), result).await
 }
 
 /// Inviter: submit the REPLY, then auto-confirm the comparison code.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn submit_member_reply(
-    app: AppHandle,
     state: State<'_, AppState>,
     peer: String,
     reply: String,
 ) -> Result<PairingCommandResponse, UiError> {
     let peer = parse_peer(&peer)?;
     let result = pairing(state.inner()).submit_reply(peer, &reply).await;
-    finish_pairing(&app, state.inner(), result).await
+    finish_pairing(state.inner(), result).await
 }
 
 /// Cancel one in-progress pairing; the reservation is retained.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn cancel_member_pairing(
-    app: AppHandle,
     state: State<'_, AppState>,
     peer: String,
 ) -> Result<PairingCommandResponse, UiError> {
     let peer = parse_peer(&peer)?;
     let result = pairing(state.inner()).cancel_pairing(peer).await;
-    finish_pairing(&app, state.inner(), result).await
+    finish_pairing(state.inner(), result).await
 }
 
 /// Explicitly release an owner reservation (lost-credential recovery). This is
 /// never implied by cancelling a pairing.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn cancel_member_reservation(
-    app: AppHandle,
     state: State<'_, AppState>,
     peer: String,
 ) -> Result<PairingCommandResponse, UiError> {
     let peer = parse_peer(&peer)?;
     let result = pairing(state.inner()).cancel_reservation(peer).await;
-    finish_pairing(&app, state.inner(), result).await
+    finish_pairing(state.inner(), result).await
 }
 
 /// Close exactly one peer session (row-level, already confirmed in the UI).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn disconnect_peer(
-    app: AppHandle,
     state: State<'_, AppState>,
     peer: String,
 ) -> Result<PairingCommandResponse, UiError> {
     let peer = parse_peer(&peer)?;
     let result = pairing(state.inner()).disconnect(peer).await;
-    finish_pairing(&app, state.inner(), result).await
+    finish_pairing(state.inner(), result).await
 }
 
 /// Close every peer session, keeping the engine and TUN alive.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn disconnect_all_peers(
-    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PairingCommandResponse, UiError> {
     let result = pairing(state.inner()).disconnect_all().await;
-    finish_pairing(&app, state.inner(), result).await
+    finish_pairing(state.inner(), result).await
 }
 
 /// User confirmed closing: stop a live engine, then exit.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn confirm_close(app: AppHandle, state: State<'_, AppState>) -> Result<(), UiError> {
     state.set_wizard_dirty(false);
-    state.engine().stop_for_close(&app).await;
+    state.engine().stop_for_close().await;
     app.exit(0);
     Ok(())
 }
@@ -505,7 +477,7 @@ pub fn quit_app(app: AppHandle, state: State<'_, AppState>) {
         state.set_wizard_dirty(false);
         let engine = Arc::clone(state.engine());
         tauri::async_runtime::spawn(async move {
-            engine.stop_for_close(&app).await;
+            engine.stop_for_close().await;
             app.exit(0);
         });
         return;
@@ -516,14 +488,27 @@ pub fn quit_app(app: AppHandle, state: State<'_, AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use net_core::embedded::{Seq, SequencedEvent};
     use p2p_net_gui_core::app::AppService;
     use p2p_net_gui_core::data_dir::RealDataDirFs;
-    use p2p_net_gui_core::engine::{EngineLauncher, LaunchContext, LaunchOutcome};
+    use p2p_net_gui_core::engine::{EngineLauncher, EngineView, LaunchContext, LaunchOutcome};
     use p2p_net_gui_core::ipc_client::{BoxPipe, PipeConnector};
     use p2p_net_gui_core::platform::RandomSource;
+    use p2p_net_gui_core::runtime::RuntimeEvents;
     use p2p_net_gui_core::settings::system_settings;
     use std::io;
     use std::path::PathBuf;
+
+    use crate::engine_runtime::EngineRuntime;
+
+    struct NoopEvents;
+
+    impl RuntimeEvents for NoopEvents {
+        fn engine_changed(&self, _view: &EngineView) {}
+        fn engine_event(&self, _event: &SequencedEvent) {}
+        fn engine_gap(&self, _expected: Seq, _got: Seq) {}
+        fn engine_instance_changed(&self, _instance_id: &str, _event_seq: Seq) {}
+    }
 
     struct NoopLauncher;
 
@@ -601,6 +586,7 @@ mod tests {
             Arc::new(NoopFs),
             Arc::new(NoopConnector),
             Arc::new(NoopRandom),
+            Arc::new(NoopEvents),
         ))
     }
 

@@ -12,6 +12,7 @@ pub mod gui_log;
 pub mod ipc_client;
 pub mod pairing;
 pub mod platform;
+pub mod runtime;
 pub mod settings;
 
 #[cfg(test)]
