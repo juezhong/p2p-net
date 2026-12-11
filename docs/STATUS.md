@@ -1,6 +1,15 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 Linux CLI 已发布；v0.2 Windows GUI 已实现并随 `v0.2.0` 发布（Windows 10/11 x64 安装包 + Linux v0.1.0 资产同一 Release）。维护者于 2026-12-07 确认 Windows 10/11 均可正常使用；此前各轮真机证据与限制记录保留在下方，供追溯。Android v0.3 计划中。更新时间：**2026-12-07**。
+> 本文件是版本状态的权威记录：v0.1 Linux CLI 已发布；v0.2 Windows GUI 已实现并随 `v0.2.0` 发布（Windows 10/11 x64 安装包 + Linux v0.1.0 资产同一 Release）。维护者于 2026-12-07 确认 Windows 10/11 均可正常使用；此前各轮真机证据与限制记录保留在下方，供追溯。Android v0.3 首个 RC `v0.3.0-rc.1` 已发布，**未通过真机验收**。更新时间：**2026-12-11**。
+
+## 2026-12-11：Android v0.3 首个 RC（`v0.3.0-rc.1`，未验收）
+
+- 发布：预发布 <https://github.com/juezhong/p2p-net/releases/tag/v0.3.0-rc.1>（tag `v0.3.0-rc.1`，commit `bbacb12`）。
+- 资产：`p2p-net-v0.3.0-rc.1-android-arm64.apk`（SHA256 `b0f1bf8f98e68899292ade32129f8823a4579aa48f18e8d26118c660ddeed570`）、Linux `v0.1.0` gnu/musl、合并 `SHA256SUMS`。
+- 构建：Android CI run `48794346540`（commit `eb043a3`）与 Release run `48795958676` 通过；JDK 17、SDK `37.0`、Build-Tools `37.0.0`、NDK `29.0.13846066`，只构建 `aarch64-linux-android`；`zipalign -P 16`、每个 `.so` 16 KiB 对齐、`apksigner verify` 通过。
+- **签名**：本 RC 使用 CI 调试签名；release keystore 尚未写入 GitHub Secrets。正式 `v0.3.0` 发布前必须补齐，并因签名不同告知用户先卸载 RC。
+- 代码状态：065 已关闭；066–075 已实现，等待 SPEC §19.11 Android 17 真机验收；076/077 未开始。RC tag 之后分支上还有 GUI 日志小改动，正式版会包含。
+- **未验证**：SPEC §19.11 全部真机项（安装/升级/卸载、创建/加入、与 Linux/Windows 双向 ping/TCP/UDP、MTU、路由/DNS、权限、后台与任务划掉、网络切换、通知、诊断、16 KiB、无 root）；Android 14–16 不宣称。
 
 ## 2026-12-07：`v0.2.0` 发布
 
