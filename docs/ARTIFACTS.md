@@ -39,6 +39,17 @@ CI 任务 `windows-nsis` 做 bundle、布局、静默安装/卸载与 SHA256 smo
 v0.2 **未签名**：发布说明写明 SmartScreen 会显示“未知发布者”，并提供
 `SHA256SUMS` 校验命令；不把未签名产物描述为受信任发布者。
 
+### 1.2 v0.3 Android（待真机验收）
+
+Android v0.3 只发布 **arm64-v8a APK**（不发 AAB、不发 `x86_64`、不做模拟器）：
+
+- 资产名：`p2p-net-v<semver>-android-arm64.apk` + `SHA256SUMS`；
+- `applicationId = com.p2pnet.android`、`versionCode = 1`、`minSdk 26`、`compileSdk/targetSdk 37`；
+- 构建入口 `.github/workflows/android.yml`：JDK 17、Android SDK `platforms;android-37.0`、Build-Tools `37.0.0`、NDK `29.0.13846066`，只构建 `aarch64-linux-android`；
+- 构建后检查 `zipalign -c -P 16`、每个 `.so` 的 `llvm-readelf` LOAD 对齐 ≥ 2^14、`apksigner verify`；
+- 发布签名用 CI 托管的 release key（`ANDROID_KEYSTORE_BASE64` 等 secrets）；仓库只提交公开证书与指纹；
+- 在 SPEC §19.11 真机验收通过前，tag 只用于 RC 预发布，不宣称可用。
+
 ## 2. 命名格式
 
 ```
