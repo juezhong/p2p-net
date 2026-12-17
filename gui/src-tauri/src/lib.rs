@@ -83,27 +83,34 @@ fn build_runtime(events: Arc<dyn RuntimeEvents>) -> Arc<dyn GuiRuntime> {
 
 /// Build the Android shell runtime: configuration only until ticket 069.
 ///
-/// The app-private files directory is fixed (SPEC §19.6), so the
-/// data-directory page never appears and the existing wizard persists the same
+/// The app-private `filesDir` is fixed (SPEC §19.6), so the data-directory
+/// page never appears and the existing wizard persists the same
 /// `config.toml`/`reservations.toml` schema as Linux and Windows.
 #[cfg(target_os = "android")]
 fn build_android_runtime(app: &tauri::App, events: Arc<dyn RuntimeEvents>) -> Arc<dyn GuiRuntime> {
     use net_core::embedded::FileConfigApi;
     use p2p_net_gui_core::settings::FilesSettings;
 
+    // Tauri's Android `app_local_data_dir` resolves to `Context.getDataDir()`
+    // (`/data/user/0/<package>`), not `Context.getFilesDir()`. The VpnService
+    // passes `filesDir` to the engine, so both sides must use `<dataDir>/files`.
     let data_dir = app
         .path()
         .app_local_data_dir()
+        .map(|dir| dir.join("files"))
         .unwrap_or_else(|_| PathBuf::from("."));
     let _ = std::fs::create_dir_all(&data_dir);
-    let service = Arc::new(AppService::new(
-        Arc::new(FilesSettings::new(data_dir.clone())),
-        Arc::new(RealDataDirFs),
-        Arc::new(FileConfigApi::new()),
-        data_dir.clone(),
-        data_dir.join("logs"),
-        env!("CARGO_PKG_VERSION"),
-    ));
+    let service = Arc::new(
+        AppService::new(
+            Arc::new(FilesSettings::new(data_dir.clone())),
+            Arc::new(RealDataDirFs),
+            Arc::new(FileConfigApi::new()),
+            data_dir.clone(),
+            data_dir.join("logs"),
+            env!("CARGO_PKG_VERSION"),
+        )
+        .with_fixed_data_dir(data_dir.clone()),
+    );
     let log = GuiLog::open(&data_dir.join("logs")).ok();
     let runtime = match android::runtime_handle() {
         Some(runtime) => runtime,
@@ -211,9 +218,14 @@ pub fn run() {
         .expect("error while building the p2p-net GUI")
         .run(|_handle, event| {
             // The foreground service outlives the Activity: swiping the task
-            // away must not tear down the tunnel (SPEC §19.4).
+            // away must not tear down the tunnel (SPEC §19.4). Programmatic
+            // exits (`app.exit`, `code: Some`) are allowed through so the
+            // in-app "退出" action finishes the Activity.
             #[cfg(target_os = "android")]
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
                 api.prevent_exit();
             }
             #[cfg(not(target_os = "android"))]

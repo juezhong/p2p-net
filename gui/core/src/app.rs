@@ -177,6 +177,9 @@ pub struct AppService {
     default_data_dir: PathBuf,
     log_dir: PathBuf,
     version: String,
+    /// Fixed data directory that bypasses selection and validation (Android,
+    /// SPEC §19.6).
+    fixed_data_dir: Option<PathBuf>,
 }
 
 impl AppService {
@@ -196,7 +199,20 @@ impl AppService {
             default_data_dir,
             log_dir,
             version: version.into(),
+            fixed_data_dir: None,
         }
+    }
+
+    /// Pin the data directory to an app-private location (SPEC §19.6).
+    ///
+    /// Android apps own their sandbox directory and cannot present a directory
+    /// picker, so the pointer/validation flow does not apply: the path is an
+    /// Android sandbox path that desktop validation rules (symlink ancestors,
+    /// restricted parents) may reject. The directory is still the same
+    /// `config.toml`/`reservations.toml` layout.
+    pub fn with_fixed_data_dir(mut self, dir: PathBuf) -> Self {
+        self.fixed_data_dir = Some(dir);
+        self
     }
 
     /// Build from the executable location: `<install>\data` and
@@ -284,6 +300,14 @@ impl AppService {
 
     /// Validate, then persist `HKCU\Software\p2p-net\DataDir`.
     pub fn confirm_data_dir(&self, raw: &str) -> Result<AppSnapshot, UiError> {
+        if self.fixed_data_dir.is_some() {
+            return Err(UiError::new(
+                "data_dir.fixed",
+                "config",
+                "数据目录由应用固定管理，不能修改",
+                None,
+            ));
+        }
         let path = validate_data_dir(raw, self.fs.as_ref()).map_err(|error| error.ui())?;
         self.settings.write_data_dir(&path).map_err(|error| {
             settings_error("settings.write_failed", "无法保存数据目录设置", error)
@@ -542,6 +566,9 @@ impl AppService {
     }
 
     fn resolve_data_dir(&self) -> DataDirStatus {
+        if let Some(dir) = &self.fixed_data_dir {
+            return DataDirStatus::Ready(dir.clone());
+        }
         match self.settings.read_data_dir() {
             Ok(Some(path)) => match validate_data_dir(&path.to_string_lossy(), self.fs.as_ref()) {
                 Ok(valid) => DataDirStatus::Ready(valid),
@@ -1025,6 +1052,42 @@ mod tests {
             .expect_err("write failure");
         assert_eq!(error.code, "settings.write_failed");
         assert_eq!(settings.data_dir(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fixed_data_dir_skips_selection_and_validation() {
+        let root = temp_root("fixed-dir");
+        // This path does not exist yet: the desktop validator would create it
+        // (and fail if it could not). A fixed directory is used as-is.
+        let fixed = root.join("files");
+        let service = AppService::new(
+            Arc::new(FakeSettings::new()),
+            Arc::new(RealDataDirFs),
+            Arc::new(FileConfigApi::new()),
+            fixed.clone(),
+            fixed.join("logs"),
+            "0.3.0-test",
+        )
+        .with_fixed_data_dir(fixed.clone());
+
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.phase, PHASE_UNCONFIGURED);
+        assert_eq!(
+            snapshot.data_dir,
+            Some(fixed.to_string_lossy().into_owned())
+        );
+        assert_eq!(snapshot.default_data_dir, snapshot.data_dir.unwrap());
+        assert!(snapshot.data_dir_error.is_none());
+        assert!(
+            !fixed.exists(),
+            "fixed data dir is not validated or created"
+        );
+
+        let error = service
+            .confirm_data_dir(fixed.to_str().expect("UTF-8"))
+            .expect_err("fixed data dir cannot be changed");
+        assert_eq!(error.code, "data_dir.fixed");
         let _ = std::fs::remove_dir_all(&root);
     }
 

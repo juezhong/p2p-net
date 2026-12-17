@@ -1,6 +1,13 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 Linux CLI 已发布；v0.2 Windows GUI 已实现并随 `v0.2.0` 发布（Windows 10/11 x64 安装包 + Linux v0.1.0 资产同一 Release）。维护者于 2026-12-07 确认 Windows 10/11 均可正常使用；此前各轮真机证据与限制记录保留在下方，供追溯。Android v0.3 首个 RC `v0.3.0-rc.1` 已发布，**未通过真机验收**。更新时间：**2026-12-11**。
+> 本文件是版本状态的权威记录：v0.1 Linux CLI 已发布；v0.2 Windows GUI 已实现并随 `v0.2.0` 发布（Windows 10/11 x64 安装包 + Linux v0.1.0 资产同一 Release）。维护者于 2026-12-07 确认 Windows 10/11 均可正常使用；此前各轮真机证据与限制记录保留在下方，供追溯。Android v0.3 首个 RC `v0.3.0-rc.1` 已发布，**未通过真机验收**。更新时间：**2026-12-17**。
+
+## 2026-12-17：修复 Android RC 数据目录页与退出无响应
+
+- 真机反馈（`v0.3.0-rc.1`）：首次打开进入“选择数据目录”页，默认路径显示为 `/data/user/0/<package>`；“浏览…”操作失败；“退出”无响应。
+- 根因：Android 运行时把 Tauri `app_local_data_dir()`（`Context.getDataDir()`，即 `/data/user/0/<package>`）当作桌面版可校验收据走 `validate_data_dir` 与数据目录选择流程，既不是 SPEC §19.6 要求的 `filesDir`，也与 `P2pVpnService` 传给引擎的 `filesDir` 不一致；浏览走 `tauri-plugin-dialog` 的目录选择在 Android 上不支持；`RunEvent::ExitRequested` 对 Android 无条件 `prevent_exit()`，拦截了 `quit_app`/`confirm_close` 的 `app.exit(0)`。
+- 修复：`AppService` 新增 `with_fixed_data_dir`，固定目录跳过选择/校验；Android 运行时改用 `<app_local_data_dir>/files`（即 `filesDir`，SPEC §19.6）并固定之，禁止修改；Android 仅对 `ExitRequested { code: None }`（任务划掉等）调用 `prevent_exit()`，程序化 `app.exit` 正常结束 Activity。数据位于 App 私有目录，卸载时由系统自动清空。
+- 测试：`p2p-net-gui-core` 97 项（新增固定目录跳过校验用例）、前端 vitest 77 项与 `npm run build` 通过；本机未构建 Android APK（仅在 CI 构建），真机复测待用户执行。
 
 ## 2026-12-11：Android v0.3 首个 RC（`v0.3.0-rc.1`，未验收）
 
