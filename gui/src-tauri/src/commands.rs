@@ -14,8 +14,7 @@ use p2p_net_gui_core::app::{AppSnapshot, DataDirCheck, Diagnostics, JoinOutcome}
 use p2p_net_gui_core::diagnostics::ExportReport;
 use p2p_net_gui_core::engine::{EnginePhase, EngineView};
 use p2p_net_gui_core::pairing::{
-    is_retryable_reply_error, parse_reserve_mode, validate_receipt_for_reservation, PairingBackend,
-    PairingService,
+    is_retryable_reply_error, parse_reserve_mode, validate_receipt_for_reservation, PairingService,
 };
 use serde::Serialize;
 use tauri::{AppHandle, State};
@@ -97,9 +96,7 @@ fn parse_peer(peer: &str) -> Result<VirtualIp, UiError> {
 }
 
 fn pairing(state: &AppState) -> PairingService {
-    let runtime: Arc<EngineRuntime> = Arc::clone(state.engine());
-    let backend: Arc<dyn PairingBackend> = runtime;
-    PairingService::new(backend)
+    state.engine().pairing_service()
 }
 
 async fn local_virtual_ip(state: &AppState) -> Result<VirtualIp, UiError> {

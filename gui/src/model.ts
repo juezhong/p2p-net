@@ -274,6 +274,7 @@ export interface Model {
   oneTimeReply: string | null;
   /** Address the current pairing belongs to. */
   pairingPeer: string | null;
+  lastDeliveredSeq: string | null;
   /** Why a one-time text can no longer be shown, if it was lost. */
   lostReason: string | null;
   /** Step whose one-time text was lost; controls honest recovery actions. */
@@ -327,6 +328,7 @@ export function initialModel(): Model {
     oneTimeInvite: null,
     oneTimeReply: null,
     pairingPeer: null,
+    lastDeliveredSeq: null,
     lostReason: null,
     lostFromStep: null,
     lostRecovery: null,
@@ -346,6 +348,7 @@ export function hydrate(snapshot: AppSnapshot): Model {
   return {
     ...initialModel(),
     snapshot,
+    lastDeliveredSeq: snapshot.engine.event_seq,
     loading: false,
     screen: screenForSnapshot(snapshot),
     dataDirInput: snapshot.data_dir ?? snapshot.default_data_dir,
@@ -389,6 +392,11 @@ export function applyEngineView(model: Model, engine: EngineView): Model {
   if (!model.snapshot) {
     return model;
   }
+  const current = model.snapshot.engine;
+  if (current.instance_id === engine.instance_id && current.phase === engine.phase &&
+      current.event_seq && engine.event_seq && BigInt(current.event_seq) > BigInt(engine.event_seq)) {
+    return model;
+  }
   const snapshot = { ...model.snapshot, engine };
   const engineOwned = [
     "configured",
@@ -402,6 +410,8 @@ export function applyEngineView(model: Model, engine: EngineView): Model {
     ...model,
     snapshot,
     diagnostics: updatedDiagnostics(model.diagnostics, engine),
+    lastDeliveredSeq: engine.instance_id === model.snapshot.engine.instance_id
+      ? model.lastDeliveredSeq : engine.event_seq,
     screen: engineOwned ? screenForSnapshot(snapshot) : model.screen,
   };
 }
@@ -620,8 +630,8 @@ export function enterJoinCredential(
 }
 
 /** Wait for the engine to generate the connection INVITE. */
-export function awaitInvite(model: Model): Model {
-  return { ...model, screen: { kind: "add-member", step: "await-invite" } };
+export function awaitInvite(model: Model, peer = model.pairingPeer): Model {
+  return { ...model, pairingPeer: peer, screen: { kind: "add-member", step: "await-invite" } };
 }
 
 /** The engine returned a one-time connection INVITE. */
@@ -842,12 +852,13 @@ export function recoverAfterReload(model: Model, reason: string): Model {
     return model;
   }
   const peers = model.snapshot.engine.status?.peers ?? [];
-  const pairing = peers.find(
+  const active = peers.filter(
     (row) => row.state === "pairing" || row.state === "connecting",
   );
-  if (!pairing) {
+  if (active.length !== 1) {
     return model;
   }
+  const [pairing] = active;
   const rows = reservationCandidates(model);
   const owner = rows.find((row) => row.assigned === pairing.ip);
   let recovery: LostRecovery;
@@ -881,6 +892,7 @@ export function pairingConnected(model: Model, peer: string): Model {
 
 /** Payload of `engine-event`. */
 export interface EngineEventPayload {
+  instance_id?: string;
   seq: string;
   event: unknown;
 }
@@ -894,7 +906,15 @@ export function applyEngineEvent(
   model: Model,
   payload: EngineEventPayload,
 ): Model {
-  let next = setEngineEventSeq(model, payload.seq);
+  const engine = model.snapshot?.engine;
+  if ((payload.instance_id !== undefined && payload.instance_id !== engine?.instance_id) ||
+      (model.lastDeliveredSeq && BigInt(payload.seq) <= BigInt(model.lastDeliveredSeq))) {
+    return model;
+  }
+  let next: Model = { ...model, lastDeliveredSeq: payload.seq };
+  if (!engine?.event_seq || BigInt(payload.seq) > BigInt(engine.event_seq)) {
+    next = setEngineEventSeq(next, payload.seq);
+  }
   const event = payload.event;
   if (!event || typeof event !== "object") {
     return next;
@@ -926,6 +946,7 @@ export function applyEngineEvent(
     };
     if (
       next.screen.kind === "add-member" &&
+      (!next.pairingPeer || next.pairingPeer === prompt.peer) &&
       typeof prompt.peer === "string" &&
       typeof prompt.text === "string"
     ) {
@@ -941,6 +962,10 @@ export function applyEngineEvent(
     const state = record.PeerState as { peer?: unknown; state?: unknown };
     if (typeof state.peer === "string" && state.state === "connected") {
       next = pairingConnected(next, state.peer);
+    } else if (state.state === "failed" && state.peer === next.pairingPeer &&
+        next.screen.kind === "add-member" &&
+        ["await-reply", "reply", "await-confirmation"].includes(next.screen.step)) {
+      next = setNotice(finishAddMember(next), `与 ${state.peer} 连接失败，可重新配对。`);
     }
   }
   return next;
@@ -1602,6 +1627,9 @@ export function secondaryActions(model: Model): Action[] {
       }
       if (step === "manual") {
         return [action("back-to-method", "返回上一步", enabled, null), cancel];
+      }
+      if (step === "await-reply" || step === "await-confirmation") {
+        return [action("finish-add-member", "返回主控台", enabled, null), cancel];
       }
       return [cancel];
     }

@@ -493,6 +493,7 @@ impl ActorHandle {
             Arc::new(SdkPairingBackend),
             hostname,
             config_store,
+            true,
         )
     }
 
@@ -514,6 +515,7 @@ impl ActorHandle {
             backend,
             hostname,
             None,
+            false,
         )
     }
 
@@ -529,6 +531,7 @@ impl ActorHandle {
         backend: Arc<dyn PairingBackend>,
         hostname: Option<String>,
         config_store: Option<Arc<dyn ConfigStore>>,
+        embedded: bool,
     ) -> Self {
         let (commands, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (feedback_tx, feedback_rx) = mpsc::unbounded_channel();
@@ -578,6 +581,7 @@ impl ActorHandle {
             data_plane.remember_address(peer);
         }
         let actor = Actor {
+            embedded,
             config,
             hostname: hostname.and_then(|name| crate::sys::sanitize_display_name(&name)),
             config_path,
@@ -808,6 +812,7 @@ struct PeerRecord {
     state: SessionState,
     pairing_id: u64,
     pairing: Option<Box<dyn PairingFlow>>,
+    reply_accepted: bool,
     job: Option<JoinHandle<()>>,
     /// When this peer's pairing flow started, for `duration_ms` audit logs.
     started_at: Option<Instant>,
@@ -831,6 +836,7 @@ impl PeerRecord {
             state: SessionState::Idle,
             pairing_id: 0,
             pairing: None,
+            reply_accepted: false,
             job: None,
             started_at: None,
             pending: None,
@@ -901,6 +907,7 @@ impl SessionTable {
                 state: SessionState::Pairing,
                 pairing_id,
                 pairing: None,
+                reply_accepted: false,
                 job: None,
                 started_at: Some(Instant::now()),
                 pending: None,
@@ -1033,6 +1040,7 @@ impl ReservationSaveError {
 }
 
 struct Actor {
+    embedded: bool,
     config: NetworkConfig,
     /// This host's display name read once at startup (ticket 039).
     ///
@@ -2628,7 +2636,12 @@ impl Actor {
             reply,
             success_prefix,
         } = start;
-        let (pairing_id, previous) = match self.sessions.start_pairing(peer) {
+        let attempt = if self.embedded && self.sessions.state(peer) == SessionState::Pairing {
+            Err(PairingError::NotReady("该成员正在配对，请先取消再重试".into()).into())
+        } else {
+            self.sessions.start_pairing(peer)
+        };
+        let (pairing_id, previous) = match attempt {
             Ok(started) => started,
             Err(error) => {
                 // Ticket 037: a command that already reported a config-stage
@@ -2737,7 +2750,11 @@ impl Actor {
         let Some(pairing) = record.pairing.as_mut() else {
             return Err(PairingError::NotReady("配对文本尚未生成".to_string()).into());
         };
+        if record.reply_accepted {
+            return Err(PairingError::NotReady("已接受该成员的应答".into()).into());
+        }
         let code = pairing.submit_reply(text)?;
+        record.reply_accepted = true;
         Ok(code)
     }
 
@@ -2819,14 +2836,19 @@ impl Actor {
         );
         record.abort_job();
         record.state = SessionState::Connecting;
-        if let Some(reply) = reply.take() {
-            record.pending = Some(reply);
-        }
         let pairing_id = record.pairing_id;
-        let _ = self.events.send(Event::PeerState {
+        let connecting = Event::PeerState {
             peer,
             state: SessionState::Connecting,
-        });
+        };
+        let _ = self.events.send(connecting.clone());
+        if let Some(reply) = reply.take() {
+            if self.embedded {
+                let _ = reply.send(CommandOutcome::success(vec![connecting]));
+            } else {
+                record.pending = Some(reply);
+            }
+        }
 
         let feedback = self.feedback_tx.clone();
         let job = tokio::spawn(async move {
@@ -3236,6 +3258,9 @@ impl Actor {
                             record.job = None;
                             record.commit = None;
                             record.resolve(CommandOutcome::failure(error.clone()));
+                        }
+                        if self.embedded && origin == PairingOrigin::Manual {
+                            self.peer_failures.insert(peer, error.clone());
                         }
                         if origin == PairingOrigin::Introduced {
                             let introducer =
@@ -5087,6 +5112,150 @@ level = "debug"
         remote.handle.shutdown().await;
     }
 
+    fn embedded_node(net: &Arc<MockNet>, config: NetworkConfig) -> TestNode {
+        let ip = config.virtual_ip;
+        let io = MockIo::new();
+        let (events, _) = broadcast::channel(256);
+        let plane = spawn_data_plane(
+            &config,
+            Box::new(io.clone()),
+            Arc::new(io.clone()),
+            events.clone(),
+        );
+        let handle = ActorHandle::spawn_inner_with_emitter(
+            config,
+            plane,
+            EventEmitter::sequenced(events, 256).0,
+            None,
+            None,
+            Arc::new(MockPairingBackend {
+                net: Arc::clone(net),
+            }),
+            None,
+            None,
+            true,
+        );
+        TestNode { handle, io, ip }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn embedded_confirmation_releases_commands_while_another_peer_is_connecting() {
+        let net = Arc::new(MockNet::default());
+        let node = embedded_node(&net, test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        let waiting = ip("10.77.0.2");
+        let remote = spawn_node(&net, test_config("10.77.0.3", &["10.77.0.1"]));
+        let _blocked = net.connect_pair(node.ip, waiting).await;
+        for action in [
+            PairAction::CreateInvite,
+            PairAction::SubmitReply {
+                reply: encode_pairing_text("reply", waiting),
+            },
+            PairAction::Confirm { accept: true },
+        ] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                node.handle.execute(Command::Pair {
+                    peer: waiting,
+                    action,
+                }),
+            )
+            .await
+            .expect("connecting must not hold the IPC command");
+            assert!(result.error.is_none(), "{:?}", result.error);
+        }
+        let invite = node
+            .handle
+            .execute(Command::Pair {
+                peer: remote.ip,
+                action: PairAction::CreateInvite,
+            })
+            .await;
+        assert_eq!(invite_peer(&invite), remote.ip);
+        assert!(node
+            .handle
+            .execute(Command::CancelPairing { peer: remote.ip })
+            .await
+            .error
+            .is_none());
+        manual_pair(&node, &remote).await;
+        assert!(node
+            .handle
+            .execute(Command::CancelPairing { peer: waiting })
+            .await
+            .error
+            .is_none());
+        wait_connected(&node, remote.ip).await;
+        node.handle.shutdown().await;
+        remote.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn embedded_crossed_invites_keep_the_original_attempt_until_cancelled() {
+        let net = Arc::new(MockNet::default());
+        let creator = embedded_node(&net, test_config("10.77.0.1", &["10.77.0.2"]));
+        let joiner = embedded_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+        let create = Command::Pair {
+            peer: joiner.ip,
+            action: PairAction::CreateInvite,
+        };
+        let (first, other) = tokio::join!(
+            creator.handle.execute(create.clone()),
+            joiner.handle.execute(Command::Pair {
+                peer: creator.ip,
+                action: PairAction::CreateInvite
+            })
+        );
+        let invite = extract_prompt(&first, "invite");
+        assert!(creator.handle.execute(create).await.error.is_some());
+        let crossed = creator
+            .handle
+            .execute(Command::Pair {
+                peer: joiner.ip,
+                action: PairAction::JoinInvite {
+                    invite: extract_prompt(&other, "invite"),
+                },
+            })
+            .await;
+        assert!(crossed.error.is_some());
+        assert!(joiner
+            .handle
+            .execute(Command::CancelPairing { peer: creator.ip })
+            .await
+            .error
+            .is_none());
+        let joined = joiner
+            .handle
+            .execute(Command::Pair {
+                peer: creator.ip,
+                action: PairAction::JoinInvite { invite },
+            })
+            .await;
+        let submit = Command::Pair {
+            peer: joiner.ip,
+            action: PairAction::SubmitReply {
+                reply: extract_prompt(&joined, "reply"),
+            },
+        };
+        assert!(creator.handle.execute(submit.clone()).await.error.is_none());
+        assert!(creator.handle.execute(submit.clone()).await.error.is_some());
+        let confirm = |peer| Command::Pair {
+            peer,
+            action: PairAction::Confirm { accept: true },
+        };
+        let (left, right) = tokio::join!(
+            creator.handle.execute(confirm(joiner.ip)),
+            joiner.handle.execute(confirm(creator.ip))
+        );
+        assert!(left.error.is_none() && right.error.is_none());
+        assert!(creator.handle.execute(submit).await.error.is_some());
+        for (node, peer) in [(&creator, joiner.ip), (&joiner, creator.ip)] {
+            wait_connected(node, peer).await;
+            assert_eq!(status_of(node).await.peers.len(), 1);
+        }
+        creator.handle.shutdown().await;
+        joiner.handle.shutdown().await;
+    }
+
     async fn hold_connection_success(
         actor: &mut Actor,
         peer: VirtualIp,
@@ -5137,6 +5306,45 @@ level = "debug"
             .unwrap();
         assert!(matches!(success, Feedback::Connected { result: Ok(_), .. }));
         (confirmed, success)
+    }
+
+    #[tokio::test]
+    async fn late_failure_cannot_fail_a_retry_or_another_peer() {
+        let waiting = ip("10.77.0.2");
+        let peer = ip("10.77.0.3");
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        actor.embedded = true;
+        let fail = |mut feedback: Feedback| {
+            let Feedback::Connected { result, .. } = &mut feedback else {
+                unreachable!()
+            };
+            *result = Err(TransportError::NoDirectPath.into());
+            feedback
+        };
+        let (_, blocked) = hold_connection_success(&mut actor, waiting).await;
+        let (_, late) = hold_connection_success(&mut actor, peer).await;
+        assert!(run_bare(&mut actor, Command::CancelPairing { peer })
+            .await
+            .error
+            .is_none());
+        let (_, retry) = hold_connection_success(&mut actor, peer).await;
+        actor.handle_feedback(fail(blocked)).await;
+        actor.handle_feedback(retry).await;
+        actor.handle_feedback(fail(late)).await;
+        let status = actor.status();
+        assert_eq!(status.peers.len(), 2);
+        assert_eq!(status.peers[0].state, SessionState::Failed);
+        assert_eq!(
+            status.peers[0].last_failure,
+            Some(TransportError::NoDirectPath.into())
+        );
+        assert_eq!(status.peers[1].state, SessionState::Connected);
+        assert!(status.peers[1].last_failure.is_none());
+        assert!(run_bare(&mut actor, Command::Disconnect { peer })
+            .await
+            .error
+            .is_none());
     }
 
     #[tokio::test]
@@ -7821,6 +8029,7 @@ level = "debug"
         let (_engine_tx, engine_events) = broadcast::channel(4);
         let (_fatal_tx, fatal) = tokio::sync::watch::channel(false);
         let actor = Actor {
+            embedded: false,
             config,
             hostname: None,
             config_path: None,

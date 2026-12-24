@@ -445,29 +445,21 @@ async fn join_invite_sends_join_then_confirms() {
 }
 
 #[tokio::test]
-async fn join_invite_failure_cancels_the_actor_session_but_keeps_the_reservation() {
+async fn rejected_join_does_not_cancel_an_existing_or_retried_attempt() {
     let local = ip("10.77.0.2");
     let invite = encode_invite_roster("sdk", ip("10.77.0.1"), &[ip("10.77.0.1"), local]);
-    let (service, backend) = service(vec![
-        Ok(error_result("pairing.rejected", "对端拒绝了配对")),
-        Ok(ok_result()),
-    ]);
+    let (service, backend) = service(vec![Ok(error_result("pairing.not_ready", "配对尚未就绪"))]);
     let result = service.join_invite(&invite, local).await.unwrap();
     assert!(result.error.is_some());
     assert_eq!(
         backend.commands(),
-        vec![
-            Command::Pair {
-                peer: ip("10.77.0.1"),
-                action: PairAction::JoinInvite {
-                    invite: invite.clone()
-                },
+        vec![Command::Pair {
+            peer: ip("10.77.0.1"),
+            action: PairAction::JoinInvite {
+                invite: invite.clone()
             },
-            Command::CancelPairing {
-                peer: ip("10.77.0.1"),
-            },
-        ],
-        "cancel pairing only; ReserveCancel is never sent"
+        },],
+        "a rejected command owns no attempt to cancel"
     );
 }
 

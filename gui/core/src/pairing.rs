@@ -492,11 +492,7 @@ impl PairingService {
                 },
             })
             .await?;
-        if let Some(error) = result.error.take() {
-            // A failed join must not leave an actor pairing session behind.
-            // The address reservation itself stays.
-            let _ = self.backend.request(Command::CancelPairing { peer }).await;
-            result.error = Some(error);
+        if result.error.is_some() {
             return Ok(result);
         }
         if let Err(error) = self.confirm(peer).await {

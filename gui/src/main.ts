@@ -1017,14 +1017,32 @@ function applyPairingResponse(
     snapshot?: AppSnapshot | null;
   },
 ): Model {
+  if (!response.offline && response.view.instance_id !== model.snapshot?.engine.instance_id) {
+    return model;
+  }
   let next = response.snapshot
     ? { ...model, snapshot: response.snapshot }
     : model;
   next = applyEngineView(next, response.view);
+  if (next === model) return model;
   if (response.error) {
     next = setError(next, response.error);
   }
   return next;
+}
+
+async function cancelLostAttempt(peer: string): Promise<boolean> {
+  const engine = model.snapshot?.engine;
+  const status = engine?.status;
+  if (!status?.peers.some((row) => row.ip === peer && row.actions.includes("cancel_pairing")) &&
+      !status?.reservations.some((row) => row.assigned === peer &&
+        (row.session === "pairing" || row.session === "connecting"))) {
+    return true;
+  }
+  const cancelled = await api.cancelMemberPairing(peer);
+  if (engine?.instance_id !== model.snapshot?.engine.instance_id) return false;
+  model = applyPairingResponse(model, cancelled);
+  return !cancelled.error;
 }
 
 async function handleAction(id: string, element: HTMLElement): Promise<void> {
@@ -1250,8 +1268,9 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       if (!peer) {
         break;
       }
-      model = awaitInvite(clearLostState(model));
       await withBusy(async () => {
+        if (id === "regenerate-invite" && !(await cancelLostAttempt(peer))) return;
+        model = awaitInvite(clearLostState(model), peer);
         const response = await api.createMemberInvite(peer);
         model = applyPairingResponse(model, response);
         if (
@@ -1268,13 +1287,16 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       break;
     }
     case "re-paste-invite":
-      model = {
-        ...clearLostState(model),
-        screen: { kind: "add-member", step: "paste-invite" },
-        inviteInput: "",
-        error: null,
-      };
-      render();
+      await withBusy(async () => {
+        if (model.pairingPeer && !(await cancelLostAttempt(model.pairingPeer))) return;
+        model = {
+          ...clearLostState(model),
+          screen: { kind: "add-member", step: "paste-invite" },
+          pairingPeer: null,
+          inviteInput: "",
+          error: null,
+        };
+      });
       break;
     case "re-paste-receipt":
       model = {
@@ -1316,7 +1338,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       if (!reservation) {
         break;
       }
-      model = awaitInvite(model);
+      model = awaitInvite(model, reservation);
       await withBusy(async () => {
         const response = await api.ackMemberReceipt(
           model.receiptInput,
@@ -1389,6 +1411,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         if (peer) {
           const response = await api.cancelMemberPairing(peer);
           model = applyPairingResponse(model, response);
+          if (response.error) return;
         }
         model = cancelAddMember(model);
       });
@@ -1408,7 +1431,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       break;
     case "create-manual-invite": {
       const peer = model.manualPeer.trim();
-      model = awaitInvite(model);
+      model = awaitInvite(model, peer);
       await withBusy(async () => {
         const response = await api.createMemberInvite(peer);
         model = applyPairingResponse(model, response);
@@ -1438,7 +1461,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         await withBusy(async () => {
           const response = await api.cancelMemberPairing(peer);
           model = applyPairingResponse(model, response);
-          model = setNotice(model, "已取消配对；预留保留。");
+          if (!response.error) model = setNotice(model, "已取消配对；预留保留。");
         });
       }
       break;

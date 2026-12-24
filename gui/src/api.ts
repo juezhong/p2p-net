@@ -21,6 +21,7 @@ export interface CloseConfirmPayload {
 
 /** Payload of `engine-event` / `engine-gap` / `engine-instance-changed`. */
 export interface EngineEventPayload {
+  instance_id: string;
   seq: string;
   event: unknown;
 }

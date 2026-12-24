@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   applyEngineEvent,
+  applyEngineView,
   awaitCredential,
   awaitInvite,
   cancelAddMember,
@@ -9,6 +10,7 @@ import {
   connectionInviteIssue,
   continueAddMember,
   credentialSent,
+  finishAddMember,
   hydrate,
   inviteSent,
   markOneTimeLost,
@@ -209,6 +211,76 @@ describe("explicit reservation selection", () => {
 });
 
 describe("inviter and joiner one-time texts", () => {
+  it("ends the wait only on the selected member's connection failure", () => {
+    const waiting = replySent(openManualPairing(hydrate(runningSnapshot()), "10.77.0.3"));
+    const failed = (peer: string) => ({ PeerState: { peer, state: "failed" } });
+    const other = applyEngineEvent(waiting, { seq: "2", event: failed("10.77.0.2") });
+    expect(other.screen).toEqual({ kind: "add-member", step: "await-confirmation" });
+    const result = applyEngineEvent(other, { seq: "3", event: failed("10.77.0.3") });
+    expect(result.screen.kind).toBe("running");
+    expect(result.notice).not.toContain("成功");
+  });
+
+  it("does not replace a successful retry with a late failed snapshot", () => {
+    const connected = runningSnapshot([peerRow()]);
+    connected.engine.event_seq = "10";
+    const failed = runningSnapshot([peerRow({ state: "failed", actions: ["reprime"] })]);
+    failed.engine.event_seq = "9";
+    const result = applyEngineView(hydrate(connected), failed.engine);
+    expect(result.snapshot?.engine.status?.peers[0].actions).toEqual(["disconnect"]);
+  });
+
+  it("can leave B waiting and start C without cancelling B", () => {
+    const waiting = peerRow({ state: "pairing", actions: ["cancel_pairing"] });
+    const snapshot = runningSnapshot([waiting, peerRow({ ip: "10.77.0.3", state: "idle", actions: ["reprime"] })]);
+    const model = inviteSent(openManualPairing(hydrate(snapshot), waiting.ip));
+    for (const step of [model, replySent(model)]) {
+      expect(secondaryActions(step)).toContainEqual(
+        expect.objectContaining({ id: "finish-add-member", enabled: true }),
+      );
+      const other = openManualPairing(finishAddMember(step), "10.77.0.3");
+      expect(primaryAction(other).enabled).toBe(true);
+      expect(other.snapshot?.engine.status?.peers[0].actions).toEqual(["cancel_pairing"]);
+    }
+  });
+
+  it("ignores old success after cancellation and across an engine restart", () => {
+    const peer = "10.77.0.2";
+    let model = awaitInvite(openManualPairing(hydrate(runningSnapshot()), peer));
+    model = applyEngineEvent(model, { seq: "9", event: { PeerState: { peer, state: "idle" } } });
+    model = awaitInvite(openManualPairing(cancelAddMember(model), peer));
+    const connected = { PeerState: { peer, state: "connected" } };
+    model = applyEngineEvent(model, { seq: "8", event: connected });
+    expect(model.screen.kind).toBe("add-member");
+    model = applyEngineView(model, { ...runningSnapshot().engine, instance_id: "b".repeat(32) });
+    model = awaitInvite(openManualPairing(model, peer));
+    const late = { instance_id: "a".repeat(32), seq: "10", event: connected };
+    model = applyEngineEvent(model, late);
+    expect(model.screen.kind).toBe("add-member");
+    expect(model.snapshot?.engine.event_seq).toBe("1");
+    const current = { instance_id: "b".repeat(32), seq: "2", event: connected };
+    expect(applyEngineEvent(model, current).screen.kind).toBe("running");
+  });
+
+  it("keeps C's invitation when B sends a prompt or fails", () => {
+    let model = awaitInvite(openManualPairing(hydrate(runningSnapshot()), "10.77.0.3"));
+    model = applyEngineEvent(model, {
+      seq: "2",
+      event: { PairingPrompt: { kind: "invite", peer: "10.77.0.3", text: "p2pnet1:C" } },
+    });
+    model = applyEngineEvent(model, {
+      seq: "3",
+      event: { PairingPrompt: { kind: "reply", peer: "10.77.0.2", text: "p2pnet1:B" } },
+    });
+    model = applyEngineEvent(model, {
+      seq: "4",
+      event: { PeerState: { peer: "10.77.0.2", state: "failed" } },
+    });
+    expect(model.screen).toEqual({ kind: "add-member", step: "invite" });
+    expect(model.oneTimeInvite).toBe("p2pnet1:C");
+    expect(model.pairingPeer).toBe("10.77.0.3");
+  });
+
   it("shows the join credential, INVITE and REPLY exactly once via events", () => {
     let model = inviteStepModel();
     model = selectNewReservation(model);
@@ -464,6 +536,15 @@ describe("add-member field validation", () => {
 });
 
 describe("WebView rebuild recovery", () => {
+  it("never picks a recovery target on behalf of two waiting members", () => {
+    const waiting = ["10.77.0.2", "10.77.0.3"].map((ip) =>
+      peerRow({ ip, state: "pairing", actions: ["cancel_pairing"] }),
+    );
+    const model = recoverAfterReload(hydrate(runningSnapshot(waiting)), "WebView 重建");
+    expect(model.screen.kind).toBe("running");
+    expect(model.pairingPeer).toBeNull();
+  });
+
   it("infers the correct lost action from the pairing and reservation state", () => {
     const pairing = peerRow({ state: "pairing", actions: ["cancel_pairing"] });
 
