@@ -530,6 +530,32 @@ export function offlineReserveReason(model: Model): string | null {
   return null;
 }
 
+function reservationRange(model: Model) {
+  const config = model.snapshot?.config;
+  const peers = peerRows(model);
+  const hasMembers = Boolean(config?.peer_count || peers.length);
+  const initial = config?.role === "creator" && !hasMembers;
+  const rows = engineStatus(model)?.reservations ?? model.snapshot?.offline_reservations ?? [];
+  const occupied = new Set([
+    config?.virtual_ip,
+    ...(config?.peers ?? []).map(peer => peer.ip),
+    ...peers.map(peer => peer.ip),
+    ...rows.filter(row => row.state !== "released" || !row.persisted ||
+      (hasMembers && row.owner && row.pending_broadcast)).map(row => row.assigned),
+  ]);
+  return { first: initial ? 1 : 2, occupied };
+}
+
+export function reservationPreview(model: Model): string | null {
+  if (!engineRunning(model) && !offlineReserveAvailable(model)) return null;
+  const { first, occupied } = reservationRange(model);
+  for (let host = first; host <= 254; host++) {
+    const ip = `10.77.0.${host}`;
+    if (!occupied.has(ip)) return ip;
+  }
+  return null;
+}
+
 /** Active local owner reservations usable by the inviter step. */
 export function reservationCandidates(model: Model): ReservationRow[] {
   const status = engineStatus(model);
@@ -1587,13 +1613,9 @@ function addMemberPrimary(model: Model): Action {
       }
       if (model.reservationSelection.kind === "new") {
         const ip = model.requestedIp.trim();
-        const rows = engineStatus(model)?.reservations ?? model.snapshot?.offline_reservations ?? [];
-        const config = model.snapshot?.config;
-        const initial = config?.role === "creator" && config.peer_count === 0 && peerRows(model).length === 0;
-        if (ip && (peerAddressIssue(ip) || (!initial && ip === "10.77.0.1") || ip === config?.virtual_ip ||
-            config?.peers.some(peer => peer.ip === ip) || peerRows(model).some(peer => peer.ip === ip) ||
-            rows.some(row => row.assigned === ip && row.state !== "released"))) {
-          return action("reserve-new", "新建预留", false, `地址越界、已占用或已预留，请改选 10.77.0.${initial ? 1 : 2}–254 的可用地址`);
+        const { first, occupied } = reservationRange(model);
+        if (ip && (peerAddressIssue(ip) || Number(ip.split(".")[3]) < first || occupied.has(ip))) {
+          return action("reserve-new", "新建预留", false, `地址越界、已占用或已预留，请改选 10.77.0.${first}–254 的可用地址`);
         }
         const available = engineRunning(model) || offlineReserveAvailable(model);
         return action(

@@ -57,7 +57,7 @@ pub fn reserve_offline(
         return Err(ConfigError::Reservation(message));
     }
 
-    let draft = allocate_offered_for(&config, &book, true, mode, creator)?;
+    let draft = allocate_offered_for(&config, &book, true, mode, creator, &[])?;
     let assigned = draft.reservation.assigned;
     let mut next = book;
     let outcome = next.merge(draft.reservation.clone());
@@ -221,6 +221,28 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    #[test]
+    fn creator_five_allocates_the_lowest_free_address_after_reload() {
+        let dir = unique_dir("lowest-free");
+        let path = dir.join("config.toml");
+        let creator = config_init::config_for_creator_at(ip("10.77.0.5")).unwrap();
+        crate::config_store::create_local_network(&path, &creator).unwrap();
+        let first = reserve_offline(&path, None, ReserveMode::Bare).unwrap();
+        let credential = JoinCredential::decode(&first.credential).unwrap();
+        assert_eq!(credential.assigned(), ip("10.77.0.1"));
+        let receipt = credential.receipt(JoinNonce::from_bytes([7; 8])).encode();
+        acknowledge_offline(&path, &receipt, None).unwrap();
+        for address in ["10.77.0.254", "10.77.0.3"] {
+            let manual = reserve_offline(&path, None, ReserveMode::At(ip(address))).unwrap();
+            assert_eq!(manual.reservation.assigned, ip(address));
+        }
+        for expected in ["10.77.0.2", "10.77.0.4", "10.77.0.6"] {
+            let next = reserve_offline(&path, None, ReserveMode::New).unwrap();
+            assert_eq!(next.reservation.assigned, ip(expected));
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

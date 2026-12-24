@@ -53,6 +53,7 @@ import {
   recoveryPeer,
   replySent,
   reservationCandidates,
+  reservationPreview,
   secondaryActions,
   selectNewReservation,
   selectReservation,
@@ -662,7 +663,7 @@ function addMemberHtml(): string {
         <button class="btn secondary ${model.reservationSelection?.kind === "new" ? "selected" : ""}"
           data-action="select-new-reservation">新建预留（分配新地址）</button>
         ${model.reservationSelection?.kind === "new" ? `<label class="field"><span>指定 IP（留空自动分配）</span>
-          <input data-field="requested-ip" placeholder="例如 10.77.0.2" value="${esc(model.requestedIp)}" /></label>` : ""}
+          <input data-field="requested-ip" placeholder="${reservationPreview(model) ?? "提交时检查可用地址"}（以提交为准）" value="${esc(model.requestedIp)}" /></label>` : ""}
         ${addMemberActions()}
         ${
           model.reservationSelection?.kind === "existing" &&

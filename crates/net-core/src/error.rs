@@ -40,8 +40,8 @@ pub enum ConfigError {
     /// More than [`crate::config::MAX_PEERS`] peers were configured.
     #[error("too many peers: {0} (maximum 8)")]
     TooManyPeers(usize),
-    /// The sequential address space after `.254` is exhausted.
-    #[error("virtual address space exhausted: no address after .254 (253 available)")]
+    /// No eligible host remains in the virtual subnet.
+    #[error("virtual address space exhausted: no available host in 10.77.0.0/24")]
     AddressExhausted,
     /// The prefix length was not 24.
     #[error("unsupported prefix length {0}; v0.1 requires /24")]
