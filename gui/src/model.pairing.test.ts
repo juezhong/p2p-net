@@ -13,6 +13,7 @@ import {
   finishAddMember,
   hydrate,
   inviteSent,
+  enterReply,
   interruptionResult,
   checkResult,
   markOneTimeLost,
@@ -27,11 +28,13 @@ import {
   confirmRevocations,
   invitationManager,
   receiptStepForAddMember,
+  setReceiptInput,
   recoverAfterReload,
   memberFailure,
   peerRows,
   replySent,
   reservationCandidates,
+  reservationPreview,
   secondaryActions,
   selectNewReservation,
   selectReservation,
@@ -291,6 +294,24 @@ describe("add-member entry choice", () => {
 });
 
 describe("explicit reservation selection", () => {
+  it("previews the lowest eligible address without turning automatic selection into a manual request", () => {
+    const config = { ...stoppedSnapshot.config!, virtual_ip: "10.77.0.5" };
+    const initial = selectNewReservation(invitationManager(hydrate({ ...stoppedSnapshot, config })));
+    expect(reservationPreview(initial)).toBe("10.77.0.1");
+    expect(initial.requestedIp).toBe("");
+    const running = runningSnapshot([peerRow({ state: "closed" }), peerRow({ ip: "10.77.0.254" })], [
+      reservationRow({ assigned: "10.77.0.3", state: "released", persisted: false }),
+      reservationRow({ assigned: "10.77.0.4", owner: false }),
+      reservationRow({ assigned: "10.77.0.6", state: "released", pending_broadcast: true }),
+      reservationRow({ assigned: "10.77.0.7", state: "released" }),
+    ]);
+    const model = selectNewReservation(invitationManager(hydrate({ ...running, config })));
+    expect(reservationPreview(model)).toBe("10.77.0.7");
+    for (const requestedIp of ["10.77.0.1", "10.77.0.3"]) {
+      expect(primaryAction({ ...model, requestedIp }).enabled).toBe(false);
+    }
+  });
+
   it("confirms only local targets and keeps failed and remote rows on partial revocation", async () => {
     const first = reservationRow();
     const second = reservationRow({ assigned: "10.77.0.3" });
@@ -326,7 +347,6 @@ describe("explicit reservation selection", () => {
       reviewMemberReceipt: async () => submissions ? "acknowledged" : "offered",
       ackMemberReceipt: async () => { submissions++; throw Error("pipe closed"); },
     });
-    await act();
     await expect(act()).rejects.toThrow();
     expect(model.receiptInput).toBe("p2pack1:AAAA");
     await act();
@@ -347,7 +367,6 @@ describe("explicit reservation selection", () => {
           offline: false, retryable: false, snapshot: null, assigned: null, credential: null };
       },
     });
-    await act();
     expect(submitted).toEqual([]);
     await Promise.all([act(), act()]);
     for (const leave of [invitationManager, finishAddMember]) {
@@ -365,16 +384,12 @@ describe("explicit reservation selection", () => {
   it("keeps the reviewed receipt on back and later without accepting or cancelling", async () => {
     const row = reservationRow({ state: "offered" });
     let model = receiptStepForAddMember(selectReservation(inviteStepModel([row]), row.assigned));
-    model.receiptInput = "p2pack1:AAAA";
+    model = setReceiptInput(model, "p2pack1:AAAA");
     expect(primaryAction(model).id).toBe("review-receipt");
-    await processReceipt(() => model, next => { model = next; }, {
-      reviewMemberReceipt: async () => "offered",
-      ackMemberReceipt: async () => { throw Error("unexpected submit"); },
-    });
     for (const leave of [invitationManager, finishAddMember]) {
       expect(secondaryActions(model).map(action => action.id)).toEqual(["invitation-manager", "finish-add-member"]);
       model = selectReservation(invitationManager(leave(model)), row.assigned);
-      expect(primaryAction(model).id).toBe("accept-receipt");
+      expect(primaryAction(model).id).toBe("review-receipt");
       expect(model.receiptInput).toBe("p2pack1:AAAA");
       expect(reservationCandidates(model)).toEqual([row]);
     }
@@ -533,8 +548,8 @@ describe("inviter and joiner one-time texts", () => {
         PairingPrompt: { kind: "reply", peer: "10.77.0.2", text: "p2pnet1:REP" },
       },
     });
-    expect(model.screen).toEqual({ kind: "add-member", step: "reply" });
-    expect(model.oneTimeReply).toBe("p2pnet1:REP");
+    expect(model.screen).toEqual({ kind: "add-member", step: "await-reply" });
+    expect(model.oneTimeReply).toBeNull();
     expect(replySent(model).screen).toEqual({
       kind: "add-member",
       step: "await-confirmation",
@@ -557,12 +572,12 @@ describe("inviter and joiner one-time texts", () => {
     expect(model.screen).toEqual({ kind: "add-member", step: "reserve" });
   });
 
-  it("joiner pastes an INVITE and gets a one-time REPLY", () => {
+  it("ignores unsolicited replies before accepting an invite", () => {
     let model = startAddMember(hydrate(runningSnapshot()));
     model = chooseAddMemberMethod(model, "paste_invite");
     model = continueAddMember(model);
     expect(model.screen).toEqual({ kind: "add-member", step: "paste-invite" });
-    expect(primaryAction({ ...model, inviteInput: "p2pnet1:INV" }).id).toBe(
+    expect(primaryAction({ ...model, connectionInput: "p2pnet1:INV" }).id).toBe(
       "generate-reply",
     );
     model = applyEngineEvent(model, {
@@ -571,8 +586,8 @@ describe("inviter and joiner one-time texts", () => {
         PairingPrompt: { kind: "reply", peer: "10.77.0.1", text: "p2pnet1:REP" },
       },
     });
-    expect(model.screen).toEqual({ kind: "add-member", step: "reply" });
-    expect(model.pairingPeer).toBe("10.77.0.1");
+    expect(model.screen).toEqual({ kind: "add-member", step: "paste-invite" });
+    expect(model.pairingPeer).toBeNull();
   });
 
   it("a connected peer leaves the wizard for the running console", () => {
@@ -640,12 +655,7 @@ describe("one-time text loss is reported honestly", () => {
     let joiner = startAddMember(hydrate(runningSnapshot()));
     joiner = chooseAddMemberMethod(joiner, "paste_invite");
     joiner = continueAddMember(joiner);
-    joiner = applyEngineEvent(joiner, {
-      seq: "2",
-      event: {
-        PairingPrompt: { kind: "reply", peer: "10.77.0.1", text: "p2pnet1:REP" },
-      },
-    });
+    joiner = enterReply(joiner, "10.77.0.1", "p2pnet1:REP");
     joiner = markOneTimeLost(joiner, "WebView 重建");
     expect(joiner.lostRecovery).toBe("re_paste_invite");
     expect(primaryAction(joiner).id).toBe("re-paste-invite");

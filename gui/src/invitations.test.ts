@@ -3,7 +3,8 @@ import { stoppedEngine, type AppSnapshot, type ReservationRow } from "./model";
 
 afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 
-it.each(["exchange", "receipt-input"])("reopens a review from %s without cancelling, submitting or sending early", async field => {
+it.each(["manage-invites", "invite-device", "paste-connection"])("reopens a review from %s without cancelling, submitting or sending early", async entry => {
+  const field = entry === "invite-device" ? "receipt-input" : "exchange";
   const assigned = "10.77.0.5";
   const row: ReservationRow = {
     assigned, inviter: "10.77.0.1", state: "offered", session: "idle", epoch: "1",
@@ -23,7 +24,7 @@ it.each(["exchange", "receipt-input"])("reopens a review from %s without cancell
       .mockResolvedValue(saved),
     reserveMember: async () => ({ view: saved.engine, offline: true, snapshot: saved,
       assigned, credential: "p2pjoin1:AAAA", error: null }),
-    setWizardDirty: vi.fn(), reviewMemberReceipt: async () => "offered",
+    setWizardDirty: vi.fn(), reviewMemberReceipt: vi.fn().mockResolvedValue("offered"),
     cancelMemberPairing: vi.fn(), cancelMemberReservation: vi.fn(), createMemberInvite: vi.fn(),
     ackMemberReceipt: vi.fn().mockResolvedValue({ offline: true, error: null, view: saved.engine,
       snapshot: { ...saved, offline_reservations: [{ ...row, state: "acknowledged", epoch: "2" }] } }),
@@ -33,7 +34,8 @@ it.each(["exchange", "receipt-input"])("reopens a review from %s without cancell
   class Input { dataset = { field: "exchange" }; value = ` ${receipt}\n`; }
   vi.stubGlobal("HTMLInputElement", Input);
   const writeText = vi.fn();
-  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  const readText = vi.fn().mockResolvedValue(` ${receipt}\n`);
+  vi.stubGlobal("navigator", { clipboard: { writeText, readText } });
   vi.stubGlobal("document", { querySelector: () => root });
   vi.doMock("./api", () => ({ api }));
   await import("./main");
@@ -48,26 +50,29 @@ it.each(["exchange", "receipt-input"])("reopens a review from %s without cancell
     click("invitation-manager");
     click("select-reservation");
   };
-  click("open-edit");
-  click("invitation-manager");
+  handler("click")({ target: { closest: () => ({ dataset: { action: entry } }) } });
   if (field === "receipt-input") {
-    click("select-new-reservation");
     click("reserve-new");
     await vi.waitFor(() => expect(root.innerHTML).toContain("copy-output"));
     click("copy-output");
     expect(writeText).toHaveBeenCalledWith("p2pjoin1:AAAA");
-    click("credential-sent");
+    expect(root.innerHTML.indexOf('data-field="receipt-input"')).toBeLessThan(root.innerHTML.indexOf("copy-output"));
   }
   expect(root.innerHTML).toContain(`data-field="${field}"`);
-  const pasted = new Input();
-  pasted.dataset.field = field;
-  handler("input")({ target: pasted });
-  await vi.waitFor(() => expect(root.innerHTML).toContain("accept-receipt"));
+  expect(readText).not.toHaveBeenCalled();
+  if (field === "receipt-input") {
+    click("paste-text");
+    await vi.waitFor(() => expect(root.innerHTML).toContain(receipt));
+  } else {
+    handler("input")({ target: new Input() });
+  }
+  expect(root.innerHTML).toContain('data-action="review-receipt"');
+  expect(api.reviewMemberReceipt).not.toHaveBeenCalled();
   click("invitation-manager");
   const stale = new Input();
   stale.value = receipt.replace("MDEy", "QUJD");
   handler("input")({ target: stale });
-  expect(root.innerHTML).not.toContain('data-action="accept-receipt"');
+  expect(root.innerHTML).not.toContain('data-action="review-receipt"');
   click("select-reservation");
   expect(root.innerHTML).toContain(receipt);
   click("finish-add-member");
@@ -77,12 +82,14 @@ it.each(["exchange", "receipt-input"])("reopens a review from %s without cancell
   reopen();
   expect(root.innerHTML).toContain(receipt);
   expect(api.ackMemberReceipt).not.toHaveBeenCalled();
-  click("accept-receipt");
+  click("review-receipt");
+  click("review-receipt");
   await vi.waitFor(() => expect(root.innerHTML).toContain("create-connection-invite"));
   click("finish-add-member");
   reopen();
   expect(root.innerHTML).toContain("create-connection-invite");
   expect(api.ackMemberReceipt.mock.calls).toEqual([[receipt, assigned]]);
+  expect(api.reviewMemberReceipt.mock.calls).toEqual([[receipt, assigned]]);
   expect(api.cancelMemberPairing).not.toHaveBeenCalled();
   expect(api.cancelMemberReservation).not.toHaveBeenCalled();
   expect(api.createMemberInvite).not.toHaveBeenCalled();
