@@ -263,11 +263,12 @@ export interface Model {
   role: Role | null;
   networkName: string;
   personalNote: string;
+  memberNotes?: Record<string, string>;
   localDisplayName: string;
   credential: string;
   preview: JoinPreview | null;
   receipt: string | null;
-  copyNotice?: symbol;
+  successToken?: symbol;
   inviteAfterStart?: boolean;
   deleteConfirmed: boolean;
   diagnosticsOpen: boolean;
@@ -441,6 +442,8 @@ export function applyEngineView(model: Model, engine: EngineView): Model {
   const next: Model = {
     ...model,
     snapshot,
+    disconnectConfirmPeer: engine.phase === "running" && engine.status?.peers.some(row =>
+      row.ip === model.disconnectConfirmPeer && row.actions.includes("disconnect")) ? model.disconnectConfirmPeer : null,
     error: model.error?.check && engine.phase !== "running" ? null : model.error,
     diagnostics: updatedDiagnostics(model.diagnostics, engine),
     lastDeliveredSeq: engine.instance_id === model.snapshot.engine.instance_id
@@ -702,12 +705,9 @@ export function cancelAddMember(model: Model): Model {
   if (!model.snapshot) {
     return initialModel();
   }
-  return {
-    ...finishAddMember(model),
-    notice: model.addMemberMethod === "connect"
+  return withSuccess(finishAddMember(model), model.addMemberMethod === "connect"
       ? `已取消与 ${model.pairingPeer} 的本次连接，成员和地址已保留。`
-      : "已取消添加成员；预留保留，不会自动释放。",
-  };
+      : "已取消添加成员；预留保留，不会自动释放。");
 }
 
 /** Record the explicit entry choice (no default). */
@@ -1041,10 +1041,7 @@ export function pairingConnected(model: Model, peer: string): Model {
   if (!model.snapshot) {
     return model;
   }
-  return {
-    ...finishAddMember(model),
-    notice: `与 ${peer} 配对成功，已连接。`,
-  };
+  return withSuccess(finishAddMember(model), `与 ${peer} 配对成功，已连接。`);
 }
 
 /** Payload of `engine-event`. */
@@ -1193,7 +1190,7 @@ export function setManualPeer(model: Model, value: string): Model {
 }
 
 export function setNotice(model: Model, notice: string | null): Model {
-  return { ...model, notice, copyNotice: undefined };
+  return { ...model, notice, successToken: undefined };
 }
 
 export function setDisconnectConfirmPeer(
@@ -1232,16 +1229,24 @@ export async function copyJoinReceipt(
   showSuccess("已复制回执，请交给邀请方。", commit, model.receipt);
 }
 
+export function withSuccess(model: Model, notice: string): Model {
+  return { ...model, notice, successToken: Symbol() };
+}
+
+export function expireSuccess(token: symbol, commit: (update: (current: Model) => Model) => void): void {
+  setTimeout(() => commit(current => current.successToken === token
+    ? setNotice(current, null) : current), 3000);
+}
+
 export function showSuccess(
   message: string,
   commit: (update: (current: Model) => Model) => void,
   receipt?: string,
 ): void {
-  const copyNotice = Symbol();
+  const token = Symbol();
   commit(current => !receipt || current.receipt === receipt
-    ? { ...current, error: receipt ? null : current.error, copyNotice, notice: message } : current);
-  setTimeout(() => commit(current => current.copyNotice === copyNotice
-    ? setNotice(current, null) : current), 3000);
+    ? { ...current, error: receipt ? null : current.error, successToken: token, notice: message } : current);
+  expireSuccess(token, commit);
 }
 
 /** Leave the receipt step for the configured console, discarding the text. */
@@ -1470,7 +1475,9 @@ export function interruptionResult(
     const row = latest.status?.peers.find(row => row.ip === peer);
     if (row?.actions.includes("disconnect")) return checkResult(model, latest, { peer });
     if (latest.status && !row?.actions.includes("cancel_pairing")) {
-      return setNotice(finishAddMember(next), `${peer}：已取消本次连接，成员和地址预留保留。`);
+      const result = next.screen.kind === "add-member" && next.pairingPeer === peer
+        ? finishAddMember(next) : next;
+      return withSuccess(result, `${peer}：已取消本次连接，成员和地址预留保留。`);
     }
   }
   return setError(setNotice(next, null), {
@@ -1494,19 +1501,16 @@ export function checkResult(model: Model, view: EngineView, check?: UiError["che
   return setNotice(setError(checked, null), message);
 }
 
-export function connectionFailures(model: Model): string[] {
-  if (model.screen.kind !== "running" || !engineRunning(model)) return [];
-  return peerRows(model)
-    .filter(row => row.state === "failed")
-    .map(row => connectionFailure(row.ip, row.last_failure, row.actions.includes("reprime")))
-    .filter(message => message !== model.error?.message_zh);
+export function memberFailure(row: PeerRow): string | null {
+  return row.state === "failed"
+    ? connectionFailure(row.ip, row.last_failure, row.actions.includes("reprime")) : null;
 }
 
 /** Running-console title derived from the session overview. */
 export function overviewText(status: EngineStatusSummary): string {
   switch (status.overview) {
     case "no_members":
-      return "运行中 · 无成员";
+      return status.peers.length ? "运行中 · 暂无连接" : "运行中 · 暂无成员";
     case "connecting":
       return status.peers.some(peer => peer.state === "pairing")
         ? "运行中 · 等待回应，可继续等待或取消本次连接"
@@ -1514,11 +1518,15 @@ export function overviewText(status: EngineStatusSummary): string {
     case "connected":
       return `运行中 · 已连接 ${status.peer_connected}/${status.peer_total}`;
     case "partial_reconnect":
-      return `运行中 · 已连接 ${status.peer_connected}/${status.peer_total}（部分成员重连/失败）`;
+      return `运行中 · 已连接 ${status.peer_connected}/${status.peer_total} · ${
+        status.peers.some(peer => peer.state === "failed") ? "部分成员连接失败"
+          : status.peers.some(peer => peer.state === "reconnecting") ? "部分成员重连中" : "部分成员已离开"}`;
     case "reconnecting":
-      return "运行中 · 成员重连中";
+      return status.peers.every(peer => peer.state === "reconnecting")
+        ? "运行中 · 全部成员重连中" : "运行中 · 部分成员重连中";
     case "members_failed":
-      return "运行中 · 暂无连接";
+      return status.peers.some(peer => peer.state === "failed")
+        ? "运行中 · 暂无连接，成员连接失败" : "运行中 · 暂无连接";
   }
 }
 

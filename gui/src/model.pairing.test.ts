@@ -28,7 +28,8 @@ import {
   invitationManager,
   receiptStepForAddMember,
   recoverAfterReload,
-  connectionFailures,
+  memberFailure,
+  peerRows,
   replySent,
   reservationCandidates,
   secondaryActions,
@@ -212,12 +213,12 @@ describe("engine recovery", () => {
     const waiting = peerRow({ ip: "10.77.0.3", state: "pairing", actions: ["cancel_pairing"] });
     const current = runningSnapshot([failed, waiting], [reservationRow()]);
     const model = hydrate(current);
-    expect(connectionFailures(model)).toEqual([
+    expect(peerRows(model).map(memberFailure).filter(Boolean)).toEqual([
       expect.stringMatching(/10\.77\.0\.2.*直连.*保留.*原地址重试/),
     ]);
     const attempt = applyEngineView(model, runningSnapshot([peerRow(), waiting], [reservationRow()]).engine);
     expect(attempt.snapshot?.engine.status?.reservations).toEqual([reservationRow()]);
-    expect(connectionFailures(attempt)).toEqual([]);
+    expect(peerRows(attempt).map(memberFailure).filter(Boolean)).toEqual([]);
   });
 
   it("keeps the network running with zero connections while a peer has not replied", () => {

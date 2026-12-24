@@ -3,8 +3,10 @@ import { stoppedEngine, type AppSnapshot, type EngineView, type PeerRow } from "
 
 const api = vi.hoisted(() => ({
   state: vi.fn(),
+  saveSettings: vi.fn(),
   createMemberInvite: vi.fn(),
   cancelMemberPairing: vi.fn(),
+  disconnectPeer: vi.fn(),
   setWizardDirty: vi.fn(),
   onCloseConfirmRequested: vi.fn(),
   onCloseIgnored: vi.fn(),
@@ -18,7 +20,7 @@ vi.mock("./api", () => ({ api }));
 const saved: AppSnapshot = {
   phase: "configured", data_dir: "D:\\net", default_data_dir: "D:\\net",
   data_dir_error: null, config_error: null, reservations_error: null,
-  local_display_name: null, version: "0.2.0", log_dir: "logs",
+  local_display_name: "工作电脑", version: "0.2.0", log_dir: "logs",
   config: {
     network_name: "home", virtual_ip: "10.77.0.2", role: "joiner",
     peer_count: 2, mtu: 1160, tun_name: "p2pnet0",
@@ -39,14 +41,22 @@ beforeEach(async () => {
   await vi.waitFor(() => expect(api.setWizardDirty).toHaveBeenCalled());
 });
 
-afterEach(() => { vi.unstubAllGlobals(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+function input(field: string, value: string, peer?: string) {
+  class Input { dataset = { field, peer }; value = value; }
+  vi.stubGlobal("HTMLInputElement", Input);
+  const [, handler] = root.addEventListener.mock.calls.find(([name]) => name === "input")!;
+  handler({ target: new Input() });
+}
 
 function member(ip: string, state: PeerRow["state"] = "idle"): PeerRow {
   return {
     ip, state, label: null, rtt_ms: null, sent_packets: 0, received_packets: 0,
     sent_bytes: 0, received_bytes: 0, drop_total: 0, effective_mtu: 1160,
     last_failure: null, remote_left: null, unpersisted: false,
-    actions: state === "connected" ? ["disconnect"] : ["reprime"],
+    actions: ["connected", "reconnecting"].includes(state) ? ["disconnect"]
+      : ["pairing", "connecting"].includes(state) ? ["cancel_pairing"] : ["reprime"],
   };
 }
 
@@ -66,9 +76,9 @@ function running(...peers: PeerRow[]): EngineView {
   };
 }
 
-function click(action: string, peer?: string) {
+function click(action: string, peer?: string, rowAction = "reprime") {
   const [, handler] = root.addEventListener.mock.calls.find(([name]) => name === "click")!;
-  handler({ target: { closest: () => ({ dataset: { action, peer, rowAction: "reprime" } }) } });
+  handler({ target: { closest: () => ({ dataset: { action, peer, rowAction } }) } });
 }
 
 function connect(peer: string) {
@@ -81,6 +91,150 @@ it("shows saved addresses and escaped names before start without connection acti
   expect(root.innerHTML).toContain("10.77.0.3");
   expect(root.innerHTML).toContain("&lt;PC&gt;");
   expect(root.innerHTML).not.toContain('data-action="row-action"');
+});
+
+it("reloads settings and expires only the newest success, never a later error", async () => {
+  vi.useFakeTimers();
+  const changed = { ...saved, local_display_name: "笔记本", personal_note: "自用" };
+  api.saveSettings.mockResolvedValue(changed);
+  click("open-edit");
+  expect(root.innerHTML).toMatch(/data-field="network-name"[^>]*readonly/);
+  input("local-display-name", "笔记本");
+  input("personal-note", "自用");
+  click("save-edit");
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(api.saveSettings.mock.calls).toEqual([["home", "笔记本", "自用"]]);
+  expect(root.innerHTML).toContain("笔记本");
+  expect(root.innerHTML).toContain("网络设置已保存");
+  click("open-edit");
+  expect(root.innerHTML).toContain('value="自用"');
+  click("save-edit");
+  await vi.advanceTimersByTimeAsync(1100);
+  click("open-edit");
+  expect(root.innerHTML).toContain("网络设置已保存");
+  api.saveSettings.mockRejectedValueOnce({ code: "config.invalid", category: "config", message_zh: "保存失败" });
+  click("save-edit");
+  await vi.advanceTimersByTimeAsync(1900);
+  api.onEngineChanged.mock.calls[0][0](stoppedEngine());
+  expect(root.innerHTML).not.toContain("网络设置已保存");
+  expect(root.innerHTML).toContain("保存失败");
+  expect(root.innerHTML).toContain('value="自用"');
+});
+
+it("saves a private member note locally, cancels edits and isolates other data directories", async () => {
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+  });
+  api.saveSettings.mockResolvedValue(saved);
+  click("open-edit");
+  expect(root.innerHTML).toContain('data-field="member-note" data-peer="10.77.0.3"');
+  input("member-note", "<书房>", "10.77.0.3");
+  click("save-edit");
+  await vi.waitFor(() => expect(root.innerHTML).toContain("start-network"));
+  expect(api.saveSettings.mock.calls).toEqual([["home", "工作电脑", ""]]);
+  click("open-edit");
+  expect(root.innerHTML).toContain('value="&lt;书房&gt;"');
+  input("member-note", "未保存", "10.77.0.3");
+  click("cancel-edit");
+  await vi.waitFor(() => expect(root.innerHTML).toContain("start-network"));
+  api.onEngineChanged.mock.calls[0][0](running(member("10.77.0.3")));
+  expect(root.innerHTML).toContain("<strong>&lt;书房&gt;</strong>");
+  expect(root.innerHTML).not.toContain("未保存");
+  api.state.mockResolvedValue({ ...saved, data_dir: "D:\\other" });
+  click("open-edit");
+  click("cancel-edit");
+  await vi.waitFor(() => expect(root.innerHTML).toContain("start-network"));
+  expect(root.innerHTML).not.toContain("书房");
+});
+
+it("keeps saved names and next steps visible when running with zero connections", () => {
+  expect(root.innerHTML).toContain("未启动");
+  expect(root.innerHTML).not.toContain("删除配置");
+  const view = running(member("10.77.0.3"));
+  view.status!.overview = "no_members";
+  api.onEngineChanged.mock.calls[0][0](view);
+  expect(root.innerHTML).toContain("运行中 · 暂无连接");
+  expect(root.innerHTML).not.toMatch(/无成员|离线|断开全部/);
+  expect(root.innerHTML).toContain("工作电脑");
+  expect(root.innerHTML).toContain("&lt;PC&gt;");
+  expect(root.innerHTML).toContain('data-row-action="reprime">连接');
+  expect(root.innerHTML).toContain('data-action="open-edit"');
+  click("open-edit");
+  expect(root.innerHTML).toContain("邀请管理");
+  expect(root.innerHTML).toContain("停止网络后");
+  expect(root.innerHTML).not.toContain('data-action="save-edit"');
+});
+
+it("opens pending invitations separately without resubmitting an accepted reply", () => {
+  expect(root.innerHTML).not.toContain("待完成邀请");
+  api.onEngineChanged.mock.calls[0][0](running(member("10.77.0.3")));
+  expect(root.innerHTML).toContain("待完成邀请 · 1");
+  click("invitation-manager");
+  expect(root.innerHTML).toContain("10.77.0.4");
+  expect(root.innerHTML).toContain("已接收 · 选择是否发连接邀请");
+  expect(api.createMemberInvite).not.toHaveBeenCalled();
+});
+
+it("lets another member connect while cancellation is pending without losing its prompt", async () => {
+  const first = "10.77.0.1", other = "10.77.0.3";
+  const view = running(member(first, "pairing"), member(other));
+  api.onEngineChanged.mock.calls[0][0](view);
+  let finish!: () => void;
+  api.cancelMemberPairing.mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve({ view: running(member(first), member(other, "pairing")), error: null });
+  }));
+  api.createMemberInvite.mockResolvedValue({ view, error: null });
+  expect(root.innerHTML).toContain('data-row-action="cancel_pairing">取消');
+  click("row-action", first, "cancel_pairing");
+  click("row-action", first, "cancel_pairing");
+  expect(api.cancelMemberPairing.mock.calls).toEqual([[first]]);
+  connect(other);
+  expect(api.createMemberInvite.mock.calls).toEqual([[other]]);
+  api.onEngineEvent.mock.calls[0][0]({ seq: "2", event: {
+    PairingPrompt: { peer: other, kind: "invite", text: "p2pnet1:other" },
+  } });
+  finish();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(root.innerHTML).toContain("p2pnet1:other");
+});
+
+it("keeps failures beside their retry action and distinguishes engine loss", () => {
+  const failed = member("10.77.0.3", "failed");
+  failed.last_failure = { category: "transport", code: "transport.no_direct_path", message_zh: "无法直连" };
+  const view = running(member("10.77.0.1", "connected"), failed);
+  view.status!.overview = "partial_reconnect";
+  const update = api.onEngineChanged.mock.calls[0][0];
+  update(view);
+  expect(root.innerHTML).toContain("已连接 1/2");
+  expect(root.innerHTML).toContain("部分成员连接失败");
+  expect(root.innerHTML).toMatch(/data-peer-row="10.77.0.3"[\s\S]*直连/);
+  expect(root.innerHTML).toContain('data-row-action="reprime">重试');
+  expect(root.innerHTML).not.toContain("banner error");
+  update({ ...view, phase: "engine_error", engine_pid: 987654, exit_code: 13579,
+    message: { code: "engine.lost", category: "engine", message_zh: "引擎失联", detail: "D:\\private" } });
+  expect(root.innerHTML).toContain("引擎失联");
+  expect(root.innerHTML).toContain("恢复引擎");
+  expect(root.innerHTML).not.toMatch(/private|987654|13579|engine\.lost|row-action/);
+});
+
+it.each(["connected", "reconnecting"] as const)("ends only the selected %s session after confirmation", async state => {
+  const target = "10.77.0.3", other = "10.77.0.1";
+  const view = running(member(other, state), member(target, state));
+  view.status!.overview = state;
+  const label = state === "connected" ? "断开" : "停止重连";
+  api.onEngineChanged.mock.calls[0][0](view);
+  if (state === "reconnecting") expect(root.innerHTML).toContain("全部成员重连中");
+  expect(root.innerHTML).toContain(`data-row-action="disconnect">${label}</button>`);
+  click("row-action", target, "disconnect");
+  expect(root.innerHTML).toContain(`${label} ${target}？`);
+  expect(api.disconnectPeer).not.toHaveBeenCalled();
+  api.disconnectPeer.mockResolvedValue({ view: running(member(other, state), member(target)), error: null });
+  click("disconnect-peer-confirm");
+  await vi.waitFor(() => expect(root.innerHTML).toContain(`data-peer="${target}" data-row-action="reprime"`));
+  expect(root.innerHTML).toContain(`data-peer="${other}" data-row-action="disconnect"`);
+  expect(api.disconnectPeer.mock.calls).toEqual([[target]]);
 });
 
 it("connects the selected member once, ignoring a pending invitation and unrelated prompts", async () => {
@@ -133,8 +287,12 @@ it("cancels only the selected connection, retries there and ignores stale clicks
   expect(root.innerHTML).not.toContain("取消添加成员");
   connect(peer);
   expect(root.innerHTML).not.toContain("p2pnet1:first");
+  vi.useFakeTimers();
   api.onEngineEvent.mock.calls[0][0]({ seq: "3", event: { PeerState: { peer, state: "connected" } } });
+  expect(root.innerHTML).toContain("配对成功");
+  vi.advanceTimersByTime(3000);
   update({ ...running(member(peer, "connected")), event_seq: "3" });
+  expect(root.innerHTML).not.toContain("配对成功");
   click("row-action", peer);
   expect(root.innerHTML).toContain('data-row-action="disconnect"');
   expect(api.createMemberInvite.mock.calls).toEqual([[peer], [peer]]);
