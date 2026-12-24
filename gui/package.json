@@ -9,6 +9,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:windows-ux": "npm run build && node --test tests/windows-ux.mjs",
     "test:watch": "vitest",
     "tauri": "tauri"
   },

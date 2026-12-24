@@ -3,6 +3,7 @@ import { stoppedEngine, type AppSnapshot, type EngineView, type PeerRow } from "
 
 const api = vi.hoisted(() => ({
   state: vi.fn(),
+  stopNetwork: vi.fn(),
   saveSettings: vi.fn(),
   createMemberInvite: vi.fn(),
   joinMemberInvite: vi.fn(),
@@ -350,6 +351,45 @@ it("returns to the only eligible row on failure and retries without the creator"
   connect(peer);
   expect(api.createMemberInvite.mock.calls).toEqual([[peer], [peer]]);
   expect(root.innerHTML).not.toContain("没有直连路径");
+});
+
+it("offers recovery when the invitation response itself reports engine failure", async () => {
+  const peer = "10.77.0.3";
+  const view = running(member(peer));
+  api.onEngineChanged.mock.calls[0][0](view);
+  api.createMemberInvite.mockResolvedValueOnce({
+    view: { ...view, phase: "engine_error", status: null },
+    error: { code: "engine.lost", category: "engine", message_zh: "引擎失联" },
+  });
+  connect(peer);
+  await vi.waitFor(() => expect(root.innerHTML).toContain('data-action="start-network"'));
+  expect(root.innerHTML).not.toContain("正在生成连接邀请");
+});
+
+it.each(["cancel", "stop"])("allows %s before invite returns and ignores the late failure", async action => {
+  const peer = "10.77.0.3";
+  const view = running(member(peer));
+  api.onEngineChanged.mock.calls[0][0](view);
+  let rejectInvite!: (error: Error) => void;
+  api.createMemberInvite.mockReturnValueOnce(new Promise((_, reject) => { rejectInvite = reject; }));
+  connect(peer);
+  if (action === "cancel") {
+    api.cancelMemberPairing.mockResolvedValueOnce({ view, error: null });
+    expect(root.innerHTML).toMatch(/data-action="cancel-add-member"\s*>/);
+    click("cancel-add-member");
+    await vi.waitFor(() => expect(root.innerHTML).toContain('data-row-action="reprime">连接'));
+    expect(api.cancelMemberPairing.mock.calls).toEqual([[peer]]);
+  } else {
+    api.stopNetwork.mockResolvedValueOnce(stoppedEngine());
+    expect(root.innerHTML).toMatch(/data-action="stop-network"\s*>/);
+    click("stop-network");
+    click("stop-confirm-yes");
+    await vi.waitFor(() => expect(root.innerHTML).toContain('data-action="start-network"'));
+  }
+  rejectInvite(new Error("过期邀请失败"));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(root.innerHTML).toContain(peer);
+  expect(root.innerHTML).not.toContain("过期邀请失败");
 });
 
 it("cancels only the selected connection, retries there and ignores stale clicks after success", async () => {

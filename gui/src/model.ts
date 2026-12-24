@@ -257,6 +257,7 @@ export interface Model {
   screen: Screen;
   loading: boolean;
   busy: boolean;
+  pendingPairing?: symbol;
   error: UiError | null;
   dataDirInput: string;
   dataDirError: UiError | null;
@@ -1932,16 +1933,20 @@ export function secondaryActions(model: Model): Action[] {
       return [action("cancel-wizard", "返回", enabled, null)];
     case "add-member": {
       const step = model.screen.step;
+      const connecting = ["await-invite", "invite", "await-reply", "reply", "await-confirmation"].includes(step);
+      const stop = engineRunning(model) && (connecting || step === "await-credential" || model.pendingPairing)
+        ? [action("stop-network", "停止网络", enabled || !!model.pendingPairing, null)] : [];
       if (step === "review-receipt" || step === "await-receipt" || step === "join-credential" || step === "reserve") {
         return [
           ...(step === "reserve" && !model.reservationSelection ? [] : [action("invitation-manager", "返回", enabled, null)]),
           action("finish-add-member", "稍后继续", enabled, null),
+          ...stop,
         ];
       }
       const cancel = action(
         "cancel-add-member",
-        ["await-invite", "invite", "await-reply", "reply", "await-confirmation"].includes(step) ? "取消本次连接" : "取消",
-        enabled,
+        connecting ? "取消本次连接" : "取消",
+        enabled || (connecting && !!model.pendingPairing && !!model.pairingPeer),
         null,
       );
       if (step === "lost") {
@@ -1957,9 +1962,9 @@ export function secondaryActions(model: Model): Action[] {
         return [action("back-to-method", "返回上一步", enabled, null), cancel];
       }
       if (step === "await-reply" || step === "await-confirmation") {
-        return [action("finish-add-member", "返回主控台", enabled, null), cancel];
+        return [action("finish-add-member", "返回主控台", enabled, null), cancel, ...stop];
       }
-      return [cancel];
+      return [cancel, ...stop];
     }
     case "edit":
       return [action("cancel-edit", "取消", enabled, null)];

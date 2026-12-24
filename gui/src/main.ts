@@ -1,6 +1,6 @@
 import "./styles.css";
 
-import { api, type EngineEventPayload } from "./api";
+import { api, type EngineEventPayload, type PairingCommandResponse } from "./api";
 import {
   applyEngineEvent,
   acceptPreview,
@@ -1056,6 +1056,39 @@ async function withBusy(task: () => Promise<void>): Promise<void> {
   }
 }
 
+async function runPairing(
+  request: () => Promise<PairingCommandResponse>,
+  onSuccess?: (response: PairingCommandResponse) => void,
+  fallback?: "reserve" | "manual",
+): Promise<void> {
+  const attempt = Symbol();
+  model = { ...model, busy: true, error: null, pendingPairing: attempt };
+  render();
+  try {
+    const response = await request();
+    if (model.pendingPairing !== attempt) return;
+    model = applyPairingResponse(model, response);
+    if (model.pendingPairing !== attempt) {
+      render();
+      return;
+    }
+    if (!response.error) onSuccess?.(response);
+  } catch (error) {
+    if (model.pendingPairing !== attempt) return;
+    model = setError(model, toUiError(error));
+  } finally {
+    if (model.pendingPairing === attempt) {
+      if (model.error && model.screen.kind === "add-member" &&
+          ["await-invite", "await-credential"].includes(model.screen.step)) {
+        model = fallback ? { ...model, screen: { kind: "add-member", step: fallback } }
+          : setError(finishAddMember(model), model.error);
+      }
+      model = { ...model, busy: false, pendingPairing: undefined };
+      render();
+    }
+  }
+}
+
 async function refresh(): Promise<void> {
   model = hydrate(await api.state());
 }
@@ -1414,37 +1447,23 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       model = selectNewReservation(model);
       render();
       break;
-    case "reserve-new":
+    case "reserve-new": {
       if (model.busy || !primaryAction(model).enabled) break;
       model = awaitCredential(model);
-      await withBusy(async () => {
-        // `reserve new` is the explicit opt-in when a local reservation
-        // already exists; bare `reserve` otherwise (ticket 036 semantics).
-        const mode = reservationCandidates(model).length === 0 ? "bare" : "new";
-        const ip = model.requestedIp.trim();
-        const response = await api.reserveMember(ip ? `at:${ip}` : mode);
-        model = applyPairingResponse(model, response);
-        if (
-          !response.error &&
-          response.offline &&
-          response.credential &&
-          response.assigned
-        ) {
+      const mode = reservationCandidates(model).length === 0 ? "bare" : "new";
+      const ip = model.requestedIp.trim();
+      await runPairing(() => api.reserveMember(ip ? `at:${ip}` : mode), response => {
+        if (response.offline && response.credential && response.assigned) {
           model = enterJoinCredential(
             model,
             response.assigned,
             response.credential,
           );
           successNotice("离线预留已保存，启动网络后待广播");
-        } else if (
-          response.error &&
-          model.screen.kind === "add-member" &&
-          model.screen.step === "await-credential"
-        ) {
-          model = { ...model, screen: { kind: "add-member", step: "reserve" } };
         }
-      });
+      }, "reserve");
       break;
+    }
     case "paste-receipt":
       model = receiptStepForAddMember(model);
       render();
@@ -1461,22 +1480,13 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       if (!peer) {
         break;
       }
-      await withBusy(async () => {
-        if (id === "regenerate-invite" && !(await cancelLostAttempt(peer))) return;
-        model = awaitInvite(clearLostState(model), peer);
-        const response = await api.createMemberInvite(peer);
-        model = applyPairingResponse(model, response);
-        if (
-          response.error &&
-          model.screen.kind === "add-member" &&
-          model.screen.step === "await-invite"
-        ) {
-          model = {
-            ...model,
-            screen: { kind: "add-member", step: "reserve" },
-          };
-        }
-      });
+      if (id === "regenerate-invite") {
+        let cancelled = false;
+        await withBusy(async () => { cancelled = await cancelLostAttempt(peer); });
+        if (!cancelled) return;
+      }
+      model = awaitInvite(clearLostState(model), peer);
+      await runPairing(() => api.createMemberInvite(peer), undefined, "reserve");
       break;
     }
     case "re-paste-invite":
@@ -1535,32 +1545,15 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       if (!peer || primaryAction(model).id !== id || !primaryAction(model).enabled) {
         break;
       }
-      await withBusy(async () => {
-        const response = await api.submitMemberReply(
-          peer,
-          model.replyInput.trim(),
-        );
-        model = applyPairingResponse(model, response);
-        if (
-          !response.error &&
-          model.screen.kind === "add-member" &&
-          model.screen.step === "await-reply"
-        ) {
-          model = replySent(model);
-        }
+      await runPairing(() => api.submitMemberReply(peer, model.replyInput.trim()), () => {
+        if (model.screen.kind === "add-member" && model.screen.step === "await-reply") model = replySent(model);
       });
       break;
     }
     case "generate-reply":
       if (primaryAction(model).id !== id || !primaryAction(model).enabled) break;
-      await withBusy(async () => {
-        const response = await api.joinMemberInvite(model.inviteInput.trim());
-        model = applyPairingResponse(model, response);
-        if (
-          !response.error &&
-          model.screen.kind === "add-member" &&
-          model.screen.step === "paste-invite"
-        ) {
+      await runPairing(() => api.joinMemberInvite(model.inviteInput.trim()), () => {
+        if (model.screen.kind === "add-member" && model.screen.step === "paste-invite") {
           model = markOneTimeLost(
             model,
             "未收到连接应答文本，请重新生成。",
@@ -1574,6 +1567,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       break;
     case "cancel-add-member": {
       const peer = model.pairingPeer;
+      model = { ...model, pendingPairing: undefined };
       await withBusy(async () => {
         if (peer && model.snapshot?.engine.phase === "running") await interrupt(peer);
         else model = cancelAddMember(model);
@@ -1595,17 +1589,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "create-manual-invite": {
       const peer = model.manualPeer.trim();
       model = awaitInvite(model, peer);
-      await withBusy(async () => {
-        const response = await api.createMemberInvite(peer);
-        model = applyPairingResponse(model, response);
-        if (
-          response.error &&
-          model.screen.kind === "add-member" &&
-          model.screen.step === "await-invite"
-        ) {
-          model = { ...model, screen: { kind: "add-member", step: "manual" } };
-        }
-      });
+      await runPairing(() => api.createMemberInvite(peer), undefined, "manual");
       break;
     }
     case "row-action": {
@@ -1621,19 +1605,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       } else if (rowAction === "reprime") {
         if (model.busy) break;
         model = awaitInvite({ ...startAddMember(model), addMemberMethod: "connect" }, peer);
-        await withBusy(async () => {
-          try {
-            const response = await api.createMemberInvite(peer);
-            model = applyPairingResponse(model, response);
-            if (!response.error) return;
-          } catch (error) {
-            model = setError(model, toUiError(error));
-          }
-          if (model.screen.kind === "add-member" && model.screen.step === "await-invite" &&
-              model.pairingPeer === peer) {
-            model = setError(finishAddMember(model), model.error);
-          }
-        });
+        await runPairing(() => api.createMemberInvite(peer));
       } else if (rowAction === "cancel_pairing") {
         await runRowAction(peer, () => interrupt(peer));
       }
@@ -1694,6 +1666,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       render();
       break;
     case "stop-confirm-yes":
+      if (model.screen.kind === "add-member") model = finishAddMember(model);
       await withBusy(async () => {
         model = setStopConfirmOpen(model, false);
         await interrupt(null);
