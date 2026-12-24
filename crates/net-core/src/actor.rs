@@ -23,8 +23,6 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-#[cfg(test)]
-use crate::config::MAX_PEERS;
 use crate::config::{load_config, NetworkConfig, PeerConfig, VirtualIp};
 use crate::config_init::derive_self_ip;
 use crate::config_store::{write_peers_atomic, Owner};
@@ -1572,7 +1570,7 @@ impl Actor {
             .into());
         }
         self.reservations = next;
-        self.unpersisted_reservations.remove(&key);
+        self.unpersisted_reservations.clear();
         self.reservation_error = None;
         Ok(stored)
     }
@@ -1659,31 +1657,44 @@ impl Actor {
         &mut self,
         mode: ReserveMode,
     ) -> Result<(Reservation, String), NetError> {
+        let draft = self.draft_reservation(mode)?;
+        let stored = self.commit_owner_entry(draft.reservation)?;
+        self.broadcast_reservation(&stored).await;
+        Ok((stored, draft.credential))
+    }
+
+    fn draft_reservation(
+        &self,
+        mode: ReserveMode,
+    ) -> Result<crate::reservation::OfferedReservation, NetError> {
         self.ensure_may_allocate_new_address()?;
-        if let ReserveMode::At(peer) = mode {
-            if self.committed_addresses().contains(&peer) {
-                return Err(ConfigError::Reservation(format!(
-                    "{peer} 已被成员占用，请改选可用地址"
-                ))
-                .into());
-            }
-        }
+        let mut allocation_config = self.config.clone();
+        let mut members: Vec<_> = self
+            .committed_addresses()
+            .into_iter()
+            .chain(self.rosters.keys().copied())
+            .collect();
+        members.sort_unstable();
+        roster::merge_peers(&mut allocation_config, &members)?;
         // Allocation, nonce, credential and `Offered` construction are shared
         // with the offline config stage so the two paths cannot drift (ticket
         // 035).
         let initial_creator =
             self.created_here == Some(true) && self.rosters.is_empty() && self.controls.is_empty();
-        let draft = allocate_offered_for(
-            &self.config,
+        let unsettled: Vec<_> = self
+            .unpersisted_reservations
+            .iter()
+            .map(|(_, assigned, _)| *assigned)
+            .collect();
+        allocate_offered_for(
+            &allocation_config,
             &self.reservations,
             true,
             mode,
             initial_creator,
-        )?;
-        // `commit_owner_entry` writes before the book or network sees it.
-        let stored = self.commit_owner_entry(draft.reservation)?;
-        self.broadcast_reservation(&stored).await;
-        Ok((stored, draft.credential))
+            &unsettled,
+        )
+        .map_err(NetError::from)
     }
 
     /// `reserve ack`: validate the returned short receipt and advance the
@@ -2160,10 +2171,10 @@ impl Actor {
     /// [`allocate_offered_for`] core.
     #[cfg(test)]
     fn allocate_reservation_address(&self) -> Result<VirtualIp, NetError> {
-        self.ensure_may_allocate_new_address()?;
-        self.ensure_invite_capacity()?;
-        let reserved = self.reservations.active_assigned();
-        Ok(roster::next_address_with_reserved(&self.config, &reserved)?)
+        Ok(self
+            .draft_reservation(ReserveMode::New)?
+            .reservation
+            .assigned)
     }
 
     /// Resolve the address a **connection-stage** INVITE should reuse.
@@ -2464,22 +2475,6 @@ impl Actor {
              已有成员请确认配置中已写入该 peer，或用 invite <IP> 显式复用已配置/预留地址。\
              连接阶段不分配地址。"
         )
-    }
-
-    /// Reject a new invitation when the persisted peers plus active
-    /// reservations already fill the hard peer limit. This is a
-    /// configuration-category error (exit 2), not an internal failure.
-    #[cfg(test)]
-    fn ensure_invite_capacity(&self) -> Result<(), NetError> {
-        let occupied = self
-            .config
-            .peers
-            .len()
-            .saturating_add(self.reservations.active_assigned().len());
-        if occupied >= MAX_PEERS {
-            return Err(ConfigError::TooManyPeers(occupied).into());
-        }
-        Ok(())
     }
 
     /// A node may hand out a brand-new address only with a merged address
@@ -6317,8 +6312,8 @@ level = "debug"
         );
     }
 
-    #[test]
-    fn the_actor_reports_address_exhaustion_without_allocating() {
+    #[tokio::test]
+    async fn online_reserve_fills_holes_but_skips_roster_only_members_and_high_hosts() {
         let config = test_config("10.77.0.1", &["10.77.0.254"]);
         let (mut actor, _events) = bare_actor(config);
         // A connected control stream satisfies the fresh-address-book rule,
@@ -6331,18 +6326,22 @@ level = "debug"
                 ip("10.77.0.9"),
             ),
         );
-        actor
-            .rosters
-            .insert(ip("10.77.0.9"), vec![ip("10.77.0.1"), ip("10.77.0.254")]);
-
-        let error = actor
-            .allocate_reservation_address()
-            .expect_err("the address book is full");
-        assert!(
-            matches!(error, NetError::Config(ConfigError::AddressExhausted)),
-            "unexpected error: {error:?}"
+        actor.rosters.insert(
+            ip("10.77.0.9"),
+            vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.9")],
         );
-        assert!(actor.reservations.is_empty(), "nothing may be reserved");
+        for occupied in ["10.77.0.1", "10.77.0.2", "10.77.0.254"] {
+            assert!(actor
+                .reserve_inner(ReserveMode::At(ip(occupied)))
+                .await
+                .is_err());
+        }
+        let (entry, text) = actor.reserve_inner(ReserveMode::Bare).await.unwrap();
+        assert_eq!(entry.assigned, ip("10.77.0.3"));
+        assert_eq!(
+            JoinCredential::decode(&text).unwrap().assigned(),
+            entry.assigned
+        );
     }
 
     #[test]
@@ -8584,6 +8583,33 @@ level = "debug"
     }
 
     #[tokio::test]
+    async fn online_creator_five_gets_one_then_two_around_a_manual_high_reservation() {
+        let dir = unique_dir("reserve-automatic");
+        let path = dir.join("config.toml");
+        let config = crate::config_init::config_for_creator_at(ip("10.77.0.5")).unwrap();
+        crate::config_store::create_local_network(&path, &config).unwrap();
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, load_config(&path).unwrap(), &path);
+        for (command, expected) in [
+            (Command::Reserve, "10.77.0.1"),
+            (
+                Command::ReserveAt {
+                    peer: ip("10.77.0.254"),
+                },
+                "10.77.0.254",
+            ),
+            (Command::ReserveNew, "10.77.0.2"),
+        ] {
+            let (assigned, text) = credential_event(&node.handle.execute(command).await);
+            assert_eq!(assigned, ip(expected));
+            assert_eq!(JoinCredential::decode(&text).unwrap().assigned(), assigned);
+            assert!(load_book(&path).find_local(assigned).is_some());
+        }
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn explicit_creator_reserves_one_online_and_rejects_conflicts() {
         let dir = unique_dir("reserve-explicit");
         let path = dir.join("config.toml");
@@ -8988,6 +9014,31 @@ level = "debug"
         assert!(saw_conflict, "a conflict event must be emitted");
         assert!(saw_error, "the local joiner must be told to reconfigure");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_remote_release_that_failed_to_persist_cannot_be_reallocated() {
+        let dir = unique_dir("unwritten-release");
+        let path = dir.join("config.toml");
+        let (mut actor, _events) = bare_actor_with_path(creator_config(), &path);
+        let remote = ip("10.77.0.9");
+        let slot = ip("10.77.0.2");
+        let message = |state, epoch| {
+            remote_reservation_message(ip("10.77.0.1"), remote, slot, 7, state, epoch, 0)
+        };
+        actor
+            .handle_address_reservation(remote, message(ReservationState::Offered, 1))
+            .await;
+        crate::reservation::inject_write_failure();
+        actor
+            .handle_address_reservation(remote, message(ReservationState::Released, 2))
+            .await;
+        assert_eq!(load_book(&path).active_assigned(), vec![slot]);
+        assert!(actor.reserve_inner(ReserveMode::At(slot)).await.is_err());
+        let (entry, _) = actor.reserve_inner(ReserveMode::Bare).await.unwrap();
+        assert_eq!(entry.assigned, ip("10.77.0.3"));
+        assert!(actor.reserve_inner(ReserveMode::At(slot)).await.is_ok());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -9517,6 +9568,10 @@ updated_at = 1
         )
         .expect("seed conflicting reservations");
 
+        for mode in [ReserveMode::New, ReserveMode::At(ip("10.77.0.4"))] {
+            assert!(crate::config_stage::reserve_offline(&path, None, mode).is_err());
+        }
+        assert_eq!(load_book(&path).entries().len(), 2);
         let (mut actor, _events) = bare_actor_with_path(config, &path);
         actor.detect_pending_broadcast_conflicts();
 

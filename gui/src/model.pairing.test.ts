@@ -34,6 +34,7 @@ import {
   peerRows,
   replySent,
   reservationCandidates,
+  reservationPreview,
   secondaryActions,
   selectNewReservation,
   selectReservation,
@@ -293,6 +294,24 @@ describe("add-member entry choice", () => {
 });
 
 describe("explicit reservation selection", () => {
+  it("previews the lowest eligible address without turning automatic selection into a manual request", () => {
+    const config = { ...stoppedSnapshot.config!, virtual_ip: "10.77.0.5" };
+    const initial = selectNewReservation(invitationManager(hydrate({ ...stoppedSnapshot, config })));
+    expect(reservationPreview(initial)).toBe("10.77.0.1");
+    expect(initial.requestedIp).toBe("");
+    const running = runningSnapshot([peerRow({ state: "closed" }), peerRow({ ip: "10.77.0.254" })], [
+      reservationRow({ assigned: "10.77.0.3", state: "released", persisted: false }),
+      reservationRow({ assigned: "10.77.0.4", owner: false }),
+      reservationRow({ assigned: "10.77.0.6", state: "released", pending_broadcast: true }),
+      reservationRow({ assigned: "10.77.0.7", state: "released" }),
+    ]);
+    const model = selectNewReservation(invitationManager(hydrate({ ...running, config })));
+    expect(reservationPreview(model)).toBe("10.77.0.7");
+    for (const requestedIp of ["10.77.0.1", "10.77.0.3"]) {
+      expect(primaryAction({ ...model, requestedIp }).enabled).toBe(false);
+    }
+  });
+
   it("confirms only local targets and keeps failed and remote rows on partial revocation", async () => {
     const first = reservationRow();
     const second = reservationRow({ assigned: "10.77.0.3" });
