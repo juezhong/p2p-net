@@ -7,13 +7,13 @@
 //! Behaviour enforced here:
 //!
 //! * `hello` / `hello_ack` with an exact protocol match.
-//! * Serial requests: one in-flight command at a time; responses never carry
-//!   events.
+//! * Serial business requests with ordered cancel and stop interrupts.
 //! * Events are forwarded on a broadcast channel. A sequence gap is reported
 //!   (the GUI re-queries `QueryStatus` rather than replaying), and a changed
 //!   `instance_id` resets the baseline.
 //! * The 64 KiB line limit and malformed frames surface as stable `UiError`s.
 
+use std::collections::VecDeque;
 use std::io;
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use net_core::domain::Command;
 use net_core::embedded::{CommandResult, Seq, SequencedEvent};
 use net_core::error::UiError;
 use net_core::ipc::{self, Hello, ServerFrame, PIPE_PROTOCOL_VERSION};
-use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 /// How long one request may wait for its response.
@@ -112,55 +112,78 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
-    /// Send one command and await its response. Commands are serialized by the
-    /// driver (one in flight).
+    /// Send a business command or interrupt one with CancelPairing.
     pub async fn request(&self, command: Command) -> Result<CommandResult, UiError> {
-        let (reply, response) = oneshot::channel();
-        self.requests
-            .send(DriverRequest::Command(command, reply))
-            .await
-            .map_err(|_| disconnected())?;
-        wait_response(response).await
+        self.submit(Operation::Command(command)).await
     }
 
-    /// Send `stop` and await the engine's acknowledgement. The process may
-    /// still be cleaning up afterwards.
+    /// Acknowledgement is not proof of process exit or successful cleanup.
     pub async fn stop(&self) -> Result<(), UiError> {
+        let result = self.submit(Operation::Stop).await?;
+        result.error.map_or(Ok(()), Err)
+    }
+
+    async fn submit(&self, operation: Operation) -> Result<CommandResult, UiError> {
         let (reply, response) = oneshot::channel();
-        self.requests
-            .send(DriverRequest::Stop(reply))
-            .await
-            .map_err(|_| disconnected())?;
-        match tokio::time::timeout(REQUEST_TIMEOUT, response).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(disconnected()),
-            Err(_) => Err(UiError::new("ipc.timeout", "ipc", "等待引擎响应超时", None)),
-        }
+        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        tokio::time::timeout_at(deadline, async {
+            self.requests
+                .send(DriverRequest {
+                    operation,
+                    reply,
+                    deadline,
+                })
+                .await
+                .map_err(|_| disconnected())?;
+            response.await.map_err(|_| disconnected())?
+        })
+        .await
+        .map_err(|_| timed_out())?
     }
 }
 
-async fn wait_response(
-    response: oneshot::Receiver<Result<CommandResult, UiError>>,
-) -> Result<CommandResult, UiError> {
-    match tokio::time::timeout(REQUEST_TIMEOUT, response).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err(disconnected()),
-        Err(_) => Err(UiError::new("ipc.timeout", "ipc", "等待引擎响应超时", None)),
-    }
+fn timed_out() -> UiError {
+    UiError::new(
+        "ipc.timeout",
+        "ipc",
+        "引擎响应超时，结果未确认，请恢复引擎后核对状态",
+        None,
+    )
 }
 
 fn disconnected() -> UiError {
-    UiError::new("ipc.pipe", "ipc", "引擎管道已断开", None)
+    UiError::new(
+        "ipc.pipe",
+        "ipc",
+        "引擎管道已断开，请恢复引擎后核对状态",
+        None,
+    )
 }
 
-enum DriverRequest {
-    Command(Command, oneshot::Sender<Result<CommandResult, UiError>>),
-    Stop(oneshot::Sender<Result<(), UiError>>),
+enum Operation {
+    Command(Command),
+    Stop,
 }
 
-enum Pending {
-    Command(oneshot::Sender<Result<CommandResult, UiError>>),
-    Stop(oneshot::Sender<Result<(), UiError>>),
+type Reply = oneshot::Sender<Result<CommandResult, UiError>>;
+
+struct DriverRequest {
+    operation: Operation,
+    reply: Reply,
+    deadline: tokio::time::Instant,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    Business,
+    Cancel,
+    Stop,
+}
+
+struct Pending {
+    priority: Priority,
+    reply: Reply,
+    deadline: tokio::time::Instant,
 }
 
 /// Connect, write `hello`, validate `hello_ack` and spawn the session driver.
@@ -170,14 +193,17 @@ pub async fn connect_and_handshake(
     nonce: &str,
     gui_pid: u32,
 ) -> Result<ConnectedSession, UiError> {
-    let stream = connector.connect(pipe_name).await.map_err(|error| {
-        UiError::new(
-            "ipc.pipe",
-            "ipc",
-            "无法连接引擎管道",
-            Some(error.to_string()),
-        )
-    })?;
+    let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(pipe_name))
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|error| {
+            UiError::new(
+                "ipc.pipe",
+                "ipc",
+                "无法连接引擎管道",
+                Some(error.to_string()),
+            )
+        })?;
     handshake_stream(stream, nonce, gui_pid).await
 }
 
@@ -189,16 +215,20 @@ pub async fn handshake_stream(
     gui_pid: u32,
 ) -> Result<ConnectedSession, UiError> {
     let (read_half, mut write_half) = tokio::io::split(stream);
-    ipc::write_hello(&mut write_half, &Hello::new(nonce, gui_pid))
-        .await
-        .map_err(|error| {
-            UiError::new(
-                "ipc.pipe",
-                "ipc",
-                "发送管道握手失败",
-                Some(error.to_string()),
-            )
-        })?;
+    tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        ipc::write_hello(&mut write_half, &Hello::new(nonce, gui_pid)),
+    )
+    .await
+    .map_err(|_| timed_out())?
+    .map_err(|error| {
+        UiError::new(
+            "ipc.pipe",
+            "ipc",
+            "发送管道握手失败",
+            Some(error.to_string()),
+        )
+    })?;
 
     let mut reader = BufReader::new(read_half);
     let line =
@@ -287,175 +317,183 @@ async fn drive(
     events: broadcast::Sender<SessionEvent>,
     end: watch::Sender<SessionEnd>,
 ) {
-    let mut pending: Option<Pending> = None;
+    let mut pending = VecDeque::<Pending>::new();
     let mut last_seq: Option<Seq> = None;
     let mut instance_id = info.instance_id;
-    let final_end = loop {
-        tokio::select! {
-            biased;
-            request = requests.recv() => {
-                match request {
-                    None => {
-                        fail_pending(&mut pending, disconnected());
-                        break SessionEnd::Closed;
+    let final_end = 'session: loop {
+        let read = async {
+            reader.fill_buf().await?;
+            tokio::time::timeout(REQUEST_TIMEOUT, ipc::read_frame_line(&mut reader))
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        };
+        tokio::pin!(read);
+        let line = loop {
+            let deadline = pending.front().map(|request| request.deadline);
+            tokio::select! {
+                _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                    fail_pending(&mut pending, timed_out());
+                    break 'session SessionEnd::Closed;
+                }
+                line = &mut read => break line,
+                request = requests.recv() => {
+                    let Some(request) = request else {
+                        break 'session SessionEnd::Closed;
+                    };
+                    let priority = match request.operation {
+                        Operation::Command(Command::CancelPairing { .. }) => Priority::Cancel,
+                        Operation::Command(_) => Priority::Business,
+                        Operation::Stop => Priority::Stop,
+                    };
+                    if pending.back().is_some_and(|last| last.priority >= priority) {
+                        let _ = request.reply.send(Err(UiError::new("ipc.busy", "ipc", "已有在途请求", None)));
+                        continue;
                     }
-                    Some(DriverRequest::Command(command, reply)) => {
-                        if pending.is_some() {
-                            let _ = reply.send(Err(UiError::new(
-                                "ipc.busy",
-                                "ipc",
-                                "已有在途请求",
-                                None,
-                            )));
-                            continue;
-                        }
-                        if let Err(error) = ipc::write_request(&mut writer, command).await {
-                            let _ = reply.send(Err(UiError::new(
-                                "ipc.pipe",
-                                "ipc",
-                                "发送引擎请求失败",
-                                Some(error.to_string()),
-                            )));
-                            break SessionEnd::Closed;
-                        }
-                        pending = Some(Pending::Command(reply));
+                    if request.reply.is_closed() {
+                        continue;
                     }
-                    Some(DriverRequest::Stop(reply)) => {
-                        if pending.is_some() {
-                            let _ = reply.send(Err(UiError::new(
-                                "ipc.busy",
-                                "ipc",
-                                "已有在途请求",
-                                None,
-                            )));
-                            continue;
+                    let write = async {
+                        match request.operation {
+                            Operation::Command(command) => ipc::write_request(&mut writer, command).await,
+                            Operation::Stop => ipc::write_stop(&mut writer).await,
                         }
-                        if let Err(error) = ipc::write_stop(&mut writer).await {
-                            let _ = reply.send(Err(UiError::new(
-                                "ipc.pipe",
-                                "ipc",
-                                "发送停止请求失败",
-                                Some(error.to_string()),
-                            )));
-                            break SessionEnd::Closed;
+                    };
+                    pending.push_back(Pending { priority, reply: request.reply, deadline: request.deadline });
+                    match tokio::time::timeout_at(deadline.unwrap_or(request.deadline), write).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => break 'session SessionEnd::Closed,
+                        Err(_) => {
+                            fail_pending(&mut pending, timed_out());
+                            break 'session SessionEnd::Closed;
                         }
-                        pending = Some(Pending::Stop(reply));
                     }
                 }
             }
-            line = ipc::read_frame_line(&mut reader) => {
-                match line {
-                    Ok(Some(line)) => {
-                        let frame = match ipc::parse_server_line(&line) {
-                            Ok(frame) => frame,
-                            Err(error) => {
-                                let ui = error.ui_error();
-                                fail_pending(&mut pending, ui.clone());
-                                break SessionEnd::Protocol(ui);
-                            }
-                        };
-                        match frame {
-                            ServerFrame::HelloAck { .. } => {
-                                let ui = UiError::new(
-                                    "ipc.protocol_mismatch",
-                                    "ipc",
-                                    "握手后重复收到 hello_ack",
-                                    None,
-                                );
-                                fail_pending(&mut pending, ui.clone());
-                                break SessionEnd::Protocol(ui);
-                            }
-                            ServerFrame::Event { seq, event } => {
-                                match last_seq {
-                                    None => {
-                                        last_seq = seq.checked_next();
-                                        let _ = events.send(SessionEvent::Event(SequencedEvent { seq, event }));
-                                    }
-                                    Some(expected) if seq == expected => {
-                                        last_seq = seq.checked_next();
-                                        let _ = events.send(SessionEvent::Event(SequencedEvent { seq, event }));
-                                    }
-                                    Some(expected) if seq < expected => {
-                                        // Stale duplicate; never replay.
-                                    }
-                                    Some(expected) => {
-                                        last_seq = seq.checked_next();
-                                        let _ = events.send(SessionEvent::Gap { expected, got: seq });
-                                        let _ = events.send(SessionEvent::Event(SequencedEvent { seq, event }));
-                                    }
-                                }
-                            }
-                            ServerFrame::Response {
-                                ok,
-                                error,
-                                snapshot,
-                                invite_candidates,
-                                event_seq,
-                            } => {
-                                if let Some(snapshot) = snapshot.as_ref() {
-                                    if snapshot.instance_id != instance_id {
-                                        instance_id = snapshot.instance_id.clone();
-                                        let _ = events.send(SessionEvent::InstanceChanged {
-                                            instance_id: instance_id.clone(),
-                                            event_seq: snapshot.event_seq,
-                                        });
-                                        last_seq = snapshot.event_seq.checked_next();
-                                    } else if last_seq.is_none()
-                                        || snapshot.event_seq > last_seq.unwrap_or(Seq::ZERO)
-                                    {
-                                        last_seq = snapshot.event_seq.checked_next();
-                                    }
-                                }
-                                let result = CommandResult {
-                                    error: if ok { None } else { Some(error.unwrap_or_else(|| {
-                                        UiError::new("ipc.protocol_mismatch", "ipc", "引擎返回失败但没有错误详情", None)
-                                    })) },
-                                    snapshot,
-                                    invite_candidates,
-                                    event_seq,
-                                };
-                                match pending.take() {
-                                    Some(Pending::Command(reply)) => {
-                                        let _ = reply.send(Ok(result));
-                                    }
-                                    Some(Pending::Stop(reply)) => {
-                                        let _ = reply.send(Ok(()));
-                                        break SessionEnd::StopAcknowledged;
-                                    }
-                                    None => {}
-                                }
-                            }
-                            ServerFrame::Fatal { error } => {
-                                fail_pending(&mut pending, error.clone());
-                                break SessionEnd::Fatal(error);
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        fail_pending(&mut pending, disconnected());
-                        break SessionEnd::Closed;
-                    }
+        };
+        match line {
+            Ok(Some(line)) => {
+                let frame = match ipc::parse_server_line(&line) {
+                    Ok(frame) => frame,
                     Err(error) => {
                         let ui = error.ui_error();
                         fail_pending(&mut pending, ui.clone());
                         break SessionEnd::Protocol(ui);
                     }
+                };
+                match frame {
+                    ServerFrame::HelloAck { .. } => {
+                        let ui = UiError::new(
+                            "ipc.protocol_mismatch",
+                            "ipc",
+                            "握手后重复收到 hello_ack",
+                            None,
+                        );
+                        fail_pending(&mut pending, ui.clone());
+                        break SessionEnd::Protocol(ui);
+                    }
+                    ServerFrame::Event { seq, event } => {
+                        match last_seq {
+                            None => {
+                                last_seq = seq.checked_next();
+                                let _ =
+                                    events.send(SessionEvent::Event(SequencedEvent { seq, event }));
+                            }
+                            Some(expected) if seq == expected => {
+                                last_seq = seq.checked_next();
+                                let _ =
+                                    events.send(SessionEvent::Event(SequencedEvent { seq, event }));
+                            }
+                            Some(expected) if seq < expected => {
+                                // Stale duplicate; never replay.
+                            }
+                            Some(expected) => {
+                                last_seq = seq.checked_next();
+                                let _ = events.send(SessionEvent::Gap { expected, got: seq });
+                                let _ =
+                                    events.send(SessionEvent::Event(SequencedEvent { seq, event }));
+                            }
+                        }
+                    }
+                    ServerFrame::Response {
+                        ok,
+                        error,
+                        snapshot,
+                        invite_candidates,
+                        event_seq,
+                    } => {
+                        let Some(request) = pending.pop_front() else {
+                            break SessionEnd::Protocol(UiError::new(
+                                "ipc.protocol_mismatch",
+                                "ipc",
+                                "收到没有对应请求的引擎回复",
+                                None,
+                            ));
+                        };
+                        let stopping = request.priority == Priority::Stop;
+                        if ok == error.is_some()
+                            || (stopping
+                                && (snapshot.is_some()
+                                    || invite_candidates.is_some()
+                                    || event_seq.is_some()))
+                        {
+                            let ui = UiError::new(
+                                "ipc.protocol_mismatch",
+                                "ipc",
+                                "引擎回复不匹配，操作结果未确认",
+                                None,
+                            );
+                            let _ = request.reply.send(Err(ui.clone()));
+                            fail_pending(&mut pending, ui.clone());
+                            break SessionEnd::Protocol(ui);
+                        }
+                        if let Some(snapshot) = snapshot.as_ref() {
+                            if snapshot.instance_id != instance_id {
+                                instance_id = snapshot.instance_id.clone();
+                                let _ = events.send(SessionEvent::InstanceChanged {
+                                    instance_id: instance_id.clone(),
+                                    event_seq: snapshot.event_seq,
+                                });
+                                last_seq = snapshot.event_seq.checked_next();
+                            } else if last_seq.is_none()
+                                || snapshot.event_seq > last_seq.unwrap_or(Seq::ZERO)
+                            {
+                                last_seq = snapshot.event_seq.checked_next();
+                            }
+                        }
+                        let _ = request.reply.send(Ok(CommandResult {
+                            error,
+                            snapshot,
+                            invite_candidates,
+                            event_seq,
+                        }));
+                        if stopping && ok {
+                            break SessionEnd::StopAcknowledged;
+                        }
+                    }
+                    ServerFrame::Fatal { error } => {
+                        fail_pending(&mut pending, error.clone());
+                        break SessionEnd::Fatal(error);
+                    }
                 }
+            }
+            Ok(None) => {
+                fail_pending(&mut pending, disconnected());
+                break SessionEnd::Closed;
+            }
+            Err(error) => {
+                let ui = error.ui_error();
+                fail_pending(&mut pending, ui.clone());
+                break SessionEnd::Protocol(ui);
             }
         }
     };
+    fail_pending(&mut pending, disconnected());
     let _ = end.send(final_end);
 }
 
-fn fail_pending(pending: &mut Option<Pending>, error: UiError) {
-    match pending.take() {
-        Some(Pending::Command(reply)) => {
-            let _ = reply.send(Err(error));
-        }
-        Some(Pending::Stop(reply)) => {
-            let _ = reply.send(Err(error));
-        }
-        None => {}
+fn fail_pending(pending: &mut VecDeque<Pending>, error: UiError) {
+    for request in pending.drain(..) {
+        let _ = request.reply.send(Err(error.clone()));
     }
 }
 
@@ -581,6 +619,214 @@ mod tests {
         (session, fake, connector)
     }
 
+    async fn interrupt_in_flight(stop: bool) {
+        let (client, server) = split_fixture();
+        let (session, mut fake, _) = handshake_pair(client, server).await;
+        let handle = session.handle.clone();
+        let original = tokio::spawn(async move { handle.request(Command::QueryStatus).await });
+        let first = ipc::read_frame_line(&mut fake.reader)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&first).unwrap()["command"]["type"],
+            "query_status"
+        );
+        let interrupt = async {
+            if stop {
+                session.handle.stop().await
+            } else {
+                let result = session
+                    .handle
+                    .request(Command::CancelPairing {
+                        peer: "10.77.0.2".parse().unwrap(),
+                    })
+                    .await?;
+                assert_eq!(result.event_seq, Some(Seq::new(8)));
+                Ok(())
+            }
+        };
+        tokio::pin!(interrupt);
+        let line = tokio::select! {
+            result = &mut interrupt => panic!("interrupt returned before delivery: {result:?}"),
+            line = ipc::read_frame_line(&mut fake.reader) => line.unwrap().unwrap(),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("interrupt blocked"),
+        };
+        let frame: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        if stop {
+            assert_eq!(frame["type"], "stop");
+        } else {
+            assert_eq!(frame["command"]["type"], "cancel_pairing");
+        }
+        for sequence in [7, 8] {
+            fake.send(ServerFrame::Response {
+                ok: true,
+                error: None,
+                snapshot: None,
+                invite_candidates: None,
+                event_seq: if stop && sequence == 8 {
+                    None
+                } else {
+                    Some(Seq::new(sequence))
+                },
+            })
+            .await;
+        }
+        assert_eq!(
+            original.await.unwrap().unwrap().event_seq,
+            Some(Seq::new(7))
+        );
+        interrupt.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_in_flight_request() {
+        interrupt_in_flight(false).await;
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_in_flight_request() {
+        interrupt_in_flight(true).await;
+    }
+
+    #[tokio::test]
+    async fn status_response_cannot_acknowledge_stop() {
+        let (client, server) = split_fixture();
+        let (mut session, mut fake, _) = handshake_pair(client, server).await;
+        let handle = session.handle.clone();
+        let stop = tokio::spawn(async move { handle.stop().await });
+        ipc::read_frame_line(&mut fake.reader)
+            .await
+            .unwrap()
+            .unwrap();
+        fake.send(ServerFrame::Response {
+            ok: true,
+            error: None,
+            snapshot: Some(snapshot(7, INSTANCE)),
+            invite_candidates: None,
+            event_seq: Some(Seq::new(7)),
+        })
+        .await;
+        assert_eq!(
+            stop.await.unwrap().unwrap_err().code,
+            "ipc.protocol_mismatch"
+        );
+        session.end.changed().await.unwrap();
+        assert!(matches!(*session.end.borrow(), SessionEnd::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn rejected_stop_is_not_an_acknowledgement() {
+        let (client, server) = split_fixture();
+        let (session, mut fake, _) = handshake_pair(client, server).await;
+        let handle = session.handle.clone();
+        let stop = tokio::spawn(async move { handle.stop().await });
+        ipc::read_frame_line(&mut fake.reader)
+            .await
+            .unwrap()
+            .unwrap();
+        fake.send(ServerFrame::Response {
+            ok: false,
+            error: Some(UiError::new("engine.busy", "engine", "停止未确认", None)),
+            snapshot: None,
+            invite_candidates: None,
+            event_seq: None,
+        })
+        .await;
+        assert_eq!(stop.await.unwrap().unwrap_err().code, "engine.busy");
+        assert_ne!(*session.end.borrow(), SessionEnd::StopAcknowledged);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_partial_frames_expire_on_an_idle_pipe() {
+        use tokio::io::AsyncWriteExt;
+        let (client, server) = split_fixture();
+        let (mut session, mut fake, _) = handshake_pair(client, server).await;
+        assert!(
+            tokio::time::timeout(REQUEST_TIMEOUT * 2, session.end.changed())
+                .await
+                .is_err()
+        );
+        fake.writer.write_all(b"{").await.unwrap();
+        tokio::time::timeout(REQUEST_TIMEOUT * 2, session.end.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(*session.end.borrow(), SessionEnd::StopAcknowledged);
+    }
+
+    #[tokio::test]
+    async fn broken_pipe_fails_original_and_interrupt_without_ack() {
+        let (client, server) = split_fixture();
+        let (mut session, mut fake, _) = handshake_pair(client, server).await;
+        let handle = session.handle.clone();
+        let request = tokio::spawn(async move { handle.request(Command::QueryStatus).await });
+        ipc::read_frame_line(&mut fake.reader)
+            .await
+            .unwrap()
+            .unwrap();
+        let handle = session.handle.clone();
+        let stop = tokio::spawn(async move { handle.stop().await });
+        ipc::read_frame_line(&mut fake.reader)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(fake);
+        assert_eq!(request.await.unwrap().unwrap_err().code, "ipc.pipe");
+        assert_eq!(stop.await.unwrap().unwrap_err().code, "ipc.pipe");
+        session.end.changed().await.unwrap();
+        assert_eq!(*session.end.borrow(), SessionEnd::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_engine_expires_then_new_session_can_reconcile() {
+        let (client, server) = split_fixture();
+        let (mut session, mut fake, _) = handshake_pair(client, server).await;
+        let handle = session.handle.clone();
+        let request = tokio::spawn(async move { handle.request(Command::QueryStatus).await });
+        ipc::read_frame_line(&mut fake.reader)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.handle.stop().await.unwrap_err().code, "ipc.timeout");
+        assert_eq!(request.await.unwrap().unwrap_err().code, "ipc.timeout");
+        tokio::time::timeout(Duration::from_secs(1), session.end.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*session.end.borrow(), SessionEnd::Closed);
+        assert!(ipc::read_frame_line(&mut fake.reader)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(ipc::read_frame_line(&mut fake.reader)
+            .await
+            .unwrap()
+            .is_none());
+
+        let (client, server) = split_fixture();
+        let (new_session, mut recovered, _) = handshake_pair(client, server).await;
+        let status =
+            tokio::spawn(async move { new_session.handle.request(Command::QueryStatus).await });
+        ipc::read_frame_line(&mut recovered.reader)
+            .await
+            .unwrap()
+            .unwrap();
+        recovered
+            .send(ServerFrame::Response {
+                ok: true,
+                error: None,
+                snapshot: Some(snapshot(11, INSTANCE)),
+                invite_candidates: None,
+                event_seq: Some(Seq::new(11)),
+            })
+            .await;
+        assert_eq!(
+            status.await.unwrap().unwrap().snapshot.unwrap().event_seq,
+            Seq::new(11)
+        );
+    }
+
     #[tokio::test]
     async fn handshake_request_and_events() {
         let (client, server) = split_fixture();
@@ -662,6 +908,12 @@ mod tests {
 
         // A response carrying a different instance id resets the baseline and
         // notifies the GUI.
+        let handle = session.handle.clone();
+        let query = tokio::spawn(async move { handle.request(Command::QueryStatus).await });
+        ipc::read_frame_line(&mut fake.reader)
+            .await
+            .unwrap()
+            .unwrap();
         fake.send(ServerFrame::Response {
             ok: true,
             error: None,
@@ -670,8 +922,7 @@ mod tests {
             event_seq: None,
         })
         .await;
-        // A request is needed to consume the response? The driver handles it
-        // even without a pending request; the notification is emitted.
+        query.await.unwrap().unwrap();
         match events.recv().await.unwrap() {
             SessionEvent::InstanceChanged {
                 instance_id,

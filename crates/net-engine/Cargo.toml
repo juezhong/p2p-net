@@ -38,6 +38,9 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 # Named pipe, token, ACL and process APIs for the privileged engine. Only the
 # Windows target compiles this dependency (SPEC §18.3).
 [target.'cfg(windows)'.dependencies]

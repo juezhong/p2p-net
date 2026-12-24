@@ -34,8 +34,8 @@ use crate::platform::windows::{
 use crate::preflight::writable_directories;
 use crate::session::{handshake, ClientIdentity, HandshakeExpectations, ServeEnd, SessionHandler};
 use crate::{
-    EXIT_ALREADY_RUNNING, EXIT_GUI_ABSENT, EXIT_IPC, EXIT_NOT_ELEVATED, EXIT_PREFLIGHT,
-    EXIT_RUNTIME_FATAL, EXIT_USAGE, PIPE_PROTOCOL_VERSION,
+    EXIT_ALREADY_RUNNING, EXIT_CLEANUP_INCOMPLETE, EXIT_GUI_ABSENT, EXIT_IPC, EXIT_NOT_ELEVATED,
+    EXIT_PREFLIGHT, EXIT_RUNTIME_FATAL, EXIT_USAGE, PIPE_PROTOCOL_VERSION,
 };
 
 /// How long the engine waits for the GUI's single connection (SPEC §18.2.4).
@@ -468,7 +468,16 @@ async fn run_async(
         end
     };
     info!(event = "engine_session_ended", outcome = ?end, "session ended");
-    engine.shutdown().await;
+    if tokio::time::timeout(Duration::from_secs(15), engine.shutdown())
+        .await
+        .is_err()
+    {
+        error!(
+            event = "engine_shutdown_timeout",
+            "engine cleanup not confirmed"
+        );
+        return exit(EXIT_CLEANUP_INCOMPLETE);
+    }
 
     match end {
         Ok(end) if end.is_clean() => {
