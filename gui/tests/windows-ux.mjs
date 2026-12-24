@@ -503,12 +503,69 @@ function envelope(ip, kind) {
   return 'p2pnet1:' + btoa(JSON.stringify({ ip, sdk: `P2PR-${kind}2-abc` }));
 }
 
-async function sendPrompt(app, peer, seq) {
+async function sendPrompt(app, peer, seq, local = creator) {
   await app.deliver('engine-event', { instance_id: 'a'.repeat(32), seq,
-    event: { PairingPrompt: { peer, kind: 'invite', text: envelope(creator, 'INV') } } });
+    event: { PairingPrompt: { peer, kind: 'invite', text: envelope(local, 'INV') } } });
   await inputAboveOutput(app, 'exchange', 'one-time-invite');
   await app.click('copy-output');
 }
+
+test('交叉邀请双方接受且均为 connecting 时，输入和输出可用，仅较小 IP 提交对方应答', async context => {
+  const low = '10.77.0.2';
+  const high = '10.77.0.10';
+  async function initiate(local, peer) {
+    const app = await desktop(context, configured(local, 'joiner', [{ ip: peer, label: '另一台设备' }]));
+    const connecting = running([member(peer, 'connecting')], [], '3');
+    app.handlers.create_member_invite = () => ({ view: running([member(peer, 'pairing')], [], '2'), error: null });
+    app.handlers.join_member_invite = () => ({ view: connecting, error: null });
+    await app.click('start-network');
+    await app.page.locator(`[data-peer-row="${peer}"]`).getByText('连接', { exact: true }).click();
+    await sendPrompt(app, peer, '2', local);
+    const invite = await app.page.evaluate(() => window.copies[0]);
+    assert.equal(invite, envelope(local, 'INV'));
+    return { ...app, local, peer, invite, connecting };
+  }
+  const [smaller, larger] = await Promise.all([initiate(low, high), initiate(high, low)]);
+  const clients = [smaller, larger];
+  await smaller.field('exchange').fill(larger.invite);
+  await larger.field('exchange').fill(smaller.invite);
+  await Promise.all(clients.map(app => app.click('generate-reply')));
+  for (const app of clients) {
+    await app.page.getByText('正在等待连接应答文本…').waitFor();
+    assert.deepEqual(app.requests('join_member_invite'), [{ invite: envelope(app.peer, 'INV') }]);
+    await app.deliver('engine-event', { instance_id: app.connecting.instance_id, seq: '4',
+      event: { PairingPrompt: { peer: app.peer, kind: 'reply', text: envelope(app.local, 'REP') } } });
+    await app.deliver('engine-changed', { ...app.connecting, event_seq: '5' });
+    await inputAboveOutput(app, 'exchange', 'one-time-reply');
+    assert.ok(await app.field('exchange').isEditable(), `${app.local} 输入被锁定`);
+    assert.ok(await app.action('paste-text').isEnabled());
+    await app.click('copy-output');
+    assert.deepEqual(await app.page.evaluate(() => window.copies), [app.invite, envelope(app.local, 'REP')]);
+    assert.deepEqual(app.requests('submit_member_reply'), []);
+  }
+  await smaller.page.getByText(/双方都接受.*由本机提交/).waitFor();
+  await larger.page.getByText(/双方都接受.*由 10\.77\.0\.2 提交/).waitFor();
+  const reply = await larger.page.evaluate(() => window.copies.at(-1));
+  await smaller.page.evaluate(text => { window.clipboardInput = text; }, reply);
+  await smaller.click('paste-text');
+  assert.equal(await smaller.field('exchange').inputValue(), reply);
+  assert.equal(await smaller.page.getByTestId('one-time-reply').innerText(), envelope(low, 'REP'));
+  assert.deepEqual(smaller.requests('submit_member_reply'), []);
+  smaller.handlers.submit_member_reply = () => ({ view: { ...smaller.connecting, event_seq: '6' }, error: null });
+  await smaller.click('submit-reply');
+  await smaller.page.getByText('应答已提交，正在等待连接。').waitFor();
+  assert.deepEqual(smaller.requests('submit_member_reply'), [{ peer: high, reply }]);
+  assert.deepEqual(larger.requests('submit_member_reply'), []);
+  for (const app of clients) {
+    assert.deepEqual(app.requests('cancel_member_pairing'), []);
+    assert.deepEqual(app.requests('reserve_member'), []);
+    const view = running([member(app.peer, 'connected')], [], '7');
+    app.handlers.refresh_engine_status = () => view;
+    await app.deliver('engine-event', { instance_id: view.instance_id, seq: '7',
+      event: { PeerState: { peer: app.peer, state: 'connected' } } });
+    await app.page.locator(`[data-peer-row="${app.peer}"]`).getByText('断开', { exact: true }).waitFor();
+  }
+});
 
 test('已有成员生成邀请未返回仍能取消，另一成员继续等待，原址重试并纠正误贴', async context => {
   const app = await waiting(context);
