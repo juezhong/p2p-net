@@ -15,6 +15,8 @@ import {
   joinCredentialIssue,
   networkNameIssue,
   offlineReserveAvailable,
+  invitationManager,
+  selectNewReservation,
   openDelete,
   openEdit,
   primaryAction,
@@ -534,6 +536,19 @@ describe("offline reservation gate", () => {
     };
     expect(offlineReserveAvailable(hydrate(running))).toBe(false);
     expect(engineRunning(hydrate(running))).toBe(true);
+  });
+
+  it("lets creator .5 reserve .1 without granting the same ability to a joiner at .1", () => {
+    const creator = hydrate({ ...configured, config: { ...configured.config!, virtual_ip: "10.77.0.5" } });
+    expect(offlineReserveAvailable(creator)).toBe(true);
+    const invite = selectNewReservation(invitationManager(creator));
+    for (const requestedIp of ["", "10.77.0.1", "10.77.0.254"]) {
+      expect(primaryAction({ ...invite, requestedIp })).toMatchObject({ id: "reserve-new", enabled: true });
+    }
+    for (const requestedIp of ["10.77.0.0", "10.77.0.5", "10.77.0.255", "10.77.1.1"]) {
+      expect(primaryAction({ ...invite, requestedIp }).enabled).toBe(false);
+    }
+    expect(offlineReserveAvailable(hydrate({ ...configured, config: { ...configured.config!, role: "joiner" } }))).toBe(false);
   });
 
   it("hides the offline action when the reservation file is corrupt", () => {

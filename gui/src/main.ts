@@ -17,8 +17,8 @@ import {
   chooseAddMemberMethod,
   chooseRole,
   clearLostState,
-  connectionFailures,
   connectionHint,
+  memberFailure,
   continueAddMember,
   credentialSent,
   copyJoinReceipt,
@@ -39,7 +39,8 @@ import {
   peerStateLabel,
   primaryAction,
   invitationManager,
-  showSuccess,
+  expireSuccess,
+  withSuccess,
   invitationKey,
   prepareRevocations,
   confirmRevocations,
@@ -80,7 +81,6 @@ import {
   wizardDirty,
   type Action,
   type AppSnapshot,
-  type EngineStatusSummary,
   type EngineView,
   type Model,
   type PeerRow,
@@ -109,23 +109,30 @@ function esc(value: string): string {
   );
 }
 
-function invitationSuccess(message: string): void {
-  showSuccess(message, update => {
-    const next = update(model);
-    if (next === model) return;
-    model = next;
-    if (model.notice) render();
-    else root.querySelector("[data-notice]")?.remove();
-  });
+function successNotice(message: string): void {
+  model = withSuccess(model, message);
+  render();
 }
 
+let scheduledSuccess: symbol | undefined;
+
 function render(): void {
+  if (model.successToken && scheduledSuccess !== model.successToken) {
+    scheduledSuccess = model.successToken;
+    expireSuccess(scheduledSuccess, update => {
+      const next = update(model);
+      if (next === model) return;
+      model = next;
+      root.querySelector("[data-notice]")?.remove();
+    });
+  }
   root.innerHTML = `
     <header class="topbar">
       <div class="brand">p2p-net <span class="version">v${esc(
         model.snapshot?.version ?? "",
       )}</span></div>
-      ${model.screen.kind === "running" ? '<button class="btn secondary" data-action="invitation-manager">网络设置 · 邀请管理</button>' : ""}
+      ${model.screen.kind === "configured" || model.screen.kind === "running"
+        ? `<button class="btn secondary" data-action="open-edit" ${model.busy ? "disabled" : ""}>网络设置</button>` : ""}
       <button class="btn ghost" data-action="toggle-diagnostics" ${
         model.screen.kind === "recovering"
           ? 'disabled title="恢复中，请等待与引擎对账完成"'
@@ -133,7 +140,6 @@ function render(): void {
       }>诊断</button>
     </header>
     ${model.error ? errorBanner(model.error) : ""}
-    ${connectionFailures(model).map(message => `<div class="banner error" role="alert">${esc(message)}</div>`).join("")}
     ${model.notice ? `<div class="banner info" data-notice role="status">${esc(model.notice)}</div>` : ""}
     ${model.receipt && model.screen.kind !== "wizard" ? `<section class="card">
       <button class="btn secondary" data-action="copy-join-receipt">复制我的加入回执</button>
@@ -154,7 +160,8 @@ function render(): void {
 
 function errorBanner(error: UiError): string {
   return `<div class="banner error" role="alert">${esc(error.message_zh)}${
-    error.detail ? `<span class="detail">${esc(error.detail)}</span>` : ""
+    error.detail && !["configured", "running", "engine-error"].includes(model.screen.kind)
+      ? `<span class="detail">${esc(error.detail)}</span>` : ""
   }${error.check ? `<button class="btn secondary" data-action="check-engine" ${model.busy ? "disabled" : ""}>核对当前状态</button>` : ""}</div>`;
 }
 
@@ -185,11 +192,10 @@ function screenHtml(): string {
     case "unconfigured":
       return wizardHtml();
     case "configured":
-      return configuredHtml();
+    case "running":
+      return dashboardHtml();
     case "starting":
       return startingHtml();
-    case "running":
-      return runningHtml();
     case "stopping":
       return stoppingHtml();
     case "needs-admin":
@@ -245,35 +251,65 @@ function dataDirHtml(): string {
   </section>`;
 }
 
-function configuredHtml(): string {
-  const config = model.snapshot?.config;
-  if (!config) {
-    return `<section class="card"><p class="muted">配置摘要不可用。</p></section>`;
+function notesKey(snapshot: AppSnapshot): string {
+  return JSON.stringify(["member-notes", snapshot.data_dir, snapshot.config?.virtual_ip]);
+}
+
+function memberNotes(snapshot: AppSnapshot): Record<string, string> {
+  try {
+    const stored = JSON.parse(localStorage.getItem(notesKey(snapshot)) ?? "{}");
+    return Object.fromEntries((snapshot.config?.peers ?? []).map(({ ip }) =>
+      [ip, typeof stored?.[ip] === "string" ? stored[ip] : ""]));
+  } catch {
+    return {};
   }
-  const role = config.role === "creator" ? "本机创建" : "成员";
-  const displayName = model.snapshot?.local_display_name;
-  return `<section class="card">
-    <div class="status-row">
-      <h1>已配置 · 未启动</h1>
-      <span class="badge">引擎已停止</span>
+}
+
+function dashboardHtml(): string {
+  const snapshot = model.snapshot;
+  const config = snapshot?.config;
+  if (!snapshot || !config) return `<section class="card">网络信息不可用。</section>`;
+  const running = engineRunning(model);
+  const status = snapshot.engine.status;
+  const title = !running ? "未启动" : status ? overviewText(status) : "运行中 · 正在更新成员状态";
+  const controls = secondaryActions(model).filter(action =>
+    action.id === "stop-network" || action.id === "add-member-offline" ||
+    (action.id === "disconnect-all" && action.enabled));
+  const saved = config.peers ?? [];
+  const notes = memberNotes(snapshot);
+  const liveRows = running ? status?.peers : undefined;
+  const rows = liveRows ?? saved;
+  const pending = running && !status?.reservations ? 0 : reservationCandidates(model).length;
+  return `<section class="card dashboard">
+    <div class="network-head">
+      <div><span class="network-state ${running ? "active" : ""}">${esc(title)}</span>
+        <h1>${esc(config.network_name)}</h1>
+        <div class="device">本机 · ${esc(snapshot.local_display_name || "未命名设备")} <code>${esc(config.virtual_ip)}</code></div>
+        ${snapshot.personal_note ? `<div class="local-note">${esc(snapshot.personal_note)}</div>` : ""}
+      </div>
+      <div class="controls">${actionButton(primaryAction(model), "primary")}
+        ${controls.map(action => actionButton(action, "secondary")).join("")}</div>
     </div>
-    <dl class="summary">
-      <dt>网络名</dt><dd>${esc(config.network_name)}</dd>
-      <dt>本机地址</dt><dd>${esc(config.virtual_ip)}（${role}）</dd>
-      <dt>成员</dt><dd>${config.peer_count} 个</dd>
-      <dt>本机显示名</dt><dd>${displayName ? esc(displayName) : "未设置"}</dd>
-      ${model.snapshot?.personal_note ? `<dt>个人备注</dt><dd>${esc(model.snapshot.personal_note)}</dd>` : ""}
-    </dl>
-    ${config.peers.length ? `<h2>已保存成员</h2>
-      <div class="peer-table">${config.peers.map(({ ip, label }) => `
-        <div class="peer-row"><div class="peer-main">
-          <strong>${esc(ip)}</strong>${label ? ` <span class="peer-label">${esc(label)}</span>` : ""}
-        </div></div>`).join("")}</div>
-      <p class="hint">启动网络后，在成员所在行点“连接”。</p>` : ""}
-    <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
-    <div class="actions secondary">${secondaryActions(model)
-      .map((action) => actionButton(action, "secondary"))
-      .join("")}</div>
+    <div class="status-row">
+      <h2>成员 · ${rows.length}</h2>
+      ${pending ? `<button class="btn ghost small" data-action="invitation-manager" ${model.busy ? "disabled" : ""}>待完成邀请 · ${pending}</button>` : ""}
+    </div>
+    ${!running && rows.length ? `<p class="hint">启动网络后，在成员所在行点“连接”。</p>` : ""}
+    <div class="peer-table">${rows.map((peer, index) => {
+      const label = notes[peer.ip] || saved.find(item => item.ip === peer.ip)?.label || peer.label;
+      const row = liveRows?.[index];
+      const failure = row && memberFailure(row);
+      return `<div class="peer-row" data-peer-row="${esc(peer.ip)}">
+        <div class="peer-main"><strong>${esc(label || peer.ip)}</strong>
+          ${label ? `<code>${esc(peer.ip)}</code>` : ""}
+          ${row ? `<span class="badge ${esc(row.state)}">${peerStateLabel(row.state)}</span>` : ""}
+          ${row?.unpersisted ? `<span class="warn">连接尚未保存</span>` : ""}
+        </div>
+        ${row ? `<div class="controls">${row.actions.map(action => peerRowActionButton(row, action)).join("")}</div>` : ""}
+        ${failure && failure !== model.error?.message_zh ? `<div class="peer-failure" role="alert">${esc(failure)}</div>` : ""}
+      </div>`;
+    }).join("")}</div>
+    ${!rows.length && (!running || status) ? `<p class="muted">暂无成员。${running ? "选择“添加成员”邀请设备。" : "启动网络后即可邀请设备。"}</p>` : ""}
   </section>`;
 }
 
@@ -292,78 +328,41 @@ function startingHtml(): string {
   </section>`;
 }
 
+const pendingRows = new Set<string>();
+
+function rowKey(peer: string): string {
+  return `${model.snapshot?.engine.instance_id}/${peer}`;
+}
+
+async function runRowAction(peer: string, task: () => Promise<void>): Promise<void> {
+  const key = rowKey(peer);
+  if (pendingRows.has(key)) return;
+  pendingRows.add(key);
+  render();
+  try {
+    await task();
+  } finally {
+    pendingRows.delete(key);
+    render();
+  }
+}
+
+function disconnectLabel(row: PeerRow): string {
+  return row.state === "reconnecting" ? "停止重连" : "断开";
+}
+
 function peerRowActionButton(row: PeerRow, rowAction: string): string {
+  if (pendingRows.has(rowKey(row.ip))) return `<button class="btn secondary small" disabled>处理中…</button>`;
   const label =
     rowAction === "disconnect"
-      ? "断开此成员"
+      ? disconnectLabel(row)
       : rowAction === "cancel_pairing"
-        ? "取消配对"
+        ? "取消"
         : row.state === "failed" ? "重试" : "连接";
-  const kind = rowAction === "disconnect" ? "danger" : "secondary";
+  const kind = rowAction === "reprime" ? "primary" : "secondary";
   return `<button class="btn ${kind} small" data-action="row-action"
     data-peer="${esc(row.ip)}" data-row-action="${esc(rowAction)}">${label}</button>`;
 }
-
-function peerRowsHtml(status: EngineStatusSummary | null): string {
-  if (!status || status.peers.length === 0) {
-    return `<p class="muted">当前没有已配置成员。</p>`;
-  }
-  return `<div class="peer-table">${status.peers
-    .map((row) => {
-      const label = row.label
-        ? ` <span class="peer-label">${esc(row.label)}</span>`
-        : "";
-      const unpersisted = row.unpersisted
-        ? `<span class="badge warn-badge">已连接但未持久化</span>`
-        : "";
-      const failure = row.last_failure
-        ? `<div class="peer-failure">${esc(row.last_failure.message_zh)}</div>`
-        : "";
-      const left = row.remote_left
-        ? `<div class="hint">对端已离开（${esc(row.remote_left)}）</div>`
-        : "";
-      const actions = row.actions
-        .map((rowAction) => peerRowActionButton(row, rowAction))
-        .join("");
-      return `<div class="peer-row" data-peer-row="${esc(row.ip)}">
-        <div class="peer-main">
-          <strong>${esc(row.ip)}</strong>${label}
-          <span class="badge">${esc(peerStateLabel(row.state))}</span>${unpersisted}
-        </div>
-        ${failure}${left}
-        <div class="actions row-actions">${actions}</div>
-      </div>`;
-    })
-    .join("")}</div>`;
-}
-
-function runningHtml(): string {
-  const config = model.snapshot?.config;
-  const engine = model.snapshot?.engine;
-  if (!config || !engine) {
-    return `<section class="card"><p class="muted">运行状态不可用。</p></section>`;
-  }
-  const status = engine.status;
-  const title = status ? overviewText(status) : "运行中";
-  return `<section class="card">
-    <div class="status-row">
-      <h1>${esc(title)}</h1>
-      <span class="badge ok">引擎运行中</span>
-    </div>
-    <dl class="summary">
-      <dt>网络名</dt><dd>${esc(config.network_name)}</dd>
-      <dt>本机地址</dt><dd>${esc(config.virtual_ip)}</dd>
-    </dl>
-    <h2>成员</h2>
-    ${peerRowsHtml(status)}
-    <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
-    <div class="actions secondary">${secondaryActions(model)
-      .map((action) => actionButton(action, "secondary"))
-      .join("")}</div>
-    <p class="hint">单个成员的失败或重连只影响该行，不会把整个网络判为失败。</p>
-  </section>`;
-}
-
 
 function stoppingHtml(): string {
   const engine = model.snapshot?.engine;
@@ -401,18 +400,13 @@ function needsAdminHtml(): string {
 
 function engineErrorHtml(): string {
   const message = model.snapshot?.engine.message ?? null;
-  const exitCode = model.snapshot?.engine.exit_code;
   return `<section class="card">
     <div class="status-row">
       <h1>引擎错误</h1>
       <span class="badge error-badge">停止与清理结果未确认</span>
     </div>
     <p class="muted">已保存的配置与成员记录保留。请先等待原引擎退出。恢复引擎需要管理员授权，可能中断其他连接；恢复后请核对成员和地址。一次性文本无法恢复。</p>
-    ${errorBox(message)}
-    ${exitCode !== null && exitCode !== undefined
-      ? `<p class="hint">引擎退出码：<code data-testid="engine-exit-code">${exitCode}</code></p>`
-      : ""}
-    ${message ? `<p class="hint">错误码：<code>${esc(message.code)}</code></p>` : ""}
+    ${message ? `<p class="field-error" role="alert">${esc(message.message_zh)}</p>` : ""}
     <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
     <div class="actions secondary">${secondaryActions(model)
       .map((action) => actionButton(action, "secondary"))
@@ -446,9 +440,9 @@ function wizardHtml(): string {
       <label class="field"><span>本机显示名（可选）</span>
         <input data-field="local-display-name" value="${esc(model.localDisplayName)}" autocomplete="off" />
       </label>
-      <dl class="summary compact">
-        <dt>本机地址</dt><dd>10.77.0.1（自动）</dd>
-      </dl>
+      <label class="field"><span>本机地址（10.77.0.1–254）</span>
+        <input data-field="creator-ip" placeholder="留空自动使用 10.77.0.1" value="${esc(model.creatorIp)}" autocomplete="off" />
+      </label>
       <details class="advanced"><summary>高级</summary>
         <dl class="summary compact">
           <dt>MTU</dt><dd>1160</dd><dt>TUN</dt><dd>p2pnet0</dd>
@@ -456,7 +450,7 @@ function wizardHtml(): string {
       </details>
       <div class="actions">${actionButton(primaryAction(model), "primary")}
         ${actionButton(secondaryActions(model)[0]!, "secondary")}</div>
-      <p class="hint">首次邀请需使用此地址，暂不支持自选或事后改址。保存不会启动网络。</p>
+      <p class="hint">保存后不能直接改址。保存不会启动网络。</p>
     </section>`;
   }
   if (step === "join") {
@@ -590,7 +584,7 @@ function addMemberHtml(): string {
         <button class="btn secondary ${model.reservationSelection?.kind === "new" ? "selected" : ""}"
           data-action="select-new-reservation">新建预留（分配新地址）</button>
         ${model.reservationSelection?.kind === "new" ? `<label class="field"><span>指定 IP（留空自动分配）</span>
-          <input data-field="requested-ip" placeholder="例如 10.77.0.5" value="${esc(model.requestedIp)}" /></label>` : ""}
+          <input data-field="requested-ip" placeholder="例如 10.77.0.2" value="${esc(model.requestedIp)}" /></label>` : ""}
         ${addMemberActions()}
         ${
           model.reservationSelection?.kind === "existing" &&
@@ -722,9 +716,16 @@ function addMemberHtml(): string {
 
 function editHtml(): string {
   const config = model.snapshot?.config;
+  if (engineRunning(model)) return `<section class="card">
+    <h1>网络设置</h1>
+    <p>${esc(model.networkName)} · ${esc(config?.virtual_ip ?? "")}</p>
+    <p class="muted">停止网络后可修改设备名、个人备注和网络信息。</p>
+    <div class="actions"><button class="btn primary" data-action="invitation-manager">邀请管理</button>
+      <button class="btn secondary" data-action="cancel-edit">返回主控台</button></div>
+  </section>`;
   return `<section class="card">
     <h1>网络设置</h1>
-    <button class="btn secondary" data-action="invitation-manager">邀请管理</button>
+    <button class="btn secondary" data-action="invitation-manager" ${model.busy ? "disabled" : ""}>邀请管理</button>
     <label class="field"><span>网络名（${config?.role === "creator" ? "仅修改本机配置，不同步" : "只有本机创建的网络可改名"}）</span>
       <input data-field="network-name" value="${esc(model.networkName)}" ${config?.role === "creator" ? "" : "readonly"} />
     </label>
@@ -735,8 +736,14 @@ function editHtml(): string {
     <label class="field"><span>个人备注（仅本机可见）</span>
       <input data-field="personal-note" value="${esc(model.personalNote)}" autocomplete="off" />
     </label>
+    ${config?.peers?.length ? `<h2>成员备注</h2>
+      <p class="hint">仅保存在本机，按当前网络的成员地址显示，不用于确认设备身份。</p>
+      ${config.peers.map(({ ip, label }) => `<label class="field"><span>${esc(ip)} ${esc(label ?? "")}</span>
+        <input data-field="member-note" data-peer="${esc(ip)}" maxlength="64" autocomplete="off"
+          value="${esc(model.memberNotes?.[ip] ?? "")}" /></label>`).join("")}` : ""}
     <div class="actions">${actionButton(primaryAction(model), "primary")}
-      ${actionButton(secondaryActions(model)[0]!, "secondary")}</div>
+      ${actionButton(secondaryActions(model)[0]!, "secondary")}
+      <button class="btn ghost" data-action="open-delete" ${model.busy ? "disabled" : ""}>删除配置</button></div>
   </section>`;
 }
 
@@ -786,6 +793,7 @@ function diagnosticsOverlay(): string {
           ? `${status.drop_unknown_address} / ${status.drop_peer_offline} / ${status.drop_invalid}`
           : "—"],
         ["引擎错误", engine.message?.message_zh ?? "—"],
+        ["错误码", engine.message?.code ?? "—"],
         [
           "配置摘要",
           data.config
@@ -951,15 +959,15 @@ function stopModal(): string {
 }
 
 function disconnectModal(): string {
-  if (!model.disconnectConfirmPeer) {
-    return "";
-  }
+  const row = peerRows(model).find(peer => peer.ip === model.disconnectConfirmPeer);
+  if (!row) return "";
+  const label = disconnectLabel(row);
   return `<div class="modal-backdrop" role="dialog" aria-modal="true">
     <div class="modal">
-      <h2>断开 ${esc(model.disconnectConfirmPeer)}？</h2>
+      <h2>${label} ${esc(row.ip)}？</h2>
       <p class="muted">只关闭这个成员的会话；其他成员、引擎与虚拟网卡不受影响。地址与预留保持不变。</p>
       <div class="actions">
-        <button class="btn danger" data-action="disconnect-peer-confirm">断开此成员</button>
+        <button class="btn danger" data-action="disconnect-peer-confirm">${label}</button>
         <button class="btn secondary" data-action="disconnect-peer-cancel">取消</button>
       </div>
     </div>
@@ -1192,10 +1200,12 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       render();
       break;
     case "complete-create":
+      if (!primaryAction(model).enabled) return;
       await withBusy(async () => {
         const snapshot = await api.createNetwork(
           model.networkName,
           model.localDisplayName,
+          model.creatorIp.trim(),
         );
         model = receiptStep(hydrate(snapshot), null);
       });
@@ -1215,7 +1225,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       if (!text) break;
       try {
         await navigator.clipboard.writeText(text);
-        if (currentOutput() === text) invitationSuccess("已复制，请发给对方。");
+        if (currentOutput() === text) successNotice("已复制，请发给对方。");
       } catch {
         if (currentOutput() === text) {
           model = setNotice(model, "无法写入剪贴板，请选中文本手动复制，或重试。");
@@ -1229,6 +1239,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         const next = update(model);
         if (next === model) return;
         model = next;
+        scheduledSuccess = model.successToken;
         render();
       });
       break;
@@ -1243,7 +1254,8 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       render();
       break;
     case "open-edit":
-      model = openEdit(model);
+      if (model.busy || !model.snapshot) break;
+      model = { ...openEdit(model), memberNotes: memberNotes(model.snapshot) };
       render();
       break;
     case "open-delete":
@@ -1257,9 +1269,22 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       });
       break;
     case "save-edit":
+      if (model.screen.kind !== "edit" || engineRunning(model) || !primaryAction(model).enabled) break;
       await withBusy(async () => {
+        const notes = model.memberNotes;
         const snapshot = await api.saveSettings(model.networkName, model.localDisplayName, model.personalNote);
+        const existing = memberNotes(snapshot);
+        if (notes && Object.entries(notes).some(([peer, note]) => note !== existing[peer])) {
+          try {
+            localStorage.setItem(notesKey(snapshot), JSON.stringify(notes));
+          } catch {
+            model = setError({ ...model, snapshot }, { code: "gui.notes", category: "gui",
+              message_zh: "网络设置已保存，但成员备注写入失败。请检查本机存储后重试。" });
+            return;
+          }
+        }
         model = finishAddMember(model, snapshot);
+        successNotice("网络设置已保存");
       });
       break;
     case "toggle-delete-confirm":
@@ -1271,8 +1296,10 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       break;
     case "confirm-delete":
       await withBusy(async () => {
+        const previous = model.snapshot;
         const snapshot = await api.deleteConfig();
         model = hydrate(snapshot);
+        if (previous?.config && !snapshot.config) localStorage.removeItem(notesKey(previous));
       });
       break;
     case "toggle-diagnostics": {
@@ -1298,10 +1325,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
           return;
         }
         const report = await api.exportDiagnostics(picked);
-        model = setNotice(
-          model,
-          `诊断包已导出：${report.path}（${report.entries} 个文件，${report.bytes} 字节）。`,
-        );
+        successNotice(`诊断包已导出（${report.entries} 个文件）`);
       });
       break;
     case "open-clear-reservations":
@@ -1319,7 +1343,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         model = finishAddMember(model, snapshot);
         const data = await api.diagnostics();
         model = setDiagnostics(model, data);
-        model = setNotice(model, "已清理遗留的 reservations.toml；config.toml 与日志未受影响。");
+        successNotice("已清理遗留邀请，网络配置与日志未受影响。");
       });
       break;
     case "invite-after-save":
@@ -1366,7 +1390,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "add-member-offline":
       model = setNotice(
         startAddMember(model),
-        "引擎已停止：初始 .1 且无成员时可直接离线预留；连接邀请仍需先启动网络。",
+        "尚无成员时可在此离线预留；发送连接邀请仍需先启动网络。",
       );
       render();
       break;
@@ -1411,7 +1435,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
             response.assigned,
             response.credential,
           );
-          invitationSuccess("离线预留已保存，启动网络后待广播");
+          successNotice("离线预留已保存，启动网络后待广播");
         } else if (
           response.error &&
           model.screen.kind === "add-member" &&
@@ -1499,7 +1523,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       if (id !== primaryAction(model).id) break;
       await processReceipt(() => model, next => { model = next; render(); }, api);
       if (id === "accept-receipt" && selectedReservation(model)?.state === "acknowledged" && !model.error) {
-        invitationSuccess("回执已接收");
+        successNotice("回执已接收");
       }
       break;
     case "invite-sent":
@@ -1587,17 +1611,15 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "row-action": {
       const peer = element.dataset.peer ?? "";
       const rowAction = element.dataset.rowAction;
-      if (!peer || !rowAction) {
+      if (model.screen.kind !== "running" || pendingRows.has(rowKey(peer)) ||
+          !peerRows(model).some(row => row.ip === peer && row.actions.some(action => action === rowAction))) {
         break;
       }
       if (rowAction === "disconnect") {
         model = setDisconnectConfirmPeer(model, peer);
         render();
       } else if (rowAction === "reprime") {
-        if (model.screen.kind !== "running" || model.busy ||
-            !peerRows(model).some(row => row.ip === peer && row.actions.includes("reprime"))) {
-          break;
-        }
+        if (model.busy) break;
         model = awaitInvite({ ...startAddMember(model), addMemberMethod: "connect" }, peer);
         await withBusy(async () => {
           try {
@@ -1613,7 +1635,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
           }
         });
       } else if (rowAction === "cancel_pairing") {
-        await withBusy(() => interrupt(peer));
+        await runRowAction(peer, () => interrupt(peer));
       }
       break;
     }
@@ -1624,10 +1646,8 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "disconnect-peer-confirm": {
       const peer = model.disconnectConfirmPeer;
       model = setDisconnectConfirmPeer(model, null);
-      if (!peer) {
-        break;
-      }
-      await withBusy(async () => {
+      if (!peer || !peerRows(model).some(row => row.ip === peer && row.actions.includes("disconnect"))) break;
+      await runRowAction(peer, async () => {
         const response = await api.disconnectPeer(peer);
         model = applyPairingResponse(model, response);
       });
@@ -1799,9 +1819,19 @@ root.addEventListener("input", (event) => {
     case "personal-note":
       model = { ...model, personalNote: target.value };
       break;
+    case "member-note": {
+      const peer = target.dataset.peer;
+      if (peer && model.snapshot?.config?.peers.some(item => item.ip === peer)) {
+        model = { ...model, memberNotes: { ...model.memberNotes, [peer]: target.value } };
+      }
+      break;
+    }
     case "credential":
       model = updateCredential(model, target.value);
       void previewCredential(target.value);
+      break;
+    case "creator-ip":
+      model = { ...model, creatorIp: target.value };
       break;
     case "requested-ip":
       model = { ...model, requestedIp: target.value };
@@ -1871,7 +1901,7 @@ async function bootstrap(): Promise<void> {
       model = applyEngineEvent(model, payload);
       if (model.screen.kind === "add-member" && model.screen.step === "join-credential" &&
           payload.event && typeof payload.event === "object" && "JoinCredential" in payload.event) {
-        invitationSuccess("邀请已保存，请将入网凭证发给对方");
+        successNotice("邀请已保存，请将入网凭证发给对方");
       } else render();
       if (eventChangesStatus(payload.event)) {
         scheduleEngineRefresh();

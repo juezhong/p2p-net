@@ -85,14 +85,26 @@ pub fn write_config_atomic_new(
 }
 
 pub fn create_local_network(path: &Path, config: &NetworkConfig) -> Result<(), ConfigError> {
+    write_local_network(path, config, true)
+}
+
+pub fn join_local_network(path: &Path, config: &NetworkConfig) -> Result<(), ConfigError> {
+    write_local_network(path, config, false)
+}
+
+fn write_local_network(
+    path: &Path,
+    config: &NetworkConfig,
+    created_here: bool,
+) -> Result<(), ConfigError> {
     let mut file = crate::config::ConfigFile::from(config.clone());
-    file.local.created_here = true;
+    file.local.created_here = Some(created_here);
     write_local_file(path, file, WriteMode::CreateNew)
 }
 
 pub fn update_local_settings(path: &Path, name: &str, note: &str) -> Result<(), ConfigError> {
     let mut file = read_config_file(path)?;
-    if file.network.name != name && !file.local.created_here {
+    if file.network.name != name && file.local.created_here != Some(true) {
         return Err(ConfigError::Io("只有本机创建的网络可改名".into()));
     }
     file.network.name = name.to_owned();

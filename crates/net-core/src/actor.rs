@@ -46,7 +46,7 @@ use crate::introduction::{
 use crate::link::{LinkStats, PacketLink};
 use crate::pairing::{address_mismatch_message, decode_envelope, Pairing};
 use crate::reservation::{
-    allocate_offered, bare_reserve_refusal, reservation_path_for, reservation_write_hint,
+    allocate_offered_for, bare_reserve_refusal, reservation_path_for, reservation_write_hint,
     Reservation, ReservationBook, ReservationError, ReservationKey, ReservationState, ReserveMode,
     DEFAULT_TTL,
 };
@@ -584,8 +584,21 @@ impl ActorHandle {
         for peer in reservations.active_assigned() {
             data_plane.remember_address(peer);
         }
+        let created_here =
+            config_path
+                .as_deref()
+                .and_then(|path| match crate::config::read_config_file(path) {
+                    Ok(file)
+                        if file.network.virtual_ip == config.virtual_ip
+                            && file.peers.is_empty() =>
+                    {
+                        file.local.created_here
+                    }
+                    _ => Some(false),
+                });
         let actor = Actor {
             embedded,
+            created_here,
             config,
             hostname: hostname.and_then(|name| crate::sys::sanitize_display_name(&name)),
             config_path,
@@ -1045,6 +1058,7 @@ impl ReservationSaveError {
 
 struct Actor {
     embedded: bool,
+    created_here: Option<bool>,
     config: NetworkConfig,
     /// This host's display name read once at startup (ticket 039).
     ///
@@ -1657,7 +1671,15 @@ impl Actor {
         // Allocation, nonce, credential and `Offered` construction are shared
         // with the offline config stage so the two paths cannot drift (ticket
         // 035).
-        let draft = allocate_offered(&self.config, &self.reservations, true, mode)?;
+        let initial_creator =
+            self.created_here == Some(true) && self.rosters.is_empty() && self.controls.is_empty();
+        let draft = allocate_offered_for(
+            &self.config,
+            &self.reservations,
+            true,
+            mode,
+            initial_creator,
+        )?;
         // `commit_owner_entry` writes before the book or network sees it.
         let stored = self.commit_owner_entry(draft.reservation)?;
         self.broadcast_reservation(&stored).await;
@@ -2135,7 +2157,7 @@ impl Actor {
     /// connection stage never calls it (ticket 034).
     ///
     /// Test-only helper: production allocation now goes through the shared
-    /// [`allocate_offered`] core.
+    /// [`allocate_offered_for`] core.
     #[cfg(test)]
     fn allocate_reservation_address(&self) -> Result<VirtualIp, NetError> {
         self.ensure_may_allocate_new_address()?;
@@ -2461,7 +2483,7 @@ impl Actor {
     }
 
     /// A node may hand out a brand-new address only with a merged address
-    /// book and a synced reservation snapshot: either it is the initial `.1`
+    /// book and a synced reservation snapshot: either it is the initial
     /// creator with no peers, or it has a connected control stream, at least
     /// one roster from that peer, and has exchanged reservation snapshots. A
     /// control stream alone is not enough—it may still carry a stale book.
@@ -2484,11 +2506,14 @@ impl Actor {
         if !self.controls.is_empty() && !self.rosters.is_empty() && self.reservations_synced {
             return Ok(());
         }
-        if self.config.peers.is_empty() && self.config.virtual_ip.to_string() == "10.77.0.1" {
+        if crate::config::allows_initial_allocation(&self.config, self.created_here)
+            && (self.created_here.is_none()
+                || (self.controls.is_empty() && self.rosters.is_empty()))
+        {
             return Ok(());
         }
         Err(PairingError::NotReady(
-            "本机已有 peer（或不是初始 .1），但地址簿尚未合并（还没有完成已连接 peer 的 roster 与预留快照同步）；请先连接并完成同步后再分配新地址"
+            "本机已有 peer（或不是初始创建者），但地址簿尚未合并（还没有完成已连接 peer 的 roster 与预留快照同步）；请先连接并完成同步后再分配新地址"
                 .to_string(),
         )
         .into())
@@ -4830,9 +4855,11 @@ level = "debug"
         // fail without touching any other node's data. The reservation file
         // lives beside it in the same (writable) directory.
         let path = dir.join("config.toml");
-        std::fs::create_dir(&path).expect("blocker directory");
+        seed_config_file(&path, &creator_config());
         let net = Arc::new(MockNet::default());
         let node = spawn_node_persistent(&net, creator_config(), &path);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).expect("blocker directory");
         let mut events = node.handle.subscribe();
         let peer = reserve_and_acknowledge(&node).await;
         assert_eq!(peer, ip("10.77.0.2"));
@@ -8083,6 +8110,7 @@ level = "debug"
         let (_fatal_tx, fatal) = tokio::sync::watch::channel(false);
         let actor = Actor {
             embedded: false,
+            created_here: None,
             config,
             hostname: None,
             config_path: None,
@@ -8536,6 +8564,62 @@ level = "debug"
                 ReservationState::Acknowledged
             );
         }
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn joiner_on_one_cannot_allocate_after_losing_the_peer_table() {
+        let dir = unique_dir("joiner-one");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.5"]);
+        crate::config_store::join_local_network(&path, &config).unwrap();
+        crate::config_store::write_peers_atomic(&path, &[], None).unwrap();
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, load_config(&path).unwrap(), &path);
+        assert!(node.handle.execute(Command::Reserve).await.error.is_some());
+        assert!(status_of(&node).await.reservations.is_empty());
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn explicit_creator_reserves_one_online_and_rejects_conflicts() {
+        let dir = unique_dir("reserve-explicit");
+        let path = dir.join("config.toml");
+        let config = crate::config_init::config_for_creator_at(ip("10.77.0.5")).unwrap();
+        crate::config_store::create_local_network(&path, &config).unwrap();
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, load_config(&path).unwrap(), &path);
+        let request = Command::ReserveAt {
+            peer: ip("10.77.0.1"),
+        };
+        let result = node.handle.execute(request.clone()).await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let (assigned, text) = credential_event(&result);
+        assert_eq!(assigned, ip("10.77.0.1"));
+        for conflict in [
+            request,
+            Command::ReserveAt {
+                peer: ip("10.77.0.5"),
+            },
+            Command::ReserveAt {
+                peer: ip("10.88.0.2"),
+            },
+        ] {
+            assert!(node.handle.execute(conflict).await.error.is_some());
+        }
+        let receipt = JoinCredential::decode(&text)
+            .unwrap()
+            .receipt(JoinNonce::from_bytes([6; 8]))
+            .encode();
+        assert!(node
+            .handle
+            .execute(Command::ReserveAccept { receipt })
+            .await
+            .error
+            .is_none());
+        assert_eq!(status_of(&node).await.reservations.len(), 1);
         node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }

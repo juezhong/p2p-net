@@ -267,11 +267,7 @@ impl AppService {
                         })
                         .map_err(config_error_ui)
                     {
-                        Ok(config) => (
-                            PHASE_CONFIGURED,
-                            Some(summarize(&config, local.created_here)),
-                            None,
-                        ),
+                        Ok(config) => (PHASE_CONFIGURED, Some(summarize(&config, &local)), None),
                         Err(error) => (PHASE_CONFIG_INVALID, None, Some(error)),
                     }
                 } else {
@@ -345,10 +341,35 @@ impl AppService {
         network_name: &str,
         display_name: &str,
     ) -> Result<AppSnapshot, UiError> {
+        self.create_network_at(network_name, display_name, "")
+    }
+
+    pub fn create_network_at(
+        &self,
+        network_name: &str,
+        display_name: &str,
+        address: &str,
+    ) -> Result<AppSnapshot, UiError> {
         let config_path = self.new_config_path()?;
         let name = validate_network_name(network_name)?;
         let display_name = normalize_display_name(display_name)?;
-        let mut config = self.api.creator();
+        let mut config = if address.trim().is_empty() {
+            self.api.creator()
+        } else {
+            address
+                .trim()
+                .parse()
+                .ok()
+                .and_then(|ip| net_core::config_init::config_for_creator_at(ip).ok())
+                .ok_or_else(|| {
+                    UiError::new(
+                        "config.invalid_address",
+                        "config",
+                        "本机地址须为 10.77.0.1–254",
+                        None,
+                    )
+                })?
+        };
         config.name = name;
         self.api.validate(&config)?;
         self.save_with_display(&display_name, || {
@@ -376,7 +397,7 @@ impl AppService {
             ));
         }
         let local = read_config_file(&path).map_err(config_error_ui)?.local;
-        if config.name != name && !local.created_here {
+        if config.name != name && local.created_here != Some(true) {
             return Err(UiError::new(
                 "config.rename_denied",
                 "config",
@@ -424,7 +445,10 @@ impl AppService {
             )
         })?;
         let display_name = normalize_display_name(display_name)?;
-        self.save_with_display(&display_name, || self.api.commit(&config_path, &config))?;
+        self.save_with_display(&display_name, || {
+            net_core::config_store::join_local_network(&config_path, &config)
+                .map_err(config_error_ui)
+        })?;
         let receipt = credential.receipt(joiner_nonce).encode();
         Ok(JoinOutcome {
             snapshot: self.snapshot(),
@@ -447,7 +471,7 @@ impl AppService {
     }
 
     /// Whether the engine-stopped configuration face may reserve/acknowledge
-    /// (SPEC §18.6.5): initial `.1` with an empty peer table.
+    /// (SPEC §18.13.1): initial creator with an empty peer table.
     pub fn offline_reservation_eligible(&self) -> Result<(), UiError> {
         let data_dir = self.confirmed_data_dir()?;
         let config_path = data_dir.join(CONFIG_FILE);
@@ -456,17 +480,17 @@ impl AppService {
         }
         let config = self.api.load(&config_path)?;
         self.api.validate(&config)?;
-        if config.virtual_ip.get().octets() != [10, 77, 0, 1] {
-            return Err(engine_required(format!(
-                "本机是 {}，只有初始 10.77.0.1 可以在引擎停止时预留",
-                config.virtual_ip
-            )));
-        }
         if !config.peers.is_empty() {
             return Err(engine_required(format!(
                 "已有 {} 个成员，预留与回执必须由运行中的引擎同步",
                 config.peers.len()
             )));
+        }
+        let local = read_config_file(&config_path)
+            .map_err(config_error_ui)?
+            .local;
+        if !net_core::config::allows_initial_allocation(&config, local.created_here) {
+            return Err(engine_required("离线预留仅限尚无成员的创建者"));
         }
         Ok(())
     }
@@ -764,8 +788,12 @@ fn config_error_ui(error: net_core::error::ConfigError) -> UiError {
     net_core::error::NetError::from(error).ui()
 }
 
-fn summarize(config: &NetworkConfig, created_here: bool) -> ConfigSummary {
-    let role = if created_here { "creator" } else { "joiner" };
+fn summarize(config: &NetworkConfig, local: &net_core::config::LocalSettings) -> ConfigSummary {
+    let role = match local.created_here {
+        Some(true) => "creator",
+        None if net_core::config::allows_initial_allocation(config, None) => "legacy",
+        _ => "joiner",
+    };
     ConfigSummary {
         network_name: config.name.clone(),
         virtual_ip: config.virtual_ip.to_string(),
@@ -1207,6 +1235,27 @@ mod tests {
     }
 
     #[test]
+    fn explicit_creator_address_survives_reload_and_rejects_invalid_hosts() {
+        let creator = fixture("creator-address");
+        creator.confirm();
+        for invalid in ["10.77.0.0", "10.77.0.255", "10.88.0.5", "bad"] {
+            assert!(creator
+                .service
+                .create_network_at("home", "", invalid)
+                .is_err());
+            assert!(!creator.config_path().exists());
+        }
+        creator
+            .service
+            .create_network_at("home", "", "10.77.0.5")
+            .unwrap();
+        let config = creator.service.snapshot().config.unwrap();
+        assert_eq!(config.virtual_ip, "10.77.0.5");
+        assert_eq!(config.role, "creator");
+        creator.service.offline_reservation_eligible().unwrap();
+    }
+
+    #[test]
     fn create_network_writes_a_parseable_config_without_starting_anything() {
         let fixture = fixture("create");
         let snapshot = fixture.create();
@@ -1489,7 +1538,7 @@ mod tests {
             .offline_reserve(ReserveMode::Bare)
             .expect_err("joiner requires the engine");
         assert_eq!(error.code, "pairing.engine_required");
-        assert!(error.detail.unwrap().contains("10.77.0.1"));
+        assert!(error.detail.unwrap().contains("已有"));
         assert!(!joiner.reservations_path().exists());
 
         let creator = fixture("offline-creator-peer");
@@ -1534,6 +1583,97 @@ mod tests {
             service.review_receipt(&receipt, peer).unwrap(),
             "acknowledged"
         );
+    }
+
+    #[test]
+    fn legacy_one_keeps_bootstrap_but_cannot_rename_even_after_saving_a_note() {
+        let legacy = fixture("legacy-one");
+        legacy.confirm();
+        let config = net_core::config_init::config_for_creator();
+        net_core::config_store::write_config_atomic_new(&legacy.config_path(), &config, None)
+            .unwrap();
+        let service = &legacy.service;
+        service.save_settings(&config.name, "", "备注").unwrap();
+        assert_eq!(service.snapshot().config.unwrap().role, "legacy");
+        assert!(service.save_settings("改名", "", "").is_err());
+        let offered = service.offline_reserve(ReserveMode::Bare).unwrap();
+        assert_eq!(offered.assigned, "10.77.0.2");
+        let receipt = JoinCredential::decode(&offered.credential)
+            .unwrap()
+            .receipt(JoinNonce::from_bytes([3; 8]));
+        service.offline_acknowledge(&receipt.encode()).unwrap();
+    }
+
+    #[test]
+    fn last_host_creator_wraps_around_and_skips_reserved_hosts() {
+        let owner = fixture("last-host");
+        owner.confirm();
+        owner
+            .service
+            .create_network_at("home", "", "10.77.0.254")
+            .unwrap();
+        for expected in ["10.77.0.1", "10.77.0.2"] {
+            assert_eq!(
+                owner
+                    .service
+                    .offline_reserve(ReserveMode::New)
+                    .unwrap()
+                    .assigned,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn five_invites_one_and_reloads_the_ack_without_granting_creator_rights() {
+        let owner = fixture("five");
+        owner.confirm();
+        owner
+            .service
+            .create_network_at("home", "", "10.77.0.5")
+            .unwrap();
+        let first = ReserveMode::At("10.77.0.1".parse().unwrap());
+        let offered = owner.service.offline_reserve(first).unwrap();
+        assert_eq!(offered.assigned, "10.77.0.1");
+        for address in ["10.77.0.1", "10.77.0.5", "10.78.0.2"] {
+            assert!(owner
+                .service
+                .offline_reserve(ReserveMode::At(address.parse().unwrap()))
+                .is_err());
+        }
+        let member = fixture("one");
+        member.confirm();
+        let preview = member.service.preview_join(&offered.credential).unwrap();
+        assert_eq!(preview.inviter, "10.77.0.5");
+        assert_eq!(preview.assigned, "10.77.0.1");
+        let joined = member
+            .service
+            .join_network(&offered.credential, "手机")
+            .unwrap();
+        assert!(owner
+            .service
+            .review_receipt(&joined.receipt, "10.77.0.2".parse().unwrap())
+            .is_err());
+        assert_eq!(
+            owner
+                .service
+                .review_receipt(&joined.receipt, "10.77.0.1".parse().unwrap())
+                .unwrap(),
+            "offered"
+        );
+        owner.service.offline_acknowledge(&joined.receipt).unwrap();
+        let saved = owner.service.snapshot();
+        assert_eq!(saved.offline_reservations.len(), 1);
+        assert_eq!(saved.config.unwrap().virtual_ip, "10.77.0.5");
+        assert_eq!(saved.offline_reservations[0].assigned, "10.77.0.1");
+        assert_eq!(saved.offline_reservations[0].state, "acknowledged");
+        let config = member.service.snapshot().config.unwrap();
+        assert_eq!(config.role, "joiner");
+        assert_eq!(config.virtual_ip, "10.77.0.1");
+        assert_eq!(config.peers[0].ip, "10.77.0.5");
+        assert!(member.service.save_settings("改名", "", "").is_err());
+        net_core::config_store::write_peers_atomic(&member.config_path(), &[], None).unwrap();
+        assert!(member.service.offline_reserve(ReserveMode::Bare).is_err());
     }
 
     #[test]
