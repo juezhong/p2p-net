@@ -114,6 +114,7 @@ export function stoppedEngine(): EngineView {
 }
 
 export interface UiError {
+  check?: { peer: string | null };
   code: string;
   category: string;
   message_zh: string;
@@ -221,7 +222,7 @@ export type AddMemberStep =
   | "lost";
 
 /** Explicit add-member entry choice; `null` until the user picks one. */
-export type AddMemberMethod = "invite" | "paste_invite";
+export type AddMemberMethod = "invite" | "paste_invite" | "connect";
 
 /** Explicit reservation choice; never defaulted. */
 export type ReservationSelection =
@@ -410,6 +411,15 @@ export function applyEngineView(model: Model, engine: EngineView): Model {
     return model;
   }
   const snapshot = { ...model.snapshot, engine };
+  if ((engine.phase === "engine_error" && current.phase !== "engine_error") ||
+      (engine.phase === "running" && current.instance_id && engine.instance_id &&
+        current.instance_id !== engine.instance_id)) {
+    return {
+      ...hydrate(snapshot),
+      diagnosticsOpen: model.diagnosticsOpen,
+      diagnostics: updatedDiagnostics(model.diagnostics, engine),
+    };
+  }
   const engineOwned = [
     "configured",
     "starting",
@@ -421,6 +431,7 @@ export function applyEngineView(model: Model, engine: EngineView): Model {
   const next: Model = {
     ...model,
     snapshot,
+    error: model.error?.check && engine.phase !== "running" ? null : model.error,
     diagnostics: updatedDiagnostics(model.diagnostics, engine),
     lastDeliveredSeq: engine.instance_id === model.snapshot.engine.instance_id
       ? model.lastDeliveredSeq : engine.event_seq,
@@ -574,7 +585,9 @@ export function cancelAddMember(model: Model): Model {
   }
   return {
     ...hydrate(model.snapshot),
-    notice: "已取消添加成员；预留保留，不会自动释放。",
+    notice: model.addMemberMethod === "connect"
+      ? `已取消与 ${model.pairingPeer} 的本次连接，成员和地址已保留。`
+      : "已取消添加成员；预留保留，不会自动释放。",
   };
 }
 
@@ -985,8 +998,12 @@ export function applyEngineEvent(
       next = pairingConnected(next, state.peer);
     } else if (state.state === "failed" && state.peer === next.pairingPeer &&
         next.screen.kind === "add-member" &&
-        ["await-reply", "reply", "await-confirmation"].includes(next.screen.step)) {
-      next = setNotice(finishAddMember(next), `与 ${state.peer} 连接失败，可重新配对。`);
+        (next.addMemberMethod === "connect" ||
+          ["await-reply", "reply", "await-confirmation"].includes(next.screen.step))) {
+      const message = next.addMemberMethod === "connect"
+        ? `与 ${state.peer} 连接失败，成员和地址已保留，可在成员行重试。`
+        : `与 ${state.peer} 连接失败，可重新配对。`;
+      next = setNotice(finishAddMember(next), message);
     }
   }
   return next;
@@ -1151,7 +1168,25 @@ export function setBusy(model: Model, busy: boolean): Model {
   return { ...model, busy };
 }
 
+function connectionFailure(peer: string, error: UiError | null, canRetry: boolean): string {
+  const reason = error?.code === "transport.no_direct_path"
+    ? "无法建立直连，不会通过中继转发。请检查双方网络和防火墙。"
+    : `${error?.message_zh ?? "连接失败"}。`;
+  const retry = canRetry ? "可用原地址重试。" : "";
+  return `${peer}：${reason}已保存的成员和地址保留。${retry}`;
+}
+
 export function setError(model: Model, error: UiError | null): Model {
+  const target = model.pairingPeer;
+  if (target && error?.code === "transport.no_direct_path") {
+    error = { ...error, message_zh: connectionFailure(target, error, true), detail: null };
+  } else if (target && error && ["pairing.invalid_text", "pairing.peer_mismatch", "pairing.code_mismatch"].includes(error.code)) {
+    error = {
+      ...error,
+      message_zh: `${target}：${error.message_zh}。已保存的成员和地址保留，请核对对象后重新粘贴。`,
+      detail: null,
+    };
+  }
   return { ...model, error };
 }
 
@@ -1283,13 +1318,66 @@ export function peerStateLabel(state: SessionState): string {
   }
 }
 
+export function interruptionResult(
+  model: Model,
+  origin: EngineView,
+  peer: string | null,
+  view: EngineView | null,
+): Model {
+  const current = model.snapshot?.engine;
+  if (!current || current.instance_id !== origin.instance_id ||
+      (view?.instance_id && view.instance_id !== origin.instance_id) ||
+      (current.phase === "stopping" && (peer || view?.phase === "running")) ||
+      !["running", "stopping"].includes(current.phase)) return model;
+  const next = view ? applyEngineView(model, view) : model;
+  if (view && view.phase !== "running") return next;
+  if (view && peer) {
+    if (next === model && model.pairingPeer !== peer) return model;
+    const latest = next.snapshot?.engine ?? current;
+    const row = latest.status?.peers.find(row => row.ip === peer);
+    if (row?.actions.includes("disconnect")) return checkResult(model, latest, { peer });
+    if (latest.status && !row?.actions.includes("cancel_pairing")) {
+      return setNotice(finishAddMember(next), `${peer}：已取消本次连接，成员和地址预留保留。`);
+    }
+  }
+  return setError(setNotice(next, null), {
+    code: "gui.unconfirmed", category: "engine", check: { peer },
+    message_zh: `${peer ? `${peer}：取消连接` : "停止网络"}结果未确认。已保存记录保留，请核对当前状态。`,
+  });
+}
+
+export function checkResult(model: Model, view: EngineView, check?: UiError["check"]): Model {
+  if (view.instance_id && view.instance_id !== model.snapshot?.engine.instance_id) return model;
+  const next = applyEngineView(model, view);
+  if (next === model || !check || view.phase !== "running") return next;
+  const peer = check.peer;
+  const row = view.status?.peers.find(row => row.ip === peer);
+  const state = row ? peerStateLabel(row.state) : "未找到活动连接";
+  const message = peer
+    ? `${peer}：当前${state}。${row?.state === "connected" ? "如需结束连接，请选择断开。" : ""}`
+    : "网络仍在运行，可重新停止。";
+  const checked = peer && next.pairingPeer === peer && !row?.actions.includes("cancel_pairing")
+    ? finishAddMember(next) : next;
+  return setNotice(setError(checked, null), message);
+}
+
+export function connectionFailures(model: Model): string[] {
+  if (model.screen.kind !== "running" || !engineRunning(model)) return [];
+  return peerRows(model)
+    .filter(row => row.state === "failed")
+    .map(row => connectionFailure(row.ip, row.last_failure, row.actions.includes("reprime")))
+    .filter(message => message !== model.error?.message_zh);
+}
+
 /** Running-console title derived from the session overview. */
 export function overviewText(status: EngineStatusSummary): string {
   switch (status.overview) {
     case "no_members":
       return "运行中 · 无成员";
     case "connecting":
-      return "运行中 · 正在配对/连接";
+      return status.peers.some(peer => peer.state === "pairing")
+        ? "运行中 · 等待回应，可继续等待或取消本次连接"
+        : "运行中 · 正在连接";
     case "connected":
       return `运行中 · 已连接 ${status.peer_connected}/${status.peer_total}`;
     case "partial_reconnect":
@@ -1297,7 +1385,7 @@ export function overviewText(status: EngineStatusSummary): string {
     case "reconnecting":
       return "运行中 · 成员重连中";
     case "members_failed":
-      return "运行中 · 成员失败/离线";
+      return "运行中 · 暂无连接";
   }
 }
 
@@ -1505,14 +1593,9 @@ export function primaryAction(model: Model): Action {
         "正在与引擎对账；完成前禁用所有操作",
       );
     case "stopping":
-      return action(
-        "none",
-        "停止中…",
-        false,
-        model.snapshot?.engine.stop_timeout
-          ? "引擎未退出，可能仍在清理"
-          : "正在清理虚拟网卡与路由",
-      );
+      return model.snapshot?.engine.stop_timeout
+        ? action("check-engine", "核对停止结果", !model.busy, "引擎未退出，停止结果未确认；已保存配置保留。")
+        : action("none", "停止中…", false, "正在清理虚拟网卡与路由");
     case "config-invalid":
       return action(
         "open-delete",
@@ -1648,7 +1731,9 @@ export function secondaryActions(model: Model): Action[] {
       ];
     case "engine-error":
       return [
-        action("start-network", "重启引擎（再次 UAC）", !model.busy, null),
+        model.snapshot?.engine.engine_pid != null
+          ? action("check-engine", "核对引擎是否退出", enabled, null)
+          : action("start-network", "恢复引擎（需管理员授权）", enabled, null),
         action("quit-app", "退出", !model.busy, null),
         action("toggle-diagnostics", "诊断", true, null),
       ];

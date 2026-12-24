@@ -1,12 +1,17 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { stoppedEngine } from "./model";
+import { stoppedEngine, type AppSnapshot } from "./model";
 
 afterEach(() => vi.unstubAllGlobals());
 
 it("creates only after confirmation, pauses and cancels settings without losing the network", async () => {
-  const initial = { phase: "unconfigured", engine: stoppedEngine(), version: "test", data_dir: "D:\\data" };
-  const saved = { ...initial, phase: "configured", personal_note: "原备注", config: {
+  const initial: AppSnapshot = {
+    phase: "unconfigured", engine: stoppedEngine(), version: "test", data_dir: "D:\\data",
+    default_data_dir: "D:\\data", data_dir_error: null, config: null, config_error: null,
+    local_display_name: null, log_dir: "D:\\logs", offline_reservations: [], reservations_error: null,
+  };
+  const saved: AppSnapshot = { ...initial, phase: "configured", personal_note: "原备注", config: {
     network_name: "我的网络", virtual_ip: "10.77.0.1", peer_count: 0, role: "creator",
+    peers: [], mtu: 1160, tun_name: "p2pnet0",
   } };
   const createNetwork = vi.fn().mockResolvedValue(saved);
   const startNetwork = vi.fn();

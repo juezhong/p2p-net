@@ -13,9 +13,11 @@ import {
   beginSavedInvite,
   cancelAddMember,
   cancelWizard,
+  checkResult,
   chooseAddMemberMethod,
   chooseRole,
   clearLostState,
+  connectionFailures,
   continueAddMember,
   credentialSent,
   copyJoinReceipt,
@@ -24,6 +26,7 @@ import {
   finishAddMember,
   finishRecovery,
   hydrate,
+  interruptionResult,
   initialModel,
   inviteSent,
   markOneTimeLost,
@@ -31,6 +34,7 @@ import {
   openEdit,
   openManualPairing,
   overviewText,
+  peerRows,
   peerStateLabel,
   primaryAction,
   receiptStep,
@@ -71,6 +75,7 @@ import {
   type EngineStatusSummary,
   type EngineView,
   type Model,
+  type PeerRow,
   type UiError,
 } from "./model";
 
@@ -109,6 +114,7 @@ function render(): void {
       }>诊断</button>
     </header>
     ${model.error ? errorBanner(model.error) : ""}
+    ${connectionFailures(model).map(message => `<div class="banner error" role="alert">${esc(message)}</div>`).join("")}
     ${model.notice ? `<div class="banner info" role="status">${esc(model.notice)}</div>` : ""}
     <main class="content">${screenHtml()}</main>
     ${diagnosticsOverlay()}
@@ -125,7 +131,7 @@ function render(): void {
 function errorBanner(error: UiError): string {
   return `<div class="banner error" role="alert">${esc(error.message_zh)}${
     error.detail ? `<span class="detail">${esc(error.detail)}</span>` : ""
-  }</div>`;
+  }${error.check ? `<button class="btn secondary" data-action="check-engine" ${model.busy ? "disabled" : ""}>核对当前状态</button>` : ""}</div>`;
 }
 
 function errorBox(error: UiError | null): string {
@@ -234,6 +240,12 @@ function configuredHtml(): string {
       <dt>本机显示名</dt><dd>${displayName ? esc(displayName) : "未设置"}</dd>
       ${model.snapshot?.personal_note ? `<dt>个人备注</dt><dd>${esc(model.snapshot.personal_note)}</dd>` : ""}
     </dl>
+    ${config.peers.length ? `<h2>已保存成员</h2>
+      <div class="peer-table">${config.peers.map(({ ip, label }) => `
+        <div class="peer-row"><div class="peer-main">
+          <strong>${esc(ip)}</strong>${label ? ` <span class="peer-label">${esc(label)}</span>` : ""}
+        </div></div>`).join("")}</div>
+      <p class="hint">启动网络后，在成员所在行点“连接”。</p>` : ""}
     <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
     <div class="actions secondary">${secondaryActions(model)
       .map((action) => actionButton(action, "secondary"))
@@ -256,16 +268,16 @@ function startingHtml(): string {
   </section>`;
 }
 
-function peerRowActionButton(ip: string, rowAction: string): string {
+function peerRowActionButton(row: PeerRow, rowAction: string): string {
   const label =
     rowAction === "disconnect"
       ? "断开此成员"
       : rowAction === "cancel_pairing"
         ? "取消配对"
-        : "重新配对";
+        : row.state === "failed" ? "重试" : "连接";
   const kind = rowAction === "disconnect" ? "danger" : "secondary";
   return `<button class="btn ${kind} small" data-action="row-action"
-    data-peer="${esc(ip)}" data-row-action="${esc(rowAction)}">${label}</button>`;
+    data-peer="${esc(row.ip)}" data-row-action="${esc(rowAction)}">${label}</button>`;
 }
 
 function peerRowsHtml(status: EngineStatusSummary | null): string {
@@ -287,7 +299,7 @@ function peerRowsHtml(status: EngineStatusSummary | null): string {
         ? `<div class="hint">对端已离开（${esc(row.remote_left)}）</div>`
         : "";
       const actions = row.actions
-        .map((rowAction) => peerRowActionButton(row.ip, rowAction))
+        .map((rowAction) => peerRowActionButton(row, rowAction))
         .join("");
       return `<div class="peer-row" data-peer-row="${esc(row.ip)}">
         <div class="peer-main">
@@ -369,9 +381,9 @@ function engineErrorHtml(): string {
   return `<section class="card">
     <div class="status-row">
       <h1>引擎错误</h1>
-      <span class="badge error-badge">已停止</span>
+      <span class="badge error-badge">停止与清理结果未确认</span>
     </div>
-    <p class="muted">引擎崩溃、失联、UAC 后自检失败或管道失败后不会自动重启。退出时虚拟网卡或路由可能残留，下次启动会按限定范围清理。</p>
+    <p class="muted">已保存的配置与成员记录保留。请先等待原引擎退出。恢复引擎需要管理员授权，可能中断其他连接；恢复后请核对成员和地址。一次性文本无法恢复。</p>
     ${errorBox(message)}
     ${exitCode !== null && exitCode !== undefined
       ? `<p class="hint">引擎退出码：<code data-testid="engine-exit-code">${exitCode}</code></p>`
@@ -496,6 +508,8 @@ function reservationListHtml(): string {
 
 function addMemberHtml(): string {
   const step = model.screen.kind === "add-member" ? model.screen.step : "method";
+  const target = model.addMemberMethod === "connect" && model.pairingPeer
+    ? model.pairingPeer : null;
   switch (step) {
     case "method":
       return `<section class="card">
@@ -565,13 +579,13 @@ function addMemberHtml(): string {
     case "await-invite":
       return `<section class="card">
         <h1>正在生成连接邀请…</h1>
-        <p class="muted">连接 INVITE 复用已确认预留的同一地址，不重新分配地址。</p>
+        <p class="muted">${target ? `正在连接已有成员 ${esc(target)}，沿用原地址。` : "连接 INVITE 复用已确认预留的同一地址，不重新分配地址。"}</p>
         ${addMemberActions()}
       </section>`;
     case "invite":
       return `<section class="card">
         ${oneTimeCard(
-          "把连接邀请发给对方",
+          target ? `把连接邀请发给 ${target}` : "把连接邀请发给对方",
           model.oneTimeInvite ?? "",
           "one-time-invite",
           "对方粘贴 INVITE 后会回传 REPLY；本流程没有应用层超时。",
@@ -1042,6 +1056,23 @@ function applyPairingResponse(
   return next;
 }
 
+async function interrupt(peer: string | null): Promise<void> {
+  const origin = model.snapshot?.engine;
+  if (!origin) return;
+  let view: EngineView | null = null;
+  try {
+    if (peer) {
+      const response = await api.cancelMemberPairing(peer);
+      if (!response.error) view = response.view;
+    } else {
+      view = await api.stopNetwork();
+    }
+  } catch {
+    view = null;
+  }
+  model = interruptionResult(model, origin, peer, view);
+}
+
 async function cancelLostAttempt(peer: string): Promise<boolean> {
   const engine = model.snapshot?.engine;
   const status = engine?.status;
@@ -1218,6 +1249,25 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         }
       });
       break;
+    case "check-engine": {
+      const check = model.error?.check;
+      await withBusy(async () => {
+        const generation = refreshGeneration;
+        const origin = model.snapshot?.engine;
+        try {
+          const view = origin?.phase === "running"
+            ? await api.recoverSession() : (await api.state()).engine;
+          if (generation === refreshGeneration || (origin?.phase === "running" &&
+              model.snapshot?.engine.phase === "running" && origin.instance_id === model.snapshot.engine.instance_id)) {
+            model = checkResult(model, view, check);
+          }
+        } catch (error) {
+          if (origin && check) model = interruptionResult(model, origin, check.peer, null);
+          else if (generation === refreshGeneration) model = setError(model, toUiError(error));
+        }
+      });
+      break;
+    }
     case "start-network":
       await withBusy(async () => {
         const view = await api.startNetwork();
@@ -1443,12 +1493,8 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "cancel-add-member": {
       const peer = model.pairingPeer;
       await withBusy(async () => {
-        if (peer) {
-          const response = await api.cancelMemberPairing(peer);
-          model = applyPairingResponse(model, response);
-          if (response.error) return;
-        }
-        model = cancelAddMember(model);
+        if (peer && model.snapshot?.engine.phase === "running") await interrupt(peer);
+        else model = cancelAddMember(model);
       });
       break;
     }
@@ -1490,14 +1536,26 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         model = setDisconnectConfirmPeer(model, peer);
         render();
       } else if (rowAction === "reprime") {
-        model = openManualPairing(model, peer);
-        render();
-      } else if (rowAction === "cancel_pairing") {
+        if (model.screen.kind !== "running" || model.busy ||
+            !peerRows(model).some(row => row.ip === peer && row.actions.includes("reprime"))) {
+          break;
+        }
+        model = awaitInvite({ ...startAddMember(model), addMemberMethod: "connect" }, peer);
         await withBusy(async () => {
-          const response = await api.cancelMemberPairing(peer);
-          model = applyPairingResponse(model, response);
-          if (!response.error) model = setNotice(model, "已取消配对；预留保留。");
+          try {
+            const response = await api.createMemberInvite(peer);
+            model = applyPairingResponse(model, response);
+            if (!response.error) return;
+          } catch (error) {
+            model = setError(model, toUiError(error));
+          }
+          if (model.screen.kind === "add-member" && model.screen.step === "await-invite" &&
+              model.pairingPeer === peer) {
+            model = setError(finishAddMember(model), model.error);
+          }
         });
+      } else if (rowAction === "cancel_pairing") {
+        await withBusy(() => interrupt(peer));
       }
       break;
     }
@@ -1560,8 +1618,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "stop-confirm-yes":
       await withBusy(async () => {
         model = setStopConfirmOpen(model, false);
-        const view = await api.stopNetwork();
-        model = applyEngineView(model, view);
+        await interrupt(null);
       });
       break;
     case "close-confirm-yes":
