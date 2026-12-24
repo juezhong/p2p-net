@@ -135,7 +135,13 @@ export interface PeerSummary {
   label: string | null;
 }
 
+export interface JoinPreview {
+  inviter: string;
+  assigned: string;
+}
+
 export interface AppSnapshot {
+  personal_note?: string;
   phase: Phase;
   data_dir: string | null;
   default_data_dir: string;
@@ -253,9 +259,13 @@ export interface Model {
   dataDirError: UiError | null;
   role: Role | null;
   networkName: string;
+  personalNote: string;
   localDisplayName: string;
   credential: string;
+  preview: JoinPreview | null;
   receipt: string | null;
+  copyNotice?: symbol;
+  inviteAfterStart?: boolean;
   deleteConfirmed: boolean;
   diagnosticsOpen: boolean;
   diagnostics: Diagnostics | null;
@@ -296,7 +306,7 @@ export interface Model {
   disconnectAllConfirm: boolean;
 }
 
-const DEFAULT_NETWORK_NAME = "p2p";
+const DEFAULT_NETWORK_NAME = "我的网络";
 const MAX_NETWORK_NAME_CHARS = 64;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
@@ -311,8 +321,10 @@ export function initialModel(): Model {
     dataDirError: null,
     role: null,
     networkName: DEFAULT_NETWORK_NAME,
+    personalNote: "",
     localDisplayName: "",
     credential: "",
+    preview: null,
     receipt: null,
     deleteConfirmed: false,
     diagnosticsOpen: false,
@@ -406,7 +418,7 @@ export function applyEngineView(model: Model, engine: EngineView): Model {
     "needs-admin",
     "engine-error",
   ].includes(model.screen.kind);
-  return {
+  const next: Model = {
     ...model,
     snapshot,
     diagnostics: updatedDiagnostics(model.diagnostics, engine),
@@ -414,6 +426,15 @@ export function applyEngineView(model: Model, engine: EngineView): Model {
       ? model.lastDeliveredSeq : engine.event_seq,
     screen: engineOwned ? screenForSnapshot(snapshot) : model.screen,
   };
+  if (!model.inviteAfterStart || next.screen.kind === "starting") return next;
+  next.inviteAfterStart = false;
+  return next.screen.kind === "running"
+    ? continueAddMember(chooseAddMemberMethod(startAddMember(next), "invite")) : next;
+}
+
+export function beginSavedInvite(model: Model): Model {
+  if (!model.snapshot || model.screen.kind !== "wizard" || model.screen.step !== "receipt") return model;
+  return { ...hydrate(model.snapshot), inviteAfterStart: true };
 }
 
 export function setEngineEventSeq(model: Model, seq: string): Model {
@@ -1005,7 +1026,12 @@ export function updateLocalDisplayName(model: Model, value: string): Model {
 }
 
 export function updateCredential(model: Model, value: string): Model {
-  return { ...model, credential: value };
+  return { ...model, credential: value, preview: null, error: null };
+}
+
+export function acceptPreview(model: Model, text: string, preview: JoinPreview): Model {
+  if (model.screen.kind !== "wizard" || model.screen.step !== "join" || model.credential !== text) return model;
+  return { ...model, preview };
 }
 
 export function setReceiptInput(model: Model, value: string): Model {
@@ -1025,7 +1051,7 @@ export function setManualPeer(model: Model, value: string): Model {
 }
 
 export function setNotice(model: Model, notice: string | null): Model {
-  return { ...model, notice };
+  return { ...model, notice, copyNotice: undefined };
 }
 
 export function setDisconnectConfirmPeer(
@@ -1050,8 +1076,22 @@ export function clearLostState(model: Model): Model {
 }
 
 /** Enter the one-time receipt step after the config has been written. */
-export function receiptStep(model: Model, receipt: string): Model {
-  return { ...model, screen: { kind: "wizard", step: "receipt" }, receipt, busy: false };
+export function receiptStep(model: Model, receipt: string | null): Model {
+  return { ...model, screen: { kind: "wizard", step: "receipt" }, receipt, credential: "", preview: null, busy: false };
+}
+
+export async function copyJoinReceipt(
+  model: Model,
+  write: (text: string) => Promise<void>,
+  commit: (update: (current: Model) => Model) => void,
+): Promise<void> {
+  if (!model.receipt) return;
+  await write(model.receipt);
+  const copyNotice = Symbol();
+  commit(current => current.receipt === model.receipt
+    ? { ...current, error: null, copyNotice, notice: "已复制回执，请交给邀请方。" } : current);
+  setTimeout(() => commit(current => current.copyNotice === copyNotice
+    ? setNotice(current, null) : current), 3000);
 }
 
 /** Leave the receipt step for the configured console, discarding the text. */
@@ -1063,6 +1103,8 @@ export function openEdit(model: Model): Model {
   return {
     ...model,
     screen: { kind: "edit" },
+    networkName: model.snapshot?.config?.network_name ?? "",
+    personalNote: model.snapshot?.personal_note ?? "",
     localDisplayName: model.snapshot?.local_display_name ?? "",
     error: null,
   };
@@ -1504,18 +1546,19 @@ export function primaryAction(model: Model): Action {
           );
         }
         case "join": {
-          const issue = joinCredentialIssue(model.credential);
+          const issue = joinCredentialIssue(model.credential) ?? displayNameIssue(model.localDisplayName) ??
+            (model.preview ? null : "请先核对有效的入网凭证");
           return action(
             "complete-join",
-            "完成配置",
+            "确认加入",
             issue === null && !model.busy,
             issue ?? (model.busy ? "正在写入配置" : null),
           );
         }
         case "receipt":
           return action(
-            "finish-receipt",
-            "我已记录回执",
+            "invite-after-save",
+            "启动并进入邀请",
             !model.busy,
             model.busy ? "正在处理" : null,
           );
@@ -1524,7 +1567,11 @@ export function primaryAction(model: Model): Action {
     case "add-member":
       return addMemberPrimary(model);
     case "edit": {
-      const issue = displayNameIssue(model.localDisplayName);
+      const config = model.snapshot?.config;
+      const issue = displayNameIssue(model.localDisplayName) ?? networkNameIssue(model.networkName) ??
+        (config?.role !== "creator" && model.networkName !== config?.network_name ? "只有本机创建的网络可改名" : null) ??
+        (CONTROL_CHARS.test(model.personalNote) || Array.from(model.personalNote).length > 256
+          ? "个人备注最多 256 个字符，不能包含控制字符" : null);
       return action(
         "save-edit",
         "保存",
@@ -1554,7 +1601,8 @@ export function secondaryActions(model: Model): Action[] {
     case "data-dir":
       return [action("quit-app", "退出", enabled, null)];
     case "unconfigured":
-      return [action("toggle-diagnostics", "诊断", enabled, null)];
+      return [action("change-directory", "更改数据目录", enabled, null),
+        action("toggle-diagnostics", "诊断", enabled, null)];
     case "configured":
       return [
         ...(offlineReserveAvailable(model)
@@ -1567,7 +1615,7 @@ export function secondaryActions(model: Model): Action[] {
               ),
             ]
           : []),
-        action("open-edit", "修改配置", enabled, null),
+        action("open-edit", "网络设置", enabled, null),
         action("open-delete", "删除配置", enabled, null),
         action("toggle-diagnostics", "诊断", enabled, null),
       ];
@@ -1607,7 +1655,10 @@ export function secondaryActions(model: Model): Action[] {
     case "config-invalid":
       return [action("toggle-diagnostics", "诊断", enabled, null)];
     case "wizard":
-      return [action("cancel-wizard", "取消", enabled, null)];
+      if (model.screen.step === "receipt") {
+        return [action("finish-receipt", "稍后再说", enabled, null)];
+      }
+      return [action("cancel-wizard", "返回", enabled, null)];
     case "add-member": {
       const step = model.screen.step;
       const cancel = action(

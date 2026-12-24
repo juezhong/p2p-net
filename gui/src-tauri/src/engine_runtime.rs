@@ -138,7 +138,7 @@ impl EngineRuntime {
     /// Attach the current engine view to a configuration snapshot.
     pub fn app_snapshot(&self) -> AppSnapshot {
         let view = self.view();
-        let mut snapshot = self.service.snapshot();
+        let mut snapshot = self.service.first_open();
         snapshot.engine = view;
         snapshot
     }

@@ -3,11 +3,14 @@ import "./styles.css";
 import { api, type EngineEventPayload } from "./api";
 import {
   applyEngineEvent,
+  acceptPreview,
+  joinCredentialIssue,
   applyEngineView,
   awaitCredential,
   awaitInvite,
   backToMethod,
   beginRecovery,
+  beginSavedInvite,
   cancelAddMember,
   cancelWizard,
   chooseAddMemberMethod,
@@ -15,6 +18,8 @@ import {
   clearLostState,
   continueAddMember,
   credentialSent,
+  copyJoinReceipt,
+  finishReceipt,
   enterJoinCredential,
   finishAddMember,
   finishRecovery,
@@ -148,16 +153,7 @@ function screenHtml(): string {
     case "data-dir":
       return dataDirHtml();
     case "unconfigured":
-      return `<section class="card">
-        <h1>尚未配置</h1>
-        <p class="muted">先创建一个网络，或使用邀请方给出的入网凭证加入。</p>
-        <div class="actions">${actionButton(primaryAction(model), "primary")}
-          ${actionButton(secondaryActions(model)[0]!, "secondary")}</div>
-        <div class="action disabled-hint">
-          <button class="btn" disabled>启动网络</button>
-          <span class="reason">尚未配置</span>
-        </div>
-      </section>`;
+      return wizardHtml();
     case "configured":
       return configuredHtml();
     case "starting":
@@ -224,7 +220,7 @@ function configuredHtml(): string {
   if (!config) {
     return `<section class="card"><p class="muted">配置摘要不可用。</p></section>`;
   }
-  const role = config.role === "creator" ? "创建者（.1）" : "加入者";
+  const role = config.role === "creator" ? "本机创建" : "成员";
   const displayName = model.snapshot?.local_display_name;
   return `<section class="card">
     <div class="status-row">
@@ -236,6 +232,7 @@ function configuredHtml(): string {
       <dt>本机地址</dt><dd>${esc(config.virtual_ip)}（${role}）</dd>
       <dt>成员</dt><dd>${config.peer_count} 个</dd>
       <dt>本机显示名</dt><dd>${displayName ? esc(displayName) : "未设置"}</dd>
+      ${model.snapshot?.personal_note ? `<dt>个人备注</dt><dd>${esc(model.snapshot.personal_note)}</dd>` : ""}
     </dl>
     <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
     <div class="actions secondary">${secondaryActions(model)
@@ -391,18 +388,17 @@ function wizardHtml(): string {
   const step = model.screen.kind === "wizard" ? model.screen.step : "role";
   if (step === "role") {
     return `<section class="card">
-      <h1>配置向导 · 选择角色</h1>
-      <p class="muted">创建网络与加入网络互斥，必须显式选择，没有默认项。</p>
+      <h1>设置虚拟局域网</h1>
+      <p class="muted">连接自己的多台设备，或与其他人加入同一个网络。</p>
       <div class="role-grid">
         <button class="role ${model.role === "create" ? "selected" : ""}" data-action="role-create">
-          <strong>创建网络</strong><span>成为 10.77.0.1，随后生成入网凭证邀请成员</span>
+          <strong>创建网络</strong><span>设置网络名称，保存后再决定是否邀请其他设备</span>
         </button>
         <button class="role ${model.role === "join" ? "selected" : ""}" data-action="role-join">
           <strong>加入网络</strong><span>粘贴邀请方给出的 p2pjoin1: 凭证</span>
         </button>
       </div>
-      <div class="actions">${actionButton(primaryAction(model), "primary")}
-        ${actionButton(secondaryActions(model)[0]!, "secondary")}</div>
+      <div class="actions">${secondaryActions(model).map(action => actionButton(action, "secondary")).join("")}</div>
     </section>`;
   }
   if (step === "create") {
@@ -415,7 +411,7 @@ function wizardHtml(): string {
         <input data-field="local-display-name" value="${esc(model.localDisplayName)}" autocomplete="off" />
       </label>
       <dl class="summary compact">
-        <dt>本机地址</dt><dd>10.77.0.1（只读）</dd>
+        <dt>本机地址</dt><dd>10.77.0.1（自动）</dd>
       </dl>
       <details class="advanced"><summary>高级</summary>
         <dl class="summary compact">
@@ -424,7 +420,7 @@ function wizardHtml(): string {
       </details>
       <div class="actions">${actionButton(primaryAction(model), "primary")}
         ${actionButton(secondaryActions(model)[0]!, "secondary")}</div>
-      <p class="hint">完成配置只写入 config.toml；本票不启动引擎、不建立连接、不信任任何人。</p>
+      <p class="hint">首次邀请需使用此地址，暂不支持自选或事后改址。保存不会启动网络。</p>
     </section>`;
   }
   if (step === "join") {
@@ -432,8 +428,9 @@ function wizardHtml(): string {
       <h1>加入网络</h1>
       <label class="field"><span>入网凭证</span>
         <textarea data-field="credential" rows="3" spellcheck="false"
-          placeholder="p2pjoin1:…">${esc(model.credential)}</textarea>
+          placeholder="p2pjoin1:…" ${model.busy ? "disabled" : ""}>${esc(model.credential)}</textarea>
       </label>
+      <p id="join-preview" role="status">${esc(previewText())}</p>
       <label class="field"><span>本机显示名（可选）</span>
         <input data-field="local-display-name" value="${esc(model.localDisplayName)}" autocomplete="off" />
       </label>
@@ -443,10 +440,17 @@ function wizardHtml(): string {
     </section>`;
   }
   return `<section class="card">
-    <h1>把回执发回邀请方</h1>
-    <p class="muted">这是入网回执，只显示这一次。离开此页后无法恢复。</p>
-    <pre class="receipt" data-testid="join-receipt">${esc(model.receipt ?? "")}</pre>
-    <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
+    <h1>${model.receipt ? "已保存加入配置" : "网络已创建"}</h1>
+    <p>本机地址：${esc(model.snapshot?.config?.virtual_ip ?? "请重新检查配置")}</p>
+    ${model.receipt ? `<h2>把回执交给邀请方</h2>
+      <pre class="receipt" data-testid="join-receipt">${esc(model.receipt)}</pre>
+      <button class="btn secondary" data-action="copy-join-receipt">复制回执</button>
+      <p class="hint">可重复复制，复制不代表对方已收到。离开此页后回执无法恢复，请先发送。</p>
+      <p>连接并同步成员信息后，才能为新设备分配地址。</p>` : ""}
+    <h2>现在邀请其他设备吗？</h2>
+    <p>启动需要 Windows 管理员授权，不会自动发送邀请。</p>
+    <div class="actions">${actionButton(primaryAction(model), "primary")}
+      ${actionButton(secondaryActions(model)[0]!, "secondary")}</div>
   </section>`;
 }
 
@@ -639,11 +643,18 @@ function addMemberHtml(): string {
 }
 
 function editHtml(): string {
+  const config = model.snapshot?.config;
   return `<section class="card">
-    <h1>修改配置</h1>
-    <p class="muted">v1 只允许修改本机显示名（不是身份）；其他字段与成员显示名只读。运行中不提供此入口。</p>
-    <label class="field"><span>本机显示名</span>
+    <h1>网络设置</h1>
+    <label class="field"><span>网络名（${config?.role === "creator" ? "仅修改本机配置，不同步" : "只有本机创建的网络可改名"}）</span>
+      <input data-field="network-name" value="${esc(model.networkName)}" ${config?.role === "creator" ? "" : "readonly"} />
+    </label>
+    <p>本机地址：${esc(config?.virtual_ip ?? "")}（只读）</p>
+    <label class="field"><span>本机设备名（连接时可见）</span>
       <input data-field="local-display-name" value="${esc(model.localDisplayName)}" autocomplete="off" />
+    </label>
+    <label class="field"><span>个人备注（仅本机可见）</span>
+      <input data-field="personal-note" value="${esc(model.personalNote)}" autocomplete="off" />
     </label>
     <div class="actions">${actionButton(primaryAction(model), "primary")}
       ${actionButton(secondaryActions(model)[0]!, "secondary")}</div>
@@ -1047,6 +1058,10 @@ async function cancelLostAttempt(peer: string): Promise<boolean> {
 
 async function handleAction(id: string, element: HTMLElement): Promise<void> {
   switch (id) {
+    case "change-directory":
+      model = { ...model, screen: { kind: "data-dir" } };
+      render();
+      break;
     case "confirm-data-dir":
       await withBusy(async () => {
         const snapshot = await api.confirmDataDir(model.dataDirInput);
@@ -1086,22 +1101,30 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
           model.networkName,
           model.localDisplayName,
         );
-        model = hydrate(snapshot);
+        model = receiptStep(hydrate(snapshot), null);
       });
       break;
     case "complete-join":
+      if (!model.preview || !primaryAction(model).enabled) return;
       await withBusy(async () => {
         const outcome = await api.joinNetwork(
           model.credential,
           model.localDisplayName,
         );
-        model = { ...receiptStep(model, outcome.receipt), snapshot: outcome.snapshot };
+        model = receiptStep(hydrate(outcome.snapshot), outcome.receipt);
+      });
+      break;
+    case "copy-join-receipt":
+      await copyJoinReceipt(model, text => navigator.clipboard.writeText(text), update => {
+        const next = update(model);
+        if (next === model) return;
+        model = next;
+        render();
       });
       break;
     case "finish-receipt":
-      await withBusy(async () => {
-        await refresh();
-      });
+      if (model.snapshot) model = finishReceipt(model, model.snapshot);
+      render();
       break;
     case "open-edit":
       model = openEdit(model);
@@ -1119,7 +1142,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       break;
     case "save-edit":
       await withBusy(async () => {
-        const snapshot = await api.setLocalDisplayName(model.localDisplayName);
+        const snapshot = await api.saveSettings(model.networkName, model.localDisplayName, model.personalNote);
         model = hydrate(snapshot);
       });
       break;
@@ -1181,6 +1204,18 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         const data = await api.diagnostics();
         model = setDiagnostics(model, data);
         model = setNotice(model, "已清理遗留的 reservations.toml；config.toml 与日志未受影响。");
+      });
+      break;
+    case "invite-after-save":
+      model = beginSavedInvite(model);
+      await withBusy(async () => {
+        try {
+          const view = await api.startNetwork();
+          if (model.inviteAfterStart) model = applyEngineView(model, view);
+        } catch (error) {
+          model = { ...model, inviteAfterStart: false };
+          throw error;
+        }
       });
       break;
     case "start-network":
@@ -1541,6 +1576,29 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
   }
 }
 
+function previewText(): string {
+  const preview = model.preview;
+  return preview ? `邀请方：${preview.inviter} · 分配给本机：${preview.assigned}。请与邀请方核对。` : "";
+}
+
+async function previewCredential(text: string): Promise<void> {
+  const output = root.querySelector("#join-preview");
+  if (output) output.textContent = "";
+  if (joinCredentialIssue(text)) return;
+  try {
+    const preview = await api.previewJoin(text);
+    model = acceptPreview(model, text, preview);
+    const current = root.querySelector("#join-preview");
+    if (current) current.textContent = previewText();
+    syncActions();
+  } catch (error) {
+    if (model.credential === text) {
+      model = setError(model, toUiError(error));
+      render();
+    }
+  }
+}
+
 root.addEventListener("input", (event) => {
   const target = event.target;
   if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
@@ -1556,8 +1614,12 @@ root.addEventListener("input", (event) => {
     case "local-display-name":
       model = updateLocalDisplayName(model, target.value);
       break;
+    case "personal-note":
+      model = { ...model, personalNote: target.value };
+      break;
     case "credential":
       model = updateCredential(model, target.value);
+      void previewCredential(target.value);
       break;
     case "receipt-input":
       model = setReceiptInput(model, target.value);

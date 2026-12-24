@@ -84,6 +84,8 @@ pub fn run() {
             commands::validate_data_dir,
             commands::confirm_data_dir,
             commands::create_network,
+            commands::preview_join,
+            commands::save_settings,
             commands::join_network,
             commands::set_local_display_name,
             commands::delete_config,

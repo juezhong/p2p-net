@@ -1,8 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   applyEngineView,
+  acceptPreview,
   beginRecovery,
+  beginSavedInvite,
   chooseRole,
   displayNameIssue,
   engineRunning,
@@ -17,6 +19,7 @@ import {
   openEdit,
   primaryAction,
   receiptStep,
+  copyJoinReceipt,
   secondaryActions,
   setClearReservationsConfirm,
   setCloseConfirmOpen,
@@ -136,7 +139,9 @@ describe("role choice is explicit and has no default", () => {
     expect(model.screen).toEqual({ kind: "wizard", step: "create" });
     action = primaryAction(model);
     expect(action.enabled).toBe(true);
-    expect(model.networkName).toBe("p2p");
+    expect(model.networkName).toBe("我的网络");
+    expect(secondaryActions(hydrate(snapshot({ phase: "unconfigured" }))).map(action => action.id))
+      .toContain("change-directory");
   });
 
   it("choosing join opens the credential step", () => {
@@ -182,7 +187,12 @@ describe("field validation", () => {
 
     let join = chooseRole(startWizard(hydrate(snapshot({ phase: "unconfigured" }))), "join");
     join = updateCredential(join, "p2pjoin1:AAAA");
-    expect(primaryAction(join).enabled).toBe(true);
+    expect(primaryAction(join).enabled).toBe(false);
+    const preview = { inviter: "10.77.0.1", assigned: "10.77.0.3" };
+    join = acceptPreview(join, "p2pjoin1:AAAA", preview);
+    expect(primaryAction(join)).toMatchObject({ id: "complete-join", enabled: true });
+    join = updateCredential(join, "p2pjoin1:BBBB");
+    expect(primaryAction(acceptPreview(join, "p2pjoin1:AAAA", preview)).enabled).toBe(false);
   });
 });
 
@@ -192,7 +202,8 @@ describe("one-time join receipt", () => {
     model = receiptStep(model, "p2pack1:ONCE");
     expect(model.screen).toEqual({ kind: "wizard", step: "receipt" });
     expect(model.receipt).toBe("p2pack1:ONCE");
-    expect(primaryAction(model).label).toBe("我已记录回执");
+    expect(primaryAction(model).label).toBe("启动并进入邀请");
+    expect(secondaryActions(model).map(action => action.id)).toContain("finish-receipt");
 
     model = finishReceipt(model, configured);
     expect(model.screen).toEqual({ kind: "configured" });
@@ -204,6 +215,44 @@ describe("one-time join receipt", () => {
 });
 
 describe("configured console", () => {
+  it("waits for explicit choice and running engine before entering invitations", () => {
+    const saved = receiptStep(hydrate(configured), null);
+    expect(primaryAction(saved).id).toBe("invite-after-save");
+    expect(primaryAction(finishReceipt(saved, configured)).id).toBe("start-network");
+    const waiting = applyEngineView(beginSavedInvite(saved), engine({ phase: "waiting_uac" }));
+    expect(waiting.screen.kind).toBe("starting");
+    expect(applyEngineView(waiting, engine({ phase: "running" })).screen)
+      .toEqual({ kind: "add-member", step: "reserve" });
+    for (const phase of ["needs_admin", "engine_error"] as const) {
+      const failed = applyEngineView(waiting, engine({ phase }));
+      expect(failed.snapshot?.config).toEqual(configured.config);
+      expect(applyEngineView(failed, engine({ phase: "running" })).screen.kind).toBe("running");
+    }
+  });
+
+  it("can copy the join receipt again after the success message expires", async () => {
+    vi.useFakeTimers();
+    try {
+      let model = receiptStep(hydrate(configured), "p2pack1:ONCE");
+      const clipboard: string[] = [];
+      const copy = () => copyJoinReceipt(model, async text => { clipboard.push(text); },
+        update => { model = update(model); });
+      await copy();
+      expect(model.notice).toContain("复制");
+      vi.advanceTimersByTime(2000);
+      await copy();
+      vi.advanceTimersByTime(1100);
+      expect(model.notice).toContain("复制");
+      vi.advanceTimersByTime(2000);
+      expect(model.notice).toBeNull();
+      await copy();
+      expect(clipboard).toEqual(Array(3).fill("p2pack1:ONCE"));
+      expect(primaryAction(model).id).toBe("invite-after-save");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("offers start as the primary action", () => {
     const model = hydrate(configured);
     const action = primaryAction(model);
@@ -222,10 +271,18 @@ describe("configured console", () => {
     ]);
   });
 
-  it("opens the edit screen for the local display name only", () => {
-    let model = hydrate({ ...configured, local_display_name: "Alice" });
+  it("loads network settings and rejects member rename without mutating saved values", () => {
+    let model = hydrate({ ...configured, local_display_name: "Alice", personal_note: "工作" });
+    expect(secondaryActions(model).find(action => action.id === "open-edit")?.label).toBe("网络设置");
     model = openEdit(model);
     expect(model.screen).toEqual({ kind: "edit" });
+    expect(model.networkName).toBe("home");
+    expect(model.personalNote).toBe("工作");
+    const changed = updateNetworkName(model, "other");
+    expect(primaryAction(changed).enabled).toBe(true);
+    expect(openEdit(changed).networkName).toBe("home");
+    const member = openEdit(hydrate({ ...configured, config: { ...configured.config!, role: "joiner" } }));
+    expect(primaryAction(updateNetworkName(member, "other")).enabled).toBe(false);
     expect(model.localDisplayName).toBe("Alice");
     expect(primaryAction(model).label).toBe("保存");
   });

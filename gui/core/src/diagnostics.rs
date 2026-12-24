@@ -200,9 +200,11 @@ fn redacted_config(data_dir: Option<&Path>) -> String {
         return "config: data directory not confirmed\n".to_string();
     };
     let path = data_dir.join("config.toml");
-    match fs::read_to_string(&path) {
+    match net_core::config::load_config(&path)
+        .and_then(|config| net_core::config::render_config(&config))
+    {
         Ok(text) => sanitize_text(&text),
-        Err(error) => format!("config: unavailable ({error})\n"),
+        Err(_) => "config: unavailable\n".to_string(),
     }
 }
 
@@ -511,6 +513,8 @@ mod tests {
         fs::write(
             data_dir.join("config.toml"),
             "[network]\nname = \"home\"\nvirtual_ip = \"10.77.0.1\"\n\
+             prefix_len = 24\nmtu = 1160\n[tun]\nname = \"p2pnet0\"\n\
+             [local]\ncreated_here = true\npersonal_note = \"PRIVATE_NOTE\"\n\
              [[peers]]\nip = \"10.77.0.2\"\nlabel = \"p2pjoin1:SECRET\"\n",
         )
         .unwrap();
@@ -543,6 +547,7 @@ mod tests {
         assert!(entries.contains_key("os.txt"));
         assert!(entries.contains_key("diagnostics.txt"));
         assert!(entries.contains_key("config.redacted.toml"));
+        assert!(String::from_utf8_lossy(&entries["config.redacted.toml"]).contains("home"));
         assert!(entries.contains_key("reservations.redacted.txt"));
         assert!(entries.contains_key("logs/gui-1.log"));
         assert!(entries.contains_key("logs/engine-1.log"));
@@ -553,6 +558,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for forbidden in [
+            "PRIVATE_NOTE",
             "SECRET",
             "INVITE",
             "LEAK",

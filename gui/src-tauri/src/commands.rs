@@ -10,7 +10,7 @@ use std::sync::Arc;
 use net_core::config::VirtualIp;
 use net_core::embedded::CommandResult;
 use net_core::error::UiError;
-use p2p_net_gui_core::app::{AppSnapshot, DataDirCheck, Diagnostics, JoinOutcome};
+use p2p_net_gui_core::app::{AppSnapshot, DataDirCheck, Diagnostics, JoinOutcome, JoinPreview};
 use p2p_net_gui_core::diagnostics::ExportReport;
 use p2p_net_gui_core::engine::{EnginePhase, EngineView};
 use p2p_net_gui_core::pairing::{
@@ -195,6 +195,7 @@ pub async fn confirm_data_dir(
     path: String,
 ) -> Result<AppSnapshot, UiError> {
     let service = state.engine().service();
+    require_stopped(state.inner())?;
     run_blocking(move || service.confirm_data_dir(&path)).await?
 }
 
@@ -206,7 +207,17 @@ pub async fn create_network(
     display_name: String,
 ) -> Result<AppSnapshot, UiError> {
     let service = state.engine().service();
+    require_stopped(state.inner())?;
     run_blocking(move || service.create_network(&network_name, &display_name)).await?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn preview_join(
+    state: State<'_, AppState>,
+    credential: String,
+) -> Result<JoinPreview, UiError> {
+    let service = state.engine().service();
+    run_blocking(move || service.preview_join(&credential)).await?
 }
 
 /// Join with a `p2pjoin1:` credential; the receipt is returned once.
@@ -217,7 +228,21 @@ pub async fn join_network(
     display_name: String,
 ) -> Result<JoinOutcome, UiError> {
     let service = state.engine().service();
+    require_stopped(state.inner())?;
     run_blocking(move || service.join_network(&credential, &display_name)).await?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_settings(
+    state: State<'_, AppState>,
+    network_name: String,
+    display_name: String,
+    personal_note: String,
+) -> Result<AppSnapshot, UiError> {
+    require_stopped(state.inner())?;
+    let service = state.engine().service();
+    run_blocking(move || service.save_settings(&network_name, &display_name, &personal_note))
+        .await?
 }
 
 /// Set or clear the GUI-local display name.

@@ -9,6 +9,7 @@ import type {
   Diagnostics,
   EngineView,
   JoinOutcome,
+  JoinPreview,
   UiError,
 } from "./model";
 
@@ -72,6 +73,10 @@ export const api = {
     });
   },
 
+  previewJoin(credential: string): Promise<JoinPreview> {
+    return invoke<JoinPreview>("preview_join", { credential });
+  },
+
   joinNetwork(credential: string, displayName: string): Promise<JoinOutcome> {
     return invoke<JoinOutcome>("join_network", {
       credential,
@@ -79,8 +84,8 @@ export const api = {
     });
   },
 
-  setLocalDisplayName(name: string): Promise<AppSnapshot> {
-    return invoke<AppSnapshot>("set_local_display_name", { name });
+  saveSettings(network_name: string, display_name: string, personal_note: string): Promise<AppSnapshot> {
+    return invoke<AppSnapshot>("save_settings", { network_name, display_name, personal_note });
   },
 
   deleteConfig(): Promise<AppSnapshot> {

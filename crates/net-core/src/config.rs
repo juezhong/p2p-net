@@ -161,6 +161,21 @@ pub struct ConfigFile {
     /// `[log]` section; may be absent.
     #[serde(default)]
     pub log: Option<LogSection>,
+    #[serde(default, skip_serializing_if = "LocalSettings::is_empty")]
+    pub local: LocalSettings,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSettings {
+    pub created_here: bool,
+    pub personal_note: String,
+}
+
+impl LocalSettings {
+    fn is_empty(&self) -> bool {
+        !self.created_here && self.personal_note.is_empty()
+    }
 }
 
 /// `[network]` section.
@@ -225,6 +240,7 @@ impl From<NetworkConfig> for ConfigFile {
                 })
                 .collect(),
             log: None,
+            local: LocalSettings::default(),
         }
     }
 }
