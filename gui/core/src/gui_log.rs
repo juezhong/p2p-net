@@ -11,6 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use net_core::log_limit::FailureLimiter;
 use net_core::redact::Redaction;
 
 /// Rotate one GUI log after 5 MiB.
@@ -36,7 +37,7 @@ pub fn read_engine_log_tail(dir: &Path, max_bytes: u64) -> Option<String> {
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("engine-") && name.contains(".log"))
+                .is_some_and(|name| name.starts_with("engine-") && name.ends_with(".log"))
         })
         .collect();
     logs.sort();
@@ -48,8 +49,8 @@ pub fn read_engine_log_tail(dir: &Path, max_bytes: u64) -> Option<String> {
         file.seek(SeekFrom::Start(skip)).ok()?;
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    Some(Redaction::new(false).log_text(&String::from_utf8_lossy(&bytes)))
 }
 
 /// Cloneable handle to one rotating GUI log.
@@ -64,6 +65,7 @@ struct Inner {
     keep: usize,
     state: Mutex<State>,
     redaction: Redaction,
+    failures: FailureLimiter,
 }
 
 struct State {
@@ -87,13 +89,15 @@ impl GuiLog {
             .unwrap_or(0);
         let base = dir.join(format!("gui-{timestamp:020}-{}.log", std::process::id()));
         let file = open_append(&base)?;
+        let size = file.metadata()?.len();
         Ok(Self {
             inner: Arc::new(Inner {
                 base,
                 limit,
                 keep: keep.max(1),
-                state: Mutex::new(State { file, size: 0 }),
+                state: Mutex::new(State { file, size }),
                 redaction: Redaction::new(false),
+                failures: FailureLimiter::default(),
             }),
         })
     }
@@ -105,7 +109,24 @@ impl GuiLog {
 
     /// Write a timestamped line (redacted).
     pub fn log(&self, level: &str, message: &str) {
-        let redacted = self.inner.redaction.text(message).to_string();
+        let mut redacted = self.inner.redaction.log_text(message);
+        if matches!(level, "ERROR" | "WARN") {
+            let category: String = redacted
+                .chars()
+                .take_while(|ch| *ch != ':' && !ch.is_ascii_digit())
+                .take(80)
+                .collect();
+            let Some(skipped) = self
+                .inner
+                .failures
+                .admit(&format!("{level}:{category}"), std::time::Instant::now())
+            else {
+                return;
+            };
+            if skipped > 0 {
+                redacted.push_str(&format!(" suppressed={skipped}"));
+            }
+        }
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
@@ -113,7 +134,7 @@ impl GuiLog {
         let line = format!("unix={timestamp} {level} {redacted}\n");
         // Logging must never take down the GUI; failure is reported on stderr.
         if let Err(error) = self.inner.write_all(line.as_bytes()) {
-            eprintln!("p2p-net: cannot write the GUI log: {error}");
+            let _ = writeln!(io::stderr(), "p2p-net: cannot write the GUI log: {error}");
         }
     }
 
@@ -135,6 +156,7 @@ impl GuiLog {
 
 impl Inner {
     fn write_all(&self, buffer: &[u8]) -> io::Result<()> {
+        let buffer = net_core::log_limit::bounded_record(buffer, self.limit);
         let mut state = self
             .state
             .lock()
@@ -144,9 +166,8 @@ impl Inner {
             state.file = next;
             state.size = 0;
         }
-        state.file.write_all(buffer)?;
         state.size += buffer.len() as u64;
-        Ok(())
+        state.file.write_all(buffer)
     }
 
     fn rotate(&self, state: &mut State) -> io::Result<File> {
@@ -165,7 +186,11 @@ impl Inner {
             }
             fs::rename(&self.base, rotated_path(&self.base, 1))?;
         }
-        open_append(&self.base)
+        let file = open_append(&self.base)?;
+        if let Some(dir) = self.base.parent() {
+            prune_old_logs(dir, self.keep)?;
+        }
+        Ok(file)
     }
 }
 
@@ -244,8 +269,61 @@ mod tests {
     }
 
     #[test]
+    fn failed_log_rotation_does_not_block_stop_or_exit() {
+        use crate::engine::{EnginePhase, EngineStateMachine};
+        let dir = temp_dir("write-failure");
+        let log = GuiLog::with_limits(&dir, 32, 2).unwrap();
+        let mut engine = EngineStateMachine::new();
+        engine.begin_start().unwrap();
+        engine.uac_allowed();
+        log.info("engine started");
+        fs::create_dir(rotated_path(log.path(), 1)).unwrap();
+        log.info("engine stop requested");
+        engine.begin_stop().unwrap();
+        engine.process_exited(0);
+        assert_eq!(engine.view().phase, EnginePhase::Stopped);
+        drop(log);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repeated_errors_are_summarized_by_category() {
+        let dir = temp_dir("rate");
+        let log = GuiLog::open(&dir).unwrap();
+        for index in 0..1000 {
+            log.error(&format!("event gap: expected {index}"));
+        }
+        log.error("stop frame failed: closed");
+        let text = fs::read_to_string(log.path()).unwrap();
+        assert!(text.lines().count() <= 3);
+        assert!(text.contains("event gap: expected 0"));
+        assert!(text.contains("suppressed=10"));
+        assert!(text.contains("stop frame failed"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn regular_log_hides_one_time_and_recovery_material() {
+        let dir = temp_dir("private");
+        let log = GuiLog::open(&dir).unwrap();
+        for value in [
+            "p2pjoin1:FAKE_INVITE",
+            "p2pack1:FAKE_REPLY",
+            "p2pnet1:FAKE_PAIR",
+            "recovery_token=FAKE_BACKUP",
+        ] {
+            log.error(value);
+        }
+        let text = fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains("<redacted>"));
+        assert!(!text.contains("FAKE_"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn rotates_and_keeps_the_newest_files() {
         let dir = temp_dir("rotate");
+        fs::write(dir.join("gui-00000000000000000001-1.log"), "old").unwrap();
         let log = GuiLog::with_limits(&dir, 16, 3).expect("open");
         for _ in 0..10 {
             log.info("0123456789");
@@ -253,6 +331,9 @@ mod tests {
         assert!(log.path().exists());
         assert!(rotated_path(log.path(), 1).exists());
         assert_eq!(gui_log_count(&dir), 3);
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .all(|entry| entry.unwrap().metadata().unwrap().len() <= 16));
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -281,6 +362,7 @@ mod tests {
             "newest engine line",
         )
         .expect("new engine log");
+        fs::write(dir.join("engine-00000000000000000002-1.log.1"), "rotated").unwrap();
         fs::write(dir.join("gui-00000000000000000001-1.log"), "gui").expect("gui log");
         let tail = read_engine_log_tail(&dir, 1024).expect("tail");
         assert_eq!(tail, "newest engine line");

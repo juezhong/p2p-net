@@ -113,14 +113,19 @@ pub struct PeerRow {
     /// Current RTT in milliseconds, when a link exists.
     pub rtt_ms: Option<u32>,
     /// Packets successfully sent.
+    #[serde(serialize_with = "crate::engine::serialize_counter")]
     pub sent_packets: u64,
     /// Packets received.
+    #[serde(serialize_with = "crate::engine::serialize_counter")]
     pub received_packets: u64,
     /// Bytes successfully sent.
+    #[serde(serialize_with = "crate::engine::serialize_counter")]
     pub sent_bytes: u64,
     /// Bytes received.
+    #[serde(serialize_with = "crate::engine::serialize_counter")]
     pub received_bytes: u64,
     /// Sum of per-link drop counters.
+    #[serde(serialize_with = "crate::engine::serialize_counter")]
     pub drop_total: u64,
     /// Effective MTU for this link.
     pub effective_mtu: u16,
@@ -239,10 +244,11 @@ pub fn peer_rows(snapshot: &net_core::embedded::EngineSnapshot) -> Vec<PeerRow> 
                 received_packets: stats.received_packets,
                 sent_bytes: stats.sent_bytes,
                 received_bytes: stats.received_bytes,
-                drop_total: stats.drop_queue_full
-                    + stats.drop_too_large
-                    + stats.drop_invalid
-                    + stats.drop_reconnecting,
+                drop_total: stats
+                    .drop_queue_full
+                    .saturating_add(stats.drop_too_large)
+                    .saturating_add(stats.drop_invalid)
+                    .saturating_add(stats.drop_reconnecting),
                 effective_mtu: stats.effective_mtu,
                 last_failure: peer.last_failure.as_ref().map(|error| error.ui()),
                 remote_left: peer.remote_left.map(|reason| reason.as_str().to_string()),

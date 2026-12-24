@@ -12,6 +12,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use net_core::log_limit::FailureLimiter;
 use net_core::redact::Redaction;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::filter::LevelFilter;
@@ -61,12 +62,13 @@ impl RotatingLogs {
             .unwrap_or(0);
         let base = dir.join(format!("engine-{timestamp:020}-{}.log", std::process::id()));
         let file = open_append(&base)?;
+        let size = file.metadata()?.len();
         let logs = Self {
             base,
             limit,
             keep,
             gui_sid: gui_sid.map(str::to_owned),
-            state: Mutex::new(State { file, size: 0 }),
+            state: Mutex::new(State { file, size }),
         };
         logs.grant_gui_read(&logs.base);
         Ok(logs)
@@ -79,6 +81,8 @@ impl RotatingLogs {
     }
 
     fn write_all(&self, buffer: &[u8]) -> io::Result<usize> {
+        let accepted = buffer.len();
+        let buffer = net_core::log_limit::bounded_record(buffer, self.limit);
         let mut state = self
             .state
             .lock()
@@ -88,9 +92,9 @@ impl RotatingLogs {
             state.file = next;
             state.size = 0;
         }
-        state.file.write_all(buffer)?;
         state.size += buffer.len() as u64;
-        Ok(buffer.len())
+        state.file.write_all(buffer)?;
+        Ok(accepted)
     }
 
     fn rotate(&self, state: &mut State) -> io::Result<File> {
@@ -113,6 +117,9 @@ impl RotatingLogs {
         }
         let file = open_append(&self.base)?;
         self.grant_gui_read(&self.base);
+        if let Some(dir) = self.base.parent() {
+            prune_old_logs(dir, self.keep)?;
+        }
         Ok(file)
     }
 
@@ -201,6 +208,7 @@ impl Write for LogWriter {
 struct RedactingFormat {
     inner: Format<Full>,
     redaction: Redaction,
+    failures: FailureLimiter,
 }
 
 impl<S, N> FormatEvent<S, N> for RedactingFormat
@@ -214,12 +222,24 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
+        let metadata = event.metadata();
+        if *metadata.level() <= tracing::Level::WARN {
+            let Some(skipped) = self
+                .failures
+                .admit(metadata.name(), std::time::Instant::now())
+            else {
+                return Ok(());
+            };
+            if skipped > 0 {
+                write!(writer, "suppressed={skipped} ")?;
+            }
+        }
         let mut buffer = String::new();
         {
             let inner_writer = Writer::new(&mut buffer);
             self.inner.format_event(context, inner_writer, event)?;
         }
-        write!(writer, "{}", self.redaction.text(&buffer))
+        writer.write_str(&self.redaction.log_text(&buffer))
     }
 }
 
@@ -241,6 +261,7 @@ pub fn init(dir: &Path, gui_sid: Option<&str>) -> io::Result<LogHandle> {
         .event_format(RedactingFormat {
             inner,
             redaction: Redaction::new(false),
+            failures: FailureLimiter::default(),
         })
         .finish();
     tracing::subscriber::set_global_default(subscriber)
@@ -285,6 +306,7 @@ mod tests {
     #[test]
     fn rotates_and_keeps_only_the_configured_number_of_files() {
         let dir = temp_dir("rotate");
+        fs::write(dir.join("engine-00000000000000000001-1.log"), "old").unwrap();
         let logs = RotatingLogs::with_limits(&dir, 8, 3, None).expect("open");
         for _ in 0..8 {
             logs.write_all(b"0123456789").expect("write");
@@ -295,6 +317,9 @@ mod tests {
             "at least one rotated file exists"
         );
         assert_eq!(log_count(&dir), 3, "current plus two rotated files");
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .all(|entry| entry.unwrap().metadata().unwrap().len() <= 8));
         fs::remove_dir_all(&dir).ok();
     }
 

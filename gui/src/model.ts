@@ -27,9 +27,9 @@ export interface EngineStatusSummary {
   peer_total: number;
   peer_connected: number;
   unpersisted_peers: number;
-  drop_unknown_address: number;
-  drop_peer_offline: number;
-  drop_invalid: number;
+  drop_unknown_address: number | string;
+  drop_peer_offline: number | string;
+  drop_invalid: number | string;
   peers: PeerRow[];
   reservations: ReservationRow[];
   overview: SessionOverview;
@@ -54,11 +54,11 @@ export interface PeerRow {
   label: string | null;
   state: SessionState;
   rtt_ms: number | null;
-  sent_packets: number;
-  received_packets: number;
-  sent_bytes: number;
-  received_bytes: number;
-  drop_total: number;
+  sent_packets: number | string;
+  received_packets: number | string;
+  sent_bytes: number | string;
+  received_bytes: number | string;
+  drop_total: number | string;
   effective_mtu: number;
   last_failure: UiError | null;
   remote_left: string | null;
@@ -401,6 +401,7 @@ export function applyEngineView(model: Model, engine: EngineView): Model {
   return {
     ...model,
     snapshot,
+    diagnostics: updatedDiagnostics(model.diagnostics, engine),
     screen: engineOwned ? screenForSnapshot(snapshot) : model.screen,
   };
 }
@@ -429,6 +430,7 @@ export function applySnapshot(model: Model, snapshot: AppSnapshot): Model {
   return {
     ...model,
     snapshot,
+    diagnostics: updatedDiagnostics(model.diagnostics, snapshot.engine),
     screen: preserved ? model.screen : screenForSnapshot(snapshot),
   };
 }
@@ -1054,11 +1056,27 @@ export function setDeleteConfirmed(model: Model, confirmed: boolean): Model {
   return { ...model, deleteConfirmed: confirmed };
 }
 
+function updatedDiagnostics(data: Diagnostics | null, engine: EngineView): Diagnostics | null {
+  if (!data) return null;
+  const same = data.engine.instance_id === engine.instance_id;
+  return { ...data, engine, engine_log_tail: same ? data.engine_log_tail : null };
+}
+
 export function toggleDiagnostics(model: Model): Model {
-  return { ...model, diagnosticsOpen: !model.diagnosticsOpen };
+  return {
+    ...model,
+    diagnosticsOpen: !model.diagnosticsOpen,
+    diagnostics: model.diagnosticsOpen ? null : model.diagnostics,
+  };
 }
 
 export function setDiagnostics(model: Model, diagnostics: Diagnostics): Model {
+  const current = model.snapshot?.engine;
+  if (current && (current.instance_id !== diagnostics.engine.instance_id ||
+      current.phase !== diagnostics.engine.phase ||
+      BigInt(current.event_seq ?? 0) > BigInt(diagnostics.engine.event_seq ?? 0))) {
+    return { ...model, diagnostics: updatedDiagnostics(diagnostics, current) };
+  }
   return { ...model, diagnostics };
 }
 

@@ -235,7 +235,6 @@ function configuredHtml(): string {
       <dt>网络名</dt><dd>${esc(config.network_name)}</dd>
       <dt>本机地址</dt><dd>${esc(config.virtual_ip)}（${role}）</dd>
       <dt>成员</dt><dd>${config.peer_count} 个</dd>
-      <dt>MTU / TUN</dt><dd>${config.mtu} / ${esc(config.tun_name)}</dd>
       <dt>本机显示名</dt><dd>${displayName ? esc(displayName) : "未设置"}</dd>
     </dl>
     <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
@@ -284,18 +283,8 @@ function peerRowsHtml(status: EngineStatusSummary | null): string {
       const unpersisted = row.unpersisted
         ? `<span class="badge warn-badge">已连接但未持久化</span>`
         : "";
-      const detail =
-        row.state === "connected"
-          ? `<span class="peer-stats">RTT ${
-              row.rtt_ms === null ? "—" : `${row.rtt_ms} ms`
-            } · 收/发 ${row.received_packets}/${row.sent_packets} 包 · 丢弃 ${row.drop_total}</span>`
-          : "";
       const failure = row.last_failure
-        ? `<div class="peer-failure">${esc(row.last_failure.message_zh)}${
-            row.last_failure.detail
-              ? `（${esc(row.last_failure.detail)}）`
-              : ""
-          }</div>`
+        ? `<div class="peer-failure">${esc(row.last_failure.message_zh)}</div>`
         : "";
       const left = row.remote_left
         ? `<div class="hint">对端已离开（${esc(row.remote_left)}）</div>`
@@ -308,7 +297,6 @@ function peerRowsHtml(status: EngineStatusSummary | null): string {
           <strong>${esc(row.ip)}</strong>${label}
           <span class="badge">${esc(peerStateLabel(row.state))}</span>${unpersisted}
         </div>
-        <div class="peer-detail">${detail}</div>
         ${failure}${left}
         <div class="actions row-actions">${actions}</div>
       </div>`;
@@ -324,12 +312,6 @@ function runningHtml(): string {
   }
   const status = engine.status;
   const title = status ? overviewText(status) : "运行中";
-  const counters = status
-    ? `<dl class="summary compact">
-        <dt>丢弃（未知地址/离线/无效）</dt>
-        <dd>${status.drop_unknown_address} / ${status.drop_peer_offline} / ${status.drop_invalid}</dd>
-      </dl>`
-    : "";
   return `<section class="card">
     <div class="status-row">
       <h1>${esc(title)}</h1>
@@ -338,16 +320,7 @@ function runningHtml(): string {
     <dl class="summary">
       <dt>网络名</dt><dd>${esc(config.network_name)}</dd>
       <dt>本机地址</dt><dd>${esc(config.virtual_ip)}</dd>
-      <dt>TUN / 有效 MTU</dt><dd>${esc(config.tun_name)} / ${config.mtu}</dd>
-      <dt>数据目录</dt><dd><code>${esc(model.snapshot?.data_dir ?? "")}</code></dd>
-      <dt>日志目录</dt><dd><code>${esc(model.snapshot?.log_dir ?? "")}</code></dd>
-      <dt>引擎</dt><dd>${esc(
-        `${engine.engine_version ?? "?"} · PID ${engine.engine_pid ?? "?"}`,
-      )}</dd>
-      <dt>实例 ID</dt><dd><code>${esc(engine.instance_id ?? "—")}</code></dd>
-      <dt>事件序号</dt><dd>${esc(engine.event_seq ?? "0")}</dd>
     </dl>
-    ${counters}
     <h2>成员</h2>
     ${peerRowsHtml(status)}
     <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
@@ -718,6 +691,10 @@ function diagnosticsOverlay(): string {
         ["引擎版本", engine.engine_version ?? "—"],
         ["实例 ID", engine.instance_id ?? "—"],
         ["事件序号", engine.event_seq ?? "—"],
+        ["TUN / MTU", data.config ? `${data.config.tun_name} / ${data.config.mtu}` : "—"],
+        ["丢弃（未知地址/离线/无效）", status
+          ? `${status.drop_unknown_address} / ${status.drop_peer_offline} / ${status.drop_invalid}`
+          : "—"],
         ["引擎错误", engine.message?.message_zh ?? "—"],
         [
           "配置摘要",
@@ -740,7 +717,8 @@ function diagnosticsOverlay(): string {
               <span class="badge">${esc(peerStateLabel(row.state))}</span></div>
             <div class="peer-detail">RTT ${
               row.rtt_ms === null ? "—" : `${row.rtt_ms} ms`
-            } · 收/发 ${row.received_packets}/${row.sent_packets} 包 · 丢弃 ${row.drop_total} · 有效 MTU ${row.effective_mtu}</div>
+            } · 收/发 ${esc(String(row.received_packets))}/${esc(String(row.sent_packets))} 包 · 丢弃 ${esc(String(row.drop_total))} · 有效 MTU ${row.effective_mtu}</div>
+            ${row.last_failure ? `<div>${esc(row.last_failure.code)}：${esc(row.last_failure.message_zh)}</div>` : ""}
           </div>`,
         )
         .join("")}</div>`
@@ -985,6 +963,15 @@ async function refresh(): Promise<void> {
 }
 
 let refreshTimer: number | undefined;
+let refreshGeneration = 0;
+
+function invalidateEngineStatus(): void {
+  refreshGeneration++;
+  const engine = model.snapshot?.engine;
+  if (engine) {
+    model = applyEngineView(model, { ...engine, instance_id: null, event_seq: null, status: null });
+  }
+}
 
 /** Coalesce status re-queries after events that change peers/reservations. */
 function scheduleEngineRefresh(): void {
@@ -993,8 +980,10 @@ function scheduleEngineRefresh(): void {
   }
   refreshTimer = window.setTimeout(async () => {
     refreshTimer = undefined;
+    const generation = refreshGeneration;
     try {
       const view = await api.refreshEngineStatus();
+      if (generation !== refreshGeneration) return;
       model = applyEngineView(model, view);
       render();
     } catch {
@@ -1135,7 +1124,8 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       }
       if (!model.diagnosticsOpen) {
         try {
-          model = setDiagnostics(model, await api.diagnostics());
+          const data = await api.diagnostics();
+          model = setDiagnostics(model, data);
         } catch (error) {
           model = setError(model, toUiError(error));
         }
@@ -1170,7 +1160,8 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         model = setClearReservationsConfirm(model, false);
         const snapshot = await api.clearReservations();
         model = hydrate(snapshot);
-        model = setDiagnostics(model, await api.diagnostics());
+        const data = await api.diagnostics();
+        model = setDiagnostics(model, data);
         model = setNotice(model, "已清理遗留的 reservations.toml；config.toml 与日志未受影响。");
       });
       break;
@@ -1486,7 +1477,8 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "show-engine-error":
     case "toggle-engine-error":
       try {
-        model = setDiagnostics(model, await api.diagnostics());
+        const data = await api.diagnostics();
+        model = setDiagnostics(model, data);
       } catch (error) {
         model = setError(model, toUiError(error));
       }
@@ -1600,6 +1592,7 @@ async function bootstrap(): Promise<void> {
       render();
     });
     await api.onEngineChanged((view: EngineView) => {
+      refreshGeneration++;
       model = applyEngineView(model, view);
       render();
     });
@@ -1611,6 +1604,7 @@ async function bootstrap(): Promise<void> {
       }
     });
     await api.onEngineGap(() => {
+      invalidateEngineStatus();
       model = markOneTimeLost(
         model,
         "事件流出现缺口，一次性文本无法恢复。",
@@ -1619,6 +1613,7 @@ async function bootstrap(): Promise<void> {
       scheduleEngineRefresh();
     });
     await api.onEngineInstanceChanged(() => {
+      invalidateEngineStatus();
       model = markOneTimeLost(
         model,
         "引擎实例已变化，一次性文本无法恢复。",
