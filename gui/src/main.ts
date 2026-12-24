@@ -34,6 +34,7 @@ import {
   openDelete,
   openEdit,
   openManualPairing,
+  offlineReserveAvailable,
   overviewText,
   peerRows,
   peerStateLabel,
@@ -116,7 +117,30 @@ function successNotice(message: string): void {
 
 let scheduledSuccess: symbol | undefined;
 
+function icon(path: string): string {
+  return `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
+    stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
+}
+
+function headerHtml(): string {
+  const home = model.screen.kind === "configured" || model.screen.kind === "running";
+  return `<header class="topbar">
+    <div class="brand"><svg viewBox="0 0 34 34" aria-hidden="true">
+      <rect width="34" height="34" rx="10" fill="#3755ec"/>
+      <path d="M9 12 25 8 18 25Z" stroke="white" stroke-width="2" fill="none"/>
+      <g fill="white"><circle cx="9" cy="12" r="3.5"/><circle cx="25" cy="8" r="3.5"/><circle cx="18" cy="25" r="3.5"/></g>
+    </svg>P2P Net</div>
+    ${home ? `<button class="btn ghost" data-action="open-edit" ${model.busy ? "disabled" : ""}>
+      ${icon("M2 7h4m5 0h11M2 17h11m5 0h4M6 5h5v4H6zM13 15h5v4h-5z")}网络设置</button>` : ""}
+    <button class="btn ghost" data-action="toggle-diagnostics" ${model.screen.kind === "recovering" ? "disabled" : ""}>诊断</button>
+  </header>`;
+}
+
 function render(): void {
+  for (const [ip, sample] of linkSamples) {
+    if (!engineRunning(model) || sample.instance !== model.snapshot?.engine.instance_id ||
+        !peerRows(model).some(row => row.ip === ip && row.state === "connected")) clearSample(ip);
+  }
   if (model.successToken && scheduledSuccess !== model.successToken) {
     scheduledSuccess = model.successToken;
     expireSuccess(scheduledSuccess, update => {
@@ -127,25 +151,9 @@ function render(): void {
     });
   }
   root.innerHTML = `
-    <header class="topbar">
-      <div class="brand">p2p-net <span class="version">v${esc(
-        model.snapshot?.version ?? "",
-      )}</span></div>
-      ${model.screen.kind === "configured" || model.screen.kind === "running"
-        ? `<button class="btn secondary" data-action="open-edit" ${model.busy ? "disabled" : ""}>网络设置</button>` : ""}
-      <button class="btn ghost" data-action="toggle-diagnostics" ${
-        model.screen.kind === "recovering"
-          ? 'disabled title="恢复中，请等待与引擎对账完成"'
-          : ""
-      }>诊断</button>
-    </header>
+    ${headerHtml()}
     ${model.error ? errorBanner(model.error) : ""}
     ${model.notice ? `<div class="banner info" data-notice role="status">${esc(model.notice)}</div>` : ""}
-    ${model.receipt && model.screen.kind !== "wizard" ? `<section class="card">
-      <button class="btn secondary" data-action="copy-join-receipt">复制我的加入回执</button>
-      <details><summary>查看回执 · 请发回邀请方，关闭或刷新应用后无法找回</summary>
-        <pre class="receipt">${esc(model.receipt)}</pre></details>
-    </section>` : ""}
     <main class="content">${screenHtml()}</main>
     ${diagnosticsOverlay()}
     ${closeModal()}
@@ -265,51 +273,121 @@ function memberNotes(snapshot: AppSnapshot): Record<string, string> {
   }
 }
 
+function landscape(): string {
+  return `<svg class="landscape" viewBox="0 0 420 200" aria-hidden="true">
+    <defs><linearGradient id="dawn" x2="0" y2="1"><stop stop-color="#fff4ca"/><stop offset="1" stop-color="#ffbd9e"/></linearGradient></defs>
+    <circle cx="288" cy="98" r="85" fill="none" stroke="white" stroke-width="24" opacity=".08"/>
+    <circle cx="288" cy="98" r="73" fill="white" opacity=".15"/>
+    <circle cx="288" cy="98" r="50" fill="url(#dawn)"/>
+    <path d="M54 200 174 106 233 137 292 96 358 122 420 64V200Z" fill="#aabbff"/>
+    <path d="M0 200 139 108 188 143 231 126 264 138 313 122 364 137 420 111V200Z" fill="#7895f6"/>
+    <path d="M44 200 160 149 250 167 332 125 368 139 420 111V200Z" fill="#4969d8"/>
+    <path d="M90 200 211 175 271 185 341 158 389 151 420 138V200Z" fill="#2947b0"/>
+    <path d="M96 121Q159 17 236 76T371 46" stroke="white" stroke-dasharray="3 5" opacity=".8" fill="none"/>
+    <g fill="#a1ffea" stroke="#ffffff50" stroke-width="5">
+      <circle cx="96" cy="121" r="7"/><circle cx="236" cy="76" r="7"/><circle cx="371" cy="46" r="7"/>
+    </g>
+  </svg>`;
+}
+
+const linkSamples = new Map<string, {
+  instance: string;
+  generation: number;
+  latency: number;
+  expires: number;
+  timer: ReturnType<typeof setTimeout>;
+}>();
+const sampleLifetimeMs = 3000;
+const goodRttLimitMs = 80;
+const fairRttLimitMs = 200;
+
+function clearSample(ip: string): void {
+  clearTimeout(linkSamples.get(ip)?.timer);
+  linkSamples.delete(ip);
+}
+
+function observeQuality(event: unknown): void {
+  const instance = model.snapshot?.engine.instance_id;
+  if (!instance || !engineRunning(model) || !event || typeof event !== "object") return;
+  if ("PeerState" in event) {
+    const state = event.PeerState as { peer?: string } | null;
+    if (state?.peer) clearSample(state.peer);
+  }
+  if (!("LinkStats" in event)) return;
+  const sample = event.LinkStats as { peer?: string; stats?: { generation: number; rtt_ms: number | null } } | null;
+  const ip = sample?.peer;
+  if (!ip || !peerRows(model).some(row => row.ip === ip && row.state === "connected")) return;
+  const previous = linkSamples.get(ip);
+  clearSample(ip);
+  const stats = sample?.stats;
+  if (!stats || stats.rtt_ms === null || !Number.isFinite(stats.rtt_ms) || stats.rtt_ms < 0) return;
+  const now = performance.now();
+  const latency = previous && previous.expires > now && previous.generation === stats.generation
+    ? (previous.latency + stats.rtt_ms) / 2 : stats.rtt_ms;
+  const timer = setTimeout(() => {
+    linkSamples.delete(ip);
+    if (model.screen.kind === "running") render();
+  }, sampleLifetimeMs);
+  linkSamples.set(ip, { instance, generation: stats.generation, latency, expires: now + sampleLifetimeMs, timer });
+}
+
+function qualityHtml(ip: string): string {
+  const sample = linkSamples.get(ip);
+  if (!sample || sample.expires <= performance.now()) return `<span class="no-sample">暂无数据</span>`;
+  const level = sample.latency < goodRttLimitMs ? "good" : sample.latency < fairRttLimitMs ? "fair" : "poor";
+  const label = { good: "好", fair: "一般", poor: "差" }[level];
+  return `<span data-quality="${level}" title="连接质量：${label}"><span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>${label}</span>`;
+}
+
+function deviceHtml(ip: string, name: string, row?: PeerRow): string {
+  const failure = row && memberFailure(row);
+  return `<li class="device-row" data-peer-row="${esc(ip)}">
+    <div class="device-name"><span class="device-icon">${icon("M3 4h18v13H3zM12 17v4m-5 0h10")}</span>
+      <strong>${esc(name || "未命名设备")}</strong></div>
+    <code>${esc(ip)}</code>
+    <div class="device-state">${row ? peerStateLabel(row.state) : engineRunning(model) ? "等待状态" : "未连接"}
+      ${row?.state === "connected" ? qualityHtml(ip) : ""}</div>
+    <div class="device-actions">${row?.actions.map(action => peerRowActionButton(row, action)).join("") ?? ""}</div>
+    ${row?.unpersisted ? `<div class="warn">连接尚未保存</div>` : ""}
+    ${failure && failure !== model.error?.message_zh ? `<div class="peer-failure" role="alert">${esc(failure)}</div>` : ""}
+  </li>`;
+}
+
 function dashboardHtml(): string {
   const snapshot = model.snapshot;
   const config = snapshot?.config;
   if (!snapshot || !config) return `<section class="card">网络信息不可用。</section>`;
   const running = engineRunning(model);
-  const status = snapshot.engine.status;
-  const title = !running ? "未启动" : status ? overviewText(status) : "运行中 · 正在更新成员状态";
-  const controls = secondaryActions(model).filter(action =>
-    action.id === "stop-network" || action.id === "add-member-offline" ||
-    (action.id === "disconnect-all" && action.enabled));
+  const status = running ? snapshot.engine.status : null;
   const saved = config.peers ?? [];
   const notes = memberNotes(snapshot);
-  const liveRows = running ? status?.peers : undefined;
-  const rows = liveRows ?? saved;
-  const pending = running && !status?.reservations ? 0 : reservationCandidates(model).length;
-  return `<section class="card dashboard">
-    <div class="network-head">
-      <div><span class="network-state ${running ? "active" : ""}">${esc(title)}</span>
-        <h1>${esc(config.network_name)}</h1>
-        <div class="device">本机 · ${esc(snapshot.local_display_name || "未命名设备")} <code>${esc(config.virtual_ip)}</code></div>
-        ${snapshot.personal_note ? `<div class="local-note">${esc(snapshot.personal_note)}</div>` : ""}
+  const devices = status?.peers ?? saved;
+  const pending = running && !status?.reservations ? "—" : reservationCandidates(model).length;
+  const state = !running ? "网络未启动" : !status ? "网络运行中 · 正在更新设备状态"
+    : status.overview === "connected" ? "网络运行中" : `网络${overviewText(status)}`;
+  const disabled = model.busy ? "disabled" : "";
+  const invite = running || offlineReserveAvailable(model);
+  return `<section class="dashboard">
+    <div class="network-hero">
+      ${landscape()}
+      <div class="network-state ${running ? "active" : ""}">${esc(state)}</div>
+      <h1>${esc(config.network_name)}</h1>
+      <div class="local-device">${esc(snapshot.local_display_name || "未命名设备")}<span>·</span>${esc(config.virtual_ip)}</div>
+      <div class="hero-actions">
+        ${!running ? `<button class="btn" data-action="start-network" ${disabled}>启动网络</button>` : ""}
+        ${invite ? `<button class="btn" data-action="invite-device" ${disabled}>${icon("M12 3v18M3 12h18")}邀请设备</button>` : ""}
+        ${running ? `<button class="btn" data-action="paste-connection" ${disabled}>${icon("M8 5H4v17h16V5h-4M8 2h8v5H8zM8 12h8m-8 5h5")}粘贴连接信息</button>
+          <button class="btn" data-action="stop-network" ${disabled}>停止网络</button>` : ""}
       </div>
-      <div class="controls">${actionButton(primaryAction(model), "primary")}
-        ${controls.map(action => actionButton(action, "secondary")).join("")}</div>
     </div>
-    <div class="status-row">
-      <h2>成员 · ${rows.length}</h2>
-      ${pending ? `<button class="btn ghost small" data-action="invitation-manager" ${model.busy ? "disabled" : ""}>待完成邀请 · ${pending}</button>` : ""}
-    </div>
-    ${!running && rows.length ? `<p class="hint">启动网络后，在成员所在行点“连接”。</p>` : ""}
-    <div class="peer-table">${rows.map((peer, index) => {
-      const label = notes[peer.ip] || saved.find(item => item.ip === peer.ip)?.label || peer.label;
-      const row = liveRows?.[index];
-      const failure = row && memberFailure(row);
-      return `<div class="peer-row" data-peer-row="${esc(peer.ip)}">
-        <div class="peer-main"><strong>${esc(label || peer.ip)}</strong>
-          ${label ? `<code>${esc(peer.ip)}</code>` : ""}
-          ${row ? `<span class="badge ${esc(row.state)}">${peerStateLabel(row.state)}</span>` : ""}
-          ${row?.unpersisted ? `<span class="warn">连接尚未保存</span>` : ""}
-        </div>
-        ${row ? `<div class="controls">${row.actions.map(action => peerRowActionButton(row, action)).join("")}</div>` : ""}
-        ${failure && failure !== model.error?.message_zh ? `<div class="peer-failure" role="alert">${esc(failure)}</div>` : ""}
-      </div>`;
-    }).join("")}</div>
-    ${!rows.length && (!running || status) ? `<p class="muted">暂无成员。${running ? "选择“添加成员”邀请设备。" : "启动网络后即可邀请设备。"}</p>` : ""}
+    <nav class="sections" aria-label="网络内容">
+      <span aria-current="page">设备 <span>${devices.length}</span></span>
+      <button data-action="manage-invites" ${disabled}>邀请管理 <span>${pending}</span></button>
+      <small>${!running ? "启动网络后可连接设备" : status ? `${status.peers.filter(peer => peer.state === "connected").length} 台已连接` : "等待状态"}</small>
+    </nav>
+    ${devices.length ? `<ul class="devices">${devices.map((peer, index) => deviceHtml(peer.ip,
+      notes[peer.ip] || saved.find(item => item.ip === peer.ip)?.label || peer.label || "", status?.peers[index])).join("")}</ul>`
+      : `<p class="empty-devices">${running && !status ? "正在更新设备列表…" : invite ? "暂无设备，选择“邀请设备”开始。" : "暂无设备，请先启动网络。"}</p>`}
   </section>`;
 }
 
@@ -716,16 +794,22 @@ function addMemberHtml(): string {
 
 function editHtml(): string {
   const config = model.snapshot?.config;
-  if (engineRunning(model)) return `<section class="card">
-    <h1>网络设置</h1>
-    <p>${esc(model.networkName)} · ${esc(config?.virtual_ip ?? "")}</p>
-    <p class="muted">停止网络后可修改设备名、个人备注和网络信息。</p>
-    <div class="actions"><button class="btn primary" data-action="invitation-manager">邀请管理</button>
-      <button class="btn secondary" data-action="cancel-edit">返回主控台</button></div>
+  const tools = `<div class="status-row"><h1>网络设置</h1>
+    <button class="btn secondary" data-action="invitation-manager" ${model.busy ? "disabled" : ""}>邀请管理</button></div>
+    ${model.receipt ? `<details class="saved-receipt" ${root.querySelector(".saved-receipt[open]") ? "open" : ""}>
+      <summary>我的加入回执</summary>
+      <p>请发回邀请方。复制不代表对方已接收，关闭或刷新应用后无法找回。</p>
+      <pre class="receipt">${esc(model.receipt)}</pre>
+      <button class="btn secondary" data-action="copy-join-receipt">复制回执</button>
+    </details>` : ""}`;
+  if (engineRunning(model)) return `<section class="card settings">${tools}
+    <h2>${esc(model.networkName)}</h2>
+    <p>${esc(model.localDisplayName || "未命名设备")} · ${esc(config?.virtual_ip ?? "")}</p>
+    ${model.personalNote ? `<p>${esc(model.personalNote)}</p>` : ""}
+    <p class="muted">停止网络后可修改设备名、备注和网络信息。</p>
+    <button class="btn primary" data-action="cancel-edit">返回主控台</button>
   </section>`;
-  return `<section class="card">
-    <h1>网络设置</h1>
-    <button class="btn secondary" data-action="invitation-manager" ${model.busy ? "disabled" : ""}>邀请管理</button>
+  return `<section class="card settings">${tools}
     <label class="field"><span>网络名（${config?.role === "creator" ? "仅修改本机配置，不同步" : "只有本机创建的网络可改名"}）</span>
       <input data-field="network-name" value="${esc(model.networkName)}" ${config?.role === "creator" ? "" : "readonly"} />
     </label>
@@ -736,7 +820,7 @@ function editHtml(): string {
     <label class="field"><span>个人备注（仅本机可见）</span>
       <input data-field="personal-note" value="${esc(model.personalNote)}" autocomplete="off" />
     </label>
-    ${config?.peers?.length ? `<h2>成员备注</h2>
+    ${config?.peers?.length ? `<h2>设备备注</h2>
       <p class="hint">仅保存在本机，按当前网络的成员地址显示，不用于确认设备身份。</p>
       ${config.peers.map(({ ip, label }) => `<label class="field"><span>${esc(ip)} ${esc(label ?? "")}</span>
         <input data-field="member-note" data-peer="${esc(ip)}" maxlength="64" autocomplete="off"
@@ -1871,7 +1955,9 @@ async function bootstrap(): Promise<void> {
       render();
     });
     await api.onEngineEvent((payload: EngineEventPayload) => {
+      const previous = model;
       model = applyEngineEvent(model, payload);
+      if (previous !== model && model.snapshot?.engine.event_seq === payload.seq) observeQuality(payload.event);
       if (model.screen.kind === "add-member" && model.screen.step === "join-credential" &&
           payload.event && typeof payload.event === "object" && "JoinCredential" in payload.event) {
         successNotice("邀请已保存，请将入网凭证发给对方");

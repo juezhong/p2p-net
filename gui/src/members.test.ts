@@ -243,14 +243,77 @@ it("keeps saved names and next steps visible when running with zero connections"
   expect(root.innerHTML).not.toContain('data-action="save-edit"');
 });
 
-it("opens pending invitations separately without resubmitting an accepted reply", () => {
-  expect(root.innerHTML).not.toContain("待完成邀请");
+it("separates device actions from invitation management without exposing the legacy menu", () => {
+  expect(root.innerHTML).toContain('data-action="start-network"');
+  expect(root.innerHTML).toMatch(/data-action="manage-invites"[^>]*>邀请管理\s*<span>0/);
   api.onEngineChanged.mock.calls[0][0](running(member("10.77.0.3")));
-  expect(root.innerHTML).toContain("待完成邀请 · 1");
+  expect(root.innerHTML).toMatch(/data-action="manage-invites"[^>]*>邀请管理\s*<span>1/);
+  expect(root.innerHTML).toMatch(/data-action="invite-device"[^>]*>[^]*?邀请设备<\/button>/);
+  expect(root.innerHTML).toMatch(/data-action="paste-connection"[^>]*>[^]*?粘贴连接信息<\/button>/);
+  expect(root.innerHTML).toContain('data-action="stop-network"');
+  expect(root.innerHTML).not.toMatch(/10\.77\.0\.4|回执|添加成员|data-action="add-member"/);
+  click("open-edit");
   click("invitation-manager");
   expect(root.innerHTML).toContain("10.77.0.4");
   expect(root.innerHTML).toContain("已接收 · 选择是否发连接邀请");
   expect(api.createMemberInvite).not.toHaveBeenCalled();
+});
+
+it("grades only connected devices with fresh per-link samples and clears on reconnect", () => {
+  vi.useFakeTimers();
+  const update = api.onEngineChanged.mock.calls[0][0];
+  const deliver = api.onEngineEvent.mock.calls[0][0];
+  const peers = ["10.77.0.1", "10.77.0.3", "10.77.0.5"].map(ip => member(ip, "connected"));
+  const view = running(...peers, member("10.77.0.6"));
+  view.status!.overview = "connected";
+  peers[0].rtt_ms = 7;
+  update(view);
+  expect(root.innerHTML.match(/暂无数据/g)).toHaveLength(3);
+  let sequence = 1;
+  const sample = (peer: string, rtt_ms: number | null) => deliver({ seq: String(++sequence),
+    event: { LinkStats: { peer, stats: { generation: 1, rtt_ms } } } });
+  sample(peers[0].ip, 12);
+  sample(peers[1].ip, 130);
+  sample(peers[2].ip, 380);
+  sample("10.77.0.6", 45);
+  expect(root.innerHTML.match(/data-quality=/g)).toHaveLength(3);
+  expect(root.innerHTML).toMatch(/data-quality="good"[^>]*>[^]*?好<\/span>/);
+  expect(root.innerHTML).toMatch(/data-quality="fair"[^>]*>[^]*?一般<\/span>/);
+  expect(root.innerHTML).toMatch(/data-quality="poor"[^>]*>[^]*?差<\/span>/);
+  expect(root.innerHTML).not.toMatch(/380 ms|130 ms|暂无数据/);
+  sample(peers[1].ip, null);
+  expect(root.innerHTML).not.toContain('data-quality="fair"');
+  update({ ...running(member(peers[0].ip, "reconnecting")), event_seq: "7" });
+  expect(root.innerHTML).not.toMatch(/data-quality|暂无数据/);
+  update({ ...view, event_seq: "8" });
+  expect(root.innerHTML.match(/暂无数据/g)).toHaveLength(3);
+  sequence = 8;
+  sample(peers[0].ip, 20);
+  expect(root.innerHTML).toContain('data-quality="good"');
+  vi.advanceTimersByTime(3100);
+  expect(root.innerHTML.match(/暂无数据/g)).toHaveLength(3);
+});
+
+it("rejects samples older than the reconnected snapshot and resets smoothing on generation change", () => {
+  vi.useFakeTimers();
+  const peer = "10.77.0.3";
+  const update = api.onEngineChanged.mock.calls[0][0];
+  const deliver = api.onEngineEvent.mock.calls[0][0];
+  const sample = (seq: string, generation: number, rtt_ms: number) => deliver({ seq,
+    event: { LinkStats: { peer, stats: { generation, rtt_ms } } } });
+  update(running(member(peer, "connected")));
+  sample("2", 1, 18);
+  update({ ...running(member(peer, "reconnecting")), event_seq: "5" });
+  update({ ...running(member(peer, "connected")), event_seq: "6" });
+  sample("3", 1, 320);
+  expect(root.innerHTML).toContain("暂无数据");
+  sample("7", 2, 30);
+  sample("8", 2, 110);
+  expect(root.innerHTML).toContain('data-quality="good"');
+  sample("9", 3, 220);
+  expect(root.innerHTML).toContain('data-quality="poor"');
+  sample("10", 3, -20);
+  expect(root.innerHTML).toContain("暂无数据");
 });
 
 it("lets another member connect while cancellation is pending without losing its prompt", async () => {

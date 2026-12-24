@@ -41,9 +41,15 @@ it("lets the joiner copy the same receipt after choosing later and visiting invi
   click("complete-join");
   await vi.waitFor(() => expect(root.innerHTML).toContain(receipt));
   click("finish-receipt");
+  expect(root.innerHTML).not.toMatch(/回执|p2pack1|copy-join-receipt/);
   click("open-edit");
+  expect(root.innerHTML).toContain("我的加入回执");
   click("invitation-manager");
+  expect(root.innerHTML).not.toContain(receipt);
   click("finish-add-member");
+  expect(root.innerHTML).not.toContain(receipt);
+  click("open-edit");
+  expect(root.innerHTML).toContain("关闭或刷新应用后无法找回");
   click("copy-join-receipt");
   await vi.waitFor(() => expect(root.innerHTML).toContain("手动复制"));
   expect(root.innerHTML).toContain(receipt);
@@ -111,5 +117,7 @@ it("creates only after confirmation, pauses and cancels settings without losing 
   choose("cancel-edit");
   await vi.waitFor(() => expect(root.innerHTML).toContain("start-network"));
   expect(saveSettings).not.toHaveBeenCalled();
+  expect(root.innerHTML).not.toContain("原备注");
+  choose("open-edit");
   expect(root.innerHTML).toContain("原备注");
 });
