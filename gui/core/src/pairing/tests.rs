@@ -34,6 +34,7 @@ fn peer(addr: &str, state: SessionState) -> PeerStatus {
 
 fn reservation(assigned: &str, state: ReservationState, owner: bool) -> ReservationStatus {
     ReservationStatus {
+        epoch: 1,
         peer: ip(assigned),
         inviter: ip("10.77.0.1"),
         state,
@@ -366,7 +367,7 @@ async fn ack_sends_the_original_receipt_text() {
         .unwrap();
     assert_eq!(
         backend.commands(),
-        vec![Command::ReserveAck {
+        vec![Command::ReserveAccept {
             receipt: receipt.clone()
         }]
     );
@@ -496,10 +497,14 @@ async fn cancel_pairing_and_disconnect_never_touch_the_reservation() {
 #[tokio::test]
 async fn explicit_reservation_cancel_is_a_distinct_command() {
     let (service, backend) = service(vec![Ok(ok_result())]);
-    service.cancel_reservation(ip("10.77.0.2")).await.unwrap();
+    service
+        .cancel_reservation(ip("10.77.0.2"), 7)
+        .await
+        .unwrap();
     assert_eq!(
         backend.commands(),
-        vec![Command::ReserveCancel {
+        vec![Command::RevokeInvitation {
+            epoch: 7,
             peer: ip("10.77.0.2")
         }],
         "cancel pairing must not release the reservation implicitly"

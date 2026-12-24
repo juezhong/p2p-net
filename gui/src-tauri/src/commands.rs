@@ -386,6 +386,17 @@ pub async fn reserve_member(
     }
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub async fn review_member_receipt(
+    state: State<'_, AppState>,
+    receipt: String,
+    reservation: String,
+) -> Result<String, UiError> {
+    let peer = parse_peer(&reservation)?;
+    let service = state.engine().service();
+    run_blocking(move || service.review_receipt(&receipt, peer)).await?
+}
+
 /// Acknowledge a `p2pack1:` receipt for the explicitly selected reservation.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn ack_member_receipt(
@@ -482,9 +493,18 @@ pub async fn cancel_member_reservation(
     app: AppHandle,
     state: State<'_, AppState>,
     peer: String,
+    epoch: String,
 ) -> Result<PairingCommandResponse, UiError> {
     let peer = parse_peer(&peer)?;
-    let result = pairing(state.inner()).cancel_reservation(peer).await;
+    let epoch = epoch.parse().map_err(|_| {
+        UiError::new(
+            "pairing.invalid_epoch",
+            "pairing",
+            "请刷新并重新选择要撤销的邀请",
+            None,
+        )
+    })?;
+    let result = pairing(state.inner()).cancel_reservation(peer, epoch).await;
     finish_pairing(&app, state.inner(), result).await
 }
 

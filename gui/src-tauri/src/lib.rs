@@ -100,6 +100,7 @@ pub fn run() {
             commands::refresh_engine_status,
             commands::reserve_member,
             commands::ack_member_receipt,
+            commands::review_member_receipt,
             commands::create_member_invite,
             commands::join_member_invite,
             commands::submit_member_reply,

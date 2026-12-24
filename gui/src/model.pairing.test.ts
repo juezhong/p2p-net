@@ -22,6 +22,10 @@ import {
   peerStateLabel,
   primaryAction,
   receiptIssue,
+  processReceipt,
+  prepareRevocations,
+  confirmRevocations,
+  invitationManager,
   receiptStepForAddMember,
   recoverAfterReload,
   connectionFailures,
@@ -92,6 +96,7 @@ function peerRow(overrides: Partial<PeerRow> = {}): PeerRow {
 
 function reservationRow(overrides: Partial<ReservationRow> = {}): ReservationRow {
   return {
+    epoch: "7",
     assigned: "10.77.0.2",
     inviter: "10.77.0.1",
     state: "acknowledged",
@@ -285,6 +290,95 @@ describe("add-member entry choice", () => {
 });
 
 describe("explicit reservation selection", () => {
+  it("confirms only local targets and keeps failed and remote rows on partial revocation", async () => {
+    const first = reservationRow();
+    const second = reservationRow({ assigned: "10.77.0.3" });
+    const remote = reservationRow({ assigned: "10.77.0.4", owner: false });
+    let model = prepareRevocations(inviteStepModel([first, second, remote]), [first.assigned, second.assigned, remote.assigned]);
+    expect(model.revocations).toEqual([first, second]);
+    expect(reservationCandidates(model)).toEqual([first, second]);
+    await confirmRevocations(() => model, next => { model = next; }, async peer => {
+      if (peer === second.assigned) throw Error("timeout");
+      return { view: runningSnapshot([], [second, remote]).engine, error: null };
+    });
+    expect(model.snapshot?.engine.status?.reservations).toEqual([second, remote]);
+    expect(model.revocationResults).toEqual(["10.77.0.2：本机已撤销", "10.77.0.3：结果未明，请刷新核对"]);
+  });
+
+  it("allows automatic or available specific IPs and protects members and remote reservations", () => {
+    const model = selectNewReservation(invitationManager(hydrate(runningSnapshot([peerRow()], [
+      reservationRow({ assigned: "10.77.0.4", owner: false }),
+    ]))));
+    expect(primaryAction(model).enabled).toBe(true);
+    for (const requestedIp of ["10.77.0.1", "10.77.0.2", "10.77.0.4", "10.77.0.255"]) {
+      expect(primaryAction({ ...model, requestedIp }).enabled).toBe(false);
+    }
+    expect(primaryAction({ ...model, requestedIp: "10.77.0.5" }).enabled).toBe(true);
+  });
+
+  it("reconciles a lost acceptance reply before retrying the preserved review", async () => {
+    const row = reservationRow({ state: "offered" });
+    let model = receiptStepForAddMember(selectReservation(inviteStepModel([row]), row.assigned));
+    model.receiptInput = "p2pack1:AAAA";
+    let submissions = 0;
+    const act = () => processReceipt(() => model, next => { model = next; }, {
+      reviewMemberReceipt: async () => submissions ? "acknowledged" : "offered",
+      ackMemberReceipt: async () => { submissions++; throw Error("pipe closed"); },
+    });
+    await act();
+    await expect(act()).rejects.toThrow();
+    expect(model.receiptInput).toBe("p2pack1:AAAA");
+    await act();
+    expect(primaryAction(model).id).toBe("create-connection-invite");
+    expect(submissions).toBe(1);
+  });
+
+  it("accepts once on explicit confirmation and waits for a separate connection choice", async () => {
+    const row = reservationRow({ state: "offered" });
+    let model = receiptStepForAddMember(selectReservation(inviteStepModel([row]), row.assigned));
+    model.receiptInput = "p2pack1:AAAA";
+    const submitted: string[] = [];
+    const act = () => processReceipt(() => model, next => { model = next; }, {
+      reviewMemberReceipt: async () => "offered",
+      ackMemberReceipt: async (text, assigned) => {
+        submitted.push(`${assigned}:${text}`);
+        return { view: runningSnapshot([], [reservationRow()]).engine, error: null,
+          offline: false, retryable: false, snapshot: null, assigned: null, credential: null };
+      },
+    });
+    await act();
+    expect(submitted).toEqual([]);
+    await Promise.all([act(), act()]);
+    for (const leave of [invitationManager, finishAddMember]) {
+      model = applyEngineEvent(model, { seq: "5", event: { PairingPrompt: {
+        kind: "invite", peer: row.assigned, text: "p2pnet1:OLD",
+      } } });
+      expect(primaryAction(model).id).toBe("create-connection-invite");
+      expect(model.oneTimeInvite).toBeNull();
+      model = selectReservation(invitationManager(leave(model)), row.assigned);
+      await act();
+    }
+    expect(submitted).toEqual(["10.77.0.2:p2pack1:AAAA"]);
+  });
+
+  it("keeps the reviewed receipt on back and later without accepting or cancelling", async () => {
+    const row = reservationRow({ state: "offered" });
+    let model = receiptStepForAddMember(selectReservation(inviteStepModel([row]), row.assigned));
+    model.receiptInput = "p2pack1:AAAA";
+    expect(primaryAction(model).id).toBe("review-receipt");
+    await processReceipt(() => model, next => { model = next; }, {
+      reviewMemberReceipt: async () => "offered",
+      ackMemberReceipt: async () => { throw Error("unexpected submit"); },
+    });
+    for (const leave of [invitationManager, finishAddMember]) {
+      expect(secondaryActions(model).map(action => action.id)).toEqual(["invitation-manager", "finish-add-member"]);
+      model = selectReservation(invitationManager(leave(model)), row.assigned);
+      expect(primaryAction(model).id).toBe("accept-receipt");
+      expect(model.receiptInput).toBe("p2pack1:AAAA");
+      expect(reservationCandidates(model)).toEqual([row]);
+    }
+  });
+
   it("requires a click even when there is exactly one reservation", () => {
     let model = inviteStepModel();
     expect(model.screen).toEqual({ kind: "add-member", step: "reserve" });
@@ -481,7 +575,7 @@ describe("inviter and joiner one-time texts", () => {
   });
 
   it("a connected peer leaves the wizard for the running console", () => {
-    let model = inviteStepModel();
+    let model = awaitInvite(inviteStepModel(), "10.77.0.2");
     model = applyEngineEvent(model, {
       seq: "2",
       event: {
@@ -501,7 +595,7 @@ describe("inviter and joiner one-time texts", () => {
 
 describe("one-time text loss is reported honestly", () => {
   it("offers the correct regeneration action for a lost connection INVITE", () => {
-    let model = inviteStepModel();
+    let model = awaitInvite(inviteStepModel(), "10.77.0.2");
     model = applyEngineEvent(model, {
       seq: "2",
       event: {

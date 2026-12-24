@@ -484,6 +484,31 @@ impl AppService {
         })
     }
 
+    pub fn review_receipt(&self, text: &str, peer: VirtualIp) -> Result<String, UiError> {
+        let local = self.local_virtual_ip()?;
+        let receipt = crate::pairing::validate_receipt_for_reservation(text, peer, local)?;
+        let path = self.confirmed_data_dir()?.join(RESERVATIONS_FILE);
+        let book = ReservationBook::load(&path).map_err(|_| {
+            UiError::new(
+                "config.reservation_store",
+                "config",
+                "无法查询预留，请检查数据目录后重试",
+                None,
+            )
+        })?;
+        book.find_local(peer)
+            .filter(|entry| entry.inviter == local && entry.nonce == receipt.nonce())
+            .map(|entry| entry.state.as_str().to_owned())
+            .ok_or_else(|| {
+                UiError::new(
+                    "pairing.receipt_mismatch",
+                    "pairing",
+                    "回执不属于本次邀请，请核对后重新粘贴",
+                    None,
+                )
+            })
+    }
+
     /// Offline acknowledgement of a returned `p2pack1:` receipt. The caller
     /// must first verify the receipt belongs to the explicitly selected
     /// reservation.
@@ -784,6 +809,7 @@ fn local_reservation_rows(dir: &Path) -> (Vec<ReservationRow>, Option<UiError>) 
 
 fn reservation_row(entry: &Reservation) -> ReservationRow {
     ReservationRow {
+        epoch: entry.epoch.to_string(),
         assigned: entry.assigned.to_string(),
         inviter: entry.inviter.to_string(),
         state: entry.state.as_str().to_string(),
@@ -1482,6 +1508,32 @@ mod tests {
         assert_eq!(error.code, "pairing.engine_required");
         assert!(error.detail.unwrap().contains("成员"));
         assert!(!creator.reservations_path().exists());
+    }
+
+    #[test]
+    fn receipt_review_checks_original_invitation_without_writing() {
+        let fixture = fixture("review");
+        fixture.create();
+        let service = &fixture.service;
+        let outcome = service.offline_reserve(ReserveMode::Bare).unwrap();
+        let credential = JoinCredential::decode(&outcome.credential).unwrap();
+        let receipt = credential.receipt(JoinNonce::from_bytes([9; 8])).encode();
+        let peer = outcome.assigned.parse().unwrap();
+        let wrong = net_core::credential::JoinReceipt::new(
+            credential.inviter(),
+            peer,
+            JoinNonce::from_bytes([2; 8]),
+            JoinNonce::from_bytes([3; 8]),
+        )
+        .unwrap();
+        assert!(service.review_receipt(&wrong.encode(), peer).is_err());
+        assert_eq!(service.review_receipt(&receipt, peer).unwrap(), "offered");
+        assert_eq!(service.snapshot().offline_reservations[0].state, "offered");
+        service.offline_acknowledge(&receipt).unwrap();
+        assert_eq!(
+            service.review_receipt(&receipt, peer).unwrap(),
+            "acknowledged"
+        );
     }
 
     #[test]

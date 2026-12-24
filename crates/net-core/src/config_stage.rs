@@ -58,7 +58,7 @@ pub fn reserve_offline(
         return Err(ConfigError::Reservation(message));
     }
 
-    let draft = allocate_offered(&config, &book, true)?;
+    let draft = allocate_offered(&config, &book, true, mode)?;
     let assigned = draft.reservation.assigned;
     let mut next = book;
     let outcome = next.merge(draft.reservation.clone());
@@ -228,6 +228,26 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    #[test]
+    fn specified_reservation_rejects_conflicts_and_allows_reselection() {
+        let dir = unique_dir("specified");
+        let path = seed_config(&dir, &creator_config());
+        let reserve = |address| reserve_offline(&path, None, ReserveMode::At(ip(address)));
+        let first = reserve("10.77.0.5").unwrap();
+        assert_eq!(first.reservation.assigned, ip("10.77.0.5"));
+        for invalid in ["10.77.0.5", "10.77.0.1"] {
+            assert!(reserve(invalid).is_err());
+        }
+        let second = reserve("10.77.0.3").unwrap();
+        assert_eq!(
+            JoinCredential::decode(&second.credential)
+                .unwrap()
+                .assigned(),
+            ip("10.77.0.3")
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -128,8 +128,12 @@ export const api = {
     return invoke<EngineView>("refresh_engine_status");
   },
 
-  reserveMember(mode: "bare" | "new"): Promise<PairingCommandResponse> {
+  reserveMember(mode: "bare" | "new" | `at:${string}`): Promise<PairingCommandResponse> {
     return invoke<PairingCommandResponse>("reserve_member", { mode });
+  },
+
+  reviewMemberReceipt(receipt: string, reservation: string): Promise<"offered" | "acknowledged"> {
+    return invoke("review_member_receipt", { receipt, reservation });
   },
 
   ackMemberReceipt(
@@ -164,8 +168,8 @@ export const api = {
     return invoke<PairingCommandResponse>("cancel_member_pairing", { peer });
   },
 
-  cancelMemberReservation(peer: string): Promise<PairingCommandResponse> {
-    return invoke<PairingCommandResponse>("cancel_member_reservation", { peer });
+  cancelMemberReservation(peer: string, epoch: string): Promise<PairingCommandResponse> {
+    return invoke<PairingCommandResponse>("cancel_member_reservation", { peer, epoch });
   },
 
   disconnectPeer(peer: string): Promise<PairingCommandResponse> {

@@ -68,6 +68,7 @@ export interface PeerRow {
 
 /** One engine-reported reservation (inviter selection). */
 export interface ReservationRow {
+  epoch?: string;
   assigned: string;
   inviter: string;
   state: "offered" | "acknowledged" | "released";
@@ -212,6 +213,7 @@ export type AddMemberStep =
   | "await-credential"
   | "join-credential"
   | "await-receipt"
+  | "review-receipt"
   | "await-invite"
   | "invite"
   | "await-reply"
@@ -296,6 +298,10 @@ export interface Model {
   clearReservationsConfirm: boolean;
   /** Inputs typed into the add-member flow. */
   receiptInput: string;
+  reviews: Record<string, string>;
+  revocations: ReservationRow[];
+  revocationResults: string[];
+  requestedIp: string;
   inviteInput: string;
   replyInput: string;
   manualPeer: string;
@@ -346,6 +352,10 @@ export function initialModel(): Model {
     lostFromStep: null,
     lostRecovery: null,
     receiptInput: "",
+    reviews: {},
+    revocations: [],
+    revocationResults: [],
+    requestedIp: "",
     inviteInput: "",
     replyInput: "",
     manualPeer: "",
@@ -415,7 +425,7 @@ export function applyEngineView(model: Model, engine: EngineView): Model {
       (engine.phase === "running" && current.instance_id && engine.instance_id &&
         current.instance_id !== engine.instance_id)) {
     return {
-      ...hydrate(snapshot),
+      ...finishAddMember(model, snapshot),
       diagnosticsOpen: model.diagnosticsOpen,
       diagnostics: updatedDiagnostics(model.diagnostics, engine),
     };
@@ -557,8 +567,117 @@ function clearOneTime(model: Model): Model {
 }
 
 /** Leave the add-member flow for the running console. */
-export function finishAddMember(model: Model): Model {
-  return model.snapshot ? hydrate(model.snapshot) : initialModel();
+export function finishAddMember(model: Model, snapshot = model.snapshot): Model {
+  if (!snapshot) return initialModel();
+  const next = hydrate(snapshot);
+  if (snapshot.config && snapshot.data_dir === model.snapshot?.data_dir &&
+      snapshot.config.virtual_ip === model.snapshot.config?.virtual_ip) {
+    next.reviews = model.reviews;
+  }
+  return next;
+}
+
+export function invitationManager(model: Model): Model {
+  const fresh = startAddMember({ ...model, receipt: null, revocations: [], revocationResults: [] });
+  return continueAddMember(chooseAddMemberMethod(fresh, "invite"));
+}
+
+export function invitationKey(row: ReservationRow): string {
+  return `${row.inviter}/${row.assigned}/${row.epoch}`;
+}
+
+export function prepareRevocations(model: Model, peers: string[]): Model {
+  const revocations = reservationCandidates(model).filter(row => row.epoch && peers.includes(row.assigned));
+  return { ...invitationManager(model), revocations };
+}
+
+export async function confirmRevocations(
+  read: () => Model,
+  write: (next: Model) => void,
+  revoke: (peer: string, epoch: string) => Promise<{ view: EngineView; error: UiError | null }>,
+): Promise<void> {
+  const targets = read().revocations;
+  const instance = read().snapshot?.engine.instance_id;
+  const results: string[] = [];
+  for (const target of targets) {
+    const peer = target.assigned;
+    if (!target.epoch || !instance || read().snapshot?.engine.instance_id !== instance ||
+        !reservationCandidates(read()).some(row => invitationKey(row) === invitationKey(target))) {
+      results.push(`${peer}：邀请已变化，请重新核对`);
+      continue;
+    }
+    try {
+      const response = await revoke(peer, target.epoch);
+      if (response.view.instance_id !== instance || read().snapshot?.engine.instance_id !== instance) {
+        results.push(`${peer}：结果未明，请刷新核对`);
+        continue;
+      }
+      const next = applyEngineView(read(), response.view);
+      const reviews = { ...next.reviews };
+      if (!response.error) delete reviews[invitationKey(target)];
+      write({ ...next, reviews });
+      results.push(`${peer}：${response.error?.message_zh ?? "本机已撤销"}`);
+    } catch {
+      results.push(`${peer}：结果未明，请刷新核对`);
+    }
+  }
+  write({ ...read(), revocations: [], revocationResults: results });
+}
+
+export async function processReceipt(
+  read: () => Model,
+  write: (next: Model) => void,
+  backend: Pick<typeof import("./api").api, "reviewMemberReceipt" | "ackMemberReceipt">,
+): Promise<void> {
+  const current = read();
+  const row = selectedReservation(current);
+  const text = current.receiptInput.trim();
+  const action = primaryAction(current);
+  if (!row || !action.enabled || !["review-receipt", "accept-receipt"].includes(action.id)) return;
+  const peer = row.assigned;
+  const confirming = action.id === "accept-receipt";
+  const key = invitationKey(row);
+  if (confirming && current.reviews[key] !== text) return;
+  write(setBusy(setError(current, null), true));
+  try {
+    const state = await backend.reviewMemberReceipt(text, peer);
+    const latest = read();
+    if (selectedReservation(latest)?.assigned !== peer || latest.receiptInput.trim() !== text) return;
+    if (state === "offered" && !confirming) {
+      write({ ...latest, reviews: { ...latest.reviews, [key]: text },
+        screen: { kind: "add-member", step: "review-receipt" } });
+      return;
+    }
+    if (state === "acknowledged" && latest.snapshot) {
+      const reconcile = (rows: ReservationRow[]) => rows.map<ReservationRow>(item =>
+        item.owner && item.assigned === peer && item.state === "offered"
+          ? { ...item, state: "acknowledged" } : item);
+      const status = engineStatus(latest);
+      write(status ? applyEngineView(latest, { ...latest.snapshot.engine,
+        status: { ...status, reservations: reconcile(status.reservations) } })
+        : applySnapshot(latest, { ...latest.snapshot,
+          offline_reservations: reconcile(latest.snapshot.offline_reservations) }));
+    } else if (state === "offered") {
+      const response = await backend.ackMemberReceipt(text, peer);
+      if (response.error) {
+        write(setError(read(), response.error));
+        return;
+      }
+      if (response.snapshot) write(applySnapshot(read(), response.snapshot));
+      else if (read().snapshot?.engine.instance_id === response.view.instance_id) {
+        write(applyEngineView(read(), response.view));
+      }
+    }
+    const updated = read();
+    if (selectedReservation(updated)?.assigned !== peer || selectedReservation(updated)?.state !== "acknowledged") {
+      throw Error("请刷新邀请管理，核实回执接收结果");
+    }
+    const reviews = { ...updated.reviews };
+    delete reviews[key];
+    write(selectReservation({ ...updated, reviews }, peer));
+  } finally {
+    write(setBusy(read(), false));
+  }
 }
 
 /** Enter the add-member flow at the explicit method choice. */
@@ -584,7 +703,7 @@ export function cancelAddMember(model: Model): Model {
     return initialModel();
   }
   return {
-    ...hydrate(model.snapshot),
+    ...finishAddMember(model),
     notice: model.addMemberMethod === "connect"
       ? `已取消与 ${model.pairingPeer} 的本次连接，成员和地址已保留。`
       : "已取消添加成员；预留保留，不会自动释放。",
@@ -618,8 +737,12 @@ export function selectReservation(model: Model, assigned: string): Model {
   if (!row) {
     return model;
   }
+  const receiptInput = row.state === "offered" ? model.reviews[invitationKey(row)] ?? "" : "";
   return {
     ...model,
+    screen: { kind: "add-member", step: receiptInput ? "review-receipt" : "reserve" },
+    receiptInput,
+    pairingPeer: assigned,
     reservationSelection: { kind: "existing", assigned },
     error: null,
   };
@@ -627,7 +750,7 @@ export function selectReservation(model: Model, assigned: string): Model {
 
 /** Explicit "new reservation" choice (never a silent fallback). */
 export function selectNewReservation(model: Model): Model {
-  return { ...model, reservationSelection: { kind: "new" }, error: null };
+  return { ...model, pairingPeer: null, requestedIp: "", reservationSelection: { kind: "new" }, error: null };
 }
 
 /** Advance to the step that waits for an engine credential event. */
@@ -845,7 +968,7 @@ export function lostRecoveryAction(model: Model): Action | null {
     case "cancel_reservation_reinvite":
       return action(
         "cancel-reservation-reinvite",
-        "取消预留并重新邀请",
+        "核对要撤销的邀请",
         running && peer !== null && !model.busy,
         peer === null
           ? "找不到要取消的预留地址"
@@ -919,7 +1042,7 @@ export function pairingConnected(model: Model, peer: string): Model {
     return model;
   }
   return {
-    ...hydrate(model.snapshot),
+    ...finishAddMember(model),
     notice: `与 ${peer} 配对成功，已连接。`,
   };
 }
@@ -961,6 +1084,7 @@ export function applyEngineEvent(
     };
     if (
       next.screen.kind === "add-member" &&
+      next.screen.step === "await-credential" &&
       next.addMemberMethod === "invite" &&
       typeof credential.assigned === "string" &&
       typeof credential.credential === "string"
@@ -980,11 +1104,12 @@ export function applyEngineEvent(
     };
     if (
       next.screen.kind === "add-member" &&
+      !["reserve", "await-receipt", "review-receipt", "join-credential"].includes(next.screen.step) &&
       (!next.pairingPeer || next.pairingPeer === prompt.peer) &&
       typeof prompt.peer === "string" &&
       typeof prompt.text === "string"
     ) {
-      if (prompt.kind === "invite") {
+      if (prompt.kind === "invite" && next.screen.step === "await-invite") {
         next = enterConnectionInvite(next, prompt.peer, prompt.text);
       } else if (prompt.kind === "reply") {
         next = enterReply(next, prompt.peer, prompt.text);
@@ -1104,9 +1229,17 @@ export async function copyJoinReceipt(
 ): Promise<void> {
   if (!model.receipt) return;
   await write(model.receipt);
+  showSuccess("已复制回执，请交给邀请方。", commit, model.receipt);
+}
+
+export function showSuccess(
+  message: string,
+  commit: (update: (current: Model) => Model) => void,
+  receipt?: string,
+): void {
   const copyNotice = Symbol();
-  commit(current => current.receipt === model.receipt
-    ? { ...current, error: null, copyNotice, notice: "已复制回执，请交给邀请方。" } : current);
+  commit(current => !receipt || current.receipt === receipt
+    ? { ...current, error: receipt ? null : current.error, copyNotice, notice: message } : current);
   setTimeout(() => commit(current => current.copyNotice === copyNotice
     ? setNotice(current, null) : current), 3000);
 }
@@ -1414,6 +1547,14 @@ function addMemberPrimary(model: Model): Action {
         );
       }
       if (model.reservationSelection.kind === "new") {
+        const ip = model.requestedIp.trim();
+        const rows = engineStatus(model)?.reservations ?? model.snapshot?.offline_reservations ?? [];
+        const config = model.snapshot?.config;
+        if (ip && (peerAddressIssue(ip) || ip === "10.77.0.1" || ip === config?.virtual_ip ||
+            config?.peers.some(peer => peer.ip === ip) || peerRows(model).some(peer => peer.ip === ip) ||
+            rows.some(row => row.assigned === ip && row.state !== "released"))) {
+          return action("reserve-new", "新建预留", false, "地址越界、已占用或已预留，请改选 10.77.0.2–254 的可用地址");
+        }
         const available = engineRunning(model) || offlineReserveAvailable(model);
         return action(
           "reserve-new",
@@ -1429,9 +1570,12 @@ function addMemberPrimary(model: Model): Action {
         return action("none", "继续", false, "所选预留已释放或不可用");
       }
       if (row.state === "acknowledged") {
+        if (row.session === "pairing" || row.session === "connecting") {
+          return action("cancel-invitation-attempt", "取消本次连接", engineRunning(model) && !model.busy, busyReason);
+        }
         return action(
           "create-connection-invite",
-          "生成连接邀请",
+          "立即发连接邀请",
           engineRunning(model) && !model.busy,
           engineRunning(model)
             ? busyReason
@@ -1458,13 +1602,15 @@ function addMemberPrimary(model: Model): Action {
         !model.busy,
         busyReason,
       );
+    case "review-receipt":
+      return action("accept-receipt", "确认接收", !model.busy && !!selectedReservation(model), busyReason);
     case "await-receipt": {
       const issue = receiptIssue(model.receiptInput);
       const ackAvailable =
         engineRunning(model) || offlineReserveAvailable(model);
       return action(
-        "ack-receipt",
-        "确认回执",
+        "review-receipt",
+        "核对回执",
         issue === null && ackAvailable && !model.busy,
         issue ?? (!ackAvailable
           ? (offlineReserveReason(model) ?? "请先启动网络（引擎）")
@@ -1746,9 +1892,15 @@ export function secondaryActions(model: Model): Action[] {
       return [action("cancel-wizard", "返回", enabled, null)];
     case "add-member": {
       const step = model.screen.step;
+      if (step === "review-receipt" || step === "await-receipt" || step === "join-credential" || step === "reserve") {
+        return [
+          ...(step === "reserve" && !model.reservationSelection ? [] : [action("invitation-manager", "返回", enabled, null)]),
+          action("finish-add-member", "稍后继续", enabled, null),
+        ];
+      }
       const cancel = action(
         "cancel-add-member",
-        step === "await-confirmation" ? "取消等待" : "取消",
+        ["await-invite", "invite", "await-reply", "reply", "await-confirmation"].includes(step) ? "取消本次连接" : "取消",
         enabled,
         null,
       );

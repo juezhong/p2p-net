@@ -282,6 +282,8 @@ fn looks_like_ip_address(name: &str) -> bool {
 /// handed out in a credential is never mistaken for a persisted member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReservationStatus {
+    #[serde(default)]
+    pub epoch: u64,
     /// Assigned virtual IP (kept first for display compatibility).
     pub peer: VirtualIp,
     /// Owner/inviter that generated the reservation.
@@ -1236,8 +1238,29 @@ impl Actor {
             Command::DisconnectAll => self.handle_disconnect_all(reply).await,
             Command::Reserve => self.handle_reserve(ReserveMode::Bare, reply).await,
             Command::ReserveNew => self.handle_reserve(ReserveMode::New, reply).await,
-            Command::ReserveAck { receipt } => self.handle_reserve_ack(&receipt, reply).await,
+            Command::ReserveAt { peer } => self.handle_reserve(ReserveMode::At(peer), reply).await,
+            Command::ReserveAck { receipt } => self.handle_reserve_ack(&receipt, true, reply).await,
+            Command::ReserveAccept { receipt } => {
+                self.handle_reserve_ack(&receipt, false, reply).await
+            }
             Command::ReserveCancel { peer } => self.handle_reserve_cancel(peer, reply).await,
+            Command::RevokeInvitation { peer, epoch } => {
+                if self.reservations.find_local(peer).is_some_and(|entry| {
+                    entry.inviter == self.config.virtual_ip && entry.epoch == epoch
+                }) && !self.committed_addresses().contains(&peer)
+                {
+                    self.handle_reserve_cancel(peer, reply).await;
+                } else {
+                    fail_command(
+                        &self.events,
+                        ConfigError::Reservation(format!(
+                            "{peer} 不再是所选的本机邀请，请刷新后重新核对"
+                        ))
+                        .into(),
+                        reply,
+                    );
+                }
+            }
             Command::ReserveForget { inviter, peer } => {
                 self.handle_reserve_forget(inviter, peer, reply)
             }
@@ -1597,7 +1620,7 @@ impl Actor {
                 );
             }
         }
-        match self.reserve_inner().await {
+        match self.reserve_inner(mode).await {
             Ok((entry, credential)) => {
                 // Only the short credential and the joiner steps are printed;
                 // the assigned IP is embedded in the credential and must not
@@ -1616,12 +1639,23 @@ impl Actor {
         }
     }
 
-    async fn reserve_inner(&mut self) -> Result<(Reservation, String), NetError> {
+    async fn reserve_inner(
+        &mut self,
+        mode: ReserveMode,
+    ) -> Result<(Reservation, String), NetError> {
         self.ensure_may_allocate_new_address()?;
+        if let ReserveMode::At(peer) = mode {
+            if self.committed_addresses().contains(&peer) {
+                return Err(ConfigError::Reservation(format!(
+                    "{peer} 已被成员占用，请改选可用地址"
+                ))
+                .into());
+            }
+        }
         // Allocation, nonce, credential and `Offered` construction are shared
         // with the offline config stage so the two paths cannot drift (ticket
         // 035).
-        let draft = allocate_offered(&self.config, &self.reservations, true)?;
+        let draft = allocate_offered(&self.config, &self.reservations, true, mode)?;
         // `commit_owner_entry` writes before the book or network sees it.
         let stored = self.commit_owner_entry(draft.reservation)?;
         self.broadcast_reservation(&stored).await;
@@ -1630,7 +1664,12 @@ impl Actor {
 
     /// `reserve ack`: validate the returned short receipt and advance the
     /// owner reservation from `Offered` to `Acknowledged`.
-    async fn handle_reserve_ack(&mut self, text: &str, reply: oneshot::Sender<CommandOutcome>) {
+    async fn handle_reserve_ack(
+        &mut self,
+        text: &str,
+        connect: bool,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
         let receipt = match JoinReceipt::decode(text) {
             Ok(receipt) => receipt,
             Err(error) => {
@@ -1681,7 +1720,11 @@ impl Actor {
             // Ticket 037: a repeated acknowledgement still returns the
             // connection-stage INVITE for the same address (it never
             // allocates or rolls the reservation back).
-            self.start_connection_invite(entry.assigned, vec![event], reply);
+            if connect {
+                self.start_connection_invite(entry.assigned, vec![event], reply);
+            } else {
+                let _ = reply.send(CommandOutcome::success(vec![event]));
+            }
             return;
         }
         let updated =
@@ -1694,7 +1737,11 @@ impl Actor {
                 // same address. Never allocate a new one.
                 let event = self.reservation_event(&stored, true);
                 self.events.send_sequenced_only(event.clone());
-                self.start_connection_invite(stored.assigned, vec![event], reply);
+                if connect {
+                    self.start_connection_invite(stored.assigned, vec![event], reply);
+                } else {
+                    let _ = reply.send(CommandOutcome::success(vec![event]));
+                }
             }
             Err(error) => fail_command(&self.events, error, reply),
         }
@@ -4439,6 +4486,7 @@ impl Actor {
             .reservations
             .active()
             .map(|entry| ReservationStatus {
+                epoch: entry.epoch,
                 peer: entry.assigned,
                 inviter: entry.inviter,
                 state: entry.state,
@@ -8451,6 +8499,42 @@ level = "debug"
     }
 
     #[tokio::test]
+    async fn accept_receipt_does_not_start_pairing() {
+        let dir = unique_dir("accept-only");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+        let (assigned, text) = credential_event(&node.handle.execute(Command::Reserve).await);
+        let receipt = JoinCredential::decode(&text)
+            .unwrap()
+            .receipt(JoinNonce::from_bytes([9; 8]))
+            .encode();
+        for _ in 0..2 {
+            let result = node
+                .handle
+                .execute(Command::ReserveAccept {
+                    receipt: receipt.clone(),
+                })
+                .await;
+            assert!(result.error.is_none());
+            assert!(matches!(
+                result.events.as_slice(),
+                [Event::ReservationState {
+                    state: ReservationState::Acknowledged,
+                    ..
+                }]
+            ));
+            assert_eq!(
+                load_book(&path).find_local(assigned).unwrap().state,
+                ReservationState::Acknowledged
+            );
+        }
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn a_receipt_with_the_wrong_nonce_is_rejected() {
         let dir = unique_dir("reserve-ack-wrong");
         let path = dir.join("config.toml");
@@ -8566,6 +8650,39 @@ level = "debug"
             "no new address may be allocated before the reservation snapshot syncs"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn revoke_invitation_rejects_stale_confirmation_and_keeps_other_addresses() {
+        let dir = unique_dir("revoke-selected");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+        let peer = ip("10.77.0.5");
+        assert!(node
+            .handle
+            .execute(Command::ReserveAt { peer })
+            .await
+            .error
+            .is_none());
+        let epoch = status_of(&node).await.reservations[0].epoch;
+        let (other, _) = credential_event(&node.handle.execute(Command::ReserveNew).await);
+        let revoke = Command::RevokeInvitation { peer, epoch };
+        assert!(node.handle.execute(revoke.clone()).await.error.is_none());
+        assert!(load_book(&path).find_local(peer).is_none());
+        assert!(node
+            .handle
+            .execute(Command::ReserveAt { peer })
+            .await
+            .error
+            .is_none());
+        assert!(node.handle.execute(revoke).await.error.is_some());
+        node.handle.shutdown().await;
+        let book = load_book(&path);
+        assert!(book.find_local(other).is_some());
+        assert!(book.find_local(peer).is_some());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -8890,7 +9007,10 @@ level = "debug"
             MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), member),
         );
 
-        let (entry, credential) = actor.reserve_inner().await.expect("reserve");
+        let (entry, credential) = actor
+            .reserve_inner(ReserveMode::Bare)
+            .await
+            .expect("reserve");
         assert_eq!(entry.assigned, ip("10.77.0.2"));
         assert!(credential.starts_with("p2pjoin1:"));
 
@@ -9374,7 +9494,10 @@ updated_at = 1
         actor.rosters.insert(peer, vec![ip("10.77.0.1"), peer]);
         actor.reservations_synced = true;
 
-        let (entry, _credential) = actor.reserve_inner().await.expect("online reserve");
+        let (entry, _credential) = actor
+            .reserve_inner(ReserveMode::Bare)
+            .await
+            .expect("online reserve");
 
         assert_eq!(
             entry.assigned,
@@ -9400,7 +9523,7 @@ updated_at = 1
 
         crate::config_store::inject_readback_failure();
         let error = actor
-            .reserve_inner()
+            .reserve_inner(ReserveMode::Bare)
             .await
             .expect_err("injected read-back failure is reported");
         assert!(
@@ -9436,7 +9559,7 @@ updated_at = 1
 
         crate::reservation::inject_write_failure();
         let error = actor
-            .reserve_inner()
+            .reserve_inner(ReserveMode::Bare)
             .await
             .expect_err("a failed write must fail closed");
 

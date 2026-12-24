@@ -603,6 +603,7 @@ pub(super) fn reserve_create(mode: ReserveMode) -> Result<(), String> {
     let command = match mode {
         ReserveMode::Bare => CoreCommand::Reserve,
         ReserveMode::New => CoreCommand::ReserveNew,
+        ReserveMode::At(peer) => CoreCommand::ReserveAt { peer },
     };
     let response = send_command(command)?;
     handle_reservation_response(&response)

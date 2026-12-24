@@ -184,6 +184,16 @@ pub enum Command {
     /// Explicit `reserve new`: allocate a further address even when this node
     /// already owns an active local reservation (ticket 036).
     ReserveNew,
+    ReserveAt {
+        peer: VirtualIp,
+    },
+    RevokeInvitation {
+        peer: VirtualIp,
+        epoch: u64,
+    },
+    ReserveAccept {
+        receipt: String,
+    },
     /// Acknowledge a returned `p2pack1:` receipt; advances the owner's
     /// reservation to `Acknowledged`. No roster/peer change.
     ReserveAck {

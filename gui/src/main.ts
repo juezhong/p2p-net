@@ -37,6 +37,13 @@ import {
   peerRows,
   peerStateLabel,
   primaryAction,
+  invitationManager,
+  showSuccess,
+  invitationKey,
+  prepareRevocations,
+  confirmRevocations,
+  engineRunning,
+  processReceipt,
   receiptStep,
   receiptStepForAddMember,
   recoverAfterReload,
@@ -101,12 +108,23 @@ function esc(value: string): string {
   );
 }
 
+function invitationSuccess(message: string): void {
+  showSuccess(message, update => {
+    const next = update(model);
+    if (next === model) return;
+    model = next;
+    if (model.notice) render();
+    else root.querySelector("[data-notice]")?.remove();
+  });
+}
+
 function render(): void {
   root.innerHTML = `
     <header class="topbar">
       <div class="brand">p2p-net <span class="version">v${esc(
         model.snapshot?.version ?? "",
       )}</span></div>
+      ${model.screen.kind === "running" ? '<button class="btn secondary" data-action="invitation-manager">网络设置 · 邀请管理</button>' : ""}
       <button class="btn ghost" data-action="toggle-diagnostics" ${
         model.screen.kind === "recovering"
           ? 'disabled title="恢复中，请等待与引擎对账完成"'
@@ -115,7 +133,7 @@ function render(): void {
     </header>
     ${model.error ? errorBanner(model.error) : ""}
     ${connectionFailures(model).map(message => `<div class="banner error" role="alert">${esc(message)}</div>`).join("")}
-    ${model.notice ? `<div class="banner info" role="status">${esc(model.notice)}</div>` : ""}
+    ${model.notice ? `<div class="banner info" data-notice role="status">${esc(model.notice)}</div>` : ""}
     <main class="content">${screenHtml()}</main>
     ${diagnosticsOverlay()}
     ${closeModal()}
@@ -495,15 +513,17 @@ function reservationListHtml(): string {
       const selected =
         model.reservationSelection?.kind === "existing" &&
         model.reservationSelection.assigned === row.assigned;
-      const state = row.state === "acknowledged" ? "已确认回执" : "已发放凭证";
-      return `<button class="choice ${selected ? "selected" : ""}"
+      const state = row.state === "acknowledged" ? "已接收 · 选择是否发连接邀请"
+        : model.reviews[invitationKey(row)] ? "待核对 · 继续核对回执" : "已发放凭证 · 等待对方回执";
+      return `<div class="row"><button class="choice ${selected ? "selected" : ""}"
         data-action="select-reservation" data-assigned="${esc(row.assigned)}">
         <strong>${esc(row.assigned)}</strong>
         <span>${state}${row.pending_broadcast ? " · 待广播" : ""}</span>
-      </button>`;
+      </button>${engineRunning(model) && row.epoch ? `<label><input type="checkbox" data-revoke value="${esc(row.assigned)}" />撤销</label>` : ""}</div>`;
     })
     .join("")}</div>
-    <p class="hint">即使只有一条预留，也必须显式点选；不会自动选择。</p>`;
+    ${engineRunning(model) ? '<button class="btn danger" data-action="prepare-revoke">撤销勾选的邀请…</button>'
+      : '<p class="hint">如需撤销，请先返回主控台启动网络。</p>'}`;
 }
 
 function addMemberHtml(): string {
@@ -530,16 +550,28 @@ function addMemberHtml(): string {
         <p class="hint">手动配对是逃生口，不替代主流程。</p>
       </section>`;
     case "reserve":
+      if (model.revocations.length) {
+        return `<section class="card"><h1>确认撤销以下本机邀请？</h1>
+          ${model.revocations.map(row => `<p>${esc(row.assigned)} · ${row.state === "acknowledged" ? "已接收" : "已发放凭证"}</p>`).join("")}
+          <p>将终止关联连接尝试。撤销不代表其他设备已收到变更，也不保证地址可立即安全复用。</p>
+          <div class="actions"><button class="btn danger" data-action="confirm-revoke" ${model.busy ? "disabled" : ""}>确认撤销</button>
+          <button class="btn secondary" data-action="invitation-manager" ${model.busy ? "disabled" : ""}>返回</button></div></section>`;
+      }
       return `<section class="card">
-        <h1>邀请新成员 · 选择预留</h1>
+        <h1>网络设置 · 邀请管理</h1>
+        ${model.revocationResults.map(result => `<p>${esc(result)}</p>`).join("")}
+        <p class="muted">以下地址由本机未完成的邀请占用。稍后继续不会释放地址。</p>
         ${reservationListHtml()}
+        ${selectedReservation(model)?.state === "acknowledged" ? `<h2>已接收 ${esc(selectedReservation(model)!.assigned)} 的回执。</h2><p>现在发连接邀请吗？</p>` : ""}
         <button class="btn secondary ${model.reservationSelection?.kind === "new" ? "selected" : ""}"
           data-action="select-new-reservation">新建预留（分配新地址）</button>
+        ${model.reservationSelection?.kind === "new" ? `<label class="field"><span>指定 IP（留空自动分配）</span>
+          <input data-field="requested-ip" placeholder="例如 10.77.0.5" value="${esc(model.requestedIp)}" /></label>` : ""}
         ${addMemberActions()}
         ${
           model.reservationSelection?.kind === "existing" &&
           selectedReservation(model)?.state === "offered"
-            ? `<p class="warn">若尚未把凭证发给对方且一次性文本已丢失，请在恢复步骤选择“取消预留并重新邀请”；不会自动释放或改写现有预留。</p>`
+            ? `<p class="warn">原凭证无法恢复。对方已加入请粘贴其回执，否则可确认撤销后重新邀请。</p>`
             : ""
         }
         ${
@@ -564,6 +596,14 @@ function addMemberHtml(): string {
         )}
         ${addMemberActions()}
       </section>`;
+    case "review-receipt":
+      return `<section class="card">
+        <h1>待核对 · ${esc(model.pairingPeer ?? "")}</h1>
+        <p>请与对方核对地址和回执。确认接收只记录回执，不发送连接邀请。</p>
+        <pre class="receipt">${esc(model.receiptInput)}</pre>
+        ${addMemberActions()}
+        <p class="hint">返回或稍后继续可在邀请管理重开。关闭应用后须重新粘贴。</p>
+      </section>`;
     case "await-receipt":
       return `<section class="card">
         <h1>粘贴对方回执</h1>
@@ -574,7 +614,7 @@ function addMemberHtml(): string {
         </label>
         ${errorBox(model.error)}
         ${addMemberActions()}
-        <p class="hint">取消会保留预留，不会自动释放。</p>
+        <p class="hint">核对后可稍后继续，地址仍保留。</p>
       </section>`;
     case "await-invite":
       return `<section class="card">
@@ -650,7 +690,7 @@ function addMemberHtml(): string {
             "事件流曾出现缺口或引擎实例已变化，一次性文本无法恢复。",
         )}</p>
         <p class="muted">应用不会伪造恢复。${lostRecoveryHint(model)}</p>
-        <p class="hint">未提交的输入框内容已丢失；预留与地址保持不变。取消配对不会释放预留；取消预留需要显式操作。</p>
+        <p class="hint">未提交的输入框内容已丢失；取消本次连接保留地址，撤销邀请须另行确认。</p>
         ${addMemberActions()}
       </section>`;
   }
@@ -660,6 +700,7 @@ function editHtml(): string {
   const config = model.snapshot?.config;
   return `<section class="card">
     <h1>网络设置</h1>
+    <button class="btn secondary" data-action="invitation-manager">邀请管理</button>
     <label class="field"><span>网络名（${config?.role === "creator" ? "仅修改本机配置，不同步" : "只有本机创建的网络可改名"}）</span>
       <input data-field="network-name" value="${esc(model.networkName)}" ${config?.role === "creator" ? "" : "readonly"} />
     </label>
@@ -839,7 +880,7 @@ function lostRecoveryHint(model: Model): string {
     case "re_paste_invite":
       return "请重新粘贴邀请方的连接邀请以生成新的 REPLY；本机地址不会改变。";
     case "cancel_reservation_reinvite":
-      return "原 p2pjoin1: 凭证无法恢复；可显式取消该预留后重新邀请（需要引擎运行）。";
+      return "原凭证无法恢复；对方已加入可在邀请管理粘贴回执，否则可确认撤销后重新邀请（需要引擎运行）。";
     case "re_paste_receipt":
       return "请重新粘贴对方的 p2pack1: 回执以完成预留确认。";
     default:
@@ -1153,6 +1194,12 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         render();
       });
       break;
+    case "invitation-manager":
+      if (!model.busy) {
+        model = invitationManager(model);
+        render();
+      }
+      break;
     case "finish-receipt":
       if (model.snapshot) model = finishReceipt(model, model.snapshot);
       render();
@@ -1168,13 +1215,13 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "cancel-edit":
     case "cancel-delete":
       await withBusy(async () => {
-        await refresh();
+        model = finishAddMember(model, await api.state());
       });
       break;
     case "save-edit":
       await withBusy(async () => {
         const snapshot = await api.saveSettings(model.networkName, model.localDisplayName, model.personalNote);
-        model = hydrate(snapshot);
+        model = finishAddMember(model, snapshot);
       });
       break;
     case "toggle-delete-confirm":
@@ -1306,12 +1353,14 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       render();
       break;
     case "reserve-new":
+      if (model.busy || !primaryAction(model).enabled) break;
       model = awaitCredential(model);
       await withBusy(async () => {
         // `reserve new` is the explicit opt-in when a local reservation
         // already exists; bare `reserve` otherwise (ticket 036 semantics).
         const mode = reservationCandidates(model).length === 0 ? "bare" : "new";
-        const response = await api.reserveMember(mode);
+        const ip = model.requestedIp.trim();
+        const response = await api.reserveMember(ip ? `at:${ip}` : mode);
         model = applyPairingResponse(model, response);
         if (
           !response.error &&
@@ -1324,10 +1373,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
             response.assigned,
             response.credential,
           );
-          model = setNotice(
-            model,
-            "已在引擎停止时离线预留；预留标记为待广播，启动网络后补播。生成连接邀请需先启动网络。",
-          );
+          invitationSuccess("离线预留已保存，启动网络后待广播");
         } else if (
           response.error &&
           model.screen.kind === "add-member" &&
@@ -1391,60 +1437,33 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       };
       render();
       break;
-    case "cancel-reservation-reinvite": {
-      const peer = recoveryPeer(model);
-      if (!peer) {
-        break;
-      }
-      await withBusy(async () => {
-        const response = await api.cancelMemberReservation(peer);
-        model = applyPairingResponse(model, response);
-        if (!response.error) {
-          model = {
-            ...clearLostState(model),
-            screen: { kind: "add-member", step: "reserve" },
-            reservationSelection: null,
-            receiptInput: "",
-          };
-          model = setNotice(
-            model,
-            `已取消 ${peer} 的预留。请重新新建预留并邀请（会分配新地址）。`,
-          );
-        }
-      });
+    case "cancel-reservation-reinvite":
+    case "prepare-revoke": {
+      const peers = id === "prepare-revoke"
+        ? Array.from(root.querySelectorAll<HTMLInputElement>("[data-revoke]:checked"), input => input.value)
+        : [recoveryPeer(model) ?? ""];
+      model = prepareRevocations(model, peers);
+      if (!model.revocations.length) model = setNotice(model, "请先勾选要撤销的本机邀请");
+      render();
       break;
     }
-    case "ack-receipt": {
-      const reservation =
-        model.pairingPeer ??
-        (model.reservationSelection?.kind === "existing"
-          ? model.reservationSelection.assigned
-          : null);
-      if (!reservation) {
-        break;
-      }
-      model = awaitInvite(model, reservation);
-      await withBusy(async () => {
-        const response = await api.ackMemberReceipt(
-          model.receiptInput,
-          reservation,
-        );
-        model = applyPairingResponse(model, response);
-        if (!response.error && response.offline) {
-          model = setNotice(
-            finishAddMember(model),
-            "回执已在引擎停止时离线记录并标记待广播；启动网络后补播，之后可生成连接邀请。",
-          );
-        } else if (
-          response.error &&
-          model.screen.kind === "add-member" &&
-          model.screen.step === "await-invite"
-        ) {
-          model = { ...model, screen: { kind: "add-member", step: "reserve" } };
-        }
-      });
+    case "confirm-revoke":
+      if (!model.busy) await withBusy(() => confirmRevocations(() => model, next => { model = next; }, api.cancelMemberReservation));
+      break;
+    case "cancel-invitation-attempt": {
+      const row = selectedReservation(model);
+      if (!row || model.busy) break;
+      await withBusy(() => interrupt(row.assigned));
       break;
     }
+    case "review-receipt":
+    case "accept-receipt":
+      if (id !== primaryAction(model).id) break;
+      await processReceipt(() => model, next => { model = next; render(); }, api);
+      if (id === "accept-receipt" && selectedReservation(model)?.state === "acknowledged" && !model.error) {
+        invitationSuccess("回执已接收");
+      }
+      break;
     case "invite-sent":
       model = inviteSent(model);
       render();
@@ -1678,6 +1697,9 @@ root.addEventListener("input", (event) => {
       model = updateCredential(model, target.value);
       void previewCredential(target.value);
       break;
+    case "requested-ip":
+      model = { ...model, requestedIp: target.value };
+      break;
     case "receipt-input":
       model = setReceiptInput(model, target.value);
       break;
@@ -1740,7 +1762,10 @@ async function bootstrap(): Promise<void> {
     });
     await api.onEngineEvent((payload: EngineEventPayload) => {
       model = applyEngineEvent(model, payload);
-      render();
+      if (model.screen.kind === "add-member" && model.screen.step === "join-credential" &&
+          payload.event && typeof payload.event === "object" && "JoinCredential" in payload.event) {
+        invitationSuccess("邀请已保存，请将入网凭证发给对方");
+      } else render();
       if (eventChangesStatus(payload.event)) {
         scheduleEngineRefresh();
       }

@@ -57,12 +57,13 @@ pub enum ReserveMode {
     Bare,
     /// Explicit `reserve new`.
     New,
+    At(VirtualIp),
 }
 
 impl ReserveMode {
     /// Whether allocation may proceed with an active local reservation.
     pub fn allows_existing(self) -> bool {
-        matches!(self, ReserveMode::New)
+        !matches!(self, ReserveMode::Bare)
     }
 }
 
@@ -675,13 +676,26 @@ pub fn allocate_offered(
     config: &NetworkConfig,
     book: &ReservationBook,
     pending_broadcast: bool,
+    mode: ReserveMode,
 ) -> Result<OfferedReservation, ConfigError> {
     let reserved = book.active_assigned();
     let occupied = config.peers.len().saturating_add(reserved.len());
     if occupied >= MAX_PEERS {
         return Err(ConfigError::TooManyPeers(occupied));
     }
-    let assigned = roster::next_address_with_reserved(config, &reserved)?;
+    let assigned = if let ReserveMode::At(peer) = mode {
+        if validate_addresses(config.virtual_ip, peer).is_err()
+            || reserved.contains(&peer)
+            || roster::address_book(config).contains(&peer)
+        {
+            return Err(ConfigError::Reservation(format!(
+                "{peer} 越界、已占用或已预留，请改选可用地址"
+            )));
+        }
+        peer
+    } else {
+        roster::next_address_with_reserved(config, &reserved)?
+    };
     let nonce =
         JoinNonce::generate().map_err(|error| ConfigError::Reservation(error.to_string()))?;
     let mut credential_roster = roster::address_book(config);
