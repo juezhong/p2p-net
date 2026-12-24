@@ -175,6 +175,80 @@ it("previews a crossed invite and switches only on one successful acceptance", a
   deliver({ seq: "5", event: { PairingPrompt: { peer, kind: "reply", text: "stale" } } });
   expect(root.innerHTML).toContain(reply);
   expect(root.innerHTML).not.toContain(own);
+  const connecting = { ...running(member(peer, "connecting")), event_seq: "6" };
+  api.onEngineChanged.mock.calls[0][0](connecting);
+  expect(root.innerHTML).toMatch(/双方都接受.*本机提交/);
+  expect(root.innerHTML).toContain('data-action="paste-text"');
+  for (const invalid of [incoming, reply, envelope(1, "REP")]) {
+    paste("exchange", invalid);
+    click("generate-reply");
+    click("submit-reply");
+  }
+  expect(api.joinMemberInvite).toHaveBeenCalledTimes(2);
+  const answer = envelope(3, "REP");
+  paste("exchange", answer);
+  expect(root.innerHTML).toContain('data-action="submit-reply"');
+  expect(api.submitMemberReply).not.toHaveBeenCalled();
+  api.submitMemberReply.mockResolvedValueOnce({ view: connecting, error: { code: "pairing.invalid_text", message_zh: "应答无效" } });
+  click("submit-reply");
+  await vi.waitFor(() => expect(root.innerHTML).toContain("应答无效"));
+  expect(root.innerHTML).toContain(reply);
+  api.submitMemberReply.mockResolvedValueOnce({ view: connecting, error: null });
+  click("submit-reply");
+  click("submit-reply");
+  await vi.waitFor(() => expect(root.innerHTML).toContain("应答已提交"));
+  expect(api.submitMemberReply.mock.calls).toEqual([[peer, answer], [peer, answer]]);
+  expect(root.innerHTML).not.toContain('data-action="submit-reply"');
+  deliver({ seq: "7", event: { PeerState: { peer, state: "connected" } } });
+  expect(root.innerHTML).toContain("配对成功");
+});
+
+it.each([1, 10])("keeps both directions usable after pausing a crossed exchange with .%i", async remote => {
+  const peer = `10.77.0.${remote}`;
+  const view = running(member(peer));
+  const connecting = { ...running(member(peer, "connecting")), event_seq: "3" };
+  const deliver = api.onEngineEvent.mock.calls[0][0];
+  api.onEngineChanged.mock.calls[0][0](view);
+  api.createMemberInvite.mockResolvedValueOnce({ view, error: null });
+  connect(peer);
+  deliver({ seq: "2", event: { PairingPrompt: { peer, kind: "invite", text: envelope(2, "INV") } } });
+  await Promise.resolve();
+  api.joinMemberInvite.mockResolvedValueOnce({ view: connecting, error: null });
+  paste("exchange", envelope(remote, "INV"));
+  click("generate-reply");
+  await Promise.resolve();
+  const own = envelope(2, "REP");
+  const answer = envelope(remote, "REP");
+  paste("exchange", answer);
+  deliver({ seq: "3", event: { PairingPrompt: { peer, kind: "reply", text: own } } });
+  expect(root.innerHTML).toContain(answer);
+  expect(root.innerHTML).toContain(remote === 1 ? `由 ${peer} 提交` : "由本机提交");
+  const writeText = vi.fn();
+  paste("exchange", "");
+  vi.stubGlobal("navigator", { clipboard: { writeText, readText: async () => answer } });
+  click("copy-output");
+  expect(writeText).toHaveBeenCalledWith(own);
+  expect(api.submitMemberReply).not.toHaveBeenCalled();
+  click("finish-add-member");
+  click("paste-connection");
+  if (remote === 1) click("resume-exchange", peer);
+  click("paste-text");
+  await vi.waitFor(() => expect(root.innerHTML).toContain(answer));
+  expect(root.innerHTML).toContain(own);
+  expect(api.submitMemberReply).not.toHaveBeenCalled();
+  const error = remote === 1 ? { code: "pairing.not_ready", message_zh: "请发送本机应答" } : null;
+  api.submitMemberReply.mockResolvedValueOnce({ view: connecting, error });
+  click("submit-reply");
+  expect(api.submitMemberReply.mock.calls).toEqual([[peer, answer]]);
+  if (error) {
+    await vi.waitFor(() => expect(root.innerHTML).toContain(error.message_zh));
+    expect(root.innerHTML).toContain(own);
+    click("copy-output");
+    expect(writeText.mock.calls).toEqual([[own], [own]]);
+  } else {
+    await vi.waitFor(() => expect(root.innerHTML).toContain("应答已提交"));
+  }
+  expect(api.cancelMemberPairing).not.toHaveBeenCalled();
 });
 
 it("ignores a cancelled acceptance and its delayed prompt after retrying the same device", async () => {
@@ -238,11 +312,11 @@ it("shows saved addresses and escaped names before start without connection acti
   expect(root.innerHTML).not.toContain('data-action="row-action"');
 });
 
-it("resumes a morning attempt and submits only the matching afternoon reply once that evening", async () => {
+it.each([1, 3])("resumes a morning invite and submits the single-sided reply from .%i that evening", async remote => {
   vi.useFakeTimers({ toFake: ["Date"] });
   try {
     vi.setSystemTime(new Date("2026-12-24T08:00:00"));
-    const peer = "10.77.0.3";
+    const peer = `10.77.0.${remote}`;
     const view = running(member(peer));
     const update = api.onEngineChanged.mock.calls[0][0];
     update(view);
@@ -253,13 +327,13 @@ it("resumes a morning attempt and submits only the matching afternoon reply once
     deliver({ seq: "2", event: { PairingPrompt: { peer, kind: "invite", text: envelope(2, "INV") } } });
     await vi.waitFor(() => expect(root.innerHTML).toContain("copy-output"));
     await Promise.resolve();
-    paste("exchange", envelope(1, "REP"));
+    paste("exchange", envelope(remote === 1 ? 3 : 1, "REP"));
     click("submit-reply");
     expect(api.submitMemberReply).not.toHaveBeenCalled();
     click("finish-add-member");
     update({ ...running(member(peer, "pairing")), event_seq: "3" });
     vi.setSystemTime(new Date("2026-12-24T15:00:00"));
-    const reply = envelope(3, "REP");
+    const reply = envelope(remote, "REP");
     vi.setSystemTime(new Date("2026-12-24T21:00:00"));
     click("paste-connection");
     paste("exchange", reply);
