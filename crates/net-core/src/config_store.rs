@@ -158,6 +158,10 @@ pub fn write_secret_file(
     write_secret_file_inner(path, contents, owner, WriteMode::Replace, None)
 }
 
+pub(crate) fn create_secret_file(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
+    write_secret_file_inner(path, contents, None, WriteMode::CreateNew, None)
+}
+
 /// Reader used by [`write_network_config_verified`] to validate a file.
 type ConfigReader = fn(&Path) -> Result<NetworkConfig, ConfigError>;
 

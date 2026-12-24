@@ -1725,7 +1725,7 @@ impl Actor {
             Ok(stored) => {
                 // A live connection-stage invite for this address must not
                 // later commit the released slot.
-                self.cancel_pairing_silently(peer);
+                self.cancel_active_pairing(peer);
                 self.broadcast_reservation(&stored).await;
                 let event = self.reservation_event(&stored, true);
                 self.events.send_sequenced_only(event.clone());
@@ -1807,15 +1807,13 @@ impl Actor {
     }
 
     /// Stop an in-flight pairing session without touching reservations.
-    fn cancel_pairing_silently(&mut self, peer: VirtualIp) {
-        let Some(record) = self.sessions.get_mut(peer) else {
-            return;
-        };
+    fn cancel_active_pairing(&mut self, peer: VirtualIp) -> Option<Event> {
+        let record = self.sessions.get_mut(peer)?;
         if !matches!(
             record.state,
             SessionState::Pairing | SessionState::Connecting
         ) {
-            return;
+            return None;
         }
         record.abort_job();
         record.resolve(CommandOutcome::failure(
@@ -1824,10 +1822,12 @@ impl Actor {
         record.pairing = None;
         record.commit = None;
         record.state = SessionState::Idle;
-        let _ = self.events.send(Event::PeerState {
+        let event = Event::PeerState {
             peer,
             state: SessionState::Idle,
-        });
+        };
+        let _ = self.events.send(event.clone());
+        Some(event)
     }
 
     /// Broadcast one reservation to every currently connected control peer.
@@ -2846,26 +2846,13 @@ impl Actor {
     }
 
     fn handle_cancel_pairing(&mut self, peer: VirtualIp, reply: oneshot::Sender<CommandOutcome>) {
-        let idle_event = Event::PeerState {
-            peer,
-            state: SessionState::Idle,
-        };
-        let Some(record) = self.sessions.get_mut(peer) else {
+        if let Some(event) = self.cancel_active_pairing(peer) {
+            let _ = reply.send(CommandOutcome::success(vec![event]));
+        } else if self.sessions.state(peer) == SessionState::Idle {
             let _ = reply.send(CommandOutcome::default());
-            return;
-        };
-        if record.state != SessionState::Pairing {
-            return fail_command(&self.events, PairingError::NoActiveSession.into(), reply);
+        } else {
+            fail_command(&self.events, PairingError::NoActiveSession.into(), reply);
         }
-        record.abort_job();
-        record.resolve(CommandOutcome::failure(
-            PairingError::NoActiveSession.into(),
-        ));
-        record.pairing = None;
-        record.commit = None;
-        record.state = SessionState::Idle;
-        let _ = self.events.send(idle_event.clone());
-        let _ = reply.send(CommandOutcome::success(vec![idle_event]));
     }
 
     async fn handle_disconnect(&mut self, peer: VirtualIp, reply: oneshot::Sender<CommandOutcome>) {
@@ -5021,6 +5008,9 @@ level = "debug"
 
         let cancel = node.handle.execute(Command::CancelPairing { peer }).await;
         assert!(cancel.error.is_none());
+        let repeated = node.handle.execute(Command::CancelPairing { peer }).await;
+        assert!(repeated.error.is_none(), "{:?}", repeated.error);
+        assert!(repeated.events.is_empty());
         assert!(
             crate::config::load_config(&path)
                 .expect("load after cancel")
@@ -5044,6 +5034,135 @@ level = "debug"
 
         node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_stalled_connection_keeps_the_reservation_for_retry() {
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node(&net, creator_config());
+        let peer = reserve_and_acknowledge(&node).await;
+        let blocked_link = net.connect_pair(node.ip, peer).await;
+        let invite = node.handle.execute(Command::CreateNewInvite).await;
+        assert_eq!(invite_peer(&invite), peer);
+        let submitted = node
+            .handle
+            .execute(Command::Pair {
+                peer,
+                action: PairAction::SubmitReply {
+                    reply: encode_pairing_text("reply", peer),
+                },
+            })
+            .await;
+        assert!(submitted.error.is_none(), "{:?}", submitted.error);
+        let mut events = node.handle.subscribe();
+        let confirm = node.handle.execute(Command::Pair {
+            peer,
+            action: PairAction::Confirm { accept: true },
+        });
+        let cancel = async {
+            while !matches!(
+                events.recv().await.unwrap(),
+                Event::PeerState { peer: target, state: SessionState::Connecting } if target == peer
+            ) {}
+            node.handle.execute(Command::CancelPairing { peer }).await
+        };
+        let (confirmed, cancelled) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(confirm, cancel)
+        })
+        .await
+        .expect("cancel must release the pending confirmation");
+        assert!(cancelled.error.is_none(), "{:?}", cancelled.error);
+        assert!(confirmed.error.is_some());
+        let status = status_of(&node).await;
+        assert_eq!(status.reservations.len(), 1);
+        assert_eq!(status.reservations[0].peer, peer);
+        drop(blocked_link);
+        drop(net.connect_pair(peer, node.ip).await);
+        let remote = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+        assert_eq!(remote.ip, peer);
+        tokio::time::timeout(Duration::from_secs(10), manual_pair(&node, &remote))
+            .await
+            .expect("retry connects both peers at the original address");
+        node.handle.shutdown().await;
+        remote.handle.shutdown().await;
+    }
+
+    async fn hold_connection_success(
+        actor: &mut Actor,
+        peer: VirtualIp,
+    ) -> (oneshot::Receiver<CommandOutcome>, Feedback) {
+        actor.backend = Arc::new(MockPairingBackend {
+            net: Arc::new(MockNet::default()),
+        });
+        let (reply, invite) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::Pair {
+                    peer,
+                    action: PairAction::CreateInvite,
+                },
+                reply,
+            )
+            .await;
+        let created = tokio::time::timeout(Duration::from_secs(5), actor.feedback_rx.recv())
+            .await
+            .expect("invite creation timed out")
+            .unwrap();
+        actor.handle_feedback(created).await;
+        assert_eq!(invite_peer(&invite.await.unwrap()), peer);
+        let submitted = run_bare(
+            actor,
+            Command::Pair {
+                peer,
+                action: PairAction::SubmitReply {
+                    reply: encode_pairing_text("reply", peer),
+                },
+            },
+        )
+        .await;
+        assert!(submitted.error.is_none(), "{:?}", submitted.error);
+        let (reply, confirmed) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::Pair {
+                    peer,
+                    action: PairAction::Confirm { accept: true },
+                },
+                reply,
+            )
+            .await;
+        let success = tokio::time::timeout(Duration::from_secs(5), actor.feedback_rx.recv())
+            .await
+            .expect("connection timed out")
+            .unwrap();
+        assert!(matches!(success, Feedback::Connected { result: Ok(_), .. }));
+        (confirmed, success)
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_connecting_ignores_late_success_during_retry() {
+        let peer = ip("10.77.0.2");
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let (mut first, late) = hold_connection_success(&mut actor, peer).await;
+        let cancel = run_bare(&mut actor, Command::CancelPairing { peer }).await;
+        assert!(cancel.error.is_none(), "{:?}", cancel.error);
+        assert!(first.try_recv().unwrap().error.is_some());
+        let repeated = run_bare(&mut actor, Command::CancelPairing { peer }).await;
+        assert!(repeated.error.is_none() && repeated.events.is_empty());
+        let (mut retry, success) = hold_connection_success(&mut actor, peer).await;
+        actor.handle_feedback(late).await;
+        assert_eq!(actor.status().peers[0].state, SessionState::Connecting);
+        assert!(matches!(
+            retry.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        actor.handle_feedback(success).await;
+        assert!(retry.try_recv().unwrap().error.is_none());
+        let too_late = run_bare(&mut actor, Command::CancelPairing { peer }).await;
+        assert!(too_late.error.is_some());
+        assert_eq!(actor.status().peers[0].state, SessionState::Connected);
+        let disconnect = run_bare(&mut actor, Command::Disconnect { peer }).await;
+        assert!(disconnect.error.is_none(), "{:?}", disconnect.error);
     }
 
     #[tokio::test]
