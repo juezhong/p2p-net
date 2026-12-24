@@ -32,6 +32,7 @@ pub mod io_mock;
 pub mod ipc;
 pub mod link;
 pub mod mock_link;
+pub mod network_migration;
 pub mod packet;
 pub mod pairing;
 pub mod redact;
