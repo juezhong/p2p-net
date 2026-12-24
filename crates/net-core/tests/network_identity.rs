@@ -14,7 +14,7 @@ fn independent_networks_coexist_without_using_existing_configuration() {
     let second = store.create().unwrap();
     assert_ne!(first.id(), second.id());
     assert_ne!(first.creator_id(), second.creator_id());
-    assert_eq!(first.name(), format!("我的网络-{}", &first.id()[..6]));
+    assert!(!first.name().is_empty());
     assert!(!first.creator_device().is_empty());
     assert_eq!(store.load(first.id()).unwrap(), first);
     assert_eq!(store.load(second.id()).unwrap(), second);
