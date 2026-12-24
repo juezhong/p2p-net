@@ -199,16 +199,23 @@ pub async fn confirm_data_dir(
     run_blocking(move || service.confirm_data_dir(&path)).await?
 }
 
-/// Create the initial `.1` configuration.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn create_network(
     state: State<'_, AppState>,
     network_name: String,
     display_name: String,
+    address: Option<String>,
 ) -> Result<AppSnapshot, UiError> {
     let service = state.engine().service();
     require_stopped(state.inner())?;
-    run_blocking(move || service.create_network(&network_name, &display_name)).await?
+    run_blocking(move || {
+        service.create_network_at(
+            &network_name,
+            &display_name,
+            address.as_deref().unwrap_or_default(),
+        )
+    })
+    .await?
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -352,7 +359,7 @@ pub async fn refresh_engine_status(
 /// Config-stage reservation for the inviter (`bare` or explicit `new`).
 ///
 /// A running engine owns allocation. With the engine stopped, only the initial
-/// `.1` with no peers may write `reservations.toml` offline (no UAC); every
+/// creator with no peers may write `reservations.toml` offline (no UAC); every
 /// other node is refused with an actionable reason.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn reserve_member(

@@ -440,9 +440,9 @@ function wizardHtml(): string {
       <label class="field"><span>本机显示名（可选）</span>
         <input data-field="local-display-name" value="${esc(model.localDisplayName)}" autocomplete="off" />
       </label>
-      <dl class="summary compact">
-        <dt>本机地址</dt><dd>10.77.0.1（自动）</dd>
-      </dl>
+      <label class="field"><span>本机地址（10.77.0.1–254）</span>
+        <input data-field="creator-ip" placeholder="留空自动使用 10.77.0.1" value="${esc(model.creatorIp)}" autocomplete="off" />
+      </label>
       <details class="advanced"><summary>高级</summary>
         <dl class="summary compact">
           <dt>MTU</dt><dd>1160</dd><dt>TUN</dt><dd>p2pnet0</dd>
@@ -450,7 +450,7 @@ function wizardHtml(): string {
       </details>
       <div class="actions">${actionButton(primaryAction(model), "primary")}
         ${actionButton(secondaryActions(model)[0]!, "secondary")}</div>
-      <p class="hint">首次邀请需使用此地址，暂不支持自选或事后改址。保存不会启动网络。</p>
+      <p class="hint">保存后不能直接改址。保存不会启动网络。</p>
     </section>`;
   }
   if (step === "join") {
@@ -566,7 +566,7 @@ function addMemberHtml(): string {
         <button class="btn secondary ${model.reservationSelection?.kind === "new" ? "selected" : ""}"
           data-action="select-new-reservation">新建预留（分配新地址）</button>
         ${model.reservationSelection?.kind === "new" ? `<label class="field"><span>指定 IP（留空自动分配）</span>
-          <input data-field="requested-ip" placeholder="例如 10.77.0.5" value="${esc(model.requestedIp)}" /></label>` : ""}
+          <input data-field="requested-ip" placeholder="例如 10.77.0.2" value="${esc(model.requestedIp)}" /></label>` : ""}
         ${addMemberActions()}
         ${
           model.reservationSelection?.kind === "existing" &&
@@ -1168,10 +1168,12 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       render();
       break;
     case "complete-create":
+      if (!primaryAction(model).enabled) return;
       await withBusy(async () => {
         const snapshot = await api.createNetwork(
           model.networkName,
           model.localDisplayName,
+          model.creatorIp.trim(),
         );
         model = receiptStep(hydrate(snapshot), null);
       });
@@ -1328,7 +1330,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "add-member-offline":
       model = setNotice(
         startAddMember(model),
-        "引擎已停止：初始 .1 且无成员时可直接离线预留；连接邀请仍需先启动网络。",
+        "尚无成员时可在此离线预留；发送连接邀请仍需先启动网络。",
       );
       render();
       break;
@@ -1696,6 +1698,9 @@ root.addEventListener("input", (event) => {
     case "credential":
       model = updateCredential(model, target.value);
       void previewCredential(target.value);
+      break;
+    case "creator-ip":
+      model = { ...model, creatorIp: target.value };
       break;
     case "requested-ip":
       model = { ...model, requestedIp: target.value };

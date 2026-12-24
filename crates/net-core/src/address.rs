@@ -14,8 +14,7 @@ use crate::config::VirtualIp;
 pub const VIRTUAL_PREFIX: [u8; 3] = [10, 77, 0];
 /// Length of every config-stage nonce in bytes.
 pub const NONCE_LEN: usize = 8;
-/// First last octet that may be assigned to a joiner (`.1` is the creator).
-pub const FIRST_JOINABLE_OCTET: u8 = 2;
+pub const FIRST_JOINABLE_OCTET: u8 = 1;
 /// Last last octet that may be assigned to a joiner.
 pub const LAST_JOINABLE_OCTET: u8 = 254;
 
@@ -41,7 +40,6 @@ pub fn is_host_address(ip: VirtualIp) -> bool {
     last_octet(ip).is_some()
 }
 
-/// Whether `ip` can be assigned to a joiner (`.2`–`.254`).
 pub fn is_joinable_address(ip: VirtualIp) -> bool {
     last_octet(ip).is_some_and(|last| (FIRST_JOINABLE_OCTET..=LAST_JOINABLE_OCTET).contains(&last))
 }
@@ -120,7 +118,7 @@ mod tests {
         assert!(!is_host_address(ip("10.88.0.1")));
         assert!(is_joinable_address(ip("10.77.0.2")));
         assert!(is_joinable_address(ip("10.77.0.254")));
-        assert!(!is_joinable_address(ip("10.77.0.1")));
+        assert!(is_joinable_address(ip("10.77.0.1")));
         assert_eq!(last_octet(ip("10.77.0.7")), Some(7));
         assert_eq!(from_last_octet(3), Some(ip("10.77.0.3")));
     }

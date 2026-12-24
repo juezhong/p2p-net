@@ -66,10 +66,12 @@ export const api = {
   createNetwork(
     networkName: string,
     displayName: string,
+    address: string,
   ): Promise<AppSnapshot> {
     return invoke<AppSnapshot>("create_network", {
       network_name: networkName,
       display_name: displayName,
+      address,
     });
   },
 

@@ -125,7 +125,7 @@ export interface UiError {
 export interface ConfigSummary {
   network_name: string;
   virtual_ip: string;
-  role: "creator" | "joiner";
+  role: "creator" | "joiner" | "legacy";
   peer_count: number;
   mtu: number;
   tun_name: string;
@@ -262,6 +262,7 @@ export interface Model {
   dataDirError: UiError | null;
   role: Role | null;
   networkName: string;
+  creatorIp: string;
   personalNote: string;
   localDisplayName: string;
   credential: string;
@@ -328,6 +329,7 @@ export function initialModel(): Model {
     dataDirError: null,
     role: null,
     networkName: DEFAULT_NETWORK_NAME,
+    creatorIp: "",
     personalNote: "",
     localDisplayName: "",
     credential: "",
@@ -502,20 +504,8 @@ export function engineRunning(model: Model): boolean {
   return model.snapshot?.engine.phase === "running";
 }
 
-/**
- * Offline `reserve`/`reserve ack` gate (SPEC §18.6.5): initial `.1`, no
- * configured peers, engine stopped, and a readable reservation file.
- */
 export function offlineReserveAvailable(model: Model): boolean {
-  const config = model.snapshot?.config;
-  const engine = model.snapshot?.engine;
-  return Boolean(
-    config &&
-      config.virtual_ip === "10.77.0.1" &&
-      config.peer_count === 0 &&
-      engine?.phase === "stopped" &&
-      !model.snapshot?.reservations_error,
-  );
+  return offlineReserveReason(model) === null;
 }
 
 /** Why the offline action is unavailable, for the configured console. */
@@ -524,8 +514,8 @@ export function offlineReserveReason(model: Model): string | null {
     return "预留文件无法读取，请先修复或清理";
   }
   const config = model.snapshot?.config;
-  if (!config || config.virtual_ip !== "10.77.0.1") {
-    return "只有初始 10.77.0.1 可以在引擎停止时预留";
+  if (!config || (config.role !== "creator" && config.role !== "legacy")) {
+    return "加入设备需要先启动网络并同步成员信息";
   }
   if (config.peer_count > 0) {
     return "已有成员，预留需要引擎运行";
@@ -1426,7 +1416,7 @@ export function peerAddressIssue(value: string): string | null {
     return "请输入成员地址";
   }
   if (!/^10\.77\.0\.(?:[1-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/.test(text)) {
-    return "请输入 10.77.0.2–10.77.0.254 之间的地址";
+    return "请输入 10.77.0.1–10.77.0.254 之间的地址";
   }
   return null;
 }
@@ -1550,10 +1540,11 @@ function addMemberPrimary(model: Model): Action {
         const ip = model.requestedIp.trim();
         const rows = engineStatus(model)?.reservations ?? model.snapshot?.offline_reservations ?? [];
         const config = model.snapshot?.config;
-        if (ip && (peerAddressIssue(ip) || ip === "10.77.0.1" || ip === config?.virtual_ip ||
+        const initial = config?.role === "creator" && config.peer_count === 0 && peerRows(model).length === 0;
+        if (ip && (peerAddressIssue(ip) || (!initial && ip === "10.77.0.1") || ip === config?.virtual_ip ||
             config?.peers.some(peer => peer.ip === ip) || peerRows(model).some(peer => peer.ip === ip) ||
             rows.some(row => row.assigned === ip && row.state !== "released"))) {
-          return action("reserve-new", "新建预留", false, "地址越界、已占用或已预留，请改选 10.77.0.2–254 的可用地址");
+          return action("reserve-new", "新建预留", false, `地址越界、已占用或已预留，请改选 10.77.0.${initial ? 1 : 2}–254 的可用地址`);
         }
         const available = engineRunning(model) || offlineReserveAvailable(model);
         return action(
@@ -1766,7 +1757,8 @@ export function primaryAction(model: Model): Action {
         case "create": {
           const issue =
             networkNameIssue(model.networkName) ??
-            displayNameIssue(model.localDisplayName);
+            displayNameIssue(model.localDisplayName) ??
+            (model.creatorIp.trim() ? peerAddressIssue(model.creatorIp) : null);
           return action(
             "complete-create",
             "完成配置",
