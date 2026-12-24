@@ -10,15 +10,18 @@ import {
   beginRecovery,
   cancelAddMember,
   cancelWizard,
+  checkResult,
   chooseAddMemberMethod,
   chooseRole,
   clearLostState,
+  connectionFailures,
   continueAddMember,
   credentialSent,
   enterJoinCredential,
   finishAddMember,
   finishRecovery,
   hydrate,
+  interruptionResult,
   initialModel,
   inviteSent,
   markOneTimeLost,
@@ -106,6 +109,7 @@ function render(): void {
       }>诊断</button>
     </header>
     ${model.error ? errorBanner(model.error) : ""}
+    ${connectionFailures(model).map(message => `<div class="banner error" role="alert">${esc(message)}</div>`).join("")}
     ${model.notice ? `<div class="banner info" role="status">${esc(model.notice)}</div>` : ""}
     <main class="content">${screenHtml()}</main>
     ${diagnosticsOverlay()}
@@ -122,7 +126,7 @@ function render(): void {
 function errorBanner(error: UiError): string {
   return `<div class="banner error" role="alert">${esc(error.message_zh)}${
     error.detail ? `<span class="detail">${esc(error.detail)}</span>` : ""
-  }</div>`;
+  }${error.check ? `<button class="btn secondary" data-action="check-engine" ${model.busy ? "disabled" : ""}>核对当前状态</button>` : ""}</div>`;
 }
 
 function errorBox(error: UiError | null): string {
@@ -380,9 +384,9 @@ function engineErrorHtml(): string {
   return `<section class="card">
     <div class="status-row">
       <h1>引擎错误</h1>
-      <span class="badge error-badge">已停止</span>
+      <span class="badge error-badge">停止与清理结果未确认</span>
     </div>
-    <p class="muted">引擎崩溃、失联、UAC 后自检失败或管道失败后不会自动重启。退出时虚拟网卡或路由可能残留，下次启动会按限定范围清理。</p>
+    <p class="muted">已保存的配置与成员记录保留。请先等待原引擎退出。恢复引擎需要管理员授权，可能中断其他连接；恢复后请核对成员和地址。一次性文本无法恢复。</p>
     ${errorBox(message)}
     ${exitCode !== null && exitCode !== undefined
       ? `<p class="hint">引擎退出码：<code data-testid="engine-exit-code">${exitCode}</code></p>`
@@ -1041,6 +1045,23 @@ function applyPairingResponse(
   return next;
 }
 
+async function interrupt(peer: string | null): Promise<void> {
+  const origin = model.snapshot?.engine;
+  if (!origin) return;
+  let view: EngineView | null = null;
+  try {
+    if (peer) {
+      const response = await api.cancelMemberPairing(peer);
+      if (!response.error) view = response.view;
+    } else {
+      view = await api.stopNetwork();
+    }
+  } catch {
+    view = null;
+  }
+  model = interruptionResult(model, origin, peer, view);
+}
+
 async function cancelLostAttempt(peer: string): Promise<boolean> {
   const engine = model.snapshot?.engine;
   const status = engine?.status;
@@ -1193,6 +1214,25 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         model = setNotice(model, "已清理遗留的 reservations.toml；config.toml 与日志未受影响。");
       });
       break;
+    case "check-engine": {
+      const check = model.error?.check;
+      await withBusy(async () => {
+        const generation = refreshGeneration;
+        const origin = model.snapshot?.engine;
+        try {
+          const view = origin?.phase === "running"
+            ? await api.recoverSession() : (await api.state()).engine;
+          if (generation === refreshGeneration || (origin?.phase === "running" &&
+              model.snapshot?.engine.phase === "running" && origin.instance_id === model.snapshot.engine.instance_id)) {
+            model = checkResult(model, view, check);
+          }
+        } catch (error) {
+          if (origin && check) model = interruptionResult(model, origin, check.peer, null);
+          else if (generation === refreshGeneration) model = setError(model, toUiError(error));
+        }
+      });
+      break;
+    }
     case "start-network":
       await withBusy(async () => {
         const view = await api.startNetwork();
@@ -1418,12 +1458,8 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "cancel-add-member": {
       const peer = model.pairingPeer;
       await withBusy(async () => {
-        if (peer) {
-          const response = await api.cancelMemberPairing(peer);
-          model = applyPairingResponse(model, response);
-          if (response.error) return;
-        }
-        model = cancelAddMember(model);
+        if (peer && model.snapshot?.engine.phase === "running") await interrupt(peer);
+        else model = cancelAddMember(model);
       });
       break;
     }
@@ -1484,11 +1520,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
           }
         });
       } else if (rowAction === "cancel_pairing") {
-        await withBusy(async () => {
-          const response = await api.cancelMemberPairing(peer);
-          model = applyPairingResponse(model, response);
-          if (!response.error) model = setNotice(model, "已取消配对；预留保留。");
-        });
+        await withBusy(() => interrupt(peer));
       }
       break;
     }
@@ -1551,8 +1583,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "stop-confirm-yes":
       await withBusy(async () => {
         model = setStopConfirmOpen(model, false);
-        const view = await api.stopNetwork();
-        model = applyEngineView(model, view);
+        await interrupt(null);
       });
       break;
     case "close-confirm-yes":

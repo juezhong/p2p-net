@@ -13,6 +13,8 @@ import {
   finishAddMember,
   hydrate,
   inviteSent,
+  interruptionResult,
+  checkResult,
   markOneTimeLost,
   openManualPairing,
   overviewText,
@@ -22,6 +24,7 @@ import {
   receiptIssue,
   receiptStepForAddMember,
   recoverAfterReload,
+  connectionFailures,
   replySent,
   reservationCandidates,
   secondaryActions,
@@ -29,6 +32,7 @@ import {
   selectReservation,
   setDisconnectAllConfirm,
   setDisconnectConfirmPeer,
+  setError,
   startAddMember,
   stoppedEngine,
   wizardDirty,
@@ -137,6 +141,114 @@ function inviteStepModel(reservations: ReservationRow[] = [reservationRow()]) {
   model = chooseAddMemberMethod(model, "invite");
   return continueAddMember(model);
 }
+
+describe("engine recovery", () => {
+  it("explains a direct-path rejection even before a failure snapshot arrives", () => {
+    const attempt = openManualPairing(hydrate(runningSnapshot()), "10.77.0.2");
+    const rejected = setError(attempt, {
+      code: "transport.no_direct_path", category: "transport", message_zh: "无法建立直连路径", detail: null,
+    });
+    expect(rejected.error?.message_zh).toMatch(/10\.77\.0\.2.*直连.*保留.*原地址重试/);
+    expect(setError(finishAddMember(rejected), rejected.error).error).toEqual(rejected.error);
+  });
+
+  it("keeps a stop unconfirmed until a fresh check and offers another stop if still running", () => {
+    const current = runningSnapshot();
+    const pending = interruptionResult(hydrate(current), current.engine, null, current.engine);
+    expect(pending.error?.check).toEqual({ peer: null });
+    const checked = checkResult(pending, current.engine, pending.error?.check);
+    expect(checked.notice).toContain("仍在运行");
+    expect(secondaryActions(checked)).toContainEqual(expect.objectContaining({ id: "stop-network", enabled: true }));
+    expect(applyEngineView(pending, stoppedEngine()).error).toBeNull();
+  });
+
+  it("keeps stop in progress when a cancellation arrives, and leaves a confirmed idle wait", () => {
+    const peer = peerRow({ state: "pairing", actions: ["cancel_pairing"] });
+    const current = runningSnapshot([peer], [reservationRow()]);
+    const waiting = inviteSent(openManualPairing(hydrate(current), peer.ip));
+    const idle = runningSnapshot([peerRow({ state: "idle", actions: ["reprime"] })], [reservationRow()]);
+    const stopping = applyEngineView(hydrate(current), { ...current.engine, phase: "stopping" });
+    expect(interruptionResult(stopping, current.engine, peer.ip, idle.engine)).toBe(stopping);
+    const checked = checkResult(waiting, idle.engine, { peer: peer.ip });
+    expect(checked.screen.kind).toBe("running");
+    expect(checked.notice).toContain("未连接");
+    expect(checked.snapshot?.engine.status?.reservations).toEqual([reservationRow()]);
+  });
+
+  it("ignores results of stop, cancel and status checks from before recovery", () => {
+    const previous = runningSnapshot([peerRow({ state: "failed" })]).engine;
+    const pending = interruptionResult(hydrate(runningSnapshot()), previous, null, null);
+    expect(pending.error?.message_zh).toContain("停止网络结果未确认");
+    const recovered = applyEngineView(pending, { ...runningSnapshot().engine, instance_id: "b".repeat(32) });
+    expect(interruptionResult(recovered, previous, null, stoppedEngine())).toBe(recovered);
+    expect(interruptionResult(recovered, previous, "10.77.0.2", previous)).toBe(recovered);
+    expect(checkResult(recovered, previous, pending.error?.check)).toBe(recovered);
+    expect(recovered.error).toBeNull();
+  });
+
+  it("checks an unconfirmed cancellation against live status instead of claiming success", () => {
+    const peer = peerRow({ state: "connecting", actions: ["cancel_pairing"] });
+    const current = runningSnapshot([peer], [reservationRow()]);
+    const pending = interruptionResult(hydrate(current), current.engine, peer.ip, null);
+    expect(pending.notice).toBeNull();
+    expect(pending.error?.message_zh).toMatch(/10\.77\.0\.2.*取消.*未确认/);
+    expect(pending.error?.check).toEqual({ peer: peer.ip });
+    const connected = runningSnapshot([peerRow()], [reservationRow()]);
+    const checked = checkResult(pending, connected.engine, pending.error!.check!);
+    expect(checked.error).toBeNull();
+    expect(checked.notice).toMatch(/10\.77\.0\.2.*已连接.*断开/);
+    expect(checked.snapshot?.engine.status?.reservations).toEqual([reservationRow()]);
+  });
+
+  it("offers original-address retry only for a failed direct path, not a waiting peer", () => {
+    const failed = peerRow({ state: "failed", actions: ["reprime"], last_failure: {
+      code: "transport.no_direct_path", category: "transport", message_zh: "无法建立直连路径", detail: null,
+    } });
+    const waiting = peerRow({ ip: "10.77.0.3", state: "pairing", actions: ["cancel_pairing"] });
+    const current = runningSnapshot([failed, waiting], [reservationRow()]);
+    const model = hydrate(current);
+    expect(connectionFailures(model)).toEqual([
+      expect.stringMatching(/10\.77\.0\.2.*直连.*保留.*原地址重试/),
+    ]);
+    const attempt = applyEngineView(model, runningSnapshot([peerRow(), waiting], [reservationRow()]).engine);
+    expect(attempt.snapshot?.engine.status?.reservations).toEqual([reservationRow()]);
+    expect(connectionFailures(attempt)).toEqual([]);
+  });
+
+  it("keeps the network running with zero connections while a peer has not replied", () => {
+    const waiting = peerRow({ state: "pairing", actions: ["cancel_pairing"] });
+    const current = runningSnapshot([waiting], [reservationRow()]);
+    expect(overviewText(current.engine.status!)).toMatch(/运行中.*等待.*回应/);
+    expect(overviewText({ ...current.engine.status!, overview: "members_failed" })).not.toContain("离线");
+    expect(hydrate(current).error).toBeNull();
+    expect(overviewText(runningSnapshot().engine.status!)).toContain("运行中");
+  });
+
+  it("keeps a mismatched reply editable for the target without leaking pasted details", () => {
+    const waiting = inviteSent(awaitInvite(startAddMember(hydrate(runningSnapshot())), "10.77.0.2"));
+    const rejected = setError(waiting, {
+      code: "pairing.peer_mismatch", category: "pairing", message_zh: "配对地址不匹配", detail: "private input",
+    });
+    expect(rejected.error?.message_zh).toMatch(/10\.77\.0\.2.*不匹配.*保留.*重新粘贴/);
+    expect(rejected.error?.detail).toBeNull();
+    expect(primaryAction(rejected).id).toBe("submit-reply");
+    expect(secondaryActions(rejected).some(action => action.id === "finish-add-member")).toBe(true);
+  });
+
+  it("leaves a pending operation on engine loss and checks for exit before restart", () => {
+    const current = runningSnapshot([], [reservationRow()]);
+    const pending = awaitInvite(startAddMember(hydrate(current)), "10.77.0.2");
+    const lost = applyEngineView({ ...pending, busy: true }, {
+      ...current.engine, phase: "engine_error", engine_pid: 42,
+      message: { code: "ipc.pipe", category: "ipc", message_zh: "引擎失联", detail: null },
+    });
+    expect(lost.screen.kind).toBe("engine-error");
+    expect(lost.busy).toBe(false);
+    expect(lost.snapshot?.config).toEqual(current.config);
+    expect(secondaryActions(lost)).toContainEqual(expect.objectContaining({ id: "check-engine", enabled: true }));
+    expect(secondaryActions(lost).some(action => action.id === "start-network" && action.enabled)).toBe(false);
+  });
+});
 
 describe("add-member entry choice", () => {
   it("requires an explicit invite/paste choice with no default", () => {

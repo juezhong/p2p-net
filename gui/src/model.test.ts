@@ -414,6 +414,8 @@ describe("engine lifecycle screens", () => {
       }),
     });
     expect(primaryAction(model).reason).toContain("未退出");
+    expect(primaryAction(model)).toMatchObject({ id: "check-engine", enabled: true });
+    expect(applyEngineView(model, stoppedEngine()).screen.kind).toBe("configured");
   });
 
   it("applying a pushed engine view updates the screen and event sequence", () => {
