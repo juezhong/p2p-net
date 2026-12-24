@@ -288,6 +288,8 @@ where
     ///
     /// Only cancel and stop can interrupt a pending command. Protocol 1 has
     /// no request IDs, so even interrupted requests get a response in order.
+    /// Forward events already queued at command completion before its reply.
+    /// Later events cannot extend this batch. Check controls between writes.
     pub async fn serve<H>(
         self,
         handler: std::sync::Arc<H>,
@@ -367,8 +369,11 @@ where
 {
     let mut gui_exit_disabled = false;
     let mut active = None;
+    let mut completed = None;
+    let mut queued_events = 0usize;
     loop {
         tokio::select! {
+            biased;
             changed = gui_exit.changed(), if !gui_exit_disabled => {
                 match changed {
                     Ok(()) if *gui_exit.borrow() => return Ok(ServeEnd::GuiExit),
@@ -376,45 +381,18 @@ where
                     Err(_) => gui_exit_disabled = true,
                 }
             }
-            event = events.recv() => {
-                match event {
-                    Ok(event) => {
-                        if write_event(writer, event).await.is_err() {
-                            return Ok(ServeEnd::Disconnect);
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!(skipped, "event stream lagged; GUI must resnapshot");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        let _ = write_frame(
-                            writer,
-                            &ServerFrame::Fatal {
-                                error: runtime_fatal_error(),
-                            },
-                        )
-                        .await;
-                        return Ok(ServeEnd::RuntimeFatal);
-                    }
-                }
-            }
-            result = async { active.as_mut().unwrap().await }, if active.is_some() => {
-                active = None;
-                let Ok(result) = result else {
-                    return Err(SessionError::io("command timed out; outcome unknown"));
-                };
-                if write_frame(writer, &response_frame(result)).await.is_err() {
-                    return Ok(ServeEnd::Disconnect);
-                }
-            }
             frame = frames.recv() => {
-                if active.is_some() && matches!(&frame, Some(Ok(ClientFrame::Stop | ClientFrame::Request(_)))) {
+                if (active.is_some() || completed.is_some())
+                    && matches!(&frame, Some(Ok(ClientFrame::Stop | ClientFrame::Request(_))))
+                {
                     if let Some(Ok(ClientFrame::Request(request))) = &frame {
                         if !matches!(request.command, Command::CancelPairing { .. }) {
                             return Err(protocol_violation(writer, "overlapping business requests").await);
                         }
                     }
                     drop(active.take());
+                    completed = None;
+                    queued_events = 0;
                     let interrupted = ServerFrame::Response {
                         ok: false,
                         error: Some(UiError::new("ipc.busy", "ipc", "等待已中断，原操作结果未确认，请刷新状态核对", None)),
@@ -465,6 +443,44 @@ where
                             return Err(SessionError::io(io_error.to_string()));
                         }
                         return Err(protocol_violation(writer, &error.to_string()).await);
+                    }
+                }
+            }
+            result = async { active.as_mut().unwrap().await }, if active.is_some() => {
+                active = None;
+                let Ok(result) = result else {
+                    return Err(SessionError::io("command timed out; outcome unknown"));
+                };
+                queued_events = events.len();
+                completed = Some(response_frame(result));
+            }
+            _ = std::future::ready(()), if completed.is_some() && queued_events == 0 => {
+                let response = completed.take().unwrap();
+                if write_frame(writer, &response).await.is_err() {
+                    return Ok(ServeEnd::Disconnect);
+                }
+            }
+            event = events.recv() => {
+                match event {
+                    Ok(event) => {
+                        queued_events = queued_events.saturating_sub(1);
+                        if write_event(writer, event).await.is_err() {
+                            return Ok(ServeEnd::Disconnect);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        queued_events = queued_events.saturating_sub(skipped as usize);
+                        warn!(skipped, "event stream lagged; GUI must resnapshot");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let _ = write_frame(
+                            writer,
+                            &ServerFrame::Fatal {
+                                error: runtime_fatal_error(),
+                            },
+                        )
+                        .await;
+                        return Ok(ServeEnd::RuntimeFatal);
                     }
                 }
             }
@@ -658,9 +674,16 @@ mod tests {
     }
 
     async fn spawn_server(handler: Arc<impl SessionHandler>) -> Server {
+        spawn_with_events(|_| handler).await
+    }
+
+    async fn spawn_with_events<H: SessionHandler>(
+        make_handler: impl FnOnce(broadcast::Sender<SequencedEvent>) -> Arc<H>,
+    ) -> Server {
         let (client, server) = tokio::io::duplex(1 << 20);
         let (gui_tx, gui_rx) = watch::channel(false);
         let (event_tx, event_rx) = broadcast::channel(16);
+        let handler = make_handler(event_tx.clone());
         let task = tokio::spawn(async move {
             let session = handshake(server, &expectations(), &identity(), || Ok(())).await?;
             session.serve(handler, event_rx, gui_rx).await
@@ -810,6 +833,52 @@ mod tests {
         assert_eq!(handler.sends.load(Ordering::SeqCst), 1);
     }
 
+    struct ReserveHandler(broadcast::Sender<SequencedEvent>);
+
+    #[async_trait]
+    impl SessionHandler for ReserveHandler {
+        async fn send(&self, command: Command) -> CommandResult {
+            assert!(matches!(command, Command::Reserve));
+            self.0
+                .send(SequencedEvent {
+                    seq: Seq::new(1),
+                    event: Event::EngineState(EngineState::Running),
+                })
+                .unwrap();
+            self.0
+                .send(SequencedEvent {
+                    seq: Seq::new(2),
+                    event: Event::JoinCredential {
+                        inviter: "10.77.0.1".parse().unwrap(),
+                        assigned: "10.77.0.2".parse().unwrap(),
+                        credential: "p2pjoin1:test".into(),
+                    },
+                })
+                .unwrap();
+            CommandResult {
+                event_seq: Some(Seq::new(2)),
+                ..empty_result()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reserve_delivers_join_credential_before_response_in_same_poll() {
+        let mut server = spawn_with_events(|events| Arc::new(ReserveHandler(events))).await;
+        server
+            .client
+            .write_line(b"{\"command\":{\"type\":\"reserve\"}}\n")
+            .await;
+        assert_eq!(server.client.read().await["type"], "event");
+        let credential = server.client.read().await;
+        assert_eq!(credential["seq"], "2");
+        assert!(credential["event"].get("JoinCredential").is_some());
+        let response = server.client.read().await;
+        assert_eq!(response["type"], "response");
+        assert_eq!(response["event_seq"], "2");
+        server.stop().await;
+    }
+
     struct Blocked(tokio::sync::Notify);
 
     #[async_trait]
@@ -861,6 +930,52 @@ mod tests {
         assert_eq!(server.client.read().await["ok"], false);
         assert_eq!(server.client.read().await["ok"], true);
         assert_eq!(server.task.await.unwrap().unwrap(), ServeEnd::Stop);
+    }
+
+    #[tokio::test]
+    async fn continuous_events_do_not_starve_cancel_or_stop() {
+        let mut server = blocked_server().await;
+        let events = server.event_tx.clone();
+        let producer = tokio::spawn(async move {
+            for sequence in 1.. {
+                if events
+                    .send(SequencedEvent {
+                        seq: Seq::new(sequence),
+                        event: Event::EngineState(EngineState::Running),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if sequence % 16 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            assert_eq!(server.client.read().await["type"], "event");
+            server
+                .client
+                .write_line(b"{\"command\":{\"type\":\"cancel_pairing\",\"peer\":\"10.77.0.2\"}}\n")
+                .await;
+            for expected in [false, true, true] {
+                let reply = loop {
+                    let frame = server.client.read().await;
+                    if frame["type"] != "event" {
+                        break frame;
+                    }
+                };
+                assert_eq!(reply["type"], "response");
+                assert_eq!(reply["ok"], expected);
+                if reply["event_seq"] == "9" {
+                    server.client.write_line(b"{\"type\":\"stop\"}\n").await;
+                }
+            }
+            assert_eq!(server.task.await.unwrap().unwrap(), ServeEnd::Stop);
+            producer.await.unwrap();
+        })
+        .await
+        .expect("events starved a control command");
     }
 
     #[tokio::test(start_paused = true)]
