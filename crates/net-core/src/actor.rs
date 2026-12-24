@@ -810,6 +810,7 @@ enum Feedback {
         peer: VirtualIp,
         pairing_id: u64,
         kind: PromptKind,
+        rollback: Option<Box<PeerRecord>>,
         result: Result<(Box<dyn PairingFlow>, String), NetError>,
     },
     Connected {
@@ -829,6 +830,7 @@ struct PeerRecord {
     state: SessionState,
     pairing_id: u64,
     pairing: Option<Box<dyn PairingFlow>>,
+    prompt: Option<PromptKind>,
     reply_accepted: bool,
     job: Option<JoinHandle<()>>,
     /// When this peer's pairing flow started, for `duration_ms` audit logs.
@@ -853,6 +855,7 @@ impl PeerRecord {
             state: SessionState::Idle,
             pairing_id: 0,
             pairing: None,
+            prompt: None,
             reply_accepted: false,
             job: None,
             started_at: None,
@@ -924,6 +927,7 @@ impl SessionTable {
                 state: SessionState::Pairing,
                 pairing_id,
                 pairing: None,
+                prompt: None,
                 reply_accepted: false,
                 job: None,
                 started_at: Some(Instant::now()),
@@ -2710,11 +2714,21 @@ impl Actor {
             reply,
             success_prefix,
         } = start;
-        let attempt = if self.embedded && self.sessions.state(peer) == SessionState::Pairing {
-            Err(PairingError::NotReady("该成员正在配对，请先取消再重试".into()).into())
-        } else {
-            self.sessions.start_pairing(peer)
-        };
+        let switching = self.embedded
+            && kind == PromptKind::Reply
+            && origin == PairingOrigin::Manual
+            && self.sessions.records.get(&peer).is_some_and(|record| {
+                record.state == SessionState::Pairing
+                    && record.origin == PairingOrigin::Manual
+                    && record.prompt == Some(PromptKind::Invite)
+                    && !record.reply_accepted
+            });
+        let attempt =
+            if self.embedded && self.sessions.state(peer) == SessionState::Pairing && !switching {
+                Err(PairingError::NotReady("该成员正在配对，请先取消再重试".into()).into())
+            } else {
+                self.sessions.start_pairing(peer)
+            };
         let (pairing_id, previous) = match attempt {
             Ok(started) => started,
             Err(error) => {
@@ -2745,7 +2759,10 @@ impl Actor {
             record.introduced_by = introduced_by;
             record.success_prefix = success_prefix;
         }
-        if let Some(mut previous) = previous {
+        let mut rollback = None;
+        if switching {
+            rollback = previous.map(Box::new);
+        } else if let Some(mut previous) = previous {
             previous.abort_job();
             previous.resolve(CommandOutcome::failure(
                 PairingError::NoActiveSession.into(),
@@ -2782,6 +2799,7 @@ impl Actor {
                 peer,
                 pairing_id,
                 kind,
+                rollback,
                 result,
             });
         });
@@ -2828,6 +2846,11 @@ impl Actor {
         };
         if record.reply_accepted {
             return Err(PairingError::NotReady("已接受该成员的应答".into()).into());
+        }
+        if self.embedded && record.prompt == Some(PromptKind::Reply) {
+            return Err(PairingError::NotReady(
+                "本机已生成应答，请将它发给邀请方。若双方都已生成应答，请勿确认比较码；双方确认取消本次配对后，仅由一方重新邀请。".into(),
+            ).into());
         }
         let code = pairing.submit_reply(text)?;
         record.reply_accepted = true;
@@ -3054,12 +3077,22 @@ impl Actor {
                 peer,
                 pairing_id,
                 kind,
+                rollback,
                 result,
             } => {
                 let current = self.sessions.records.get(&peer).is_some_and(|record| {
                     record.pairing_id == pairing_id && record.state == SessionState::Pairing
                 });
                 if !current {
+                    return;
+                }
+                if let (Some(previous), Err(error)) = (rollback, &result) {
+                    if let Some(record) = self.sessions.get_mut(peer) {
+                        record.resolve(CommandOutcome::failure(error.clone()));
+                        *record = *previous;
+                        record.pairing_id = pairing_id;
+                    }
+                    let _ = self.events.send(Event::Error(error.clone()));
                     return;
                 }
                 let origin = self
@@ -3096,6 +3129,7 @@ impl Actor {
                             }
                             if let Some(record) = self.sessions.get_mut(peer) {
                                 record.pairing = Some(pairing);
+                                record.prompt = Some(kind);
                                 record.job = None;
                                 // Ticket 037: prefix with earlier-stage events
                                 // from the same command (e.g. the `reserve
@@ -5192,6 +5226,15 @@ level = "debug"
     }
 
     fn embedded_node(net: &Arc<MockNet>, config: NetworkConfig) -> TestNode {
+        embedded_with_backend(
+            config,
+            Arc::new(MockPairingBackend {
+                net: Arc::clone(net),
+            }),
+        )
+    }
+
+    fn embedded_with_backend(config: NetworkConfig, backend: Arc<dyn PairingBackend>) -> TestNode {
         let ip = config.virtual_ip;
         let io = MockIo::new();
         let (events, _) = broadcast::channel(256);
@@ -5207,9 +5250,7 @@ level = "debug"
             EventEmitter::sequenced(events, 256).0,
             None,
             None,
-            Arc::new(MockPairingBackend {
-                net: Arc::clone(net),
-            }),
+            backend,
             None,
             None,
             true,
@@ -5268,11 +5309,121 @@ level = "debug"
         remote.handle.shutdown().await;
     }
 
+    struct LoopbackBackend;
+
+    #[async_trait]
+    impl PairingBackend for LoopbackBackend {
+        async fn create(
+            &self,
+            peer: VirtualIp,
+            self_ip: VirtualIp,
+            roster: Vec<VirtualIp>,
+            _origin: PairingOrigin,
+        ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let (flow, text) =
+                Pairing::create_with_roster_with(peer, self_ip, roster, &[bind], &[]).await?;
+            Ok((Box::new(flow), text))
+        }
+
+        async fn join(
+            &self,
+            invite: &str,
+            peer: VirtualIp,
+            self_ip: VirtualIp,
+        ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let (flow, text) = Pairing::join_with(invite, peer, self_ip, &[bind], &[]).await?;
+            Ok((Box::new(flow), text))
+        }
+    }
+
+    fn loopback_node(local: &str, remote: &str) -> TestNode {
+        embedded_with_backend(test_config(local, &[remote]), Arc::new(LoopbackBackend))
+    }
+
     #[tokio::test]
-    async fn embedded_crossed_invites_keep_the_original_attempt_until_cancelled() {
-        let net = Arc::new(MockNet::default());
-        let creator = embedded_node(&net, test_config("10.77.0.1", &["10.77.0.2"]));
-        let joiner = embedded_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+    async fn embedded_crossed_invites_reject_bad_input_without_losing_creator() {
+        let node = loopback_node("10.77.0.1", "10.77.0.2");
+        let peer = ip("10.77.0.2");
+        let pair = |action| node.handle.execute(Command::Pair { peer, action });
+        let invite = extract_prompt(&pair(PairAction::CreateInvite).await, "invite");
+        let wrong = ip("10.77.0.3");
+        for invalid in [
+            invite.clone(),
+            encode_invite_roster("wrong peer", wrong, &[wrong, node.ip]),
+            encode_invite_roster("invalid SDK invite", peer, &[node.ip, peer]),
+        ] {
+            let rejected = pair(PairAction::JoinInvite { invite: invalid }).await;
+            assert!(rejected.error.is_some());
+        }
+        let (remote, reply) = LoopbackBackend.join(&invite, node.ip, peer).await.unwrap();
+        let submitted = pair(PairAction::SubmitReply { reply }).await;
+        assert!(submitted.error.is_none(), "{:?}", submitted.error);
+        assert!(extract_prompt(&submitted, "code") == remote.comparison_code().unwrap());
+        node.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn embedded_crossed_invites_simultaneous_switch_requires_one_fresh_inviter() {
+        let left = loopback_node("10.77.0.1", "10.77.0.2");
+        let right = loopback_node("10.77.0.2", "10.77.0.1");
+        let from_left = |action| {
+            left.handle.execute(Command::Pair {
+                peer: right.ip,
+                action,
+            })
+        };
+        let from_right = |action| {
+            right.handle.execute(Command::Pair {
+                peer: left.ip,
+                action,
+            })
+        };
+        let (first, second) = tokio::join!(
+            from_left(PairAction::CreateInvite),
+            from_right(PairAction::CreateInvite)
+        );
+        let (left_answer, right_answer) = tokio::join!(
+            from_left(PairAction::JoinInvite {
+                invite: extract_prompt(&second, "invite")
+            }),
+            from_right(PairAction::JoinInvite {
+                invite: extract_prompt(&first, "invite")
+            })
+        );
+        for (node, peer, other) in [
+            (&left, right.ip, right_answer),
+            (&right, left.ip, left_answer),
+        ] {
+            let rejected = node
+                .handle
+                .execute(Command::Pair {
+                    peer,
+                    action: PairAction::SubmitReply {
+                        reply: extract_prompt(&other, "reply"),
+                    },
+                })
+                .await;
+            let error = rejected.error.unwrap().ui();
+            assert!(error.detail.unwrap().contains("仅由一方重新邀请"));
+            assert_eq!(status_of(node).await.peers[0].state, SessionState::Pairing);
+            assert!(node
+                .handle
+                .execute(Command::CancelPairing { peer })
+                .await
+                .error
+                .is_none());
+        }
+        manual_pair(&left, &right).await;
+        left.handle.shutdown().await;
+        right.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn embedded_crossed_invites_switch_without_cancelling() {
+        let creator = loopback_node("10.77.0.1", "10.77.0.2");
+        let joiner = loopback_node("10.77.0.2", "10.77.0.1");
         let create = Command::Pair {
             peer: joiner.ip,
             action: PairAction::CreateInvite,
@@ -5286,36 +5437,45 @@ level = "debug"
         );
         let invite = extract_prompt(&first, "invite");
         assert!(creator.handle.execute(create).await.error.is_some());
-        let crossed = creator
-            .handle
-            .execute(Command::Pair {
-                peer: joiner.ip,
-                action: PairAction::JoinInvite {
-                    invite: extract_prompt(&other, "invite"),
-                },
-            })
-            .await;
-        assert!(crossed.error.is_some());
-        assert!(joiner
-            .handle
-            .execute(Command::CancelPairing { peer: creator.ip })
+        let superseded = extract_prompt(&other, "invite");
+        let (_, late_reply) = LoopbackBackend
+            .join(&superseded, joiner.ip, creator.ip)
             .await
-            .error
-            .is_none());
-        let joined = joiner
+            .unwrap();
+        let join = Command::Pair {
+            peer: creator.ip,
+            action: PairAction::JoinInvite { invite },
+        };
+        let joined = joiner.handle.execute(join.clone()).await;
+        assert!(joined.error.is_none(), "{:?}", joined.error);
+        assert!(joiner.handle.execute(join).await.error.is_some());
+        assert!(joiner
             .handle
             .execute(Command::Pair {
                 peer: creator.ip,
-                action: PairAction::JoinInvite { invite },
+                action: PairAction::SubmitReply { reply: late_reply },
             })
-            .await;
+            .await
+            .error
+            .is_some());
         let submit = Command::Pair {
             peer: joiner.ip,
             action: PairAction::SubmitReply {
                 reply: extract_prompt(&joined, "reply"),
             },
         };
-        assert!(creator.handle.execute(submit.clone()).await.error.is_none());
+        let submitted = creator.handle.execute(submit.clone()).await;
+        assert!(submitted.error.is_none());
+        assert!(extract_prompt(&submitted, "code") == extract_prompt(&joined, "code"));
+        assert!(creator
+            .handle
+            .execute(Command::Pair {
+                peer: joiner.ip,
+                action: PairAction::JoinInvite { invite: superseded },
+            })
+            .await
+            .error
+            .is_some());
         assert!(creator.handle.execute(submit.clone()).await.error.is_some());
         let confirm = |peer| Command::Pair {
             peer,
@@ -7234,6 +7394,7 @@ level = "debug"
                 match (want, prompt) {
                     ("invite", PairingPrompt::Invite { text, .. }) => return text.clone(),
                     ("reply", PairingPrompt::Reply { text, .. }) => return text.clone(),
+                    ("code", PairingPrompt::ComparisonCode { code, .. }) => return code.clone(),
                     _ => {}
                 }
             }
