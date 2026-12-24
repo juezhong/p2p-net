@@ -50,6 +50,38 @@ impl Redaction {
     pub fn pairing_text(&self, _text: &str) -> &'static str {
         REDACTED
     }
+
+    pub fn log_text(&self, text: &str) -> String {
+        let mut output = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let lower = line.to_ascii_lowercase();
+            let sensitive = [
+                "p2pjoin1:",
+                "p2pack1:",
+                "p2pnet1:",
+                "nonce",
+                "recovery",
+                "secret",
+                "private_key",
+                "invite=",
+                "reply=",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+                || line
+                    .split(|ch: char| !ch.is_ascii_hexdigit())
+                    .any(|run| run.len() >= 32);
+            if sensitive {
+                output.push_str(REDACTED);
+                if line.ends_with('\n') {
+                    output.push('\n');
+                }
+            } else {
+                output.push_str(&self.text(line).to_string());
+            }
+        }
+        output
+    }
 }
 
 /// A redacted view over free-form log text.

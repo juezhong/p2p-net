@@ -109,6 +109,17 @@ impl EnginePhase {
     }
 }
 
+pub(crate) fn serialize_counter<S: serde::Serializer>(
+    value: &u64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if *value >= 1 << 53 {
+        serializer.collect_str(value)
+    } else {
+        serializer.serialize_u64(*value)
+    }
+}
+
 /// Compact engine status shown by the running panel and diagnostics. Built from
 /// [`EngineSnapshot::status`] so the frontend never names a `net-core` runtime
 /// type it cannot serialize.
@@ -123,10 +134,13 @@ pub struct EngineStatusSummary {
     /// Connected peers whose address-book write failed.
     pub unpersisted_peers: usize,
     /// Data-plane drop counters (diagnostics).
+    #[serde(serialize_with = "serialize_counter")]
     pub drop_unknown_address: u64,
     /// Packets to configured peers with no session.
+    #[serde(serialize_with = "serialize_counter")]
     pub drop_peer_offline: u64,
     /// Malformed packets.
+    #[serde(serialize_with = "serialize_counter")]
     pub drop_invalid: u64,
     /// Peer rows with per-row state, statistics and allowed actions.
     pub peers: Vec<PeerRow>,
@@ -1008,6 +1022,24 @@ mod tests {
             close_action(EnginePhase::NeedsAdmin, true),
             CloseAction::ConfirmDiscardWizard
         );
+    }
+
+    #[test]
+    fn diagnostic_counters_preserve_large_integers_and_saturate_drops() {
+        let mut data = snapshot(1, u64::MAX);
+        data.status.drop_invalid = u64::MAX;
+        let stats = &mut data.status.peers[0].stats;
+        stats.drop_queue_full = u64::MAX;
+        stats.drop_invalid = 1;
+        stats.sent_packets = u64::MAX;
+        stats.received_packets = (1 << 53) + 1;
+        let summary = EngineStatusSummary::from(&data);
+        let json = serde_json::to_value(summary).unwrap();
+        assert_eq!(json["drop_invalid"], "18446744073709551615");
+        let row = &json["peers"][0];
+        assert_eq!(row["drop_total"], "18446744073709551615");
+        assert_eq!(row["sent_packets"], "18446744073709551615");
+        assert_eq!(row["received_packets"], "9007199254740993");
     }
 
     #[test]

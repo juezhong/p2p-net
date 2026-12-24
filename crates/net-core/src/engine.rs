@@ -359,20 +359,29 @@ async fn ingress_loop(mut source: Box<dyn PacketSource>, shared: Arc<DataPlaneSh
     }
 }
 
+fn increment_drop(counter: &AtomicU64) {
+    let current = counter.load(Ordering::Relaxed);
+    counter.store(current.saturating_add(1), Ordering::Relaxed);
+}
+
+fn add_count(counter: &mut u64, amount: u64) {
+    *counter = counter.saturating_add(amount);
+}
+
 fn route_ingress(shared: &DataPlaneShared, packet: Bytes) {
     let header = match parse_ipv4(&packet) {
         Ok(header) => header,
         Err(_) => {
             // SPEC §5.3: malformed packets are a counted drop. They have no
             // destination, so the counter is data-plane-wide.
-            shared.drop_invalid.fetch_add(1, Ordering::Relaxed);
+            increment_drop(&shared.drop_invalid);
             return;
         }
     };
     let destination = match VirtualIp::new(header.destination) {
         Ok(destination) => destination,
         Err(_) => {
-            shared.drop_unknown_address.fetch_add(1, Ordering::Relaxed);
+            increment_drop(&shared.drop_unknown_address);
             return;
         }
     };
@@ -381,15 +390,15 @@ fn route_ingress(shared: &DataPlaneShared, packet: Bytes) {
     let Some(runtime) = peers.get(&destination) else {
         drop(peers);
         if lock(&shared.known_addresses).contains(&destination) {
-            shared.drop_peer_offline.fetch_add(1, Ordering::Relaxed);
+            increment_drop(&shared.drop_peer_offline);
         } else {
-            shared.drop_unknown_address.fetch_add(1, Ordering::Relaxed);
+            increment_drop(&shared.drop_unknown_address);
         }
         return;
     };
     if !runtime.alive.load(Ordering::Acquire) {
         drop(peers);
-        shared.drop_peer_offline.fetch_add(1, Ordering::Relaxed);
+        increment_drop(&shared.drop_peer_offline);
         return;
     }
 
@@ -409,12 +418,12 @@ fn route_ingress(shared: &DataPlaneShared, packet: Bytes) {
     match gate {
         Some(true) => {
             let dropped = runtime.queue.clear_count() as u64 + 1;
-            lock(&runtime.stats).drop_reconnecting += dropped;
+            add_count(&mut lock(&runtime.stats).drop_reconnecting, dropped);
             return;
         }
         Some(false) => {
             if runtime.queue.push(packet) {
-                lock(&runtime.stats).drop_queue_full += 1;
+                add_count(&mut lock(&runtime.stats).drop_queue_full, 1);
             }
             runtime.signal.notify_one();
             return;
@@ -429,7 +438,7 @@ fn route_ingress(shared: &DataPlaneShared, packet: Bytes) {
     if packet.len() > usize::from(effective) {
         {
             let mut stats = lock(&runtime.stats);
-            stats.drop_too_large += 1;
+            add_count(&mut stats.drop_too_large, 1);
             stats.effective_mtu = effective;
         }
         reply_icmp_frag_needed(shared, &packet, &header, effective);
@@ -437,7 +446,7 @@ fn route_ingress(shared: &DataPlaneShared, packet: Bytes) {
     }
 
     if runtime.queue.push(packet) {
-        lock(&runtime.stats).drop_queue_full += 1;
+        add_count(&mut lock(&runtime.stats).drop_queue_full, 1);
     }
     runtime.signal.notify_one();
 }
@@ -646,13 +655,13 @@ fn drain_send_queue(link: &dyn PacketLink, context: &PeerContext) {
         match link.try_send(packet) {
             Ok(()) => {
                 let mut stats = lock(&context.stats);
-                stats.sent_packets += 1;
-                stats.sent_bytes += len as u64;
+                add_count(&mut stats.sent_packets, 1);
+                add_count(&mut stats.sent_bytes, len as u64);
             }
-            Err(SendError::TooLarge) => lock(&context.stats).drop_too_large += 1,
-            Err(SendError::Full) => lock(&context.stats).drop_queue_full += 1,
+            Err(SendError::TooLarge) => add_count(&mut lock(&context.stats).drop_too_large, 1),
+            Err(SendError::Full) => add_count(&mut lock(&context.stats).drop_queue_full, 1),
             Err(SendError::Closed | SendError::Unsupported) => {
-                lock(&context.stats).drop_reconnecting += 1;
+                add_count(&mut lock(&context.stats).drop_reconnecting, 1);
             }
         }
     }
@@ -669,20 +678,20 @@ async fn handle_received(
         context.max_packet_size.load(Ordering::Relaxed),
     );
     if packet.len() > usize::from(effective) {
-        lock(&context.stats).drop_too_large += 1;
+        add_count(&mut lock(&context.stats).drop_too_large, 1);
         return true;
     }
     if parse_ipv4(&packet).is_err() {
         // SPEC §5.3: malformed packets received from a peer are counted.
-        lock(&context.stats).drop_invalid += 1;
+        add_count(&mut lock(&context.stats).drop_invalid, 1);
         return true;
     }
 
     match context.sink.write_packet(&packet).await {
         Ok(()) => {
             let mut stats = lock(&context.stats);
-            stats.received_packets += 1;
-            stats.received_bytes += packet.len() as u64;
+            add_count(&mut stats.received_packets, 1);
+            add_count(&mut stats.received_bytes, packet.len() as u64);
             true
         }
         Err(err) => {
@@ -835,7 +844,7 @@ fn apply_state(
             }
             if expired {
                 let dropped = context.queue.clear_count() as u64;
-                stats.drop_reconnecting += dropped;
+                add_count(&mut stats.drop_reconnecting, dropped);
             }
         }
         _ => {
@@ -905,7 +914,7 @@ fn expire_reconnect_buffer(context: &PeerContext) {
     if expired {
         let dropped = context.queue.clear_count() as u64;
         if dropped > 0 {
-            lock(&context.stats).drop_reconnecting += dropped;
+            add_count(&mut lock(&context.stats).drop_reconnecting, dropped);
         }
     }
 }
@@ -1937,6 +1946,50 @@ mod tests {
             !saw_peer_left,
             "window exhaustion must not fabricate a PeerLeft"
         );
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn repeated_peer_cancellation_releases_link_receivers() {
+        let peer = vip(PEER);
+        let io = MockIo::new();
+        let (plane, _events) = plane(&config(LOCAL, 1160, &[PEER]), &io);
+        for _ in 0..64 {
+            let (link, remote, _local_control, _remote_control) = MockLink::pair(1160);
+            plane.add_peer(peer, Box::new(link));
+            plane.remove_peer(peer);
+            assert!(plane.stats(peer).is_none());
+            yield_until(|| matches!(remote.try_send(Bytes::new()), Err(SendError::Closed))).await;
+        }
+        plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn packet_counters_saturate_without_stopping_delivery() {
+        let peer = vip(PEER);
+        let io = MockIo::new();
+        let (plane, _events) = plane(&config(LOCAL, 1160, &[PEER]), &io);
+        let (link, mut remote, _local_control, _remote_control) = MockLink::pair(1160);
+        plane.add_peer(peer, Box::new(link));
+        plane.inner.drop_invalid.store(u64::MAX, Ordering::Relaxed);
+        {
+            let peers = lock(&plane.inner.peers);
+            let mut stats = lock(&peers[&peer].stats);
+            stats.sent_packets = u64::MAX;
+            stats.received_bytes = u64::MAX - 1;
+        }
+        io.inject(Bytes::from_static(&[0; 10]));
+        io.inject(ipv4_packet(vip(LOCAL), peer, 30));
+        tokio::time::timeout(Duration::from_secs(2), remote.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(plane.drop_invalid(), u64::MAX);
+        remote.try_send(ipv4_packet(peer, vip(LOCAL), 30)).unwrap();
+        wait_written(&io, 1).await;
+        let stats = plane.stats(peer).unwrap();
+        assert_eq!(stats.sent_packets, u64::MAX);
+        assert_eq!(stats.received_bytes, u64::MAX);
         plane.shutdown().await;
     }
 

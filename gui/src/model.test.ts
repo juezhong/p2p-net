@@ -267,6 +267,15 @@ describe("diagnostics overlay", () => {
     });
     expect(model.diagnostics?.config_path).toContain("config.toml");
     expect(model.diagnostics?.reservations_present).toBe(true);
+    const current = engine({ phase: "running", instance_id: "new", event_seq: "18446744073709551615" });
+    model = applyEngineView(model, current);
+    expect(model.diagnostics?.engine.event_seq).toBe("18446744073709551615");
+    const late = model.diagnostics!;
+    model = applyEngineView(model, engine({ ...current, instance_id: "next", event_seq: "1" }));
+    model = setDiagnostics(model, { ...late, engine_log_tail: "previous run" });
+    expect(model.diagnostics?.engine_log_tail).toBeNull();
+    expect(model.diagnostics?.engine.event_seq).toBe("1");
+    expect(model.diagnostics?.engine.instance_id).toBe("next");
     model = toggleDiagnostics(model);
     expect(model.diagnosticsOpen).toBe(false);
   });
