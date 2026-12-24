@@ -6,6 +6,7 @@ import { preview } from 'vite';
 const { chromium } = createRequire(import.meta.url)('playwright-core');
 const creator = '10.77.0.5';
 const assigned = '10.77.0.1';
+const other = '10.77.0.3';
 const credential = 'p2pjoin1:AAAA';
 const receipt = 'p2pack1:AQUBMDEyMzQ1NjdBQkNERUZHSA';
 const stopped = {
@@ -97,7 +98,13 @@ async function desktop(context, config = null) {
     };
     window.deliver = (event, payload) => listeners.get(event)({ payload });
     window.copies = [];
+    window.clipboardReads = 0;
     Object.defineProperty(navigator, 'clipboard', { value: {
+      readText: async () => {
+        window.clipboardReads++;
+        if (window.clipboardInput === undefined) throw new DOMException('denied', 'NotAllowedError');
+        return window.clipboardInput;
+      },
       writeText: async text => { window.copies.push(text); },
     } });
   });
@@ -110,6 +117,121 @@ async function desktop(context, config = null) {
     requests: name => calls.filter(([command]) => command === name).map(([, args]) => args),
   };
 }
+
+test('运行中主控台分开提供邀请设备、粘贴连接和邀请管理，不主动读取剪贴板', async context => {
+  const app = await desktop(context, configured(creator));
+  await app.click('start-network');
+  await app.action('stop-network').waitFor();
+  for (const id of ['invite-device', 'paste-connection', 'manage-invites']) {
+    const button = app.action(id);
+    assert.equal(await button.count(), 1, id);
+    assert.ok(await button.isVisible(), id);
+    assert.ok(await button.isEnabled(), id);
+  }
+  assert.equal(await app.page.evaluate(() => window.clipboardReads), 0);
+  await app.click('invite-device');
+  await app.page.getByRole('textbox', { name: /IP|地址/ }).waitFor();
+  assert.ok((await app.field('requested-ip').getAttribute('placeholder')).startsWith(assigned + '（'));
+  assert.deepEqual(app.requests('reserve_member'), []);
+});
+
+test('在线选址从低位填空，跳过 .1 成员和 .2 预留，不受 .254 影响', async context => {
+  const peers = [assigned, '10.77.0.254'].map(ip => ({ ip, label: null }));
+  const app = await desktop(context, configured(creator, 'creator', peers));
+  const reserved = '10.77.0.2';
+  app.handlers.start_network = () => running(peers.map(peer => member(peer.ip)), [{
+    assigned: reserved, inviter: creator, state: 'offered', session: 'idle', epoch: '1',
+    owner: true, persisted: true, pending_broadcast: false,
+  }]);
+  await app.click('start-network');
+  await app.click('invite-device');
+  const address = app.field('requested-ip');
+  assert.ok((await address.getAttribute('placeholder')).startsWith('10.77.0.3（'));
+  for (const ip of [creator, assigned, reserved, '10.77.0.254']) {
+    await address.fill(ip);
+    assert.ok(await app.action('reserve-new').isDisabled(), ip);
+  }
+  await address.fill('');
+  assert.ok(await app.action('reserve-new').isEnabled());
+  assert.deepEqual(app.requests('reserve_member'), []);
+});
+
+test('邀请管理只列本机邀请，设备页不把地址预留当作成员', async context => {
+  const app = await desktop(context, configured(creator, 'creator', [{ ip: other, label: '笔记本' }]));
+  const own = { assigned, inviter: creator, state: 'offered', session: 'idle', epoch: '1',
+    owner: true, persisted: true, pending_broadcast: false };
+  const remote = { ...own, assigned: '10.77.0.4', inviter: other, owner: false };
+  app.handlers.start_network = () => running([member(other)], [own, remote]);
+  await app.click('start-network');
+  await app.action('stop-network').waitFor();
+  await app.page.locator(`[data-peer-row="${other}"]`).waitFor();
+  assert.equal(await app.page.locator('[data-peer-row]').count(), 1);
+  await app.click('manage-invites');
+  await app.action('select-reservation').getByText(assigned, { exact: true }).waitFor();
+  assert.ok(!(await app.page.locator('body').innerText()).includes(remote.assigned));
+  assert.deepEqual(app.requests('reserve_member'), []);
+});
+
+test('质量只在已连接行展示，缺样与重连不沿用旧值，样本过期回到暂无数据', async context => {
+  const app = await desktop(context, configured(creator, 'creator', [
+    { ip: assigned, label: '电脑' }, { ip: other, label: '笔记本' },
+  ]));
+  let view = running([
+    { ...member(assigned, 'connected'), rtt_ms: null }, member(other),
+  ]);
+  app.handlers.start_network = app.handlers.refresh_engine_status = () => view;
+  await app.click('start-network');
+  await app.action('stop-network').waitFor();
+  const row = ip => app.page.locator(`[data-peer-row="${ip}"]`);
+  assert.match(await row(assigned).innerText(), /暂无数据/);
+  assert.doesNotMatch(await row(assigned).innerText(), /差/);
+  assert.doesNotMatch(await row(other).innerText(), /好|一般|差|暂无数据/);
+  const sample = async (peer, rtt_ms, generation, seq) => {
+    view = { ...view, event_seq: seq };
+    await app.deliver('engine-event', { instance_id: view.instance_id, seq,
+      event: { LinkStats: { peer, stats: { generation, rtt_ms } } } });
+  };
+  await sample(other, 380, 1, '2');
+  assert.doesNotMatch(await row(other).innerText(), /差/);
+  await sample(assigned, 380, 1, '3');
+  await row(assigned).getByText('差', { exact: true }).waitFor();
+  await sample(assigned, null, 1, '4');
+  await row(assigned).getByText('暂无数据').waitFor();
+  await sample(assigned, 130, 1, '5');
+  await row(assigned).getByText('一般', { exact: true }).waitFor();
+  view = running([member(assigned, 'reconnecting'), member(other)], [], '6');
+  await app.deliver('engine-changed', view);
+  assert.doesNotMatch(await row(assigned).innerText(), /好|一般|差|暂无数据/);
+  view = running([member(assigned, 'connected'), member(other)], [], '7');
+  await app.deliver('engine-changed', view);
+  await row(assigned).getByText('暂无数据').waitFor();
+  await sample(assigned, 12, 2, '8');
+  await row(assigned).getByText('好', { exact: true }).waitFor();
+  await row(assigned).getByText('暂无数据').waitFor({ timeout: 5000 });
+  assert.doesNotMatch(await row(assigned).innerText(), /好|一般|差/);
+});
+
+test('加入后主控台不保留全局回执，设置可复制原回执，重载后不可恢复', async context => {
+  const guest = await desktop(context);
+  await guest.click('role-join');
+  await guest.field('credential').fill(credential);
+  await guest.click('complete-join');
+  await guest.click('copy-join-receipt');
+  await guest.click('finish-receipt');
+  await guest.action('start-network').waitFor();
+  assert.doesNotMatch(await guest.page.locator('body').innerText(), /回执/);
+  assert.ok(!(await guest.page.locator('body').textContent()).includes(receipt));
+  await guest.click('open-edit');
+  await guest.page.getByText('我的加入回执', { exact: true }).click();
+  const copy = guest.page.getByRole('button', { name: /复制.*回执/ });
+  await copy.click();
+  assert.deepEqual(await guest.page.evaluate(() => window.copies), [receipt, receipt]);
+  assert.deepEqual(guest.requests('reserve_member'), []);
+  await guest.page.reload();
+  await guest.click('open-edit');
+  assert.equal(await guest.action('copy-join-receipt').count(), 0);
+  assert.ok(!(await guest.page.locator('body').textContent()).includes(receipt));
+});
 
 test('首次创建默认 .1，保存后不自动启动，取消授权保留配置', async context => {
   const app = await desktop(context);
@@ -124,7 +246,7 @@ test('首次创建默认 .1，保存后不自动启动，取消授权保留配�
   await app.click('dismiss-engine-notice');
   await app.action('start-network').waitFor();
   await app.page.reload();
-  await app.page.getByText(assigned, { exact: true }).waitFor();
+  assert.ok((await app.page.locator('.local-device').innerText()).includes(assigned));
   assert.deepEqual(app.requests('reserve_member'), []);
 });
 
@@ -170,9 +292,8 @@ async function inviteOne(context) {
   await app.click('complete-create');
   await app.page.getByText(`本机地址：${creator}`).waitFor();
   await app.click('finish-receipt');
-  await app.click('open-edit');
-  await app.click('invitation-manager');
-  await app.click('select-new-reservation');
+  await app.click('invite-device');
+  assert.ok((await app.field('requested-ip').getAttribute('placeholder')).startsWith(assigned + '（'));
   await app.field('requested-ip').fill(creator);
   assert.ok(await app.action('reserve-new').isDisabled());
   await app.field('requested-ip').fill(assigned);
@@ -184,14 +305,34 @@ async function inviteOne(context) {
 }
 
 async function reopen(app) {
-  await app.click('open-edit');
-  await app.click('invitation-manager');
+  await app.click('manage-invites');
   await app.click('select-reservation');
+}
+
+async function reviewOnce(app) {
+  assert.deepEqual(app.requests('review_member_receipt'), []);
+  assert.deepEqual(app.requests('ack_member_receipt'), []);
+  await app.page.getByRole('button', { name: '核对回执', exact: true }).click();
+  await app.page.getByText('现在发连接邀请吗？').waitFor();
+  const expected = [{ receipt, reservation: assigned }];
+  assert.deepEqual(app.requests('review_member_receipt'), expected);
+  assert.deepEqual(app.requests('ack_member_receipt'), expected);
+  assert.deepEqual(app.requests('create_member_invite'), []);
+}
+
+async function inputAboveOutput(app, field, output) {
+  const input = app.field(field);
+  const result = app.page.getByTestId(output);
+  await result.waitFor();
+  const upper = await input.boundingBox();
+  const lower = await result.boundingBox();
+  assert.ok(upper && lower && upper.y + upper.height <= lower.y, `${field} 应位于 ${output} 上方`);
+  assert.ok(await app.action('copy-output').isVisible());
 }
 
 test('.5 创建冲突改选 .1，加入复制、核对返回和稍后重开，接收一次后再开', async context => {
   const app = await inviteOne(context);
-  await app.click('credential-sent');
+  await inputAboveOutput(app, 'receipt-input', 'one-time-join-credential');
   const guest = await desktop(context);
   await guest.click('role-join');
   await guest.field('credential').fill(receipt);
@@ -205,23 +346,25 @@ test('.5 创建冲突改选 .1，加入复制、核对返回和稍后重开，�
   await guest.page.locator('[data-notice]').waitFor({ state: 'detached', timeout: 5000 });
   await guest.click('copy-join-receipt');
   await guest.click('finish-receipt');
+  await guest.click('open-edit');
+  await guest.page.getByText('我的加入回执', { exact: true }).click();
   await guest.click('copy-join-receipt');
   const copies = await guest.page.evaluate(() => window.copies);
   assert.deepEqual(copies, [receipt, receipt, receipt]);
   assert.deepEqual(app.requests('review_member_receipt'), []);
   await app.field('receipt-input').fill(credential);
   assert.ok(await app.action('review-receipt').isDisabled());
-  await app.field('receipt-input').fill(copies[0]);
+  await app.page.evaluate(text => { window.clipboardInput = text; }, copies[0]);
+  await app.click('paste-text');
+  assert.equal(await app.field('receipt-input').inputValue(), receipt);
   await app.click('invitation-manager');
   await app.action('select-reservation').getByText(/待核对/).waitFor();
   await app.click('select-reservation');
-  await app.page.getByText(receipt, { exact: true }).waitFor();
+  assert.equal(await app.field('receipt-input').inputValue(), receipt);
   await app.click('finish-add-member');
   await reopen(app);
-  await app.page.getByText(receipt, { exact: true }).waitFor();
-  assert.deepEqual(app.requests('ack_member_receipt'), []);
-  await app.click('accept-receipt');
-  await app.page.getByText('现在发连接邀请吗？').waitFor();
+  assert.equal(await app.field('receipt-input').inputValue(), receipt);
+  await reviewOnce(app);
   await app.click('invitation-manager');
   await app.action('select-reservation').getByText(/已接收/).waitFor();
   await app.click('select-reservation');
@@ -252,12 +395,9 @@ test('在线接收后立即发一次邀请，首次成员交换应答、连接�
     return { view: running([], reservations, '3'), error: null };
   };
   await app.field('exchange').fill(receipt);
-  await app.click('accept-receipt');
-  await app.page.getByText('现在发连接邀请吗？').waitFor();
-  assert.deepEqual(app.requests('create_member_invite'), []);
+  await reviewOnce(app);
   await app.click('create-connection-invite');
   await sendPrompt(app, assigned, '4');
-  await app.field('reply-input').waitFor();
   assert.deepEqual(app.requests('ack_member_receipt'), [{ receipt, reservation: assigned }]);
   assert.deepEqual(app.requests('create_member_invite'), [{ peer: assigned }]);
   const guest = await desktop(context, configured(assigned, 'joiner'));
@@ -268,16 +408,23 @@ test('在线接收后立即发一次邀请，首次成员交换应答、连接�
     return { view: running([], [], '2'), error: null };
   };
   await guest.click('start-network');
-  await guest.click('add-member');
-  await guest.field('exchange').fill(await app.page.evaluate(() => window.copies.at(-1)));
-  await guest.click('generate-reply');
+  await guest.click('paste-connection');
+  const invite = await app.page.evaluate(() => window.copies.at(-1));
+  await guest.page.evaluate(text => { window.clipboardInput = text; }, invite);
+  assert.equal(await guest.page.evaluate(() => window.clipboardReads), 0);
+  await guest.click('paste-text');
+  assert.equal(await guest.field('exchange').inputValue(), invite);
+  assert.deepEqual(guest.requests('join_member_invite'), []);
+  await guest.page.getByRole('button', { name: '接受对方邀请', exact: true }).click();
+  await inputAboveOutput(guest, 'exchange', 'one-time-reply');
+  assert.deepEqual(guest.requests('join_member_invite'), [{ invite }]);
+  assert.deepEqual(await guest.page.evaluate(() => window.copies), []);
   await guest.click('copy-output');
-  await guest.click('reply-sent');
-  await guest.page.getByRole('heading', { name: '等待对方确认…' }).waitFor();
-  await app.field('reply-input').fill(await guest.page.evaluate(() => window.copies[0]));
+  await app.field('exchange').fill(await guest.page.evaluate(() => window.copies[0]));
+  assert.deepEqual(app.requests('submit_member_reply'), []);
   app.handlers.submit_member_reply = () => ({ view: running([], reservations, '5'), error: null });
   await app.click('submit-reply');
-  await app.page.getByRole('heading', { name: '等待对方确认…' }).waitFor();
+  await app.page.getByText('应答已提交，正在等待连接。').waitFor();
   assert.deepEqual(app.requests('submit_member_reply'), [{ peer: assigned, reply }]);
   for (const [client, peer, seq] of [[app, assigned, '6'], [guest, creator, '3']]) {
     const view = running([member(peer, 'connected')], [], seq);
@@ -298,7 +445,6 @@ test('在线接收后立即发一次邀请，首次成员交换应答、连接�
   assert.equal(app.requests('confirm_close').length, 1);
 });
 
-const other = '10.77.0.3';
 for (const command of ['reserve_member', 'join_member_invite']) {
   test(`${command} 未返回时可停止，迟到结果不重开向导`, async context => {
     const app = await desktop(context, configured(creator));
@@ -360,8 +506,8 @@ function envelope(ip, kind) {
 async function sendPrompt(app, peer, seq) {
   await app.deliver('engine-event', { instance_id: 'a'.repeat(32), seq,
     event: { PairingPrompt: { peer, kind: 'invite', text: envelope(creator, 'INV') } } });
+  await inputAboveOutput(app, 'exchange', 'one-time-invite');
   await app.click('copy-output');
-  await app.click('invite-sent');
 }
 
 test('已有成员生成邀请未返回仍能取消，另一成员继续等待，原址重试并纠正误贴', async context => {
@@ -378,13 +524,17 @@ test('已有成员生成邀请未返回仍能取消，另一成员继续等待�
   await app.row(assigned).getByText('连接', { exact: true }).click();
   await sendPrompt(app, assigned, '5');
   app.pending.resolve({ view: pairing, error: { code: 'old', message_zh: '过期错误' } });
-  await app.field('reply-input').fill(envelope(other, 'REP'));
+  await app.click('paste-text');
+  await app.page.getByText(/未读取到剪贴板文本/).waitFor();
+  assert.equal(await app.page.getByTestId('one-time-invite').innerText(), envelope(creator, 'INV'));
+  assert.deepEqual(app.requests('submit_member_reply'), []);
+  await app.field('exchange').fill(envelope(other, 'REP'));
   assert.ok(await app.action('submit-reply').isDisabled());
   const reply = envelope(assigned, 'REP');
-  await app.field('reply-input').fill(reply);
+  await app.field('exchange').fill(reply);
   app.handlers.submit_member_reply = () => ({ view: pairing, error: null });
   await app.click('submit-reply');
-  await app.page.getByRole('heading', { name: '等待对方确认…' }).waitFor();
+  await app.page.getByText('应答已提交，正在等待连接。').waitFor();
   const connected = running([member(assigned, 'connected'), waitingPeer], [], '6');
   app.handlers.refresh_engine_status = () => connected;
   await app.deliver('engine-event', { instance_id: connected.instance_id, seq: '6',
