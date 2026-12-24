@@ -140,6 +140,7 @@ pub(crate) trait PairingBackend: Send + Sync {
         peer: VirtualIp,
         self_ip: VirtualIp,
         roster: Vec<VirtualIp>,
+        origin: PairingOrigin,
     ) -> Result<(Box<dyn PairingFlow>, String), NetError>;
 
     /// Joiner side.
@@ -161,8 +162,9 @@ impl PairingBackend for SdkPairingBackend {
         peer: VirtualIp,
         self_ip: VirtualIp,
         roster: Vec<VirtualIp>,
+        origin: PairingOrigin,
     ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
-        let (pairing, text) = Pairing::create_with_roster(peer, self_ip, roster).await?;
+        let (pairing, text) = Pairing::create_for_origin(peer, self_ip, roster, origin).await?;
         Ok((Box::new(pairing), text))
     }
 
@@ -2743,7 +2745,9 @@ impl Actor {
             let result = match (kind, invite, roster) {
                 // Ticket 034: the creator's INVITE carries the address book
                 // only; it never recommends a configuration address.
-                (PromptKind::Invite, _, roster) => backend.create(peer, self_ip, roster).await,
+                (PromptKind::Invite, _, roster) => {
+                    backend.create(peer, self_ip, roster, origin).await
+                }
                 (PromptKind::Reply, Some(invite), _) => backend.join(&invite, peer, self_ip).await,
                 (PromptKind::Reply, None, _) => {
                     Err(NetError::Internal("missing invite text".to_string()))
@@ -7039,6 +7043,7 @@ level = "debug"
             peer: VirtualIp,
             self_ip: VirtualIp,
             roster: Vec<VirtualIp>,
+            _origin: PairingOrigin,
         ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
             let token = format!("mock-invite:{self_ip}:{peer}");
             let text = encode_invite_roster(&token, self_ip, &roster);
@@ -8384,6 +8389,7 @@ level = "debug"
                 _peer: VirtualIp,
                 _self_ip: VirtualIp,
                 _roster: Vec<VirtualIp>,
+                _origin: PairingOrigin,
             ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
                 Err(NetError::Internal("sdk create failed".to_string()))
             }
