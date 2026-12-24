@@ -423,6 +423,129 @@ async fn a_retryable_reply_error_does_not_confirm_or_hide_the_error() {
 }
 
 #[tokio::test]
+async fn crossed_gui_auto_confirm_accepts_one_reply_while_both_connect() {
+    gui_exchange(ip("10.77.0.1"), ip("10.77.0.2"), Exchange::BothAccept).await;
+}
+
+#[tokio::test]
+async fn crossed_gui_auto_confirm_allows_either_peer_to_answer_alone() {
+    let lower = ip("10.77.0.1");
+    let higher = ip("10.77.0.2");
+    gui_exchange(lower, higher, Exchange::OneAccepts).await;
+    gui_exchange(higher, lower, Exchange::OneAccepts).await;
+}
+
+#[tokio::test]
+async fn ordinary_gui_auto_confirm_connects_without_an_extra_action() {
+    gui_exchange(ip("10.77.0.1"), ip("10.77.0.2"), Exchange::Ordinary).await;
+}
+
+enum Exchange {
+    Ordinary,
+    OneAccepts,
+    BothAccept,
+}
+
+async fn gui_exchange(inviter: VirtualIp, joiner: VirtualIp, exchange: Exchange) {
+    use net_core::actor::ActorHandle;
+    use net_core::config::{NetworkConfig, PeerConfig};
+    use net_core::domain::{Event, PairingPrompt};
+    use tokio::sync::broadcast::Receiver;
+
+    struct LocalActor(ActorHandle);
+
+    #[async_trait]
+    impl PairingBackend for LocalActor {
+        async fn request(&self, command: Command) -> Result<CommandResult, UiError> {
+            let outcome = self.0.execute(command).await;
+            Ok(CommandResult {
+                error: outcome.error.map(|error| error.ui()),
+                ..ok_result()
+            })
+        }
+    }
+
+    let node = |local, remote| {
+        let handle = ActorHandle::spawn_embedded_loopback(NetworkConfig {
+            name: "gui-pairing".into(),
+            virtual_ip: local,
+            prefix_len: 24,
+            mtu: 1160,
+            tun_name: "p2ptest0".into(),
+            peers: vec![PeerConfig {
+                virtual_ip: remote,
+                label: None,
+            }],
+        });
+        let service = PairingService::new(Arc::new(LocalActor(handle.clone())));
+        (service, handle.subscribe(), handle)
+    };
+    async fn text(events: &mut Receiver<Event>) -> String {
+        loop {
+            if let Event::PairingPrompt(
+                PairingPrompt::Invite { text, .. } | PairingPrompt::Reply { text, .. },
+            ) = events.recv().await.unwrap()
+            {
+                return text;
+            }
+        }
+    }
+    async fn state(events: &mut Receiver<Event>, expected: SessionState) {
+        loop {
+            if let Event::PeerState { state, .. } = events.recv().await.unwrap() {
+                assert_ne!(state, SessionState::Failed);
+                if state == expected {
+                    return;
+                }
+            }
+        }
+    }
+    let (left, mut left_events, left_handle) = node(inviter, joiner);
+    let (right, mut right_events, right_handle) = node(joiner, inviter);
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        assert!(left.create_invite(joiner).await.unwrap().error.is_none());
+        let first = text(&mut left_events).await;
+        if !matches!(exchange, Exchange::Ordinary) {
+            assert!(right.create_invite(inviter).await.unwrap().error.is_none());
+            let second = text(&mut right_events).await;
+            if matches!(exchange, Exchange::BothAccept) {
+                let (joined_left, joined_right) = tokio::join!(
+                    left.join_invite(&second, inviter),
+                    right.join_invite(&first, joiner)
+                );
+                assert!(joined_left.unwrap().error.is_none());
+                assert!(joined_right.unwrap().error.is_none());
+                let left_reply = text(&mut left_events).await;
+                state(&mut left_events, SessionState::Connecting).await;
+                let rejected = right.submit_reply(inviter, &left_reply).await.unwrap();
+                assert_eq!(rejected.error.unwrap().code, "pairing.not_ready");
+                let wrong = left.submit_reply(joiner, &left_reply).await.unwrap();
+                assert!(wrong.error.is_some());
+            }
+        }
+        if !matches!(exchange, Exchange::BothAccept) {
+            assert!(right
+                .join_invite(&first, joiner)
+                .await
+                .unwrap()
+                .error
+                .is_none());
+        }
+        let right_reply = text(&mut right_events).await;
+        state(&mut right_events, SessionState::Connecting).await;
+        let selected = left.submit_reply(joiner, &right_reply).await.unwrap();
+        assert!(selected.error.is_none(), "{:?}", selected.error);
+        state(&mut left_events, SessionState::Connecting).await;
+        state(&mut left_events, SessionState::Connected).await;
+        state(&mut right_events, SessionState::Connected).await;
+    })
+    .await
+    .unwrap();
+    left_handle.shutdown().await;
+    right_handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn join_invite_sends_join_then_confirms() {
     let local = ip("10.77.0.2");
     let invite = encode_invite_roster("sdk", ip("10.77.0.1"), &[ip("10.77.0.1"), local]);
