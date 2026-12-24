@@ -79,7 +79,7 @@ impl NetworkStore {
         let id = random_id()?;
         let network = NetworkIdentity {
             version: VERSION,
-            name: format!("朋友网络-{}", &id[..6]),
+            name: format!("我的网络-{}", &id[..6]),
             id,
             creator_id: random_id()?,
             creator_device: "我的电脑".into(),
