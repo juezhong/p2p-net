@@ -33,7 +33,7 @@ pub mod ipc;
 pub mod link;
 pub mod log_limit;
 pub mod mock_link;
-pub mod network_migration;
+pub mod network_identity;
 pub mod packet;
 pub mod pairing;
 pub mod redact;
