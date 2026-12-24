@@ -253,6 +253,7 @@ export interface Action {
 }
 
 interface PausedExchange {
+  crossedReply: boolean;
   step: "invite" | "reply" | "await-confirmation";
   addMemberMethod: AddMemberMethod | null;
   connectionInput: string;
@@ -315,6 +316,7 @@ export interface Model {
   requestedIp: string;
   connectionInput: string;
   pendingJoin?: { peer: string; reply?: string };
+  crossedReply: boolean;
   paused: Record<string, PausedExchange>;
   manualPeer: string;
   /** Non-error notice (cancelled pairing, connected, lost text). */
@@ -359,6 +361,7 @@ export function initialModel(): Model {
     oneTimeJoinCredential: null,
     oneTimeInvite: null,
     oneTimeReply: null,
+    crossedReply: false,
     pairingPeer: null,
     lastDeliveredSeq: null,
     lostReason: null,
@@ -588,6 +591,7 @@ export function selectedReservation(model: Model): ReservationRow | null {
 function clearOneTime(model: Model): Model {
   return {
     ...model,
+    crossedReply: false,
     oneTimeJoinCredential: null,
     oneTimeInvite: null,
     oneTimeReply: null,
@@ -632,7 +636,7 @@ export function pauseExchange(model: Model): Model {
   const next = finishAddMember(model);
   if (pairingPeer && screen.kind === "add-member" && engineRunning(model) &&
       (screen.step === "invite" || screen.step === "reply" || screen.step === "await-confirmation")) {
-    next.paused = { ...next.paused, [pairingPeer]: { step: screen.step,
+    next.paused = { ...next.paused, [pairingPeer]: { step: screen.step, crossedReply: model.crossedReply,
       connectionInput, oneTimeInvite, oneTimeReply, addMemberMethod } };
   }
   return next;
@@ -873,13 +877,14 @@ export function inviteSent(model: Model): Model {
 }
 
 /** The joiner generated a one-time REPLY. */
-export function enterReply(model: Model, peer: string, reply: string | null): Model {
+export function enterReply(model: Model, peer: string, reply: string | null, crossedReply = false): Model {
   if (model.screen.kind !== "add-member") {
     return model;
   }
   return {
     ...model,
     screen: { kind: "add-member", step: "reply" },
+    crossedReply,
     addMemberMethod: "paste_invite",
     pairingPeer: peer,
     oneTimeInvite: null,
@@ -891,7 +896,7 @@ export function enterReply(model: Model, peer: string, reply: string | null): Mo
 
 /** The joiner sent the REPLY and waits without an application timeout. */
 export function replySent(model: Model): Model {
-  return { ...model, screen: { kind: "add-member", step: "await-confirmation" } };
+  return { ...model, crossedReply: false, oneTimeReply: null, screen: { kind: "add-member", step: "await-confirmation" } };
 }
 
 /** Open the advanced manual pairing escape hatch. */
@@ -1181,7 +1186,7 @@ export function applyEngineEvent(
       } else if (prompt.kind === "reply" && next.pendingJoin?.peer === prompt.peer && !next.pendingJoin.reply) {
         next.pendingJoin = { peer: prompt.peer, reply: prompt.text };
       } else if (prompt.kind === "reply" && next.screen.step === "reply" && !next.oneTimeReply) {
-        next = enterReply(next, prompt.peer, prompt.text);
+        next.oneTimeReply = prompt.text;
       }
       // `comparison_code` is auto-confirmed and never shown.
     }
@@ -1534,7 +1539,11 @@ export function connectionInputIssue(model: Model): string | null {
   if (!hint) return "请粘贴完整的连接邀请或应答。";
   if (hint.peer === model.snapshot?.config?.virtual_ip) return "这是本机的文本，请粘贴对方发来的文本。";
   if (model.pairingPeer && hint.peer !== model.pairingPeer) return `文本来自 ${hint.peer}，请粘贴 ${model.pairingPeer} 的文本。`;
-  if (model.paused[hint.peer] && model.paused[hint.peer].step !== "invite") return "已接受邀请或提交应答，请继续原连接。";
+  const saved = model.paused[hint.peer];
+  if (model.crossedReply || saved?.crossedReply) {
+    return hint.kind === "reply" ? null : "已接受对方邀请，请粘贴对方的连接应答。";
+  }
+  if (saved && saved.step !== "invite") return "已接受邀请或提交应答，请继续原连接。";
   if (hint.kind === "reply" && !waitingForReply(model, hint.peer)) return `找不到等待 ${hint.peer} 应答的连接。`;
   return null;
 }
@@ -1732,18 +1741,19 @@ function addMemberPrimary(model: Model): Action {
     }
     case "await-invite":
       return action("none", "正在生成连接邀请…", false, "请稍候");
+    case "reply":
     case "invite":
     case "await-reply":
     case "paste-invite": {
+      if (step === "reply" && !model.crossedReply) return action("none", "等待对方提交应答…", false, "无应用层超时；可取消");
       const hint = connectionHint(model.connectionInput);
-      const reply = hint ? hint.kind === "reply" : model.screen.kind === "add-member" && model.screen.step === "await-reply";
+      const reply = step === "reply" || (hint ? hint.kind === "reply" : step === "await-reply");
       const issue = connectionInputIssue(model);
       return action(reply ? "submit-reply" : "generate-reply",
         reply ? "提交应答并连接" : "接受对方邀请",
         !issue && engineRunning(model) && !model.busy,
         issue ?? (engineRunning(model) ? busyReason : "请先启动网络"));
     }
-    case "reply":
     case "await-confirmation":
       return action("none", "等待对方确认…", false, "无应用层超时；可取消");
     case "manual": {

@@ -566,11 +566,19 @@ function wizardHtml(): string {
   </section>`;
 }
 
+function pausedReplyPeer(): string | null {
+  if (model.screen.kind !== "add-member" || model.screen.step !== "paste-invite") return null;
+  const hint = connectionHint(model.connectionInput);
+  return hint?.kind === "reply" && model.paused[hint.peer]?.crossedReply ? hint.peer : null;
+}
+
 function currentOutput(): string | null {
   if (model.screen.kind !== "add-member") return null;
   switch (model.screen.step) {
     case "join-credential": return model.oneTimeJoinCredential;
     case "paste-invite": {
+      const peer = pausedReplyPeer();
+      if (peer) return model.paused[peer].oneTimeReply;
       const hint = connectionHint(model.connectionInput);
       return hint ? model.paused[hint.peer]?.oneTimeInvite ?? null : null;
     }
@@ -634,9 +642,17 @@ function exchangeField(locked = false): string {
 }
 
 function connectionOutput(step: string): string {
-  if (step === "reply") {
-    return model.oneTimeReply
-      ? oneTimeCard("我的连接应答", "连接应答", "one-time-reply", "请复制给对方，由对方提交应答。")
+  const pausedPeer = pausedReplyPeer();
+  if (step === "reply" || pausedPeer) {
+    const local = model.snapshot?.config?.virtual_ip;
+    const peer = pausedPeer ?? model.pairingPeer;
+    const guidance = (model.crossedReply || pausedPeer) && local && peer
+      ? Number(local.split(".")[3]) < Number(peer.split(".")[3])
+        ? "若双方都接受了邀请，请粘贴对方的应答，由本机提交。若仅本机接受，请把我的应答发给对方提交。"
+        : `请把我的应答发给 ${peer}。若双方都接受了邀请，由 ${peer} 提交。`
+      : "请复制给对方，由对方提交应答。";
+    return currentOutput()
+      ? oneTimeCard("我的连接应答", "连接应答", "one-time-reply", guidance)
       : `<p class="hint">正在等待连接应答文本…</p>`;
   }
   if (step === "await-invite") return `<p class="hint">正在生成连接邀请…</p>`;
@@ -734,7 +750,7 @@ function addMemberHtml(): string {
           ? "接受后可能替换与该设备的本次邀请，原邀请将失效。若对方已切换，请使用对方的有效应答。" : ""}` : "";
       return `<section class="card">
         <h1>连接${esc(model.pairingPeer ?? "设备")}</h1>
-        ${exchangeField(step === "reply" || step === "await-confirmation")}
+        ${exchangeField((step === "reply" && !model.crossedReply) || step === "await-confirmation")}
         <p role="status">${esc(preview)}</p>
         ${addMemberActions()}
         ${step === "paste-invite" ? Object.keys(model.paused).map(peer =>
@@ -1634,14 +1650,16 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       const hint = connectionHint(text);
       if (!hint || primaryAction(model).id !== id || !primaryAction(model).enabled) break;
       const { peer } = hint;
+      if (pausedReplyPeer() === peer) model = { ...resumeExchange(model, peer), connectionInput: text };
       const original = model.pairingPeer;
+      const crossed = id === "generate-reply" && waitingForReply(model, peer);
       model = { ...model, pairingPeer: peer, pendingJoin: id === "generate-reply" ? { peer } : undefined };
       await runPairing(() => id === "submit-reply" ? api.submitMemberReply(peer, text) : api.joinMemberInvite(text), () => {
         model = forgetExchange(model, peer);
         if (id === "submit-reply") {
           model = replySent({ ...model, connectionInput: "", oneTimeInvite: null });
         } else {
-          model = enterReply(model, peer, model.pendingJoin?.reply ?? null);
+          model = enterReply(model, peer, model.pendingJoin?.reply ?? null, crossed);
         }
       }, undefined, original);
       break;
@@ -1835,7 +1853,8 @@ function routeExchange(text: string): string {
 
 function updateExchange(value: string, target?: HTMLInputElement | HTMLTextAreaElement): void {
   if (model.busy || model.screen.kind !== "add-member") return;
-  if (["invite", "await-reply", "paste-invite"].includes(model.screen.step)) {
+  if (["invite", "await-reply", "paste-invite"].includes(model.screen.step) ||
+      (model.screen.step === "reply" && model.crossedReply)) {
     const receipt = !model.pairingPeer && value.trim().startsWith("p2pack1:");
     const issue = receipt ? routeExchange(value.trim()) : null;
     if (receipt && !issue) return;
