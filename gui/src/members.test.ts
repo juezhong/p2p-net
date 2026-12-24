@@ -108,20 +108,127 @@ it("recognizes an incoming invite and lets the joiner return the generated reply
   const invite = envelope(1, "INV");
   const reply = envelope(2, "REP");
   api.joinMemberInvite.mockResolvedValue({ view, error: null });
-  click("add-member");
+  click("paste-connection");
   paste("exchange", invite);
   expect(root.innerHTML).toContain('data-action="generate-reply"');
   expect(api.joinMemberInvite).not.toHaveBeenCalled();
   click("generate-reply");
   click("generate-reply");
   expect(api.joinMemberInvite.mock.calls).toEqual([[invite]]);
+  await Promise.resolve();
   api.onEngineEvent.mock.calls[0][0]({ seq: "2", event: { PairingPrompt: { peer, kind: "reply", text: reply } } });
   await vi.waitFor(() => expect(root.innerHTML).toContain(reply));
   const writeText = vi.fn();
   vi.stubGlobal("navigator", { clipboard: { writeText } });
   click("copy-output");
   expect(writeText).toHaveBeenCalledWith(reply);
-  expect(root.innerHTML).toContain('data-action="reply-sent"');
+  expect(root.innerHTML).toContain('data-field="exchange"');
+  expect(root.innerHTML).toContain("稍后继续");
+  click("finish-add-member");
+  expect(root.innerHTML).not.toContain(reply);
+  api.onEngineChanged.mock.calls[0][0]({ ...running(member(peer, "pairing")), event_seq: "3" });
+  click("paste-connection");
+  expect(root.innerHTML).toContain('data-action="resume-exchange"');
+  click("resume-exchange", peer);
+  expect(root.innerHTML).toContain(reply);
+  expect(api.joinMemberInvite).toHaveBeenCalledTimes(1);
+  api.cancelMemberPairing.mockResolvedValue({ view: { ...view, event_seq: "4" }, error: null });
+  click("cancel-add-member");
+  await vi.waitFor(() => expect(root.innerHTML).toContain("已取消"));
+  click("paste-connection");
+  expect(root.innerHTML).not.toContain("resume-exchange");
+});
+
+it("previews a crossed invite and switches only on one successful acceptance", async () => {
+  const peer = "10.77.0.3";
+  const view = running(member(peer));
+  api.onEngineChanged.mock.calls[0][0](view);
+  api.createMemberInvite.mockResolvedValue({ view, error: null });
+  connect(peer);
+  const deliver = api.onEngineEvent.mock.calls[0][0];
+  const own = envelope(2, "INV");
+  deliver({ seq: "2", event: { PairingPrompt: { peer, kind: "invite", text: own } } });
+  await vi.waitFor(() => expect(root.innerHTML).toContain(own));
+  await Promise.resolve();
+  expect(root.innerHTML).toMatch(/data-field="exchange"[\s\S]*data-action="copy-output"/);
+  for (const wrong of [own, envelope(1, "INV")]) {
+    paste("exchange", wrong);
+    click("generate-reply");
+  }
+  const incoming = envelope(3, "INV");
+  paste("exchange", incoming);
+  expect(root.innerHTML).toMatch(/10\.77\.0\.3.*替换.*接受对方邀请/s);
+  expect(api.joinMemberInvite).not.toHaveBeenCalled();
+  api.joinMemberInvite.mockResolvedValueOnce({ view, error: { code: "invalid", message_zh: "邀请无效" } });
+  click("generate-reply");
+  await vi.waitFor(() => expect(root.innerHTML).toContain("邀请无效"));
+  expect(root.innerHTML).toContain(own);
+  api.joinMemberInvite.mockResolvedValue({ view, error: null });
+  click("generate-reply");
+  click("generate-reply");
+  expect(api.joinMemberInvite.mock.calls).toEqual([[incoming], [incoming]]);
+  expect(api.cancelMemberPairing).not.toHaveBeenCalled();
+  const reply = envelope(2, "REP");
+  deliver({ seq: "3", event: { PairingPrompt: { peer, kind: "reply", text: reply } } });
+  await vi.waitFor(() => expect(root.innerHTML).toContain(reply));
+  deliver({ seq: "4", event: { PairingPrompt: { peer, kind: "invite", text: own } } });
+  deliver({ seq: "5", event: { PairingPrompt: { peer, kind: "reply", text: "stale" } } });
+  expect(root.innerHTML).toContain(reply);
+  expect(root.innerHTML).not.toContain(own);
+});
+
+it("ignores a cancelled acceptance and its delayed prompt after retrying the same device", async () => {
+  const peer = "10.77.0.3";
+  const view = running(member(peer));
+  api.onEngineChanged.mock.calls[0][0](view);
+  const deliver = api.onEngineEvent.mock.calls[0][0];
+  let finish!: () => void;
+  api.joinMemberInvite.mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve({ view, error: null });
+  }));
+  api.cancelMemberPairing.mockResolvedValueOnce({ view: { ...view, event_seq: "2" }, error: null });
+  click("paste-connection");
+  paste("exchange", envelope(3, "INV"));
+  click("generate-reply");
+  click("cancel-add-member");
+  await vi.waitFor(() => expect(root.innerHTML).toContain("已取消"));
+  expect(api.cancelMemberPairing.mock.calls).toEqual([[peer]]);
+  api.createMemberInvite.mockResolvedValue({ view, error: null });
+  connect(peer);
+  deliver({ seq: "3", event: { PairingPrompt: { peer, kind: "invite", text: "fresh" } } });
+  finish();
+  await Promise.resolve();
+  deliver({ seq: "4", event: { PairingPrompt: { peer, kind: "reply", text: "old" } } });
+  expect(root.innerHTML).toContain("fresh");
+  expect(root.innerHTML).not.toContain(">old<");
+});
+
+it("reads only on request and keeps the current exchange on denied or late clipboard reads", async () => {
+  const peer = "10.77.0.3";
+  const view = running(member(peer));
+  api.onEngineChanged.mock.calls[0][0](view);
+  const incoming = envelope(3, "INV");
+  const readText = vi.fn().mockResolvedValueOnce(incoming).mockRejectedValueOnce(Error("denied"));
+  vi.stubGlobal("navigator", { clipboard: { readText } });
+  api.createMemberInvite.mockResolvedValue({ view, error: null });
+  connect(peer);
+  const own = envelope(2, "INV");
+  api.onEngineEvent.mock.calls[0][0]({ seq: "2", event: { PairingPrompt: { peer, kind: "invite", text: own } } });
+  await Promise.resolve();
+  expect(readText).not.toHaveBeenCalled();
+  expect(root.innerHTML).toContain('data-action="paste-text"');
+  click("paste-text");
+  await vi.waitFor(() => expect(root.innerHTML).toContain(incoming));
+  click("paste-text");
+  await vi.waitFor(() => expect(root.innerHTML).toContain("Ctrl+V"));
+  expect(root.innerHTML).toContain(own);
+  expect(root.innerHTML).toContain(incoming);
+  readText.mockResolvedValueOnce(envelope(1, "INV"));
+  click("paste-text");
+  paste("exchange", "editing");
+  await Promise.resolve();
+  expect(root.innerHTML).toContain("editing");
+  expect(api.joinMemberInvite).not.toHaveBeenCalled();
 });
 
 it("shows saved addresses and escaped names before start without connection actions", () => {
@@ -144,9 +251,9 @@ it("resumes a morning attempt and submits only the matching afternoon reply once
     connect(peer);
     const deliver = api.onEngineEvent.mock.calls[0][0];
     deliver({ seq: "2", event: { PairingPrompt: { peer, kind: "invite", text: envelope(2, "INV") } } });
-    await vi.waitFor(() => expect(root.innerHTML).toContain("invite-sent"));
-    click("invite-sent");
-    paste("reply-input", envelope(1, "REP"));
+    await vi.waitFor(() => expect(root.innerHTML).toContain("copy-output"));
+    await Promise.resolve();
+    paste("exchange", envelope(1, "REP"));
     click("submit-reply");
     expect(api.submitMemberReply).not.toHaveBeenCalled();
     click("finish-add-member");
@@ -154,8 +261,9 @@ it("resumes a morning attempt and submits only the matching afternoon reply once
     vi.setSystemTime(new Date("2026-12-24T15:00:00"));
     const reply = envelope(3, "REP");
     vi.setSystemTime(new Date("2026-12-24T21:00:00"));
-    click("add-member");
+    click("paste-connection");
     paste("exchange", reply);
+    expect(root.innerHTML).toContain(envelope(2, "INV"));
     expect(root.innerHTML).toContain('data-action="submit-reply"');
     expect(api.submitMemberReply).not.toHaveBeenCalled();
     click("submit-reply");
@@ -334,7 +442,7 @@ it("connects the selected member once, ignoring a pending invitation and unrelat
   await vi.waitFor(() => expect(root.innerHTML).toContain("手动复制"));
   click("copy-output");
   expect(writeText.mock.calls).toEqual([["p2pnet1:target"], ["p2pnet1:target"]]);
-  expect(root.innerHTML).toContain('data-action="invite-sent"');
+  expect(root.innerHTML).toContain('data-field="exchange"');
 });
 
 it("returns to the only eligible row on failure and retries without the creator", async () => {

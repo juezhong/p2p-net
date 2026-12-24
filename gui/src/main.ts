@@ -20,7 +20,6 @@ import {
   connectionHint,
   memberFailure,
   continueAddMember,
-  credentialSent,
   copyJoinReceipt,
   finishReceipt,
   enterJoinCredential,
@@ -29,7 +28,12 @@ import {
   hydrate,
   interruptionResult,
   initialModel,
-  inviteSent,
+  enterReply,
+  forgetExchange,
+  pauseExchange,
+  resumeExchange,
+  connectionInputIssue,
+  waitingForReply,
   markOneTimeLost,
   openDelete,
   openEdit,
@@ -66,11 +70,9 @@ import {
   setDisconnectAllConfirm,
   setDisconnectConfirmPeer,
   setError,
-  setInviteInput,
   setManualPeer,
   setNotice,
   setReceiptInput,
-  setReplyInput,
   setStopConfirmOpen,
   startAddMember,
   startWizard,
@@ -460,6 +462,7 @@ function wizardHtml(): string {
         <textarea data-field="credential" rows="3" spellcheck="false"
           placeholder="p2pjoin1:…" ${model.busy ? "disabled" : ""}>${esc(model.credential)}</textarea>
       </label>
+      ${pasteButton()}
       <p id="join-preview" role="status">${esc(previewText())}</p>
       <label class="field"><span>本机显示名（可选）</span>
         <input data-field="local-display-name" value="${esc(model.localDisplayName)}" autocomplete="off" />
@@ -475,8 +478,8 @@ function wizardHtml(): string {
     ${model.receipt ? `<h2>把回执交给邀请方</h2>
       <pre class="receipt" data-testid="join-receipt">${esc(model.receipt)}</pre>
       <button class="btn secondary" data-action="copy-join-receipt">复制回执</button>
-      <p class="hint">复制不代表对方已收到。稍后可用“复制我的加入回执”再次复制。关闭或刷新应用后无法找回，请先发送。</p>
-      <p>等邀请方核对后，选择稍后再说，启动网络，在“添加成员”中粘贴对方的连接邀请。连接并同步后才能为新设备分配地址。</p>` : ""}
+      <p class="hint">复制不代表对方已收到。稍后可在网络设置的“我的加入回执”中再次复制。关闭或刷新应用后无法找回，请先发送。</p>
+      <p>等邀请方核对后，启动网络，粘贴对方的连接邀请或从设备行发起连接。</p>` : ""}
     <h2>现在邀请其他设备吗？</h2>
     <p>启动需要 Windows 管理员授权，不会自动发送邀请。</p>
     <div class="actions">${actionButton(primaryAction(model), "primary")}
@@ -488,6 +491,10 @@ function currentOutput(): string | null {
   if (model.screen.kind !== "add-member") return null;
   switch (model.screen.step) {
     case "join-credential": return model.oneTimeJoinCredential;
+    case "paste-invite": {
+      const hint = connectionHint(model.connectionInput);
+      return hint ? model.paused[hint.peer]?.oneTimeInvite ?? null : null;
+    }
     case "invite": return model.oneTimeInvite;
     case "reply": return model.oneTimeReply;
     default: return null;
@@ -501,7 +508,7 @@ function oneTimeCard(
   nextHint: string,
 ): string {
   return `<h1>${esc(title)}</h1>
-    <p class="muted">以下文本只显示这一次，不会进入快照或写入磁盘。离开此页后无法恢复。</p>
+    <p class="muted">请仅发给目标设备，不会写入磁盘。</p>
     <pre class="receipt" data-testid="${esc(testId)}">${esc(currentOutput() ?? "")}</pre>
     <button class="btn secondary" data-action="copy-output">复制${label}</button>
     <p class="hint">${esc(nextHint)}</p>`;
@@ -537,16 +544,31 @@ function reservationListHtml(): string {
       : '<p class="hint">如需撤销，请先返回主控台启动网络。</p>'}`;
 }
 
-function exchangeField(): string {
+function pasteButton(): string {
+  return `<button class="btn secondary" data-action="paste-text" ${model.busy ? "disabled" : ""}>粘贴</button>`;
+}
+
+function exchangeField(locked = false): string {
   return `<label class="field"><span>粘贴对方发来的文本，自动识别下一步</span>
-    <textarea data-field="exchange" rows="2" spellcheck="false" ${model.busy ? "disabled" : ""}></textarea>
-    <span role="status" data-exchange-hint></span></label>`;
+    <textarea data-field="exchange" rows="2" spellcheck="false" ${model.busy || locked ? "disabled" : ""}>${esc(model.connectionInput)}</textarea>
+    <span role="status" data-exchange-hint></span></label>${locked ? "" : pasteButton()}`;
+}
+
+function connectionOutput(step: string): string {
+  if (step === "reply") {
+    return model.oneTimeReply
+      ? oneTimeCard("我的连接应答", "连接应答", "one-time-reply", "请复制给对方，由对方提交应答。")
+      : `<p class="hint">正在等待连接应答文本…</p>`;
+  }
+  if (step === "await-invite") return `<p class="hint">正在生成连接邀请…</p>`;
+  if (step === "await-confirmation") return `<p class="hint">应答已提交，正在等待连接。</p>`;
+  return currentOutput()
+    ? oneTimeCard("我的连接邀请", "连接邀请", "one-time-invite", "发给对方，再在上方粘贴对方的应答。")
+    : `<p class="hint">如要发出邀请，请从成员行连接指定设备。</p>`;
 }
 
 function addMemberHtml(): string {
   const step = model.screen.kind === "add-member" ? model.screen.step : "method";
-  const target = model.addMemberMethod === "connect" && model.pairingPeer
-    ? model.pairingPeer : null;
   switch (step) {
     case "method":
       return `<section class="card">
@@ -605,90 +627,42 @@ function addMemberHtml(): string {
         ${addMemberActions()}
       </section>`;
     case "join-credential":
-      return `<section class="card">
-        ${oneTimeCard(
-          "把入网凭证发给对方",
-          "入网凭证",
-          "one-time-join-credential",
-          "请对方选择加入网络，粘贴凭证并确认加入，再把回执发给你。",
-        )}
-        ${addMemberActions()}
-      </section>`;
     case "review-receipt":
-      return `<section class="card">
-        <h1>待核对 · ${esc(model.pairingPeer ?? "")}</h1>
-        <p>请与对方核对地址和回执。确认接收只记录回执，不发送连接邀请。</p>
-        <pre class="receipt">${esc(model.receiptInput)}</pre>
-        ${addMemberActions()}
-        <p class="hint">返回或稍后继续可在邀请管理重开。关闭应用后须重新粘贴。</p>
-      </section>`;
     case "await-receipt":
       return `<section class="card">
-        <h1>粘贴对方回执</h1>
-        <p class="muted">回执地址必须属于所选预留；不一致时会拒绝，不会静默覆盖。</p>
+        <h1>核对加入回执</h1>
+        <p class="muted">核对通过即接收回执，不会自动发连接邀请。</p>
         <label class="field"><span>来自 ${esc(model.pairingPeer ?? "对方")} 的加入回执</span>
           <textarea data-field="receipt-input" rows="3" spellcheck="false" ${model.busy ? "disabled" : ""}
             placeholder="p2pack1:…">${esc(model.receiptInput)}</textarea>
         </label>
+        ${pasteButton()}
         ${errorBox(model.error)}
         ${addMemberActions()}
-        <p class="hint">核对后可稍后继续，地址仍保留。</p>
+        ${model.oneTimeJoinCredential ? oneTimeCard("我的入网凭证", "入网凭证", "one-time-join-credential",
+          "请对方粘贴凭证并确认加入，再把回执发给你。") : ""}
+        <p class="hint">稍后可在邀请管理继续核对，地址仍保留。</p>
       </section>`;
     case "await-invite":
-      return `<section class="card">
-        <h1>正在生成连接邀请…</h1>
-        <p class="muted">${target ? `正在连接已有成员 ${esc(target)}，沿用原地址。` : "连接 INVITE 复用已确认预留的同一地址，不重新分配地址。"}</p>
-        ${addMemberActions()}
-      </section>`;
     case "invite":
-      return `<section class="card">
-        ${oneTimeCard(
-          target ? `把连接邀请发给 ${target}` : "把连接邀请发给对方",
-          "连接邀请",
-          "one-time-invite",
-          "请对方启动网络，在添加成员中粘贴邀请，生成应答后发给你。",
-        )}
-        ${addMemberActions()}
-      </section>`;
     case "await-reply":
-      return `<section class="card">
-        <h1>粘贴 ${esc(model.pairingPeer ?? "对方")} 的连接应答</h1>
-        <p class="muted">核对对象后提交。稍后也可从“添加成员”粘贴应答，继续本次连接。</p>
-        <label class="field"><span>连接应答</span>
-          <textarea data-field="reply-input" rows="3" spellcheck="false"
-            placeholder="p2pnet1:…">${esc(model.replyInput)}</textarea>
-        </label>
-        ${errorBox(model.error)}
-        ${addMemberActions()}
-      </section>`;
     case "paste-invite":
-      return `<section class="card">
-        <h1>粘贴连接邀请</h1>
-        <p class="muted">本机地址在配置阶段已固定。地址不匹配时会提示邀请方用同一预留地址重新生成，不会修改本机地址。</p>
-        <label class="field"><span>连接邀请</span>
-          <textarea data-field="invite-input" rows="4" spellcheck="false"
-            placeholder="p2pnet1:…">${esc(model.inviteInput)}</textarea>
-        </label>
-        ${errorBox(model.error)}
-        ${addMemberActions()}
-        <p class="hint">生成应答后请复制给邀请方。取消本次连接不会删除成员。</p>
-      </section>`;
     case "reply":
+    case "await-confirmation": {
+      const hint = connectionHint(model.connectionInput);
+      const preview = hint && !connectionInputIssue(model)
+        ? `${hint.peer} 的连接${hint.kind === "invite" ? "邀请" : "应答"}。${hint.kind === "invite" && waitingForReply(model, hint.peer)
+          ? "接受后可能替换与该设备的本次邀请，原邀请将失效。若对方已切换，请使用对方的有效应答。" : ""}` : "";
       return `<section class="card">
-        ${oneTimeCard(
-          "把连接应答发给邀请方",
-          "连接应答",
-          "one-time-reply",
-          "请邀请方粘贴并提交应答。双方都显示已连接后即可通信。",
-        )}
+        <h1>连接${esc(model.pairingPeer ?? "设备")}</h1>
+        ${exchangeField(step === "reply" || step === "await-confirmation")}
+        <p role="status">${esc(preview)}</p>
         ${addMemberActions()}
+        ${step === "paste-invite" ? Object.keys(model.paused).map(peer =>
+          `<button class="btn secondary" data-action="resume-exchange" data-peer="${esc(peer)}" ${model.busy ? "disabled" : ""}>继续与 ${esc(peer)} 连接</button>`).join("") : ""}
+        ${connectionOutput(step)}
       </section>`;
-    case "await-confirmation":
-      return `<section class="card">
-        <h1>等待对方确认…</h1>
-        <p class="muted">${model.oneTimeReply ? "请邀请方提交应答。" : "应答已提交，正在等待连接。"}连接成功后可在成员列表中查看。</p>
-        ${addMemberActions()}
-      </section>`;
+    }
     case "manual":
       return `<section class="card">
         <h1>高级：手动配对</h1>
@@ -1060,6 +1034,7 @@ async function runPairing(
   request: () => Promise<PairingCommandResponse>,
   onSuccess?: (response: PairingCommandResponse) => void,
   fallback?: "reserve" | "manual",
+  originalPeer?: string | null,
 ): Promise<void> {
   const attempt = Symbol();
   model = { ...model, busy: true, error: null, pendingPairing: attempt };
@@ -1067,6 +1042,7 @@ async function runPairing(
   try {
     const response = await request();
     if (model.pendingPairing !== attempt) return;
+    if (!response.offline && response.view.instance_id !== model.snapshot?.engine.instance_id) return;
     model = applyPairingResponse(model, response);
     if (model.pendingPairing !== attempt) {
       render();
@@ -1083,7 +1059,8 @@ async function runPairing(
         model = fallback ? { ...model, screen: { kind: "add-member", step: fallback } }
           : setError(finishAddMember(model), model.error);
       }
-      model = { ...model, busy: false, pendingPairing: undefined };
+      model = { ...model, busy: false, pendingPairing: undefined, pendingJoin: undefined,
+        pairingPeer: model.error && originalPeer !== undefined ? originalPeer : model.pairingPeer };
       render();
     }
   }
@@ -1155,7 +1132,6 @@ function applyPairingResponse(
     ? { ...model, snapshot: response.snapshot }
     : model;
   next = applyEngineView(next, response.view);
-  if (next === model) return model;
   if (response.error) {
     next = setError(next, response.error);
   }
@@ -1193,8 +1169,42 @@ async function cancelLostAttempt(peer: string): Promise<boolean> {
   return !cancelled.error;
 }
 
+let pasteGeneration = 0;
+
 async function handleAction(id: string, element: HTMLElement): Promise<void> {
+  const generation = ++pasteGeneration;
   switch (id) {
+    case "paste-text": {
+      if (model.busy) return;
+      const screen = model.screen;
+      const current = () => generation === pasteGeneration && screen === model.screen && !model.busy;
+      let text: string;
+      try {
+        text = (await navigator.clipboard.readText()).trim();
+      } catch {
+        text = "";
+      }
+      if (!current()) break;
+      if (!text) {
+        model = setNotice(model, "未读取到剪贴板文本，请手动输入或按 Ctrl+V 粘贴。");
+        render();
+        break;
+      }
+      model = setNotice(model, null);
+      if (screen.kind === "wizard" && screen.step === "join") {
+        model = updateCredential(model, text);
+        render();
+        void previewCredential(text);
+      } else if (screen.kind === "add-member") {
+        if (["join-credential", "review-receipt", "await-receipt"].includes(screen.step)) {
+          model = setReceiptInput(model, text);
+          render();
+        } else {
+          updateExchange(text);
+        }
+      }
+      break;
+    }
     case "change-directory":
       model = { ...model, screen: { kind: "data-dir" } };
       render();
@@ -1276,6 +1286,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         render();
       });
       break;
+    case "manage-invites":
     case "invitation-manager":
       if (!model.busy) {
         model = invitationManager(model);
@@ -1416,15 +1427,16 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         model = applyEngineView(model, view);
       });
       break;
-    case "add-member":
-      model = startAddMember(model);
+    case "invite-device":
+    case "add-member-offline":
+      if (model.busy) break;
+      model = selectNewReservation(invitationManager(model));
       render();
       break;
-    case "add-member-offline":
-      model = setNotice(
-        startAddMember(model),
-        "尚无成员时可在此离线预留；发送连接邀请仍需先启动网络。",
-      );
+    case "add-member":
+    case "paste-connection":
+      if (model.busy) break;
+      model = continueAddMember(chooseAddMemberMethod(startAddMember(model), "paste_invite"));
       render();
       break;
     case "add-method-invite":
@@ -1468,10 +1480,6 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       model = receiptStepForAddMember(model);
       render();
       break;
-    case "credential-sent":
-      model = credentialSent(model);
-      render();
-      break;
     case "create-connection-invite":
     case "regenerate-invite": {
       const peer =
@@ -1496,7 +1504,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
           ...clearLostState(model),
           screen: { kind: "add-member", step: "paste-invite" },
           pairingPeer: null,
-          inviteInput: "",
+          connectionInput: "",
           error: null,
         };
       });
@@ -1529,45 +1537,33 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       break;
     }
     case "review-receipt":
-    case "accept-receipt":
-      if (id !== primaryAction(model).id) break;
+      if (id !== primaryAction(model).id || model.busy) break;
       await processReceipt(() => model, next => { model = next; render(); }, api);
-      if (id === "accept-receipt" && selectedReservation(model)?.state === "acknowledged" && !model.error) {
+      if (selectedReservation(model)?.state === "acknowledged" && !model.error) {
         successNotice("回执已接收");
       }
       break;
-    case "invite-sent":
-      model = inviteSent(model);
-      render();
-      break;
-    case "submit-reply": {
-      const peer = model.pairingPeer;
-      if (!peer || primaryAction(model).id !== id || !primaryAction(model).enabled) {
-        break;
-      }
-      await runPairing(() => api.submitMemberReply(peer, model.replyInput.trim()), () => {
-        if (model.screen.kind === "add-member" && model.screen.step === "await-reply") model = replySent(model);
-      });
+    case "submit-reply":
+    case "generate-reply": {
+      const text = model.connectionInput.trim();
+      const hint = connectionHint(text);
+      if (!hint || primaryAction(model).id !== id || !primaryAction(model).enabled) break;
+      const { peer } = hint;
+      const original = model.pairingPeer;
+      model = { ...model, pairingPeer: peer, pendingJoin: id === "generate-reply" ? { peer } : undefined };
+      await runPairing(() => id === "submit-reply" ? api.submitMemberReply(peer, text) : api.joinMemberInvite(text), () => {
+        model = forgetExchange(model, peer);
+        if (id === "submit-reply") {
+          model = replySent({ ...model, connectionInput: "", oneTimeInvite: null });
+        } else {
+          model = enterReply(model, peer, model.pendingJoin?.reply ?? null);
+        }
+      }, undefined, original);
       break;
     }
-    case "generate-reply":
-      if (primaryAction(model).id !== id || !primaryAction(model).enabled) break;
-      await runPairing(() => api.joinMemberInvite(model.inviteInput.trim()), () => {
-        if (model.screen.kind === "add-member" && model.screen.step === "paste-invite") {
-          model = markOneTimeLost(
-            model,
-            "未收到连接应答文本，请重新生成。",
-          );
-        }
-      });
-      break;
-    case "reply-sent":
-      model = replySent(model);
-      render();
-      break;
     case "cancel-add-member": {
       const peer = model.pairingPeer;
-      model = { ...model, pendingPairing: undefined };
+      model = { ...model, pendingPairing: undefined, pendingJoin: undefined };
       await withBusy(async () => {
         if (peer && model.snapshot?.engine.phase === "running") await interrupt(peer);
         else model = cancelAddMember(model);
@@ -1575,7 +1571,12 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       break;
     }
     case "finish-add-member":
-      model = finishAddMember(model);
+      if (model.busy) break;
+      model = pauseExchange(model);
+      render();
+      break;
+    case "resume-exchange":
+      model = resumeExchange(model, element.dataset.peer ?? "");
       render();
       break;
     case "open-manual-pairing":
@@ -1707,15 +1708,6 @@ async function previewCredential(text: string): Promise<void> {
   }
 }
 
-function reviewPastedReceipt(): void {
-  const action = primaryAction(model);
-  if (action.id !== "review-receipt" || !action.enabled) return;
-  void processReceipt(() => model, next => { model = next; render(); }, api).catch(error => {
-    model = setError(model, toUiError(error));
-    render();
-  });
-}
-
 function receiptHeader(text: string): string | null {
   if (!/^p2pack1:[\w-]{26}$/.test(text)) return null;
   const payload = atob(text.slice("p2pack1:".length).replace(/-/g, "+").replace(/_/g, "/"));
@@ -1725,20 +1717,9 @@ function receiptHeader(text: string): string | null {
 function routeExchange(text: string): string {
   if (!text || model.busy) return "";
   if (text.startsWith("p2pjoin1:")) return "这是入网凭证。本机已有配置，请让对方发送连接邀请。";
-  const connection = connectionHint(text);
-  if (connection?.kind === "reply") {
-    const peer = connection.peer;
-    const waiting = peerRows(model).some(row => row.ip === peer && row.state === "pairing") ||
-      reservationCandidates(model).some(row => row.assigned === peer && row.session === "pairing");
-    if (!waiting) return `这是 ${peer} 的应答，找不到等待中的连接。请核对对象或重新发连接邀请。`;
-    const attempt = awaitInvite(chooseAddMemberMethod(startAddMember(model), "connect"), peer);
-    model = setReplyInput(inviteSent(attempt), text);
-    render();
-    return "";
-  }
-  if (connection?.kind === "invite") {
+  if (connectionHint(text)) {
     const join = continueAddMember(chooseAddMemberMethod(startAddMember(model), "paste_invite"));
-    model = setInviteInput(join, text);
+    model = { ...join, connectionInput: text };
     render();
     return "";
   }
@@ -1752,7 +1733,7 @@ function routeExchange(text: string): string {
     }
     const selected = selectReservation(invitationManager(model), peer);
     if (selected.receiptInput && selected.receiptInput !== text) {
-      return "与已核对的回执不同。请打开原邀请核实，原回执已保留。";
+      return "与待核对的回执不同。请打开原邀请核实，原回执已保留。";
     }
     if (row.state === "acknowledged") return "此地址的回执已接收，请打开原邀请继续连接。";
     if (selected.receiptInput) {
@@ -1761,25 +1742,45 @@ function routeExchange(text: string): string {
     } else {
       model = setReceiptInput(receiptStepForAddMember(selected), text);
       render();
-      reviewPastedReceipt();
     }
     return "";
   }
   return "无法识别，请重新复制完整文本。";
 }
 
+function updateExchange(value: string, target?: HTMLInputElement | HTMLTextAreaElement): void {
+  if (model.busy || model.screen.kind !== "add-member") return;
+  if (["invite", "await-reply", "paste-invite"].includes(model.screen.step)) {
+    const receipt = !model.pairingPeer && value.trim().startsWith("p2pack1:");
+    const issue = receipt ? routeExchange(value.trim()) : null;
+    if (receipt && !issue) return;
+    model = { ...model, connectionInput: value, error: null, notice: issue };
+    render();
+    const field = root.querySelector<HTMLTextAreaElement>('[data-field="exchange"]');
+    field?.focus();
+    if (target) field?.setSelectionRange(target.selectionStart, target.selectionEnd);
+  } else if (["reserve", "method"].includes(model.screen.step)) {
+    const hint = routeExchange(value.trim());
+    if (hint && !target) {
+      model = setNotice(model, hint);
+      render();
+    } else {
+      const output = root.querySelector("[data-exchange-hint]");
+      if (output) output.textContent = hint;
+    }
+  }
+}
+
 root.addEventListener("input", (event) => {
+  pasteGeneration++;
   const target = event.target;
   if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
     return;
   }
   switch (target.dataset.field) {
-    case "exchange": {
-      const hint = routeExchange(target.value.trim());
-      const output = root.querySelector("[data-exchange-hint]");
-      if (output) output.textContent = hint;
+    case "exchange":
+      updateExchange(target.value, target);
       break;
-    }
     case "data-dir":
       model = setDataDirInput(model, target.value);
       break;
@@ -1811,13 +1812,6 @@ root.addEventListener("input", (event) => {
       break;
     case "receipt-input":
       model = setReceiptInput(model, target.value);
-      if (receiptHeader(target.value.trim())) reviewPastedReceipt();
-      break;
-    case "invite-input":
-      model = setInviteInput(model, target.value);
-      break;
-    case "reply-input":
-      model = setReplyInput(model, target.value);
       break;
     case "manual-peer":
       model = setManualPeer(model, target.value);
