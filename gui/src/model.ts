@@ -215,7 +215,7 @@ export type AddMemberStep =
   | "lost";
 
 /** Explicit add-member entry choice; `null` until the user picks one. */
-export type AddMemberMethod = "invite" | "paste_invite";
+export type AddMemberMethod = "invite" | "paste_invite" | "connect";
 
 /** Explicit reservation choice; never defaulted. */
 export type ReservationSelection =
@@ -553,7 +553,9 @@ export function cancelAddMember(model: Model): Model {
   }
   return {
     ...hydrate(model.snapshot),
-    notice: "已取消添加成员；预留保留，不会自动释放。",
+    notice: model.addMemberMethod === "connect"
+      ? `已取消与 ${model.pairingPeer} 的本次连接，成员和地址已保留。`
+      : "已取消添加成员；预留保留，不会自动释放。",
   };
 }
 
@@ -964,8 +966,12 @@ export function applyEngineEvent(
       next = pairingConnected(next, state.peer);
     } else if (state.state === "failed" && state.peer === next.pairingPeer &&
         next.screen.kind === "add-member" &&
-        ["await-reply", "reply", "await-confirmation"].includes(next.screen.step)) {
-      next = setNotice(finishAddMember(next), `与 ${state.peer} 连接失败，可重新配对。`);
+        (next.addMemberMethod === "connect" ||
+          ["await-reply", "reply", "await-confirmation"].includes(next.screen.step))) {
+      const message = next.addMemberMethod === "connect"
+        ? `与 ${state.peer} 连接失败，成员和地址已保留，可在成员行重试。`
+        : `与 ${state.peer} 连接失败，可重新配对。`;
+      next = setNotice(finishAddMember(next), message);
     }
   }
   return next;

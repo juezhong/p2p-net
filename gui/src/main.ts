@@ -26,6 +26,7 @@ import {
   openEdit,
   openManualPairing,
   overviewText,
+  peerRows,
   peerStateLabel,
   primaryAction,
   receiptStep,
@@ -66,6 +67,7 @@ import {
   type EngineStatusSummary,
   type EngineView,
   type Model,
+  type PeerRow,
   type UiError,
 } from "./model";
 
@@ -237,6 +239,12 @@ function configuredHtml(): string {
       <dt>成员</dt><dd>${config.peer_count} 个</dd>
       <dt>本机显示名</dt><dd>${displayName ? esc(displayName) : "未设置"}</dd>
     </dl>
+    ${config.peers.length ? `<h2>已保存成员</h2>
+      <div class="peer-table">${config.peers.map(({ ip, label }) => `
+        <div class="peer-row"><div class="peer-main">
+          <strong>${esc(ip)}</strong>${label ? ` <span class="peer-label">${esc(label)}</span>` : ""}
+        </div></div>`).join("")}</div>
+      <p class="hint">启动网络后，在成员所在行点“连接”。</p>` : ""}
     <div class="actions">${actionButton(primaryAction(model), "primary")}</div>
     <div class="actions secondary">${secondaryActions(model)
       .map((action) => actionButton(action, "secondary"))
@@ -259,16 +267,16 @@ function startingHtml(): string {
   </section>`;
 }
 
-function peerRowActionButton(ip: string, rowAction: string): string {
+function peerRowActionButton(row: PeerRow, rowAction: string): string {
   const label =
     rowAction === "disconnect"
       ? "断开此成员"
       : rowAction === "cancel_pairing"
         ? "取消配对"
-        : "重新配对";
+        : row.state === "failed" ? "重试" : "连接";
   const kind = rowAction === "disconnect" ? "danger" : "secondary";
   return `<button class="btn ${kind} small" data-action="row-action"
-    data-peer="${esc(ip)}" data-row-action="${esc(rowAction)}">${label}</button>`;
+    data-peer="${esc(row.ip)}" data-row-action="${esc(rowAction)}">${label}</button>`;
 }
 
 function peerRowsHtml(status: EngineStatusSummary | null): string {
@@ -290,7 +298,7 @@ function peerRowsHtml(status: EngineStatusSummary | null): string {
         ? `<div class="hint">对端已离开（${esc(row.remote_left)}）</div>`
         : "";
       const actions = row.actions
-        .map((rowAction) => peerRowActionButton(row.ip, rowAction))
+        .map((rowAction) => peerRowActionButton(row, rowAction))
         .join("");
       return `<div class="peer-row" data-peer-row="${esc(row.ip)}">
         <div class="peer-main">
@@ -492,6 +500,8 @@ function reservationListHtml(): string {
 
 function addMemberHtml(): string {
   const step = model.screen.kind === "add-member" ? model.screen.step : "method";
+  const target = model.addMemberMethod === "connect" && model.pairingPeer
+    ? model.pairingPeer : null;
   switch (step) {
     case "method":
       return `<section class="card">
@@ -561,13 +571,13 @@ function addMemberHtml(): string {
     case "await-invite":
       return `<section class="card">
         <h1>正在生成连接邀请…</h1>
-        <p class="muted">连接 INVITE 复用已确认预留的同一地址，不重新分配地址。</p>
+        <p class="muted">${target ? `正在连接已有成员 ${esc(target)}，沿用原地址。` : "连接 INVITE 复用已确认预留的同一地址，不重新分配地址。"}</p>
         ${addMemberActions()}
       </section>`;
     case "invite":
       return `<section class="card">
         ${oneTimeCard(
-          "把连接邀请发给对方",
+          target ? `把连接邀请发给 ${target}` : "把连接邀请发给对方",
           model.oneTimeInvite ?? "",
           "one-time-invite",
           "对方粘贴 INVITE 后会回传 REPLY；本流程没有应用层超时。",
@@ -1455,8 +1465,24 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
         model = setDisconnectConfirmPeer(model, peer);
         render();
       } else if (rowAction === "reprime") {
-        model = openManualPairing(model, peer);
-        render();
+        if (model.screen.kind !== "running" || model.busy ||
+            !peerRows(model).some(row => row.ip === peer && row.actions.includes("reprime"))) {
+          break;
+        }
+        model = awaitInvite({ ...startAddMember(model), addMemberMethod: "connect" }, peer);
+        await withBusy(async () => {
+          try {
+            const response = await api.createMemberInvite(peer);
+            model = applyPairingResponse(model, response);
+            if (!response.error) return;
+          } catch (error) {
+            model = setError(model, toUiError(error));
+          }
+          if (model.screen.kind === "add-member" && model.screen.step === "await-invite" &&
+              model.pairingPeer === peer) {
+            model = setError(finishAddMember(model), model.error);
+          }
+        });
       } else if (rowAction === "cancel_pairing") {
         await withBusy(async () => {
           const response = await api.cancelMemberPairing(peer);
