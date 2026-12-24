@@ -455,7 +455,7 @@ export function applyEngineView(model: Model, engine: EngineView): Model {
 
 export function beginSavedInvite(model: Model): Model {
   if (!model.snapshot || model.screen.kind !== "wizard" || model.screen.step !== "receipt") return model;
-  return { ...hydrate(model.snapshot), inviteAfterStart: true };
+  return { ...finishReceipt(model, model.snapshot), inviteAfterStart: true };
 }
 
 export function setEngineEventSeq(model: Model, seq: string): Model {
@@ -573,12 +573,13 @@ export function finishAddMember(model: Model, snapshot = model.snapshot): Model 
   if (snapshot.config && snapshot.data_dir === model.snapshot?.data_dir &&
       snapshot.config.virtual_ip === model.snapshot.config?.virtual_ip) {
     next.reviews = model.reviews;
+    next.receipt = model.receipt;
   }
   return next;
 }
 
 export function invitationManager(model: Model): Model {
-  const fresh = startAddMember({ ...model, receipt: null, revocations: [], revocationResults: [] });
+  const fresh = startAddMember({ ...model, revocations: [], revocationResults: [] });
   return continueAddMember(chooseAddMemberMethod(fresh, "invite"));
 }
 
@@ -1228,7 +1229,13 @@ export async function copyJoinReceipt(
   commit: (update: (current: Model) => Model) => void,
 ): Promise<void> {
   if (!model.receipt) return;
-  await write(model.receipt);
+  try {
+    await write(model.receipt);
+  } catch {
+    commit(current => current.receipt === model.receipt
+      ? setNotice(current, "无法写入剪贴板，请查看回执并手动复制，或重试。") : current);
+    return;
+  }
   showSuccess("已复制回执，请交给邀请方。", commit, model.receipt);
 }
 
@@ -1239,14 +1246,13 @@ export function showSuccess(
 ): void {
   const copyNotice = Symbol();
   commit(current => !receipt || current.receipt === receipt
-    ? { ...current, error: receipt ? null : current.error, copyNotice, notice: message } : current);
+    ? { ...current, copyNotice, notice: message } : current);
   setTimeout(() => commit(current => current.copyNotice === copyNotice
     ? setNotice(current, null) : current), 3000);
 }
 
-/** Leave the receipt step for the configured console, discarding the text. */
-export function finishReceipt(_model: Model, snapshot: AppSnapshot): Model {
-  return hydrate(snapshot);
+export function finishReceipt(model: Model, snapshot: AppSnapshot): Model {
+  return finishAddMember(model, snapshot);
 }
 
 export function openEdit(model: Model): Model {
@@ -1380,6 +1386,9 @@ export function joinCredentialIssue(value: string): string | null {
   }
   const prefix = "p2pjoin1:";
   if (!text.startsWith(prefix)) {
+    if (text.startsWith("p2pack1:")) return "这是加入回执，应交给邀请方。请向对方索取入网凭证。";
+    const hint = connectionHint(text);
+    if (hint) return `这是连接${hint.kind === "invite" ? "邀请" : "应答"}，请先向邀请方索取入网凭证。`;
     return "入网凭证必须以 p2pjoin1: 开头";
   }
   const body = text.slice(prefix.length).replace(/=+$/, "");
@@ -1411,12 +1420,43 @@ function base64BodyIssue(text: string, prefix: string, label: string): string | 
 
 /** `p2pack1:` receipt pasted by the inviter. */
 export function receiptIssue(value: string): string | null {
+  if (value.trim().startsWith("p2pjoin1:")) return "这是入网凭证，请对方确认加入后发回回执。";
+  const hint = connectionHint(value);
+  if (hint) return `这是连接${hint.kind === "invite" ? "邀请" : "应答"}，请粘贴对方的加入回执。`;
   return base64BodyIssue(value.trim(), "p2pack1:", "回执");
 }
 
 /** Connection-stage `p2pnet1:` INVITE or REPLY. */
 export function connectionInviteIssue(value: string): string | null {
   return base64BodyIssue(value.trim(), "p2pnet1:", "连接邀请文本");
+}
+
+export function connectionHint(value: string) {
+  const text = value.trim();
+  if (connectionInviteIssue(text)) return null;
+  try {
+    const { sdk, ip } = JSON.parse(atob(text.slice("p2pnet1:".length)));
+    if (typeof sdk !== "string" || !/^P2PR-(INV|REP)2-[\w-]+$/.test(sdk)) return null;
+    const peer = typeof ip === "number" ? `10.77.0.${ip}`
+      : typeof ip === "string" && ip.startsWith(".") ? `10.77.0${ip}` : ip;
+    if (typeof peer !== "string" || peerAddressIssue(peer)) return null;
+    return { peer, kind: sdk.startsWith("P2PR-INV2-") ? "invite" : "reply" };
+  } catch {
+    return null;
+  }
+}
+
+function connectionInputIssue(model: Model, reply: boolean): string | null {
+  const value = (reply ? model.replyInput : model.inviteInput).trim();
+  if (value.startsWith("p2pjoin1:")) return "这是入网凭证，已有成员无需重新加入。";
+  if (value.startsWith("p2pack1:")) return "这是加入回执，请在邀请管理中核对。";
+  const hint = connectionHint(value);
+  if (!hint) return "请粘贴完整的连接邀请或应答。";
+  if (hint.peer === model.snapshot?.config?.virtual_ip) return "这是本机的文本，请粘贴对方发来的文本。";
+  if (reply && hint.kind !== "reply") return "这是连接邀请，请对方发回应答。";
+  if (!reply && hint.kind !== "invite") return "这是连接应答，请在等待应答的邀请中提交。";
+  if (reply && hint.peer !== model.pairingPeer) return `应答来自 ${hint.peer}，请粘贴 ${model.pairingPeer} 的应答。`;
+  return null;
 }
 
 /** Manual pairing address must be a 10.77.0.x host address. */
@@ -1622,38 +1662,38 @@ function addMemberPrimary(model: Model): Action {
     case "invite":
       return action(
         "invite-sent",
-        "我已发送邀请，等待 REPLY",
+        "我已发送邀请，等待应答",
         !model.busy,
         busyReason,
       );
     case "await-reply": {
-      const issue = connectionInviteIssue(model.replyInput);
+      const issue = connectionInputIssue(model, true);
       return action(
         "submit-reply",
-        "提交 REPLY",
+        "提交应答并连接",
         issue === null && engineRunning(model) && !model.busy,
         issue ??
           (engineRunning(model)
             ? busyReason
-            : "提交 REPLY 需要引擎运行；请先启动网络"),
+            : "请先启动网络再提交应答"),
       );
     }
     case "paste-invite": {
-      const issue = connectionInviteIssue(model.inviteInput);
+      const issue = connectionInputIssue(model, false);
       return action(
         "generate-reply",
-        "生成 REPLY",
+        "生成连接应答",
         issue === null && engineRunning(model) && !model.busy,
         issue ??
           (engineRunning(model)
             ? busyReason
-            : "生成 REPLY 需要引擎运行；请先启动网络"),
+            : "请先启动网络再生成应答"),
       );
     }
     case "reply":
       return action(
         "reply-sent",
-        "我已发送 REPLY，等待确认",
+        "我已发送应答，等待确认",
         !model.busy,
         busyReason,
       );

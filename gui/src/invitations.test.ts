@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { stoppedEngine, type AppSnapshot, type ReservationRow } from "./model";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 
-it("reopens an inviter's review from settings without cancelling, submitting or sending early", async () => {
+it.each(["exchange", "receipt-input"])("reopens a review from %s without cancelling, submitting or sending early", async field => {
   const assigned = "10.77.0.5";
   const row: ReservationRow = {
     assigned, inviter: "10.77.0.1", state: "offered", session: "idle", epoch: "1",
@@ -19,14 +19,21 @@ it("reopens an inviter's review from settings without cancelling, submitting or 
   const api = {
     onCloseConfirmRequested: vi.fn(), onCloseIgnored: vi.fn(), onEngineChanged: vi.fn(),
     onEngineEvent: vi.fn(), onEngineInstanceChanged: vi.fn(), onEngineGap: vi.fn(),
-    state: async () => saved, setWizardDirty: vi.fn(), reviewMemberReceipt: async () => "offered",
+    state: vi.fn().mockResolvedValueOnce(field === "exchange" ? saved : { ...saved, offline_reservations: [] })
+      .mockResolvedValue(saved),
+    reserveMember: async () => ({ view: saved.engine, offline: true, snapshot: saved,
+      assigned, credential: "p2pjoin1:AAAA", error: null }),
+    setWizardDirty: vi.fn(), reviewMemberReceipt: async () => "offered",
     cancelMemberPairing: vi.fn(), cancelMemberReservation: vi.fn(), createMemberInvite: vi.fn(),
     ackMemberReceipt: vi.fn().mockResolvedValue({ offline: true, error: null, view: saved.engine,
       snapshot: { ...saved, offline_reservations: [{ ...row, state: "acknowledged", epoch: "2" }] } }),
   };
   const root = { innerHTML: "", querySelector: () => null, addEventListener: vi.fn() };
-  class Input { dataset = { field: "receipt-input" }; value = "p2pack1:AAAA"; }
+  const receipt = "p2pack1:AQEFMDEyMzQ1NjdBQkNERUZHSA";
+  class Input { dataset = { field: "exchange" }; value = ` ${receipt}\n`; }
   vi.stubGlobal("HTMLInputElement", Input);
+  const writeText = vi.fn();
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
   vi.stubGlobal("document", { querySelector: () => root });
   vi.doMock("./api", () => ({ api }));
   await import("./main");
@@ -41,27 +48,41 @@ it("reopens an inviter's review from settings without cancelling, submitting or 
     click("invitation-manager");
     click("select-reservation");
   };
-  reopen();
-  click("paste-receipt");
-  handler("input")({ target: new Input() });
-  click("review-receipt");
+  click("open-edit");
+  click("invitation-manager");
+  if (field === "receipt-input") {
+    click("select-new-reservation");
+    click("reserve-new");
+    await vi.waitFor(() => expect(root.innerHTML).toContain("copy-output"));
+    click("copy-output");
+    expect(writeText).toHaveBeenCalledWith("p2pjoin1:AAAA");
+    click("credential-sent");
+  }
+  expect(root.innerHTML).toContain(`data-field="${field}"`);
+  const pasted = new Input();
+  pasted.dataset.field = field;
+  handler("input")({ target: pasted });
   await vi.waitFor(() => expect(root.innerHTML).toContain("accept-receipt"));
   click("invitation-manager");
+  const stale = new Input();
+  stale.value = receipt.replace("MDEy", "QUJD");
+  handler("input")({ target: stale });
+  expect(root.innerHTML).not.toContain('data-action="accept-receipt"');
   click("select-reservation");
-  expect(root.innerHTML).toContain("p2pack1:AAAA");
+  expect(root.innerHTML).toContain(receipt);
   click("finish-add-member");
   click("open-edit");
   click("cancel-edit");
   await vi.waitFor(() => expect(root.innerHTML).toContain("open-edit"));
   reopen();
-  expect(root.innerHTML).toContain("p2pack1:AAAA");
+  expect(root.innerHTML).toContain(receipt);
   expect(api.ackMemberReceipt).not.toHaveBeenCalled();
   click("accept-receipt");
   await vi.waitFor(() => expect(root.innerHTML).toContain("create-connection-invite"));
   click("finish-add-member");
   reopen();
   expect(root.innerHTML).toContain("create-connection-invite");
-  expect(api.ackMemberReceipt.mock.calls).toEqual([["p2pack1:AAAA", assigned]]);
+  expect(api.ackMemberReceipt.mock.calls).toEqual([[receipt, assigned]]);
   expect(api.cancelMemberPairing).not.toHaveBeenCalled();
   expect(api.cancelMemberReservation).not.toHaveBeenCalled();
   expect(api.createMemberInvite).not.toHaveBeenCalled();

@@ -1,7 +1,56 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { stoppedEngine, type AppSnapshot } from "./model";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
+
+it("lets the joiner copy the same receipt after choosing later and visiting invitations", async () => {
+  const initial: AppSnapshot = {
+    phase: "unconfigured", engine: stoppedEngine(), version: "test", data_dir: "D:\\data",
+    default_data_dir: "D:\\data", data_dir_error: null, config: null, config_error: null,
+    local_display_name: null, log_dir: "logs", offline_reservations: [], reservations_error: null,
+  };
+  const assigned = "10.77.0.2";
+  const receipt = "p2pack1:ONCE";
+  const snapshot: AppSnapshot = { ...initial, phase: "configured", config: {
+    network_name: "我的网络", virtual_ip: assigned, peer_count: 0, role: "joiner",
+    peers: [], mtu: 1160, tun_name: "p2pnet0",
+  } };
+  const root = { innerHTML: "", querySelector: () => null, addEventListener: vi.fn() };
+  const clipboard = { writeText: vi.fn().mockRejectedValueOnce(new Error("denied")), readText: vi.fn() };
+  class Input { dataset = { field: "credential" }; value = "p2pjoin1:AAAA"; }
+  vi.stubGlobal("HTMLInputElement", Input);
+  vi.stubGlobal("navigator", { clipboard });
+  vi.stubGlobal("document", { querySelector: () => root });
+  vi.doMock("./api", () => ({ api: {
+    onCloseConfirmRequested: vi.fn(), onCloseIgnored: vi.fn(), onEngineChanged: vi.fn(),
+    onEngineEvent: vi.fn(), onEngineInstanceChanged: vi.fn(), setWizardDirty: vi.fn(),
+    onEngineGap: vi.fn(), state: async () => initial,
+    previewJoin: async () => ({ assigned, inviter: "10.77.0.1" }),
+    joinNetwork: async () => ({ snapshot, receipt }),
+  } }));
+  await import("./main");
+  const handler = (name: string) => root.addEventListener.mock.calls.find(call => call[0] === name)![1];
+  const click = (action: string) => {
+    expect(root.innerHTML).toContain(`data-action="${action}"`);
+    handler("click")({ target: { closest: () => ({ dataset: { action } }) } });
+  };
+  await vi.waitFor(() => expect(root.innerHTML).toContain("role-join"));
+  click("role-join");
+  handler("input")({ target: new Input() });
+  await Promise.resolve();
+  click("complete-join");
+  await vi.waitFor(() => expect(root.innerHTML).toContain(receipt));
+  click("finish-receipt");
+  click("open-edit");
+  click("invitation-manager");
+  click("finish-add-member");
+  click("copy-join-receipt");
+  await vi.waitFor(() => expect(root.innerHTML).toContain("手动复制"));
+  expect(root.innerHTML).toContain(receipt);
+  click("copy-join-receipt");
+  expect(clipboard.writeText.mock.calls).toEqual([[receipt], [receipt]]);
+  expect(clipboard.readText).not.toHaveBeenCalled();
+});
 
 it("creates only after confirmation, pauses and cancels settings without losing the network", async () => {
   const initial: AppSnapshot = {

@@ -4,6 +4,8 @@ import { stoppedEngine, type AppSnapshot, type EngineView, type PeerRow } from "
 const api = vi.hoisted(() => ({
   state: vi.fn(),
   createMemberInvite: vi.fn(),
+  joinMemberInvite: vi.fn(),
+  submitMemberReply: vi.fn(),
   cancelMemberPairing: vi.fn(),
   setWizardDirty: vi.fn(),
   onCloseConfirmRequested: vi.fn(),
@@ -76,11 +78,84 @@ function connect(peer: string) {
   click("row-action", peer);
 }
 
+function paste(field: string, value: string) {
+  expect(root.innerHTML).toContain(`data-field="${field}"`);
+  class Input { dataset = { field }; value = value; }
+  vi.stubGlobal("HTMLInputElement", Input);
+  const [, handler] = root.addEventListener.mock.calls.find(([name]) => name === "input")!;
+  handler({ target: new Input() });
+}
+
+function envelope(ip: number, kind: "INV" | "REP") {
+  return "p2pnet1:" + btoa(JSON.stringify({ ip, sdk: `P2PR-${kind}2-AAAA` }));
+}
+
+it("recognizes an incoming invite and lets the joiner return the generated reply once", async () => {
+  const peer = "10.77.0.1";
+  const view = running(member(peer));
+  api.onEngineChanged.mock.calls[0][0](view);
+  const invite = envelope(1, "INV");
+  const reply = envelope(2, "REP");
+  api.joinMemberInvite.mockResolvedValue({ view, error: null });
+  click("add-member");
+  paste("exchange", invite);
+  expect(root.innerHTML).toContain('data-action="generate-reply"');
+  expect(api.joinMemberInvite).not.toHaveBeenCalled();
+  click("generate-reply");
+  click("generate-reply");
+  expect(api.joinMemberInvite.mock.calls).toEqual([[invite]]);
+  api.onEngineEvent.mock.calls[0][0]({ seq: "2", event: { PairingPrompt: { peer, kind: "reply", text: reply } } });
+  await vi.waitFor(() => expect(root.innerHTML).toContain(reply));
+  const writeText = vi.fn();
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  click("copy-output");
+  expect(writeText).toHaveBeenCalledWith(reply);
+  expect(root.innerHTML).toContain('data-action="reply-sent"');
+});
+
 it("shows saved addresses and escaped names before start without connection actions", () => {
   expect(root.innerHTML).toContain("10.77.0.1");
   expect(root.innerHTML).toContain("10.77.0.3");
   expect(root.innerHTML).toContain("&lt;PC&gt;");
   expect(root.innerHTML).not.toContain('data-action="row-action"');
+});
+
+it("resumes a morning attempt and submits only the matching afternoon reply once that evening", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(new Date("2026-12-24T08:00:00"));
+    const peer = "10.77.0.3";
+    const view = running(member(peer));
+    const update = api.onEngineChanged.mock.calls[0][0];
+    update(view);
+    api.createMemberInvite.mockResolvedValue({ view, error: null });
+    api.submitMemberReply.mockResolvedValue({ view, error: null });
+    connect(peer);
+    const deliver = api.onEngineEvent.mock.calls[0][0];
+    deliver({ seq: "2", event: { PairingPrompt: { peer, kind: "invite", text: envelope(2, "INV") } } });
+    await vi.waitFor(() => expect(root.innerHTML).toContain("invite-sent"));
+    click("invite-sent");
+    paste("reply-input", envelope(1, "REP"));
+    click("submit-reply");
+    expect(api.submitMemberReply).not.toHaveBeenCalled();
+    click("finish-add-member");
+    update({ ...running(member(peer, "pairing")), event_seq: "3" });
+    vi.setSystemTime(new Date("2026-12-24T15:00:00"));
+    const reply = envelope(3, "REP");
+    vi.setSystemTime(new Date("2026-12-24T21:00:00"));
+    click("add-member");
+    paste("exchange", reply);
+    expect(root.innerHTML).toContain('data-action="submit-reply"');
+    expect(api.submitMemberReply).not.toHaveBeenCalled();
+    click("submit-reply");
+    click("submit-reply");
+    expect(api.submitMemberReply.mock.calls).toEqual([[peer, reply]]);
+    deliver({ seq: "4", event: { PeerState: { peer, state: "connected" } } });
+    update({ ...running(member(peer, "connected")), event_seq: "4" });
+    expect(root.innerHTML).toContain('data-row-action="disconnect"');
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("connects the selected member once, ignoring a pending invitation and unrelated prompts", async () => {
@@ -97,6 +172,14 @@ it("connects the selected member once, ignoring a pending invitation and unrelat
   deliver({ seq: "3", event: { PairingPrompt: { peer: "10.77.0.3", kind: "invite", text: "p2pnet1:target" } } });
   expect(root.innerHTML).toContain("p2pnet1:target");
   expect(root.innerHTML).not.toContain('data-field="manual-peer"');
+  const writeText = vi.fn().mockRejectedValueOnce(new Error("denied"));
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  expect(root.innerHTML).toContain('data-action="copy-output"');
+  click("copy-output");
+  await vi.waitFor(() => expect(root.innerHTML).toContain("手动复制"));
+  click("copy-output");
+  expect(writeText.mock.calls).toEqual([["p2pnet1:target"], ["p2pnet1:target"]]);
+  expect(root.innerHTML).toContain('data-action="invite-sent"');
 });
 
 it("returns to the only eligible row on failure and retries without the creator", async () => {

@@ -175,6 +175,19 @@ describe("field validation", () => {
     expect(joinCredentialIssue("  p2pjoin1:AAAA  ")).toBe(null);
   });
 
+  it("identifies a misplaced receipt or connection text before joining", () => {
+    const join = chooseRole(startWizard(hydrate(snapshot({ phase: "unconfigured" }))), "join");
+    for (const [value, kind] of [
+      ["p2pack1:AQEFMDEyMzQ1NjdBQkNERUZHSA", "回执"],
+      ["p2pnet1:" + btoa('{"ip":1,"sdk":"P2PR-INV2-AAAA"}'), "连接邀请"],
+      ["p2pnet1:" + btoa('{"ip":2,"sdk":"P2PR-REP2-AAAA"}'), "连接应答"],
+    ]) {
+      const action = primaryAction(updateCredential(join, value));
+      expect(action.enabled).toBe(false);
+      expect(action.reason).toContain(kind);
+    }
+  });
+
   it("gates wizard completion on field validity", () => {
     let model = chooseRole(startWizard(hydrate(snapshot({ phase: "unconfigured" }))), "create");
     model = updateNetworkName(model, "");
@@ -197,8 +210,8 @@ describe("field validation", () => {
 });
 
 describe("one-time join receipt", () => {
-  it("is shown only in the receipt step and cleared afterwards", () => {
-    let model = chooseRole(startWizard(hydrate(snapshot({ phase: "unconfigured" }))), "join");
+  it("can still be copied after leaving the result, but not after reload or directory change", async () => {
+    let model = hydrate(configured);
     model = receiptStep(model, "p2pack1:ONCE");
     expect(model.screen).toEqual({ kind: "wizard", step: "receipt" });
     expect(model.receipt).toBe("p2pack1:ONCE");
@@ -207,7 +220,10 @@ describe("one-time join receipt", () => {
 
     model = finishReceipt(model, configured);
     expect(model.screen).toEqual({ kind: "configured" });
-    expect(model.receipt).toBe(null);
+    const write = vi.fn();
+    await copyJoinReceipt(model, write, () => {});
+    expect(write).toHaveBeenCalledWith("p2pack1:ONCE");
+    expect(finishReceipt(model, { ...configured, data_dir: "other" }).receipt).toBeNull();
 
     // A reload from the backend can never restore a one-time receipt.
     expect(hydrate(configured).receipt).toBe(null);
