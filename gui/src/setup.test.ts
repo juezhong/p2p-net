@@ -10,7 +10,7 @@ it("creates only after confirmation, pauses and cancels settings without losing 
     local_display_name: null, log_dir: "D:\\logs", offline_reservations: [], reservations_error: null,
   };
   const saved: AppSnapshot = { ...initial, phase: "configured", personal_note: "原备注", config: {
-    network_name: "我的网络", virtual_ip: "10.77.0.1", peer_count: 0, role: "creator",
+    network_name: "我的网络", virtual_ip: "10.77.0.5", peer_count: 0, role: "creator",
     peers: [], mtu: 1160, tun_name: "p2pnet0",
   } };
   const createNetwork = vi.fn().mockResolvedValue(saved);
@@ -18,10 +18,17 @@ it("creates only after confirmation, pauses and cancels settings without losing 
   const saveSettings = vi.fn();
   const state = vi.fn().mockResolvedValueOnce(initial).mockResolvedValue(saved);
   let click!: (event: unknown) => void;
+  let input!: (event: unknown) => void;
+  class Field {
+    dataset = { field: "creator-ip" };
+    value = "10.77.0.5";
+  }
+  vi.stubGlobal("HTMLInputElement", Field);
   const root = {
     innerHTML: "", querySelector: () => null,
     addEventListener(name: string, handler: typeof click) {
       if (name === "click") click = handler;
+      if (name === "input") input = handler;
     },
   };
   const choose = (action: string) => {
@@ -41,10 +48,13 @@ it("creates only after confirmation, pauses and cancels settings without losing 
   choose("cancel-wizard");
   expect(createNetwork).not.toHaveBeenCalled();
   choose("role-create");
+  expect(root.innerHTML).toContain('data-field="creator-ip"');
+  expect(root.innerHTML).toContain("10.77.0.1");
+  input({ target: new Field() });
   choose("complete-create");
   await vi.waitFor(() => expect(root.innerHTML).toContain("invite-after-save"));
-  expect(createNetwork).toHaveBeenCalledWith("我的网络", "");
-  expect(root.innerHTML).toContain("10.77.0.1");
+  expect(createNetwork).toHaveBeenCalledWith("我的网络", "", "10.77.0.5");
+  expect(root.innerHTML).toContain("10.77.0.5");
   choose("finish-receipt");
   expect(startNetwork).not.toHaveBeenCalled();
   choose("open-edit");

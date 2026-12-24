@@ -2,7 +2,7 @@
 //! (ticket 020, SPEC §8.1 and §9.3).
 //!
 //! The address book is this node's virtual IP plus every configured peer. A
-//! new peer always receives the highest last octet plus one, starting at
+//! new peer normally receives the highest last octet plus one, starting at
 //! `.2`; allocations are monotonic and never reuse an address that an offline
 //! node still owns. `.0` and `.255` are never allocated because
 //! [`VirtualIp`](crate::config::VirtualIp) rejects them, and `.254` is the last
@@ -16,7 +16,7 @@ use crate::error::ConfigError;
 /// Highest last octet that may be assigned to a peer.
 const LAST_JOINABLE_OCTET: u8 = 254;
 
-/// First last octet assigned to a joiner (`.1` belongs to the creator).
+/// First last octet for sequential allocation.
 const FIRST_JOINABLE_OCTET: u8 = 2;
 
 /// This node's address book: its own virtual IP followed by every configured
@@ -66,6 +66,16 @@ pub fn next_address_with_reserved(
     octets[3] = (highest + 1).max(FIRST_JOINABLE_OCTET);
     Ok(VirtualIp::new(Ipv4Addr::from(octets))
         .expect("sequential allocation always yields a host address"))
+}
+
+pub(crate) fn first_free_host(
+    local: VirtualIp,
+    reserved: &[VirtualIp],
+) -> Result<VirtualIp, ConfigError> {
+    (crate::address::FIRST_JOINABLE_OCTET..=LAST_JOINABLE_OCTET)
+        .filter_map(crate::address::from_last_octet)
+        .find(|ip| *ip != local && !reserved.contains(ip))
+        .ok_or(ConfigError::AddressExhausted)
 }
 
 /// Merge `candidates` into `config.peers`.

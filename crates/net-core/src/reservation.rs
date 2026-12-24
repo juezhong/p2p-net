@@ -678,13 +678,25 @@ pub fn allocate_offered(
     pending_broadcast: bool,
     mode: ReserveMode,
 ) -> Result<OfferedReservation, ConfigError> {
+    allocate_offered_for(config, book, pending_broadcast, mode, false)
+}
+
+pub(crate) fn allocate_offered_for(
+    config: &NetworkConfig,
+    book: &ReservationBook,
+    pending_broadcast: bool,
+    mode: ReserveMode,
+    initial_creator: bool,
+) -> Result<OfferedReservation, ConfigError> {
     let reserved = book.active_assigned();
     let occupied = config.peers.len().saturating_add(reserved.len());
     if occupied >= MAX_PEERS {
         return Err(ConfigError::TooManyPeers(occupied));
     }
+    let initial = initial_creator && config.peers.is_empty();
     let assigned = if let ReserveMode::At(peer) = mode {
         if validate_addresses(config.virtual_ip, peer).is_err()
+            || (!initial && address::last_octet(peer) == Some(1))
             || reserved.contains(&peer)
             || roster::address_book(config).contains(&peer)
         {
@@ -694,7 +706,12 @@ pub fn allocate_offered(
         }
         peer
     } else {
-        roster::next_address_with_reserved(config, &reserved)?
+        match roster::next_address_with_reserved(config, &reserved) {
+            Err(ConfigError::AddressExhausted) if initial => {
+                roster::first_free_host(config.virtual_ip, &reserved)?
+            }
+            result => result?,
+        }
     };
     let nonce =
         JoinNonce::generate().map_err(|error| ConfigError::Reservation(error.to_string()))?;
@@ -793,7 +810,7 @@ pub fn validate_addresses(inviter: VirtualIp, assigned: VirtualIp) -> Result<(),
     validate_host_address(inviter)?;
     if !address::is_joinable_address(assigned) {
         return Err(ReservationError::Corrupt(format!(
-            "{assigned} is not a joinable address (.2-.254)"
+            "{assigned} is not a joinable address (.1-.254)"
         )));
     }
     if inviter == assigned {
