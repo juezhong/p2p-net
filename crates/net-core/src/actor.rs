@@ -2839,22 +2839,22 @@ impl Actor {
         peer: VirtualIp,
         text: &str,
     ) -> Result<Option<String>, NetError> {
-        let Some(record) = self.sessions.get_mut(peer) else {
+        let Some(record) = self.sessions.records.get_mut(&peer) else {
             return Err(PairingError::NoActiveSession.into());
         };
-        if record.state != SessionState::Pairing {
+        let answering = self.embedded && record.prompt == Some(PromptKind::Reply);
+        if record.state != SessionState::Pairing
+            && !(answering && record.state == SessionState::Connecting)
+        {
             return Err(PairingError::NoActiveSession.into());
         }
-        let Some(pairing) = record.pairing.as_mut() else {
-            return Err(PairingError::NotReady("配对文本尚未生成".to_string()).into());
-        };
         if record.reply_accepted {
             return Err(PairingError::NotReady("已接受该成员的应答".into()).into());
         }
-        if self.embedded && record.prompt == Some(PromptKind::Reply) {
+        if answering {
             let Some(creator) = record.crossed_creator.as_mut() else {
                 return Err(PairingError::NotReady(format!(
-                    "请将本机应答发给 {peer}，由对方提交后再核对比较码。无需取消或重新邀请。"
+                    "请将本机应答发给 {peer}，由对方提交后等待连接。无需取消或重新邀请。"
                 ))
                 .into());
             };
@@ -2865,13 +2865,27 @@ impl Actor {
                 );
             }
             let code = creator.flow.submit_reply(text)?;
-            std::mem::swap(pairing, &mut creator.flow);
-            record.commit = creator.commit.take();
-            record.crossed_creator = None;
+            let creator = record
+                .crossed_creator
+                .take()
+                .ok_or(PairingError::NoActiveSession)?;
+            record.abort_job();
+            record.pairing_id = self.sessions.next_pairing_id;
+            self.sessions.next_pairing_id += 1;
+            record.pairing = Some(creator.flow);
+            record.commit = creator.commit;
             record.prompt = Some(PromptKind::Invite);
             record.reply_accepted = true;
+            record.state = SessionState::Pairing;
+            let _ = self.events.send(Event::PeerState {
+                peer,
+                state: SessionState::Pairing,
+            });
             return Ok(code);
         }
+        let Some(pairing) = record.pairing.as_mut() else {
+            return Err(PairingError::NotReady("配对文本尚未生成".to_string()).into());
+        };
         let code = pairing.submit_reply(text)?;
         record.reply_accepted = true;
         Ok(code)
@@ -2938,8 +2952,8 @@ impl Actor {
             record.pairing = Some(pairing);
             return Err(PairingError::NotReady("比较码尚未就绪".to_string()).into());
         }
-        record.crossed_creator = None;
         if let Err(error) = pairing.confirm() {
+            record.crossed_creator = None;
             record.state = SessionState::Failed;
             record.commit = None;
             let _ = self.events.send(Event::PeerState {
@@ -3278,6 +3292,7 @@ impl Actor {
                         );
                         let commit = if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Connected;
+                            record.crossed_creator = None;
                             record.job = None;
                             // A successful (re)connection clears any earlier
                             // graceful-leave marker (ticket 040) and terminal
@@ -3395,6 +3410,7 @@ impl Actor {
                         );
                         if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Failed;
+                            record.crossed_creator = None;
                             record.job = None;
                             record.commit = None;
                             record.resolve(CommandOutcome::failure(error.clone()));
@@ -4665,8 +4681,68 @@ impl Actor {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
+mod loopback {
+    use super::*;
+
+    pub(super) struct LoopbackBackend;
+
+    #[async_trait]
+    impl PairingBackend for LoopbackBackend {
+        async fn create(
+            &self,
+            peer: VirtualIp,
+            self_ip: VirtualIp,
+            roster: Vec<VirtualIp>,
+            _origin: PairingOrigin,
+        ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let (flow, text) =
+                Pairing::create_with_roster_with(peer, self_ip, roster, &[bind], &[]).await?;
+            Ok((Box::new(flow), text))
+        }
+
+        async fn join(
+            &self,
+            invite: &str,
+            peer: VirtualIp,
+            self_ip: VirtualIp,
+        ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let (flow, text) = Pairing::join_with(invite, peer, self_ip, &[bind], &[]).await?;
+            Ok((Box::new(flow), text))
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    impl ActorHandle {
+        pub fn spawn_embedded_loopback(config: NetworkConfig) -> Self {
+            let io = crate::io_mock::MockIo::new();
+            let (events, _) = broadcast::channel(256);
+            let plane = crate::engine::spawn_data_plane(
+                &config,
+                Box::new(io.clone()),
+                Arc::new(io),
+                events.clone(),
+            );
+            Self::spawn_inner_with_emitter(
+                config,
+                plane,
+                EventEmitter::sequenced(events, 256).0,
+                None,
+                None,
+                Arc::new(LoopbackBackend),
+                None,
+                None,
+                true,
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::loopback::LoopbackBackend;
     use super::*;
     use crate::config::PeerConfig;
     use crate::credential::JoinCredential;
@@ -5337,35 +5413,6 @@ level = "debug"
         wait_connected(&node, remote.ip).await;
         node.handle.shutdown().await;
         remote.handle.shutdown().await;
-    }
-
-    struct LoopbackBackend;
-
-    #[async_trait]
-    impl PairingBackend for LoopbackBackend {
-        async fn create(
-            &self,
-            peer: VirtualIp,
-            self_ip: VirtualIp,
-            roster: Vec<VirtualIp>,
-            _origin: PairingOrigin,
-        ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
-            let bind = "127.0.0.1:0".parse().unwrap();
-            let (flow, text) =
-                Pairing::create_with_roster_with(peer, self_ip, roster, &[bind], &[]).await?;
-            Ok((Box::new(flow), text))
-        }
-
-        async fn join(
-            &self,
-            invite: &str,
-            peer: VirtualIp,
-            self_ip: VirtualIp,
-        ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
-            let bind = "127.0.0.1:0".parse().unwrap();
-            let (flow, text) = Pairing::join_with(invite, peer, self_ip, &[bind], &[]).await?;
-            Ok((Box::new(flow), text))
-        }
     }
 
     fn loopback_node(local: &str, remote: &str) -> TestNode {
