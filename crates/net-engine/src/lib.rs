@@ -24,6 +24,7 @@ pub mod cleanup;
 #[cfg(windows)]
 pub mod engine;
 pub mod harness;
+pub mod identity_context;
 pub mod logging;
 pub mod platform;
 pub mod preflight;
