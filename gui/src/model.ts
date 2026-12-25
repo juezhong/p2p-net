@@ -297,6 +297,8 @@ export interface Model {
   oneTimeJoinCredential: string | null;
   oneTimeInvite: string | null;
   oneTimeReply: string | null;
+  /** Pending auto-copy of a freshly generated INVITE (consumed by the UI). */
+  inviteAutoCopy: string | null;
   /** Address the current pairing belongs to. */
   pairingPeer: string | null;
   lastDeliveredSeq: string | null;
@@ -361,6 +363,7 @@ export function initialModel(): Model {
     oneTimeJoinCredential: null,
     oneTimeInvite: null,
     oneTimeReply: null,
+    inviteAutoCopy: null,
     crossedReply: false,
     pairingPeer: null,
     lastDeliveredSeq: null,
@@ -595,6 +598,7 @@ function clearOneTime(model: Model): Model {
     oneTimeJoinCredential: null,
     oneTimeInvite: null,
     oneTimeReply: null,
+    inviteAutoCopy: null,
     lostReason: null,
     lostFromStep: null,
     lostRecovery: null,
@@ -868,7 +872,16 @@ export function enterConnectionInvite(
     screen: { kind: "add-member", step: "invite" },
     pairingPeer: peer,
     oneTimeInvite: invite,
+    inviteAutoCopy: invite,
   };
+}
+
+/** The UI attempted the INVITE clipboard write; drop the pending intent. */
+export function clearInviteAutoCopy(model: Model): Model {
+  if (model.inviteAutoCopy === null) {
+    return model;
+  }
+  return { ...model, inviteAutoCopy: null };
 }
 
 /** The inviter sent the INVITE and is waiting for the joiner's REPLY. */

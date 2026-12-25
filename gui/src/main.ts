@@ -16,6 +16,7 @@ import {
   checkResult,
   chooseAddMemberMethod,
   chooseRole,
+  clearInviteAutoCopy,
   clearLostState,
   connectionHint,
   memberFailure,
@@ -129,6 +130,27 @@ function successNotice(message: string): void {
 
 let scheduledSuccess: symbol | undefined;
 
+/** Auto-copy a freshly generated INVITE; failure keeps the manual copy button. */
+async function autoCopyInvite(text: string): Promise<void> {
+  const clipboard =
+    typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+  if (!clipboard || typeof clipboard.writeText !== "function") {
+    return;
+  }
+  try {
+    await clipboard.writeText(text);
+  } catch {
+    if (currentOutput() === text) {
+      model = setNotice(model, "无法写入剪贴板，请选中文本手动复制，或重试。");
+      render();
+    }
+    return;
+  }
+  if (currentOutput() === text) {
+    successNotice("已复制，请发给对方。");
+  }
+}
+
 function icon(path: string): string {
   return `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
     stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
@@ -149,6 +171,13 @@ function headerHtml(): string {
 }
 
 function render(): void {
+  const pendingInviteCopy = model.inviteAutoCopy;
+  if (pendingInviteCopy !== null) {
+    model = clearInviteAutoCopy(model);
+    if (currentOutput() === pendingInviteCopy) {
+      void autoCopyInvite(pendingInviteCopy);
+    }
+  }
   for (const [ip, sample] of linkSamples) {
     if (!engineRunning(model) || sample.instance !== model.snapshot?.engine.instance_id ||
         !peerRows(model).some(row => row.ip === ip && row.state === "connected")) clearSample(ip);
