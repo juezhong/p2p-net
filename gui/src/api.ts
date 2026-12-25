@@ -50,6 +50,9 @@ export interface ExportReport {
   bytes: number;
 }
 
+/** Outcome of a clipboard-permission reset (ticket 040). */
+export type ClipboardResetOutcome = "Reset" | "Unsupported";
+
 /** Typed wrappers around the Tauri commands (snake_case argument rename). */
 export const api = {
   state(): Promise<AppSnapshot> {
@@ -129,6 +132,10 @@ export const api = {
 
   clearReservations(): Promise<AppSnapshot> {
     return invoke<AppSnapshot>("clear_reservations");
+  },
+
+  resetClipboardPermission(): Promise<ClipboardResetOutcome> {
+    return invoke<ClipboardResetOutcome>("reset_clipboard_permission");
   },
 
   startNetwork(): Promise<EngineView> {

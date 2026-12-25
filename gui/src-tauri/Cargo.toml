@@ -26,6 +26,12 @@ tauri.workspace = true
 tauri-plugin-dialog.workspace = true
 tauri-plugin-single-instance.workspace = true
 
+# Windows-only: clear the WebView2 profile to recover a persisted clipboard
+# denial (ticket 040). Pinned to the version tauri/wry already uses so the
+# COM types unify; never built on Linux.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "=0.39.1"
+
 [lib]
 name = "p2p_net_gui_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]

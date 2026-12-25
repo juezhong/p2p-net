@@ -37,8 +37,8 @@ const root = { innerHTML: "", querySelector: () => null, addEventListener: vi.fn
 beforeEach(async () => {
   vi.resetModules();
   vi.clearAllMocks();
-  vi.stubGlobal("document", { querySelector: () => root });
-  vi.stubGlobal("window", { setTimeout: vi.fn() });
+  vi.stubGlobal("document", { querySelector: () => root, addEventListener: vi.fn() });
+  vi.stubGlobal("window", { setTimeout: vi.fn(), addEventListener: vi.fn() });
   api.state.mockResolvedValue(saved);
   await import("./main");
   await vi.waitFor(() => expect(api.setWizardDirty).toHaveBeenCalled());

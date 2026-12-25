@@ -24,8 +24,8 @@ it("keeps technical counters in diagnostics and hides stale data on a gap", asyn
       if (name === "click") click = handler;
     },
   };
-  vi.stubGlobal("document", { querySelector: () => root });
-  vi.stubGlobal("window", { setTimeout: vi.fn() });
+  vi.stubGlobal("document", { querySelector: () => root, addEventListener: vi.fn() });
+  vi.stubGlobal("window", { setTimeout: vi.fn(), addEventListener: vi.fn() });
   vi.doMock("./api", () => ({ api: {
     onCloseConfirmRequested: vi.fn(), onCloseIgnored: vi.fn(), onEngineChanged: vi.fn(),
     onEngineEvent: vi.fn(), onEngineInstanceChanged: vi.fn(), setWizardDirty: vi.fn(),

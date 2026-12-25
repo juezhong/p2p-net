@@ -5,6 +5,7 @@
 //! client live in `p2p-net-gui-core`, where they are unit-tested on Linux.
 //! This crate supplies the OS launcher, the window lifecycle and Tauri commands.
 
+mod clipboard_permission;
 mod commands;
 mod engine_runtime;
 
@@ -78,6 +79,25 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        // Ticket 040: always grant WebView2 clipboard-read so the "allow/block"
+        // consent dialog never appears and a single "block" cannot be persisted
+        // (WebView2 would otherwise reuse the saved denial and stop re-asking).
+        // The policy itself lives in `p2p-net-gui-core::permission_policy`.
+        .on_permission_request(|_webview, kind| {
+            use p2p_net_gui_core::permission_policy::{
+                permission_response, PermissionKind as PolicyKind, PermissionResponse,
+            };
+            use tauri::webview::{PermissionKind, PermissionResponse as TauriResponse};
+            let policy_kind = match kind {
+                PermissionKind::ClipboardRead => PolicyKind::ClipboardRead,
+                _ => PolicyKind::Other,
+            };
+            match permission_response(policy_kind) {
+                PermissionResponse::Allow => TauriResponse::Allow,
+                PermissionResponse::Deny => TauriResponse::Deny,
+                PermissionResponse::Default => TauriResponse::Default,
+            }
+        })
         .manage(commands::AppState::new(build_runtime()))
         .invoke_handler(tauri::generate_handler![
             commands::get_app_state,
@@ -96,6 +116,7 @@ pub fn run() {
             commands::recover_session,
             commands::export_diagnostics,
             commands::clear_reservations,
+            commands::reset_clipboard_permission,
             commands::start_network,
             commands::stop_network,
             commands::dismiss_engine_notice,
@@ -115,6 +136,18 @@ pub fn run() {
             commands::quit_app,
         ])
         .on_window_event(|window, event| {
+            // Windows WebView2 can drop focus when the window is restored from
+            // a minimized state: clicks stop landing in form fields and the
+            // field loses focus again a moment later. Re-assert the webview
+            // focus whenever the window regains focus (ticket 39). The
+            // frontend keeps the last-focused field across re-renders and on
+            // `visibilitychange`, so this only restores the OS-level focus.
+            #[cfg(target_os = "windows")]
+            if let WindowEvent::Focused(true) = event {
+                if let Some(webview) = window.get_webview("main") {
+                    let _ = webview.set_focus();
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<commands::AppState>();
                 let action = state.engine().close_action(state.is_wizard_dirty());

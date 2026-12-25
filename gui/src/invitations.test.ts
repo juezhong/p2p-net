@@ -36,7 +36,8 @@ it.each(["manage-invites", "invite-device", "paste-connection"])("reopens a revi
   const writeText = vi.fn();
   const readText = vi.fn().mockResolvedValue(` ${receipt}\n`);
   vi.stubGlobal("navigator", { clipboard: { writeText, readText } });
-  vi.stubGlobal("document", { querySelector: () => root });
+  vi.stubGlobal("document", { querySelector: () => root, addEventListener: vi.fn() });
+  vi.stubGlobal("window", { setTimeout: vi.fn(), addEventListener: vi.fn() });
   vi.doMock("./api", () => ({ api }));
   await import("./main");
   await vi.waitFor(() => expect(root.innerHTML).toContain("open-edit"));
