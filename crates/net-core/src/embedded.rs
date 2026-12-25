@@ -218,6 +218,14 @@ pub struct EngineOptions {
     pub hostname: Option<String>,
     /// Sequenced event channel capacity.
     pub event_channel_capacity: usize,
+    /// Member-identity directory of the network being run (ticket 18).
+    ///
+    /// `None` keeps the address-only roster sync of the v0.1 Linux CLI and
+    /// in-memory callers. The Windows engine supplies the active network's
+    /// [`crate::member_identity::MemberDirectory`] so the authenticated
+    /// control plane also exchanges and merges the member directory by stable
+    /// member id.
+    pub member_directory: Option<crate::member_identity::MemberDirectory>,
 }
 
 impl Default for EngineOptions {
@@ -226,6 +234,7 @@ impl Default for EngineOptions {
             config_store: None,
             hostname: None,
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
+            member_directory: None,
         }
     }
 }
@@ -236,6 +245,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("config_store", &self.config_store.is_some())
             .field("hostname", &self.hostname)
             .field("event_channel_capacity", &self.event_channel_capacity)
+            .field("member_directory", &self.member_directory.is_some())
             .finish()
     }
 }
@@ -255,6 +265,15 @@ impl EngineOptions {
     /// Inject the platform hostname.
     pub fn with_hostname(mut self, hostname: impl Into<String>) -> Self {
         self.hostname = Some(hostname.into());
+        self
+    }
+
+    /// Use the active network's member-identity directory (ticket 18).
+    pub fn with_member_directory(
+        mut self,
+        directory: crate::member_identity::MemberDirectory,
+    ) -> Self {
+        self.member_directory = Some(directory);
         self
     }
 }
@@ -302,6 +321,7 @@ impl Engine {
             emitter,
             options.config_store.clone(),
             options.hostname,
+            options.member_directory,
         );
         let initial = match actor.snapshot().await {
             Ok(snapshot) => snapshot,

@@ -347,6 +347,7 @@ async fn three_node_control_streams_coexist_with_datagrams() {
                 members: vec![a_ip, b_ip, c_ip],
                 epoch: 1,
                 names: BTreeMap::new(),
+                directory: Vec::new(),
             },
         );
         a_control_b
@@ -367,6 +368,7 @@ async fn three_node_control_streams_coexist_with_datagrams() {
                 members: vec![a_ip, b_ip, c_ip],
                 epoch: 1,
                 names: BTreeMap::new(),
+                directory: Vec::new(),
             },
         );
         a_control_c

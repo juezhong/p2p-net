@@ -19,6 +19,7 @@ use p2p_sdk::manual_ice_v2::inspect_invite_with_certificate;
 use p2p_sdk::peer_pin::PeerCertificatePin;
 use serde::{Deserialize, Serialize};
 
+use crate::address;
 use crate::config::VirtualIp;
 use crate::config_store::write_secret_file;
 use crate::error::ConfigError;
@@ -114,7 +115,12 @@ impl Member {
 }
 
 /// Export-safe member view (no local note).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+///
+/// This is the exact wire shape of one directory entry exchanged during
+/// directory sync (ticket 18): the SDK-authenticated fingerprint and the
+/// assigned address, and nothing else. A note, ban list or invite secret can
+/// never ride along because the type has no field for them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicMember {
     pub id: String,
     pub address: VirtualIp,
@@ -349,5 +355,358 @@ impl MemberStore {
         };
         self.save_file(network_id, &file)?;
         Ok(member)
+    }
+
+    /// Merge a remote directory snapshot (ticket 18).
+    ///
+    /// The merge is keyed on the SDK-authenticated member id, never on the
+    /// address or a local clock:
+    ///
+    /// - an entry whose id is already known is idempotent: the existing member
+    ///   (and its address) is kept and the incoming address is ignored, so a
+    ///   device rename or a replayed/out-of-order snapshot cannot rebuild the
+    ///   member;
+    /// - an unknown id with a free address is registered (the address in the
+    ///   snapshot is only the claim; no note is imported);
+    /// - an unknown id whose address is already bound to a **different** id is
+    ///   refused as a conflict: the existing member is never overwritten by a
+    ///   newer message (no clock/IP takeover).
+    ///
+    /// The whole snapshot is validated before anything is merged, so a
+    /// malformed snapshot (duplicate id/address, invalid id, address outside
+    /// the fixed `/24`) fails closed and changes nothing.
+    pub fn merge_public(
+        &self,
+        network_id: &str,
+        entries: &[PublicMember],
+    ) -> Result<DirectoryMergeOutcome, ConfigError> {
+        let mut ids = std::collections::HashSet::new();
+        let mut addresses = std::collections::HashSet::new();
+        for entry in entries {
+            if !valid_member_id(&entry.id) {
+                return Err(ConfigError::Parse(
+                    "invalid member directory entry id".into(),
+                ));
+            }
+            if !address::is_host_address(entry.address) {
+                return Err(ConfigError::Parse(
+                    "invalid member directory address".into(),
+                ));
+            }
+            if !ids.insert(entry.id.as_str()) {
+                return Err(ConfigError::Parse(
+                    "member directory contains a duplicate id".into(),
+                ));
+            }
+            if !addresses.insert(entry.address) {
+                return Err(ConfigError::Parse(
+                    "member directory contains a duplicate address".into(),
+                ));
+            }
+        }
+
+        let mut file = self
+            .load_file(network_id)?
+            .unwrap_or_else(|| MemberFile::empty(network_id));
+        let mut outcome = DirectoryMergeOutcome::default();
+        for entry in entries {
+            if file.members.iter().any(|member| member.id == entry.id) {
+                outcome.known += 1;
+                continue;
+            }
+            if let Some(existing) = file
+                .members
+                .iter()
+                .find(|member| member.address == entry.address)
+            {
+                outcome.conflicts.push(DirectoryConflict {
+                    claimed_id: entry.id.clone(),
+                    claimed_address: entry.address,
+                    existing_id: existing.id.clone(),
+                });
+                continue;
+            }
+            file.members.push(Member {
+                id: entry.id.clone(),
+                address: entry.address,
+                note: None,
+            });
+            outcome.registered += 1;
+        }
+        if outcome.registered == 0 {
+            return Ok(outcome);
+        }
+        self.save_file(network_id, &file)?;
+        outcome.changed = true;
+        Ok(outcome)
+    }
+}
+
+/// Outcome of merging a remote directory snapshot into a [`MemberStore`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DirectoryMergeOutcome {
+    /// Whether any member was newly persisted. Callers rebroadcast only when
+    /// this is `true`, which is what stops a directory change from looping.
+    pub changed: bool,
+    /// Members newly registered from the snapshot.
+    pub registered: usize,
+    /// Snapshot entries that were already known (idempotent no-ops).
+    pub known: usize,
+    /// Entries refused because their address is bound to another member.
+    pub conflicts: Vec<DirectoryConflict>,
+}
+
+/// A directory entry refused because another device already holds the address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryConflict {
+    /// The refused device identity.
+    pub claimed_id: String,
+    /// The address it tried to claim.
+    pub claimed_address: VirtualIp,
+    /// The device that already holds the address.
+    pub existing_id: String,
+}
+
+/// Runtime member directory for one network (ticket 18).
+///
+/// The actor holds one of these per running network and exchanges
+/// [`PublicMember`] entries over the authenticated control plane. It is the
+/// seam between the identity store (ticket 15) and the control-plane roster:
+/// the store keeps the durable identity+address pairs, while this wrapper pins
+/// them to the network id of the network being run.
+pub struct MemberDirectory {
+    store: MemberStore,
+    network_id: String,
+}
+
+impl MemberDirectory {
+    /// Build a directory for `network_id` under `data_dir` (same layout the
+    /// [`crate::network_identity::NetworkStore`] uses: `<data_dir>/members/`).
+    pub fn new(data_dir: &Path, network_id: &str) -> Result<Self, ConfigError> {
+        if !valid_network_id(network_id) {
+            return Err(ConfigError::Parse("invalid network id".into()));
+        }
+        Ok(Self {
+            store: MemberStore::new(data_dir),
+            network_id: network_id.to_string(),
+        })
+    }
+
+    /// The network this directory belongs to.
+    pub fn network_id(&self) -> &str {
+        &self.network_id
+    }
+
+    /// The export-safe members to advertise on the control plane (no notes).
+    pub fn public_members(&self) -> Result<Vec<PublicMember>, ConfigError> {
+        Ok(self
+            .store
+            .list(&self.network_id)?
+            .iter()
+            .map(Member::to_public)
+            .collect())
+    }
+
+    /// Merge a received directory snapshot by stable member identity.
+    pub fn merge(&self, entries: &[PublicMember]) -> Result<DirectoryMergeOutcome, ConfigError> {
+        self.store.merge_public(&self.network_id, entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn fingerprint(byte: u8) -> MemberId {
+        MemberId::from_remote_certificate_sha256([byte; 32]).expect("non-zero fingerprint")
+    }
+
+    fn public(id: MemberId, address: &str) -> PublicMember {
+        PublicMember {
+            id: id.hex(),
+            address: address.parse().expect("valid test virtual ip"),
+        }
+    }
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "p2p-net-member-dir-{tag}-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        path
+    }
+
+    fn network_id() -> String {
+        // A fixed, valid 32-hex network id; identity is about the members, not
+        // about which network id the test uses.
+        "ab".repeat(16)
+    }
+
+    #[test]
+    fn merge_registers_new_members_and_reports_the_change() {
+        let dir = unique_dir("register");
+        let store = MemberStore::new(&dir);
+        let snapshot = vec![
+            public(fingerprint(0x01), "10.77.0.2"),
+            public(fingerprint(0x02), "10.77.0.3"),
+        ];
+
+        let outcome = store
+            .merge_public(&network_id(), &snapshot)
+            .expect("merge succeeds");
+
+        assert!(outcome.changed);
+        assert_eq!(outcome.registered, 2);
+        assert_eq!(outcome.known, 0);
+        assert!(outcome.conflicts.is_empty());
+        assert_eq!(store.list(&network_id()).expect("list").len(), 2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn merge_is_idempotent_for_a_known_id_regardless_of_order_or_replay() {
+        let dir = unique_dir("idempotent");
+        let store = MemberStore::new(&dir);
+        let network = network_id();
+        let first = vec![public(fingerprint(0x0a), "10.77.0.2")];
+        let second = vec![
+            public(fingerprint(0x0a), "10.77.0.2"),
+            public(fingerprint(0x0b), "10.77.0.3"),
+        ];
+        store.merge_public(&network, &first).expect("first merge");
+
+        // A replayed snapshot that only repeats the known id changes nothing,
+        // even though it arrives "again" (duplicate message, not clock/IP).
+        let replay = store.merge_public(&network, &first).expect("replay merge");
+        assert!(!replay.changed);
+        assert_eq!(replay.known, 1);
+        assert_eq!(replay.registered, 0);
+
+        // Out-of-order arrival of a second member still converges: the known id
+        // is a no-op and only the new member is registered.
+        let out_of_order = store.merge_public(&network, &second).expect("second merge");
+        assert!(out_of_order.changed);
+        assert_eq!(out_of_order.registered, 1);
+        assert_eq!(out_of_order.known, 1);
+
+        let members = store.list(&network).expect("list");
+        assert_eq!(members.len(), 2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_foreign_id_claiming_a_bound_address_is_refused_without_overwriting() {
+        let dir = unique_dir("conflict");
+        let store = MemberStore::new(&dir);
+        let network = network_id();
+        let owner = fingerprint(0x11);
+        store
+            .merge_public(&network, &[public(owner, "10.77.0.2")])
+            .expect("seed owner");
+
+        // A different device (different fingerprint) claims the same address.
+        // It must be refused and the original member kept.
+        let outcome = store
+            .merge_public(&network, &[public(fingerprint(0x22), "10.77.0.2")])
+            .expect("conflict merge");
+        assert!(!outcome.changed);
+        assert_eq!(outcome.registered, 0);
+        assert_eq!(outcome.conflicts.len(), 1);
+        assert_eq!(outcome.conflicts[0].claimed_id, fingerprint(0x22).hex());
+        assert_eq!(outcome.conflicts[0].existing_id, owner.hex());
+
+        let members = store.list(&network).expect("list");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].id(), owner.hex());
+        assert_eq!(members[0].address().to_string(), "10.77.0.2");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_malformed_snapshot_fails_closed_and_changes_nothing() {
+        let dir = unique_dir("malformed");
+        let store = MemberStore::new(&dir);
+        let network = network_id();
+        store
+            .merge_public(&network, &[public(fingerprint(0x01), "10.77.0.2")])
+            .expect("seed");
+
+        let bad_id = PublicMember {
+            id: "zz".to_string(),
+            address: "10.77.0.3".parse().unwrap(),
+        };
+        let out_of_subnet = PublicMember {
+            id: fingerprint(0x02).hex(),
+            address: "10.88.0.3".parse().unwrap(),
+        };
+        let duplicate_id = [
+            public(fingerprint(0x03), "10.77.0.4"),
+            public(fingerprint(0x03), "10.77.0.5"),
+        ];
+        let duplicate_address = [
+            public(fingerprint(0x04), "10.77.0.6"),
+            public(fingerprint(0x05), "10.77.0.6"),
+        ];
+
+        for snapshot in [
+            &[bad_id][..],
+            &[out_of_subnet][..],
+            &duplicate_id[..],
+            &duplicate_address[..],
+        ] {
+            assert!(
+                store.merge_public(&network, snapshot).is_err(),
+                "malformed snapshot must be rejected: {snapshot:?}"
+            );
+        }
+        assert_eq!(
+            store.list(&network).expect("list").len(),
+            1,
+            "a rejected snapshot must not modify the directory"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_public_member_serializes_without_a_note() {
+        let value = serde_json::to_value(public(fingerprint(0x0a), "10.77.0.2"))
+            .expect("public member serializes");
+        assert_eq!(value["id"], fingerprint(0x0a).hex());
+        assert_eq!(value["address"], "10.77.0.2");
+        assert!(
+            value.get("note").is_none(),
+            "a note must never be serialized onto the wire: {value}"
+        );
+    }
+
+    #[test]
+    fn member_directory_is_scoped_to_its_network() {
+        let dir = unique_dir("scope");
+        let network = network_id();
+        let directory = MemberDirectory::new(&dir, &network).expect("build directory");
+        assert_eq!(directory.network_id(), network);
+        assert!(directory.public_members().expect("list").is_empty());
+
+        let outcome = directory
+            .merge(&[public(fingerprint(0x0a), "10.77.0.2")])
+            .expect("merge");
+        assert!(outcome.changed);
+        assert_eq!(
+            directory.public_members().expect("list"),
+            vec![public(fingerprint(0x0a), "10.77.0.2")]
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn member_directory_rejects_an_invalid_network_id() {
+        let dir = unique_dir("invalid-network");
+        assert!(MemberDirectory::new(&dir, "not-hex").is_err());
+        std::fs::remove_dir_all(dir).ok();
     }
 }
