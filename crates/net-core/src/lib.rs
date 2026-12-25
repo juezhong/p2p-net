@@ -32,6 +32,7 @@ pub mod io_mock;
 pub mod ipc;
 pub mod link;
 pub mod log_limit;
+pub mod member_identity;
 pub mod mock_link;
 pub mod network_identity;
 pub mod packet;
