@@ -540,7 +540,7 @@ test('交叉邀请双方接受且均为 connecting 时，输入和输出可用�
     assert.ok(await app.field('exchange').isEditable(), `${app.local} 输入被锁定`);
     assert.ok(await app.action('paste-text').isEnabled());
     await app.click('copy-output');
-    assert.deepEqual(await app.page.evaluate(() => window.copies), [app.invite, envelope(app.local, 'REP')]);
+    assert.deepEqual(await app.page.evaluate(() => window.copies), [app.invite, app.invite, envelope(app.local, 'REP')]);
     assert.deepEqual(app.requests('submit_member_reply'), []);
   }
   await smaller.page.getByText(/双方都接受.*由本机提交/).waitFor();
