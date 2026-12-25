@@ -68,6 +68,24 @@ impl MemberId {
     pub fn hex(&self) -> String {
         hex_lower(&self.0)
     }
+
+    /// Parse a lowercase hex fingerprint back into an identity.
+    ///
+    /// Rejects anything that is not 64 lowercase hex characters and the
+    /// all-zero sentinel, so a directory entry can be bound to the same
+    /// SDK-authenticated identity value without bypassing validation.
+    pub fn from_hex(text: &str) -> Result<Self, ConfigError> {
+        if !valid_member_id(text) {
+            return Err(ConfigError::Parse("invalid member id".into()));
+        }
+        let mut digest = [0u8; 32];
+        for (index, byte) in digest.iter_mut().enumerate() {
+            let start = index * 2;
+            *byte = u8::from_str_radix(&text[start..start + 2], 16)
+                .map_err(|_| ConfigError::Parse("invalid member id".into()))?;
+        }
+        Self::from_remote_certificate_sha256(digest)
+    }
 }
 
 impl fmt::Debug for MemberId {
@@ -1359,6 +1377,16 @@ mod tests {
             value.get("note").is_none(),
             "a note must never be serialized onto the wire: {value}"
         );
+    }
+
+    #[test]
+    fn member_id_hex_roundtrips_and_rejects_invalid_or_zero_ids() {
+        let id = fingerprint(0x0a);
+        assert_eq!(MemberId::from_hex(&id.hex()).expect("roundtrip"), id);
+        assert!(MemberId::from_hex("").is_err());
+        assert!(MemberId::from_hex(&"AB".repeat(32)).is_err());
+        assert!(MemberId::from_hex(&"00".repeat(32)).is_err());
+        assert!(MemberId::from_hex(&"0a".repeat(31)).is_err());
     }
 
     #[test]

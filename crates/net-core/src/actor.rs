@@ -23,7 +23,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::assisted::coordinator_candidates;
+use crate::assisted::{
+    classify, coordinator_candidates, pair_role, AssistedPath, OnlineMember, PairRole, Reachability,
+};
 use crate::config::{load_config, NetworkConfig, PeerConfig, VirtualIp};
 use crate::config_init::derive_self_ip;
 use crate::config_store::{write_peers_atomic, Owner};
@@ -41,10 +43,10 @@ use crate::error::{ConfigError, NetError, PairingError};
 use crate::event::{EventEmitter, SequencedEvent};
 use crate::introduction::{
     is_deterministic_creator, validate_address_reservation, validate_pair_offer, ControlBody,
-    ControlDedup, ControlMessage, ControlTransport,
+    ControlDedup, ControlMessage, ControlTransport, ValidatedPairOffer,
 };
 use crate::link::{LinkStats, PacketLink};
-use crate::member_identity::{MemberDirectory, MembershipPolicy, PublicMember};
+use crate::member_identity::{MemberDirectory, MemberId, MembershipPolicy, PublicMember};
 use crate::pairing::{address_mismatch_message, decode_envelope, Pairing};
 use crate::reservation::{
     allocate_offered_for, bare_reserve_refusal, reservation_path_for, reservation_write_hint,
@@ -492,6 +494,7 @@ impl ActorHandle {
         config_store: Option<Arc<dyn ConfigStore>>,
         hostname: Option<String>,
         member_directory: Option<MemberDirectory>,
+        self_member_id: Option<MemberId>,
     ) -> Self {
         let config_path = config_store
             .as_ref()
@@ -509,6 +512,7 @@ impl ActorHandle {
             config_store,
             true,
             member_directory,
+            self_member_id,
         )
     }
 
@@ -532,6 +536,7 @@ impl ActorHandle {
             None,
             false,
             None,
+            None,
         )
     }
 
@@ -549,6 +554,7 @@ impl ActorHandle {
         config_store: Option<Arc<dyn ConfigStore>>,
         embedded: bool,
         member_directory: Option<MemberDirectory>,
+        self_member_id: Option<MemberId>,
     ) -> Self {
         let (commands, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (feedback_tx, feedback_rx) = mpsc::unbounded_channel();
@@ -630,6 +636,7 @@ impl ActorHandle {
             controls: HashMap::new(),
             rosters: HashMap::new(),
             member_directory,
+            self_member_id,
             reservations,
             reservation_path,
             reservation_error,
@@ -1019,6 +1026,12 @@ fn fail_command(events: &EventEmitter, error: NetError, reply: oneshot::Sender<C
     let _ = reply.send(CommandOutcome::failure(error));
 }
 
+/// A resolved coordinated path to a known member (ticket 43).
+struct AssistedPlan {
+    /// Ordered common-online coordinators (identity-aware when available).
+    coordinators: Vec<VirtualIp>,
+}
+
 /// Which half of an introduced pairing this node is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IntroSession {
@@ -1125,6 +1138,16 @@ struct Actor {
     /// directory. The directory is exchanged as part of the roster sync and
     /// merged by stable member id, never by clock or IP.
     member_directory: Option<MemberDirectory>,
+    /// This device's own authenticated member identity (ticket 43).
+    ///
+    /// The SDK peer fingerprint that this node advertises as its `creator_id`
+    /// in an introduced `PairOffer` and checks as the expected `target_id` of
+    /// an incoming offer. `None` keeps the v0.1 address-only behavior: the
+    /// identity fields stay empty and an incoming offer with an identity is
+    /// not rejected (a node that does not know itself cannot confirm a target).
+    /// The stable identity source (a persisted SDK certificate) is supplied by
+    /// the embedder; the actor only consumes it, it never re-derives NAT/auth.
+    self_member_id: Option<MemberId>,
     /// Persistent reservation book: local owner entries plus remote entries
     /// (ticket 033). Loaded from `reservations.toml` at startup and written
     /// before a state change is broadcast or used by the allocator.
@@ -1502,6 +1525,22 @@ impl Actor {
         success_prefix: Vec<Event>,
         reply: oneshot::Sender<CommandOutcome>,
     ) {
+        // Ticket 43: connecting (and retrying) a known member that a common
+        // online coordinator can reach must exchange signaling through that
+        // coordinator, not generate another manual INVITE code. A reserved
+        // address that is not a member yet keeps the manual invite path.
+        let known_member = self
+            .config
+            .peers
+            .iter()
+            .any(|entry| entry.virtual_ip == assigned);
+        if known_member {
+            if let Some(plan) = self.assisted_plan(assigned) {
+                let coordinator = plan.coordinators[0];
+                self.start_assisted_connect(assigned, coordinator, reply);
+                return;
+            }
+        }
         // The INVITE roster names the inviter, every known member and the
         // reused reservation address (ticket 034). It never carries the
         // address as a recommendation on the wire.
@@ -3658,6 +3697,164 @@ impl Actor {
             .unwrap_or(address_book)
     }
 
+    /// Export-safe member directory snapshot, if this runtime runs one.
+    fn directory_snapshot(&self) -> Option<Vec<PublicMember>> {
+        self.member_directory
+            .as_ref()
+            .and_then(|directory| directory.public_members().ok())
+    }
+
+    /// Resolve a member identity from the directory by virtual address.
+    fn directory_member_id(&self, address: VirtualIp) -> Option<MemberId> {
+        self.directory_snapshot()?
+            .iter()
+            .find(|entry| entry.address == address)
+            .and_then(|entry| MemberId::from_hex(&entry.id).ok())
+    }
+
+    /// This device's authenticated identity, supplied or resolved from the
+    /// directory entry bound to this node's configured address.
+    fn effective_self_member_id(&self) -> Option<MemberId> {
+        self.self_member_id
+            .or_else(|| self.directory_member_id(self.config.virtual_ip))
+    }
+
+    /// Resolve the coordinated path to `target` using ticket 24's assisted
+    /// decisions (identity-ordered common online members, directory-resolved
+    /// target). Returns `None` when no identity-aware path is available.
+    fn assisted_plan(&self, target: VirtualIp) -> Option<AssistedPlan> {
+        self.effective_self_member_id()?;
+        let directory = self.directory_snapshot()?;
+        let target_id = directory
+            .iter()
+            .find(|entry| entry.address == target)
+            .and_then(|entry| MemberId::from_hex(&entry.id).ok())?;
+        let connected: Vec<VirtualIp> = self.controls.keys().copied().collect();
+        let roster = self.rosters.get(&target).map(Vec::as_slice);
+        let online: Vec<OnlineMember> = connected
+            .iter()
+            .copied()
+            .filter_map(|address| {
+                directory
+                    .iter()
+                    .find(|entry| entry.address == address)
+                    .and_then(|entry| MemberId::from_hex(&entry.id).ok())
+                    .map(|id| OnlineMember::new(id, address))
+            })
+            .collect();
+        let mut coordinators = match classify(target_id, &directory, &online, roster) {
+            Reachability::Reachable(AssistedPath::Coordinated { coordinators, .. }) => coordinators
+                .into_iter()
+                .map(|member| member.address)
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        if coordinators.is_empty() {
+            // Connected peers without a directory identity still cannot be the
+            // basis for identity; the address-level ordering is only a
+            // fallback for peers the directory has not named yet.
+            coordinators = coordinator_candidates(target, &connected, roster);
+        }
+        coordinators.retain(|address| *address != target);
+        if coordinators.is_empty() {
+            return None;
+        }
+        Some(AssistedPlan { coordinators })
+    }
+
+    /// Ordered coordinator addresses for an automatic/eager introduction.
+    fn coordinator_candidates_for(&self, target: VirtualIp) -> Vec<VirtualIp> {
+        if let Some(plan) = self.assisted_plan(target) {
+            return plan.coordinators;
+        }
+        let connected: Vec<VirtualIp> = self.controls.keys().copied().collect();
+        let roster = self.rosters.get(&target).map(Vec::as_slice);
+        coordinator_candidates(target, &connected, roster)
+    }
+
+    /// Whether this node is the deterministic initiator for `target`.
+    ///
+    /// With identities on both sides (ticket 15 + directory) the role is the
+    /// identity-ordered [`pair_role`] rule from ticket 24, so any IP order can
+    /// initiate and simultaneous requests converge. Without identities, keep
+    /// the v0.1 smaller-IP rule.
+    fn introduction_initiator_for(&self, target: VirtualIp) -> bool {
+        match (
+            self.effective_self_member_id(),
+            self.directory_member_id(target),
+        ) {
+            (Some(local), Some(remote)) => pair_role(local, remote) == PairRole::Creator,
+            _ => is_deterministic_creator(self.config.virtual_ip, target),
+        }
+    }
+
+    /// Validate the identity fields of an introduced `PairOffer` (ticket 24/43).
+    ///
+    /// The coordinator is never the basis for identity: the target id must
+    /// name this node when known, and a creator id must match the directory
+    /// entry and the SDK INVITE certificate when those are available. Legacy
+    /// offers without identities remain decodable and accepted.
+    fn validate_pair_offer_identity(&self, offer: &ValidatedPairOffer) -> Result<(), String> {
+        if !offer.target_id.is_empty() {
+            let Ok(target_id) = MemberId::from_hex(&offer.target_id) else {
+                return Err("invalid target identity".to_string());
+            };
+            if let Some(self_id) = self.effective_self_member_id() {
+                if target_id != self_id {
+                    return Err("offer targets another member".to_string());
+                }
+            }
+        }
+        if !offer.creator_id.is_empty() {
+            let Ok(claim) = MemberId::from_hex(&offer.creator_id) else {
+                return Err("invalid creator identity".to_string());
+            };
+            if let Some(known) = self.directory_member_id(offer.creator) {
+                if known != claim {
+                    return Err("offer creator identity differs from the directory".to_string());
+                }
+            }
+            // Bind to the SDK certificate when the INVITE is a real SDK one;
+            // the mock/legacy envelopes used in tests carry no certificate.
+            if let Ok(certificate_id) = MemberId::from_invite(&offer.invite, now_secs()) {
+                if certificate_id != claim {
+                    return Err(
+                        "offer creator identity differs from the invite certificate".to_string()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an incoming offer should replace our own outgoing creator offer
+    /// (ticket 24 simultaneous-request convergence).
+    fn incoming_offer_wins(&self, offer: &ValidatedPairOffer) -> bool {
+        let Some(local) = self.effective_self_member_id() else {
+            return false;
+        };
+        let Ok(remote) = MemberId::from_hex(&offer.creator_id) else {
+            return false;
+        };
+        pair_role(local, remote) == PairRole::Target
+    }
+
+    /// Drop our outgoing creator introduction in favour of the winning
+    /// incoming offer, so only one connection is attempted.
+    fn abandon_outgoing_introduction(&mut self, peer: VirtualIp) {
+        self.introductions.remove(&peer);
+        self.introduced_by.remove(&peer);
+        self.intro_tried_introducers.remove(&peer);
+        if let Some(record) = self.sessions.records.get_mut(&peer) {
+            record.abort_job();
+            record.pairing = None;
+            record.job = None;
+            record.commit = None;
+            record.crossed_creator = None;
+        }
+        self.sessions.records.remove(&peer);
+    }
+
     /// Send the appropriate control message after pairing text is ready.
     async fn dispatch_introduced_text(&mut self, peer: VirtualIp, kind: PromptKind, text: String) {
         let Some(session) = self.introductions.get(&peer).cloned() else {
@@ -3673,17 +3870,22 @@ impl Actor {
                 },
             ) if target == peer => {
                 let roster = Self::offer_roster(&text, roster::address_book(&self.config));
+                let creator_id = self
+                    .effective_self_member_id()
+                    .map(|id| id.hex())
+                    .unwrap_or_default();
+                let target_id = self
+                    .directory_member_id(target)
+                    .map(|id| id.hex())
+                    .unwrap_or_default();
                 let message = self.next_message(
                     target,
                     ControlBody::PairOffer {
                         session_id,
                         invite: text,
                         roster,
-                        // Ticket 24 wire seam: the actor fills these once it
-                        // learns its own and the target's `MemberId` at runtime;
-                        // the coordinator is never a basis for identity.
-                        creator_id: String::new(),
-                        target_id: String::new(),
+                        creator_id,
+                        target_id,
                     },
                 );
                 if self.send_control(introducer, &message).await.is_err() {
@@ -4179,7 +4381,42 @@ impl Actor {
             }
         };
 
-        let state = self.sessions.state(validated.creator);
+        if let Err(reason) = self.validate_pair_offer_identity(&validated) {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            warn!(
+                peer = %validated.creator,
+                introducer = %introducer,
+                event = "introduction_rejected",
+                category = "introduction",
+                reason = %reason,
+                "rejected an introduced pair offer with a mismatched identity"
+            );
+            self.send_reject(
+                validated.creator,
+                introducer,
+                validated.session_id.clone(),
+                reason,
+            )
+            .await;
+            return;
+        }
+
+        let mut state = self.sessions.state(validated.creator);
+        let outgoing_creator = matches!(
+            self.introductions.get(&validated.creator),
+            Some(IntroSession::Creator { .. })
+        );
+        if state == SessionState::Pairing
+            && outgoing_creator
+            && !self.controls.contains_key(&validated.creator)
+            && self.incoming_offer_wins(&validated)
+        {
+            // Both sides clicked connect at once: the identity-ordered pair
+            // role picks this incoming creator, so abandon our own outgoing
+            // offer and join this one (ticket 24).
+            self.abandon_outgoing_introduction(validated.creator);
+            state = SessionState::Idle;
+        }
         let retryable = matches!(state, SessionState::Idle | SessionState::Failed);
         if !retryable || self.controls.contains_key(&validated.creator) {
             self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
@@ -4492,7 +4729,6 @@ impl Actor {
         if self.engine != EngineState::Running {
             return;
         }
-        let self_ip = self.config.virtual_ip;
         let targets: Vec<VirtualIp> = self
             .config
             .peers
@@ -4505,7 +4741,7 @@ impl Actor {
             if !self.intent_automatic_connect_allowed(target) {
                 continue;
             }
-            if !is_deterministic_creator(self_ip, target) {
+            if !self.introduction_initiator_for(target) {
                 continue;
             }
             if self.controls.contains_key(&target) {
@@ -4537,13 +4773,13 @@ impl Actor {
             {
                 continue;
             }
-            let connected: Vec<VirtualIp> = self.controls.keys().copied().collect();
-            let roster = self.rosters.get(&target).map(Vec::as_slice);
             let tried = self.intro_tried_introducers.get(&target);
-            // Ordered candidates: prefer a common member the target lists, then
-            // any connected peer. Skip introducers that already failed this
-            // round so B dropping out falls back to D (ticket 24).
-            let introducer = coordinator_candidates(target, &connected, roster)
+            // Ordered candidates: identity-aware common members from the
+            // directory when known, then address-level connections. Skip
+            // introducers that already failed this round so B dropping out
+            // falls back to D (ticket 24).
+            let introducer = self
+                .coordinator_candidates_for(target)
                 .into_iter()
                 .find(|candidate| tried.is_none_or(|set| !set.contains(candidate)));
             let Some(introducer) = introducer else {
@@ -4551,6 +4787,51 @@ impl Actor {
             };
             self.start_introduction(target, introducer);
         }
+    }
+
+    /// Start an explicit user-requested coordinated connection (ticket 43).
+    ///
+    /// Used by `invite`/row "connect"/"retry" for a known member with a common
+    /// online coordinator: it goes straight through the coordinator and never
+    /// falls back to generating another manual INVITE code.
+    fn start_assisted_connect(
+        &mut self,
+        target: VirtualIp,
+        introducer: VirtualIp,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) -> bool {
+        if let Err(error) = ensure_pairing_allowed(self.sessions.state(target)) {
+            fail_command(&self.events, error, reply);
+            return false;
+        }
+        if self.controls.contains_key(&target) {
+            fail_command(&self.events, PairingError::AlreadyConnected.into(), reply);
+            return false;
+        }
+        if self.introductions.contains_key(&target)
+            || (self.embedded && self.sessions.state(target) == SessionState::Pairing)
+        {
+            fail_command(
+                &self.events,
+                PairingError::NotReady("该成员正在连接，请先取消再重试".into()).into(),
+                reply,
+            );
+            return false;
+        }
+        // A user retry gets a fresh coordination budget: retries must still
+        // use the coordinator path, never fall back to a manual invite code.
+        self.intro_attempts.remove(&target);
+        self.intro_next_at.remove(&target);
+        self.intro_tried_introducers.remove(&target);
+        self.start_introduction(target, introducer);
+        if !self.introductions.contains_key(&target) {
+            let _ = reply.send(CommandOutcome::failure(
+                PairingError::NotReady("无法启动协调连接".to_string()).into(),
+            ));
+            return false;
+        }
+        let _ = reply.send(CommandOutcome::default());
+        true
     }
 
     fn start_introduction(&mut self, target: VirtualIp, introducer: VirtualIp) {
@@ -5044,6 +5325,7 @@ mod loopback {
                 None,
                 None,
                 true,
+                None,
                 None,
             )
         }
@@ -5671,6 +5953,7 @@ level = "debug"
             None,
             None,
             true,
+            None,
             None,
         );
         TestNode { handle, io, ip }
@@ -7810,6 +8093,46 @@ level = "debug"
         }
     }
 
+    /// Spawn a simulated node with a member directory and own identity
+    /// (tickets 15/18/43).
+    fn spawn_identified_node(
+        net: &Arc<MockNet>,
+        config: NetworkConfig,
+        directory: MemberDirectory,
+        self_id: MemberId,
+    ) -> TestNode {
+        let self_ip = config.virtual_ip;
+        let io = MockIo::new();
+        let (events, _events_rx) = broadcast::channel(256);
+        let plane = spawn_data_plane(
+            &config,
+            Box::new(io.clone()),
+            Arc::new(io.clone()),
+            events.clone(),
+        );
+        let backend = Arc::new(MockPairingBackend {
+            net: Arc::clone(net),
+        });
+        let handle = ActorHandle::spawn_inner_with_emitter(
+            config,
+            plane,
+            EventEmitter::sequenced(events, 256).0,
+            None,
+            None,
+            backend,
+            None,
+            None,
+            true,
+            Some(directory),
+            Some(self_id),
+        );
+        TestNode {
+            handle,
+            io,
+            ip: self_ip,
+        }
+    }
+
     /// Spawn a simulated node whose actor persists peers to `path`.
     fn spawn_node_persistent(
         net: &Arc<MockNet>,
@@ -9213,6 +9536,453 @@ level = "debug"
         assert_eq!(actor.intro_stats.started, 2);
     }
 
+    fn member_id(byte: u8) -> MemberId {
+        MemberId::from_remote_certificate_sha256([byte; 32]).expect("non-zero fingerprint")
+    }
+
+    fn seeded_directory(
+        tag: &str,
+        entries: &[(MemberId, &str, Option<MemberId>)],
+    ) -> MemberDirectory {
+        let dir = unique_dir(tag);
+        let store = MemberStore::new(&dir);
+        for (id, address, inviter) in entries {
+            store
+                .register(&network_id(), *id, ip(address), None, *inviter)
+                .expect("register member");
+        }
+        MemberDirectory::new(&dir, &network_id()).expect("build member directory")
+    }
+
+    #[tokio::test]
+    async fn explicit_connect_to_known_member_routes_through_coordinator_not_invite() {
+        let a = ip("10.77.0.4");
+        let c = ip("10.77.0.2");
+        let f = ip("10.77.0.3");
+        let a_id = member_id(0x01);
+        let c_id = member_id(0x02);
+        let f_id = member_id(0x03);
+        let directory = seeded_directory(
+            "ticket43-explicit",
+            &[
+                (a_id, "10.77.0.4", None),
+                (c_id, "10.77.0.2", Some(a_id)),
+                (f_id, "10.77.0.3", Some(c_id)),
+            ],
+        );
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.4", &["10.77.0.2", "10.77.0.3"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(a_id);
+
+        // A holds an authenticated control channel to C; the capture mailbox
+        // receives the PairOffer A sends through C.
+        let net = Arc::new(MockNet::default());
+        let (tx, mut routed) = mpsc::channel(8);
+        net.mailboxes
+            .lock()
+            .expect("mock mailbox lock")
+            .insert((c, a), tx);
+        actor
+            .controls
+            .insert(c, MockControlTransport::new(Arc::clone(&net), a, c));
+
+        let outcome = run_bare(
+            &mut actor,
+            Command::Pair {
+                peer: f,
+                action: PairAction::CreateInvite,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(
+            !outcome
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::PairingPrompt(PairingPrompt::Invite { peer, .. }) if *peer == f)),
+            "coordinated connect must not fall back to a manual INVITE code"
+        );
+        assert!(
+            matches!(
+                actor.introductions.get(&f),
+                Some(IntroSession::Creator { target, introducer, .. }) if *target == f && *introducer == c
+            ),
+            "A must start an introduced pairing through C: {:?}",
+            actor.introductions.get(&f)
+        );
+
+        // The generated offer travels through C with both identities filled.
+        let created = tokio::time::timeout(Duration::from_secs(2), actor.feedback_rx.recv())
+            .await
+            .expect("pairing created feedback")
+            .expect("feedback channel");
+        actor.handle_feedback(created).await;
+        let routed_message = tokio::time::timeout(Duration::from_secs(2), routed.recv())
+            .await
+            .expect("pair offer routed to C")
+            .expect("routed message");
+        assert_eq!(routed_message.from, a);
+        assert_eq!(routed_message.to, f);
+        match routed_message.body {
+            ControlBody::PairOffer {
+                creator_id,
+                target_id,
+                ..
+            } => {
+                assert_eq!(creator_id, a_id.hex());
+                assert_eq!(target_id, f_id.hex());
+            }
+            other => panic!("expected a pair offer, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_failure_keeps_coordination_and_never_reinvites() {
+        let a = ip("10.77.0.4");
+        let c = ip("10.77.0.2");
+        let f = ip("10.77.0.3");
+        let a_id = member_id(0x01);
+        let c_id = member_id(0x02);
+        let f_id = member_id(0x03);
+        let directory = seeded_directory(
+            "ticket43-retry",
+            &[
+                (a_id, "10.77.0.4", None),
+                (c_id, "10.77.0.2", Some(a_id)),
+                (f_id, "10.77.0.3", Some(c_id)),
+            ],
+        );
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.4", &["10.77.0.2", "10.77.0.3"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(a_id);
+        let net = Arc::new(MockNet::default());
+        let (tx, mut routed) = mpsc::channel(8);
+        net.mailboxes
+            .lock()
+            .expect("mock mailbox lock")
+            .insert((c, a), tx);
+        actor
+            .controls
+            .insert(c, MockControlTransport::new(Arc::clone(&net), a, c));
+
+        // A previous introduced attempt through C failed and exhausted every
+        // automatic retry budget.
+        {
+            let record = actor
+                .sessions
+                .records
+                .entry(f)
+                .or_insert_with(PeerRecord::idle);
+            record.state = SessionState::Failed;
+            record.origin = PairingOrigin::Introduced;
+            record.introduced_by = Some(c);
+        }
+        actor.intro_attempts.insert(f, MAX_INTRODUCTIONS);
+        actor
+            .intro_tried_introducers
+            .entry(f)
+            .or_default()
+            .insert(c);
+        actor
+            .intro_next_at
+            .insert(f, Instant::now() + Duration::from_secs(60));
+
+        let outcome = run_bare(
+            &mut actor,
+            Command::Pair {
+                peer: f,
+                action: PairAction::CreateInvite,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(
+            !outcome
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::PairingPrompt(PairingPrompt::Invite { peer, .. }) if *peer == f)),
+            "retry must not fall back to re-invite code generation"
+        );
+        assert!(matches!(
+            actor.introductions.get(&f),
+            Some(IntroSession::Creator { target, introducer, .. }) if *target == f && *introducer == c
+        ));
+        assert_eq!(actor.intro_attempts.get(&f), Some(&1));
+        assert!(actor
+            .intro_tried_introducers
+            .get(&f)
+            .is_none_or(|tried| !tried.contains(&c)));
+
+        let created = tokio::time::timeout(Duration::from_secs(2), actor.feedback_rx.recv())
+            .await
+            .expect("pairing created feedback")
+            .expect("feedback channel");
+        actor.handle_feedback(created).await;
+        let routed_message = tokio::time::timeout(Duration::from_secs(2), routed.recv())
+            .await
+            .expect("retry offer routed to C")
+            .expect("routed message");
+        assert!(matches!(routed_message.body, ControlBody::PairOffer { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_connects_f_through_c_with_identity_fields_and_no_invite_code() {
+        let net = Arc::new(MockNet::default());
+        let a_id = member_id(0x01);
+        let c_id = member_id(0x02);
+        let f_id = member_id(0x03);
+
+        // A invited C, and C invited F (ticket 42 invite chain). F's identity
+        // reaches A only because C explicitly shares F's visibility with A.
+        let c_directory = seeded_directory(
+            "ticket43-c",
+            &[
+                (a_id, "10.77.0.4", None),
+                (c_id, "10.77.0.2", Some(a_id)),
+                (f_id, "10.77.0.3", Some(c_id)),
+            ],
+        );
+        c_directory
+            .share(c_id, f_id, a_id)
+            .expect("C invited F so C may share F with A");
+        // A config: only C is connected initially; F arrives via C's roster.
+        let a_node = spawn_identified_node(
+            &net,
+            test_config("10.77.0.4", &["10.77.0.2"]),
+            seeded_directory(
+                "ticket43-a",
+                &[(a_id, "10.77.0.4", None), (c_id, "10.77.0.2", Some(a_id))],
+            ),
+            a_id,
+        );
+        // C already knows the offline member F and its identity.
+        let c_node = spawn_identified_node(
+            &net,
+            test_config("10.77.0.2", &["10.77.0.4", "10.77.0.3"]),
+            c_directory,
+            c_id,
+        );
+        // F knows the invite chain (A creator, C inviter, F invitee).
+        let f_node = spawn_identified_node(
+            &net,
+            test_config("10.77.0.3", &["10.77.0.2"]),
+            seeded_directory(
+                "ticket43-f",
+                &[
+                    (a_id, "10.77.0.4", None),
+                    (c_id, "10.77.0.2", Some(a_id)),
+                    (f_id, "10.77.0.3", Some(c_id)),
+                ],
+            ),
+            f_id,
+        );
+        let mut a_events = a_node.handle.subscribe();
+
+        // C -> F connected first, then A -> C connects; A learns F (address
+        // and identity) from C's roster and coordinates through C.
+        manual_pair(&c_node, &f_node).await;
+        wait_connected(&c_node, f_node.ip).await;
+        wait_connected(&f_node, c_node.ip).await;
+        manual_pair(&a_node, &c_node).await;
+        wait_connected(&a_node, c_node.ip).await;
+        wait_connected(&c_node, a_node.ip).await;
+        wait_connected(&a_node, f_node.ip).await;
+        wait_connected(&f_node, a_node.ip).await;
+
+        let a_status = status_of(&a_node).await;
+        let f_peer = a_status
+            .peers
+            .iter()
+            .find(|peer| peer.peer == f_node.ip)
+            .expect("A lists F");
+        assert_eq!(f_peer.origin, PairingOrigin::Introduced);
+        assert_eq!(f_peer.introduced_by, Some(c_node.ip));
+        assert!(f_peer.control_available);
+
+        let f_status = status_of(&f_node).await;
+        let a_peer = f_status
+            .peers
+            .iter()
+            .find(|peer| peer.peer == a_node.ip)
+            .expect("F lists A");
+        assert_eq!(a_peer.origin, PairingOrigin::Introduced);
+        assert_eq!(a_peer.introduced_by, Some(c_node.ip));
+
+        let mut a_prompts = Vec::new();
+        while let Ok(event) = a_events.try_recv() {
+            if let Event::PairingPrompt(PairingPrompt::Invite { peer, .. }) = event {
+                a_prompts.push(peer);
+            }
+        }
+        assert!(
+            !a_prompts.contains(&f_node.ip),
+            "A never generated a manual INVITE for F: {a_prompts:?}"
+        );
+
+        // The coordinator forwards signaling only; its data-plane counters
+        // stay at zero.
+        let c_status = status_of(&c_node).await;
+        for peer in &c_status.peers {
+            assert_eq!(peer.stats.sent_packets, 0, "C must not relay data");
+            assert_eq!(peer.stats.received_packets, 0, "C must not relay data");
+        }
+
+        // The A-F link is direct: after C disconnects, traffic still flows.
+        c_node.handle.execute(Command::DisconnectAll).await;
+        let packet = ipv4_packet(a_node.ip, f_node.ip, 24);
+        a_node.io.inject(packet.clone());
+        wait_until("F receives A's packet after C left", || {
+            let f_io = f_node.io.clone();
+            let expected = packet.clone();
+            Box::pin(async move { f_io.written().iter().any(|written| written == &expected) })
+        })
+        .await;
+
+        for node in [&a_node, &c_node, &f_node] {
+            node.handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn introduced_offer_must_target_this_identity_not_the_coordinators_claim() {
+        let a = ip("10.77.0.1");
+        let c = ip("10.77.0.2");
+        let f = ip("10.77.0.3");
+        let a_id = member_id(0x0a);
+        let c_id = member_id(0x0c);
+        let f_id = member_id(0x0f);
+        let directory = seeded_directory(
+            "ticket43-target-id",
+            &[
+                (a_id, "10.77.0.1", None),
+                (c_id, "10.77.0.2", Some(a_id)),
+                (f_id, "10.77.0.3", Some(c_id)),
+            ],
+        );
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.3", &["10.77.0.1", "10.77.0.2"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(f_id);
+
+        let roster = vec![a, c, f];
+        let invite = encode_invite_roster("offer-identity", a, &roster);
+        // The coordinator C tries to redirect an offer meant for another
+        // device identity to F.
+        let redirected = ControlMessage::new(
+            "offer-wrong-target",
+            a,
+            f,
+            ControlBody::PairOffer {
+                session_id: "s-redirected".to_string(),
+                invite: invite.clone(),
+                roster: roster.clone(),
+                creator_id: a_id.hex(),
+                target_id: c_id.hex(),
+            },
+        );
+        actor.handle_pair_offer(c, redirected).await;
+        assert_eq!(actor.intro_stats.rejected, 1);
+        assert!(actor.introductions.is_empty());
+        assert_eq!(actor.sessions.state(a), SessionState::Idle);
+
+        // Even addressed to F, a creator identity that contradicts the
+        // directory entry is refused.
+        let forged_creator = ControlMessage::new(
+            "offer-wrong-creator",
+            a,
+            f,
+            ControlBody::PairOffer {
+                session_id: "s-forged".to_string(),
+                invite,
+                roster,
+                creator_id: c_id.hex(),
+                target_id: f_id.hex(),
+            },
+        );
+        actor.handle_pair_offer(c, forged_creator).await;
+        assert_eq!(actor.intro_stats.rejected, 2);
+        assert!(actor.introductions.is_empty());
+        assert_eq!(actor.sessions.state(a), SessionState::Idle);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_explicit_requests_converge_on_the_identity_ordered_creator() {
+        let a = ip("10.77.0.3");
+        let c = ip("10.77.0.2");
+        let f = ip("10.77.0.1");
+        // A has the larger identity, so F is the deterministic creator.
+        let a_id = member_id(0x03);
+        let c_id = member_id(0x02);
+        let f_id = member_id(0x01);
+        let directory = seeded_directory(
+            "ticket43-simultaneous",
+            &[
+                (f_id, "10.77.0.1", None),
+                (c_id, "10.77.0.2", Some(f_id)),
+                (a_id, "10.77.0.3", Some(c_id)),
+            ],
+        );
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.3", &["10.77.0.1", "10.77.0.2"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(a_id);
+        let net = Arc::new(MockNet::default());
+        let (tx, _routed) = mpsc::channel(8);
+        net.mailboxes
+            .lock()
+            .expect("mock mailbox lock")
+            .insert((c, a), tx);
+        actor
+            .controls
+            .insert(c, MockControlTransport::new(Arc::clone(&net), a, c));
+
+        // A clicks connect and starts its own outgoing offer.
+        let outcome = run_bare(
+            &mut actor,
+            Command::Pair {
+                peer: f,
+                action: PairAction::CreateInvite,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(matches!(
+            actor.introductions.get(&f),
+            Some(IntroSession::Creator { .. })
+        ));
+        assert_eq!(actor.sessions.state(f), SessionState::Pairing);
+
+        // F's simultaneous offer arrives through C. The identity-ordered role
+        // says F is the creator, so A abandons its offer and joins this one.
+        let roster = vec![f, c, a];
+        let invite = encode_invite_roster("f-invite", f, &roster);
+        let incoming = ControlMessage::new(
+            "offer-simultaneous",
+            f,
+            a,
+            ControlBody::PairOffer {
+                session_id: "s-incoming".to_string(),
+                invite,
+                roster,
+                creator_id: f_id.hex(),
+                target_id: a_id.hex(),
+            },
+        );
+        actor.handle_pair_offer(c, incoming).await;
+        assert!(
+            matches!(
+                actor.introductions.get(&f),
+                Some(IntroSession::Target { creator, introducer, session_id })
+                    if *creator == f && *introducer == c && session_id == "s-incoming"
+            ),
+            "A must join F's winning offer: {:?}",
+            actor.introductions.get(&f)
+        );
+        assert_eq!(actor.sessions.state(f), SessionState::Pairing);
+    }
+
     #[tokio::test]
     async fn target_rejects_a_pair_offer_that_contradicts_its_address_book() {
         let net = Arc::new(MockNet::default());
@@ -9300,6 +10070,7 @@ level = "debug"
             controls: HashMap::new(),
             rosters: HashMap::new(),
             member_directory: None,
+            self_member_id: None,
             reservations: ReservationBook::new(),
             reservation_path: None,
             reservation_error: None,

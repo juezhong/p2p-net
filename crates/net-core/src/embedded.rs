@@ -226,6 +226,13 @@ pub struct EngineOptions {
     /// control plane also exchanges and merges the member directory by stable
     /// member id.
     pub member_directory: Option<crate::member_identity::MemberDirectory>,
+    /// This device's own authenticated member identity (ticket 43).
+    ///
+    /// The SDK peer fingerprint the actor advertises as its `creator_id` in an
+    /// introduced `PairOffer` and checks as the expected `target_id` of an
+    /// incoming offer. `None` keeps the v0.1 address-only behavior. The stable
+    /// identity source is supplied by the embedder; the core only consumes it.
+    pub self_member_id: Option<crate::member_identity::MemberId>,
 }
 
 impl Default for EngineOptions {
@@ -235,6 +242,7 @@ impl Default for EngineOptions {
             hostname: None,
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
             member_directory: None,
+            self_member_id: None,
         }
     }
 }
@@ -246,6 +254,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("hostname", &self.hostname)
             .field("event_channel_capacity", &self.event_channel_capacity)
             .field("member_directory", &self.member_directory.is_some())
+            .field("self_member_id", &self.self_member_id.is_some())
             .finish()
     }
 }
@@ -274,6 +283,12 @@ impl EngineOptions {
         directory: crate::member_identity::MemberDirectory,
     ) -> Self {
         self.member_directory = Some(directory);
+        self
+    }
+
+    /// Supply this device's authenticated member identity (ticket 43).
+    pub fn with_self_member_id(mut self, member_id: crate::member_identity::MemberId) -> Self {
+        self.self_member_id = Some(member_id);
         self
     }
 }
@@ -322,6 +337,7 @@ impl Engine {
             options.config_store.clone(),
             options.hostname,
             options.member_directory,
+            options.self_member_id,
         );
         let initial = match actor.snapshot().await {
             Ok(snapshot) => snapshot,
