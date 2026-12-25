@@ -115,6 +115,18 @@ pub fn run() {
             commands::quit_app,
         ])
         .on_window_event(|window, event| {
+            // Windows WebView2 can drop focus when the window is restored from
+            // a minimized state: clicks stop landing in form fields and the
+            // field loses focus again a moment later. Re-assert the webview
+            // focus whenever the window regains focus (ticket 39). The
+            // frontend keeps the last-focused field across re-renders and on
+            // `visibilitychange`, so this only restores the OS-level focus.
+            #[cfg(target_os = "windows")]
+            if let WindowEvent::Focused(true) = event {
+                if let Some(webview) = window.get_webview("main") {
+                    let _ = webview.set_focus();
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<commands::AppState>();
                 let action = state.engine().close_action(state.is_wizard_dirty());

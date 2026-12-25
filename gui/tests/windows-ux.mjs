@@ -540,7 +540,7 @@ test('交叉邀请双方接受且均为 connecting 时，输入和输出可用�
     assert.ok(await app.field('exchange').isEditable(), `${app.local} 输入被锁定`);
     assert.ok(await app.action('paste-text').isEnabled());
     await app.click('copy-output');
-    assert.deepEqual(await app.page.evaluate(() => window.copies), [app.invite, envelope(app.local, 'REP')]);
+    assert.deepEqual(await app.page.evaluate(() => window.copies), [app.invite, app.invite, envelope(app.local, 'REP')]);
     assert.deepEqual(app.requests('submit_member_reply'), []);
   }
   await smaller.page.getByText(/双方都接受.*由本机提交/).waitFor();
@@ -601,4 +601,33 @@ test('已有成员生成邀请未返回仍能取消，另一成员继续等待�
   assert.deepEqual(app.requests('create_member_invite'), [{ peer: assigned }, { peer: assigned }]);
   assert.deepEqual(app.requests('submit_member_reply'), [{ peer: assigned, reply }]);
   assert.equal(await app.page.getByText('过期错误').count(), 0);
+});
+
+test('引擎事件重绘不打断正在输入的字段焦点与选区', async context => {
+  const app = await desktop(context);
+  await app.click('role-create');
+  const field = app.field('network-name');
+  await field.fill('我的网络');
+  assert.equal(await app.page.evaluate(() => document.activeElement?.getAttribute('data-field')), 'network-name');
+  await app.deliver('engine-changed', { ...stopped, event_seq: '9' });
+  const focused = await app.page.evaluate(() => ({
+    field: document.activeElement?.getAttribute('data-field'),
+    start: document.activeElement?.selectionStart,
+    end: document.activeElement?.selectionEnd,
+  }));
+  assert.equal(focused.field, 'network-name');
+  assert.equal(focused.start, 4);
+  assert.equal(focused.end, 4);
+  assert.equal(await field.inputValue(), '我的网络');
+});
+
+test('页面恢复可见后重新聚焦最后聚焦的字段', async context => {
+  const app = await desktop(context);
+  await app.click('role-create');
+  await app.field('network-name').fill('工作室');
+  await app.page.evaluate(() => document.activeElement?.blur());
+  assert.equal(await app.page.evaluate(() => document.activeElement?.getAttribute('data-field') ?? null), null);
+  await app.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  assert.equal(await app.page.evaluate(() => document.activeElement?.getAttribute('data-field')), 'network-name');
+  assert.equal(await app.field('network-name').inputValue(), '工作室');
 });

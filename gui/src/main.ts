@@ -91,6 +91,12 @@ import {
   type PeerRow,
   type UiError,
 } from "./model";
+import {
+  captureActiveField,
+  fieldFocusOf,
+  restoreFieldFocus,
+  type FieldFocus,
+} from "./focus";
 
 const rootElement = document.querySelector<HTMLDivElement>("#app");
 if (!rootElement) {
@@ -99,6 +105,9 @@ if (!rootElement) {
 const root: HTMLDivElement = rootElement;
 
 let model: Model = initialModel();
+
+/** Last field the user focused, kept across re-renders and visibility loss. */
+let lastFieldFocus: FieldFocus | null = null;
 
 function esc(value: string): string {
   return value.replace(
@@ -182,6 +191,10 @@ function render(): void {
       root.querySelector("[data-notice]")?.remove();
     });
   }
+  const focused = captureActiveField(root);
+  if (focused) {
+    lastFieldFocus = focused;
+  }
   root.innerHTML = `
     ${headerHtml()}
     ${model.error ? errorBanner(model.error) : ""}
@@ -195,6 +208,7 @@ function render(): void {
     ${clearReservationsModal()}
   `;
   syncActions();
+  restoreFieldFocus(root, focused);
   void syncWizardDirty();
 }
 
@@ -1969,6 +1983,32 @@ root.addEventListener("click", (event) => {
     model = setBusy(setError(model, toUiError(error)), false);
     render();
   });
+});
+
+document.addEventListener("focusin", (event) => {
+  const focus = fieldFocusOf(event.target instanceof Element ? event.target : null);
+  if (focus) {
+    lastFieldFocus = focus;
+  }
+});
+
+// When the window is minimized and restored, WebView2 can drop focus while
+// keeping the DOM focus; re-assert the last focused field so it stays
+// clickable and does not lose focus after a short delay (ticket 39).
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") {
+    return;
+  }
+  const active = document.activeElement;
+  if (!fieldFocusOf(active instanceof Element ? active : null)) {
+    restoreFieldFocus(root, lastFieldFocus);
+  }
+});
+window.addEventListener("focus", () => {
+  const active = document.activeElement;
+  if (!fieldFocusOf(active instanceof Element ? active : null)) {
+    restoreFieldFocus(root, lastFieldFocus);
+  }
 });
 
 async function bootstrap(): Promise<void> {

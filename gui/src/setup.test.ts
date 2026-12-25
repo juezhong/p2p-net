@@ -20,7 +20,8 @@ it("lets the joiner copy the same receipt after choosing later and visiting invi
   class Input { dataset = { field: "credential" }; value = "p2pjoin1:AAAA"; }
   vi.stubGlobal("HTMLInputElement", Input);
   vi.stubGlobal("navigator", { clipboard });
-  vi.stubGlobal("document", { querySelector: () => root });
+  vi.stubGlobal("document", { querySelector: () => root, addEventListener: vi.fn() });
+  vi.stubGlobal("window", { setTimeout: vi.fn(), addEventListener: vi.fn() });
   vi.doMock("./api", () => ({ api: {
     onCloseConfirmRequested: vi.fn(), onCloseIgnored: vi.fn(), onEngineChanged: vi.fn(),
     onEngineEvent: vi.fn(), onEngineInstanceChanged: vi.fn(), setWizardDirty: vi.fn(),
@@ -90,8 +91,8 @@ it("creates only after confirmation, pauses and cancels settings without losing 
     expect(root.innerHTML).toContain(`data-action="${action}"`);
     click({ target: { closest: () => ({ dataset: { action } }) } });
   };
-  vi.stubGlobal("document", { querySelector: () => root });
-  vi.stubGlobal("window", { setTimeout: vi.fn() });
+  vi.stubGlobal("document", { querySelector: () => root, addEventListener: vi.fn() });
+  vi.stubGlobal("window", { setTimeout: vi.fn(), addEventListener: vi.fn() });
   vi.doMock("./api", () => ({ api: {
     onCloseConfirmRequested: vi.fn(), onCloseIgnored: vi.fn(), onEngineChanged: vi.fn(),
     onEngineEvent: vi.fn(), onEngineInstanceChanged: vi.fn(), setWizardDirty: vi.fn(),
