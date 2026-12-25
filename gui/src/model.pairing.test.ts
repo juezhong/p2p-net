@@ -7,9 +7,11 @@ import {
   awaitInvite,
   cancelAddMember,
   chooseAddMemberMethod,
+  clearInviteAutoCopy,
   connectionInviteIssue,
   continueAddMember,
   credentialSent,
+  enterConnectionInvite,
   finishAddMember,
   hydrate,
   inviteSent,
@@ -865,5 +867,34 @@ describe("add-member cancellation", () => {
     const model = inviteStepModel();
     expect(wizardDirty(model)).toBe(true);
     expect(wizardDirty(hydrate(runningSnapshot()))).toBe(false);
+  });
+});
+
+describe("invite auto-copy intent", () => {
+  it("marks a freshly generated INVITE for auto-copy without submitting or sending", () => {
+    let model = inviteStepModel();
+    model = awaitInvite(model, "10.77.0.2");
+    const invited = enterConnectionInvite(model, "10.77.0.2", "p2pnet1:INV");
+    expect(invited.oneTimeInvite).toBe("p2pnet1:INV");
+    expect(invited.inviteAutoCopy).toBe("p2pnet1:INV");
+    expect(invited.screen).toEqual({ kind: "add-member", step: "invite" });
+    // Only an intent to copy: no submission or send step is entered.
+    expect(primaryAction(invited).id).not.toBe("invite-sent");
+  });
+
+  it("clears the auto-copy intent once the UI has attempted the clipboard write", () => {
+    let model = inviteStepModel();
+    model = enterConnectionInvite(model, "10.77.0.2", "p2pnet1:INV");
+    const cleared = clearInviteAutoCopy(model);
+    expect(cleared.inviteAutoCopy).toBeNull();
+    expect(cleared.oneTimeInvite).toBe("p2pnet1:INV");
+  });
+
+  it("drops the auto-copy intent when the one-time text is lost", () => {
+    let model = inviteStepModel();
+    model = enterConnectionInvite(model, "10.77.0.2", "p2pnet1:INV");
+    const lost = markOneTimeLost(model, "事件流出现缺口");
+    expect(lost.inviteAutoCopy).toBeNull();
+    expect(lost.oneTimeInvite).toBeNull();
   });
 });

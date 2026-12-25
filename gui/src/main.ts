@@ -16,6 +16,7 @@ import {
   checkResult,
   chooseAddMemberMethod,
   chooseRole,
+  clearInviteAutoCopy,
   clearLostState,
   connectionHint,
   memberFailure,
@@ -90,6 +91,12 @@ import {
   type PeerRow,
   type UiError,
 } from "./model";
+import {
+  captureActiveField,
+  fieldFocusOf,
+  restoreFieldFocus,
+  type FieldFocus,
+} from "./focus";
 
 const rootElement = document.querySelector<HTMLDivElement>("#app");
 if (!rootElement) {
@@ -98,6 +105,9 @@ if (!rootElement) {
 const root: HTMLDivElement = rootElement;
 
 let model: Model = initialModel();
+
+/** Last field the user focused, kept across re-renders and visibility loss. */
+let lastFieldFocus: FieldFocus | null = null;
 
 function esc(value: string): string {
   return value.replace(
@@ -120,6 +130,27 @@ function successNotice(message: string): void {
 
 let scheduledSuccess: symbol | undefined;
 
+/** Auto-copy a freshly generated INVITE; failure keeps the manual copy button. */
+async function autoCopyInvite(text: string): Promise<void> {
+  const clipboard =
+    typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+  if (!clipboard || typeof clipboard.writeText !== "function") {
+    return;
+  }
+  try {
+    await clipboard.writeText(text);
+  } catch {
+    if (currentOutput() === text) {
+      model = setNotice(model, "无法写入剪贴板，请选中文本手动复制，或重试。");
+      render();
+    }
+    return;
+  }
+  if (currentOutput() === text) {
+    successNotice("已复制，请发给对方。");
+  }
+}
+
 function icon(path: string): string {
   return `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
     stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
@@ -140,6 +171,13 @@ function headerHtml(): string {
 }
 
 function render(): void {
+  const pendingInviteCopy = model.inviteAutoCopy;
+  if (pendingInviteCopy !== null) {
+    model = clearInviteAutoCopy(model);
+    if (currentOutput() === pendingInviteCopy) {
+      void autoCopyInvite(pendingInviteCopy);
+    }
+  }
   for (const [ip, sample] of linkSamples) {
     if (!engineRunning(model) || sample.instance !== model.snapshot?.engine.instance_id ||
         !peerRows(model).some(row => row.ip === ip && row.state === "connected")) clearSample(ip);
@@ -152,6 +190,10 @@ function render(): void {
       model = next;
       root.querySelector("[data-notice]")?.remove();
     });
+  }
+  const focused = captureActiveField(root);
+  if (focused) {
+    lastFieldFocus = focused;
   }
   root.innerHTML = `
     ${headerHtml()}
@@ -166,6 +208,7 @@ function render(): void {
     ${clearReservationsModal()}
   `;
   syncActions();
+  restoreFieldFocus(root, focused);
   void syncWizardDirty();
 }
 
@@ -1952,6 +1995,32 @@ root.addEventListener("click", (event) => {
     model = setBusy(setError(model, toUiError(error)), false);
     render();
   });
+});
+
+document.addEventListener("focusin", (event) => {
+  const focus = fieldFocusOf(event.target instanceof Element ? event.target : null);
+  if (focus) {
+    lastFieldFocus = focus;
+  }
+});
+
+// When the window is minimized and restored, WebView2 can drop focus while
+// keeping the DOM focus; re-assert the last focused field so it stays
+// clickable and does not lose focus after a short delay (ticket 39).
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") {
+    return;
+  }
+  const active = document.activeElement;
+  if (!fieldFocusOf(active instanceof Element ? active : null)) {
+    restoreFieldFocus(root, lastFieldFocus);
+  }
+});
+window.addEventListener("focus", () => {
+  const active = document.activeElement;
+  if (!fieldFocusOf(active instanceof Element ? active : null)) {
+    restoreFieldFocus(root, lastFieldFocus);
+  }
 });
 
 async function bootstrap(): Promise<void> {

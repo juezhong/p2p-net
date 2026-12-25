@@ -13,6 +13,7 @@ use net_core::error::UiError;
 use p2p_net_gui_core::app::{AppSnapshot, DataDirCheck, Diagnostics, JoinOutcome, JoinPreview};
 use p2p_net_gui_core::diagnostics::ExportReport;
 use p2p_net_gui_core::engine::{EnginePhase, EngineView};
+use p2p_net_gui_core::network_identity::NetworkSummary;
 use p2p_net_gui_core::pairing::{
     is_retryable_reply_error, parse_reserve_mode, validate_receipt_for_reservation, PairingService,
 };
@@ -260,6 +261,38 @@ pub async fn set_local_display_name(
 ) -> Result<AppSnapshot, UiError> {
     let service = state.engine().service();
     run_blocking(move || service.set_local_display_name(&name)).await?
+}
+
+/// Create a version-2 network identity (ticket 14). Independent of the legacy
+/// `config.toml` flow; does not require the engine to be stopped.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn create_network_identity(
+    state: State<'_, AppState>,
+) -> Result<NetworkSummary, UiError> {
+    let service = state.engine().service();
+    run_blocking(move || service.create_network_identity()).await?
+}
+
+/// Rename a version-2 network identity's network name and creator device name.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn rename_network_identity(
+    state: State<'_, AppState>,
+    network_id: String,
+    network_name: String,
+    device_name: String,
+) -> Result<NetworkSummary, UiError> {
+    let service = state.engine().service();
+    run_blocking(move || service.rename_network_identity(&network_id, &network_name, &device_name))
+        .await?
+}
+
+/// Enumerate every version-2 network identity.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_network_identities(
+    state: State<'_, AppState>,
+) -> Result<Vec<NetworkSummary>, UiError> {
+    let service = state.engine().service();
+    run_blocking(move || service.list_network_identities()).await?
 }
 
 /// Delete `config.toml` (caller has already confirmed).

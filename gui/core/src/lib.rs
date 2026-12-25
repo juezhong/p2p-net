@@ -10,6 +10,7 @@ pub mod diagnostics;
 pub mod engine;
 pub mod gui_log;
 pub mod ipc_client;
+pub mod network_identity;
 pub mod pairing;
 pub mod permission_policy;
 pub mod platform;

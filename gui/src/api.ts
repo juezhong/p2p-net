@@ -10,6 +10,7 @@ import type {
   EngineView,
   JoinOutcome,
   JoinPreview,
+  NetworkIdentitySummary,
   UiError,
 } from "./model";
 
@@ -91,6 +92,26 @@ export const api = {
 
   saveSettings(network_name: string, display_name: string, personal_note: string): Promise<AppSnapshot> {
     return invoke<AppSnapshot>("save_settings", { network_name, display_name, personal_note });
+  },
+
+  createNetworkIdentity(): Promise<NetworkIdentitySummary> {
+    return invoke<NetworkIdentitySummary>("create_network_identity");
+  },
+
+  renameNetworkIdentity(
+    networkId: string,
+    networkName: string,
+    deviceName: string,
+  ): Promise<NetworkIdentitySummary> {
+    return invoke<NetworkIdentitySummary>("rename_network_identity", {
+      network_id: networkId,
+      network_name: networkName,
+      device_name: deviceName,
+    });
+  },
+
+  listNetworkIdentities(): Promise<NetworkIdentitySummary[]> {
+    return invoke<NetworkIdentitySummary[]>("list_network_identities");
   },
 
   deleteConfig(): Promise<AppSnapshot> {
