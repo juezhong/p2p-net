@@ -87,6 +87,14 @@ pub struct Member {
     /// Local-only note (备注); never exported and never the identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    /// The member that invited this device into the network (ticket 42).
+    ///
+    /// This is the invite-chain edge: `None` marks the network creator (the
+    /// root), `Some(id)` names the authenticated inviter. It is never derived
+    /// from the address or a display name, and it is never the member's own
+    /// identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inviter: Option<String>,
 }
 
 impl Member {
@@ -102,7 +110,13 @@ impl Member {
         self.note.as_deref()
     }
 
-    /// Export-safe view for directory sync: identity and address only.
+    /// The member that invited this device, if any (`None` for the creator).
+    pub fn inviter(&self) -> Option<&str> {
+        self.inviter.as_deref()
+    }
+
+    /// Export-safe view for directory sync: identity, address and the invite
+    /// chain edge only.
     ///
     /// The local note is deliberately absent so a note can never leak to
     /// another member (SPEC §18.13/§18.14 "个人备注仅本机可见").
@@ -110,6 +124,7 @@ impl Member {
         PublicMember {
             id: self.id.clone(),
             address: self.address,
+            inviter: self.inviter.clone(),
         }
     }
 }
@@ -117,13 +132,32 @@ impl Member {
 /// Export-safe member view (no local note).
 ///
 /// This is the exact wire shape of one directory entry exchanged during
-/// directory sync (ticket 18): the SDK-authenticated fingerprint and the
-/// assigned address, and nothing else. A note, ban list or invite secret can
-/// never ride along because the type has no field for them.
+/// directory sync (ticket 18): the SDK-authenticated fingerprint, the assigned
+/// address and the invite-chain edge (ticket 42), and nothing else. A note,
+/// ban list or invite secret can never ride along because the type has no
+/// field for them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicMember {
     pub id: String,
     pub address: VirtualIp,
+    /// The member that invited this device (`None` for the creator). Carried
+    /// on the wire so a receiver records the invite chain instead of guessing
+    /// it from an address or name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inviter: Option<String>,
+}
+
+/// An explicit visibility grant (ticket 42): `subject` is visible to `target`.
+///
+/// The grant is authored by `subject`'s inviter — the member that invited the
+/// device owns its visibility, so only that member may share it. A grant is a
+/// durable, explicit operation, never a side effect of directory sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareGrant {
+    /// The shared member's id.
+    pub subject: String,
+    /// The member the subject is made visible to.
+    pub target: String,
 }
 
 /// Why a member left the directory (ticket 22).
@@ -236,6 +270,11 @@ struct MemberFile {
     /// Removal/leave tombstones that refuse the old identity on re-merge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     removals: Vec<RemovalRecord>,
+    /// Explicit visibility grants along the invite chain (ticket 42). Absent
+    /// in old files defaults to empty, so a pre-42 directory simply has no
+    /// shared visibility beyond the direct invite edges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shares: Vec<ShareGrant>,
 }
 
 impl MemberFile {
@@ -247,6 +286,7 @@ impl MemberFile {
             creator: None,
             invite_open: true,
             removals: Vec::new(),
+            shares: Vec::new(),
         }
     }
 }
@@ -260,6 +300,22 @@ fn valid_member_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `actor` may share `subject_member`'s visibility (ticket 42).
+///
+/// The inviter of a device controls its visibility. The creator has no inviter
+/// and therefore controls its own; a member entry whose invite edge is unknown
+/// (`inviter: None`, e.g. from an old directory file) gets that right only if
+/// it is the creator itself.
+fn may_share(file: &MemberFile, actor: &str, subject_member: &Member) -> bool {
+    match &subject_member.inviter {
+        Some(inviter) => inviter == actor,
+        None => {
+            file.creator.as_deref() == Some(subject_member.id.as_str())
+                && actor == subject_member.id
+        }
+    }
 }
 
 fn normalize_note(note: Option<&str>) -> Result<Option<String>, ConfigError> {
@@ -338,6 +394,11 @@ impl MemberStore {
                     return Err(ConfigError::Parse("invalid member directory".into()));
                 }
             }
+            if let Some(inviter) = &member.inviter {
+                if !valid_member_id(inviter) || inviter == &member.id {
+                    return Err(ConfigError::Parse("invalid member directory".into()));
+                }
+            }
         }
         if let Some(creator) = &file.creator {
             if !valid_member_id(creator) {
@@ -352,6 +413,16 @@ impl MemberStore {
             // A tombstoned id must not still be a live member: the write paths
             // drop the member and record the removal in one atomic save.
             if ids.contains(removal.id.as_str()) {
+                return Err(ConfigError::Parse("invalid member directory".into()));
+            }
+        }
+        let mut shares = std::collections::HashSet::new();
+        for grant in &file.shares {
+            if !valid_member_id(&grant.subject)
+                || !valid_member_id(&grant.target)
+                || grant.subject == grant.target
+                || !shares.insert((grant.subject.as_str(), grant.target.as_str()))
+            {
                 return Err(ConfigError::Parse("invalid member directory".into()));
             }
         }
@@ -371,12 +442,17 @@ impl MemberStore {
     /// different fingerprint claiming an address that is already bound is
     /// refused as [`RegisterOutcome::Conflict`] instead of replacing the
     /// member.
+    ///
+    /// `inviter` records the invite-chain edge (ticket 42): the first member is
+    /// the network creator and has no inviter, while every joining device must
+    /// name the authenticated member that invited it.
     pub fn register(
         &self,
         network_id: &str,
         member_id: MemberId,
         address: VirtualIp,
         note: Option<&str>,
+        inviter: Option<MemberId>,
     ) -> Result<RegisterOutcome, ConfigError> {
         let note = normalize_note(note)?;
         let mut file = self
@@ -400,15 +476,33 @@ impl MemberStore {
                 existing: existing.clone(),
             });
         }
+        let inviter = inviter.map(|inviter| inviter.hex());
+        if file.creator.is_none() {
+            // The network is initialized by exactly one member: the first
+            // registration is the creator, which has no inviter. A joiner
+            // learns the creator from a directory snapshot before it registers
+            // itself, so this stays bound to the device that created the
+            // network.
+            if inviter.is_some() {
+                return Err(ConfigError::Membership(
+                    "the network creator has no inviter".into(),
+                ));
+            }
+        } else if let Some(inviter) = &inviter {
+            if inviter == &member_id.hex() {
+                return Err(ConfigError::Parse("a member cannot invite itself".into()));
+            }
+        } else {
+            return Err(ConfigError::Membership(
+                "a joining member must name its inviter".into(),
+            ));
+        }
         let member = Member {
             id: member_id.hex(),
             address,
             note,
+            inviter,
         };
-        // The network is initialized by exactly one member: the first
-        // registration is the creator. A joiner learns the creator from a
-        // directory snapshot before it registers itself, so this stays bound to
-        // the device that created the network.
         if file.creator.is_none() {
             file.creator = Some(member.id.clone());
         }
@@ -550,6 +644,9 @@ impl MemberStore {
             }
             file.removals.push(removal.clone());
             file.members.retain(|member| member.id != removal.id);
+            // A removed member's visibility grants die with it (ticket 42).
+            file.shares
+                .retain(|grant| grant.subject != removal.id && grant.target != removal.id);
             outcome.removals_applied += 1;
             outcome.changed = true;
         }
@@ -687,6 +784,141 @@ impl MemberStore {
             kind: RemovalKind::Left,
         })
     }
+
+    /// Whether `actor` may share `subject`'s visibility (ticket 42).
+    ///
+    /// The sharing right follows the invite chain: `actor` may share exactly
+    /// the members it invited. The one exception is the network creator, which
+    /// has no inviter and therefore controls its own visibility — an entry that
+    /// merely lacks an invite edge never gets that right unless it is the
+    /// creator.
+    pub fn can_share(
+        &self,
+        network_id: &str,
+        actor: MemberId,
+        subject: MemberId,
+    ) -> Result<bool, ConfigError> {
+        let Some(file) = self.load_file(network_id)? else {
+            return Ok(false);
+        };
+        let Some(subject_member) = file.members.iter().find(|m| m.id == subject.hex()) else {
+            return Ok(false);
+        };
+        Ok(may_share(&file, &actor.hex(), subject_member))
+    }
+
+    /// Explicitly grant `subject`'s visibility to `target` (ticket 42).
+    ///
+    /// Only `subject`'s inviter may author this grant; anyone else is refused
+    /// so visibility cannot be widened by a member that did not invite the
+    /// device. The grant is durable and idempotent — directory sync never
+    /// creates it, only this explicit operation does.
+    pub fn share(
+        &self,
+        network_id: &str,
+        actor: MemberId,
+        subject: MemberId,
+        target: MemberId,
+    ) -> Result<ShareGrant, ConfigError> {
+        if subject == target {
+            return Err(ConfigError::Membership(
+                "a member cannot be shared with itself".into(),
+            ));
+        }
+        if actor == target {
+            return Err(ConfigError::Membership(
+                "sharing is to another member, not to the actor itself".into(),
+            ));
+        }
+        let mut file = self
+            .load_file(network_id)?
+            .ok_or_else(|| ConfigError::Parse("unknown network".into()))?;
+        let known = |id: &str| file.members.iter().any(|member| member.id == id);
+        if !known(actor.hex().as_str()) {
+            return Err(ConfigError::Membership("unknown actor".into()));
+        }
+        if !known(subject.hex().as_str()) {
+            return Err(ConfigError::Membership("unknown member to share".into()));
+        }
+        if !known(target.hex().as_str()) {
+            return Err(ConfigError::Membership("unknown share target".into()));
+        }
+        let subject_member = file
+            .members
+            .iter()
+            .find(|member| member.id == subject.hex())
+            .expect("subject known");
+        if !may_share(&file, &actor.hex(), subject_member) {
+            return Err(ConfigError::Membership(
+                "only the inviter may share a member's visibility".into(),
+            ));
+        }
+        if file
+            .shares
+            .iter()
+            .any(|grant| grant.subject == subject.hex() && grant.target == target.hex())
+        {
+            return Ok(ShareGrant {
+                subject: subject.hex(),
+                target: target.hex(),
+            });
+        }
+        let grant = ShareGrant {
+            subject: subject.hex(),
+            target: target.hex(),
+        };
+        file.shares.push(grant.clone());
+        self.save_file(network_id, &file)?;
+        Ok(grant)
+    }
+
+    /// The members visible to `target`, as seen from `self_id` (ticket 42).
+    ///
+    /// A member is visible to `target` when it is `target` itself, `target`'s
+    /// inviter or one of `target`'s own invitees (the direct invite edges), or
+    /// when an explicit [`ShareGrant`] names `target`. Everything else — in
+    /// particular a member the local device invited but has not shared with
+    /// `target` — is withheld, so visibility is never a side effect of a
+    /// network-wide directory sync.
+    pub fn visible_to(
+        &self,
+        network_id: &str,
+        self_id: MemberId,
+        target: MemberId,
+    ) -> Result<Vec<PublicMember>, ConfigError> {
+        self.visible_to_hex(network_id, &self_id.hex(), &target.hex())
+    }
+
+    fn visible_to_hex(
+        &self,
+        network_id: &str,
+        self_id: &str,
+        target_id: &str,
+    ) -> Result<Vec<PublicMember>, ConfigError> {
+        let Some(file) = self.load_file(network_id)? else {
+            return Ok(Vec::new());
+        };
+        let target_inviter = file
+            .members
+            .iter()
+            .find(|member| member.id == target_id)
+            .and_then(|member| member.inviter.clone());
+        let mut visible = Vec::new();
+        for member in &file.members {
+            let include = member.id == self_id
+                || member.id == target_id
+                || Some(member.id.as_str()) == target_inviter.as_deref()
+                || member.inviter.as_deref() == Some(target_id)
+                || file
+                    .shares
+                    .iter()
+                    .any(|grant| grant.subject == member.id && grant.target == target_id);
+            if include {
+                visible.push(member.to_public());
+            }
+        }
+        Ok(visible)
+    }
 }
 
 /// Validate the member half of a snapshot (shared by both merge paths).
@@ -713,6 +945,13 @@ fn validate_snapshot_entries(entries: &[PublicMember]) -> Result<(), ConfigError
             return Err(ConfigError::Parse(
                 "member directory contains a duplicate address".into(),
             ));
+        }
+        if let Some(inviter) = &entry.inviter {
+            if !valid_member_id(inviter) || inviter == &entry.id {
+                return Err(ConfigError::Parse(
+                    "invalid member directory entry inviter".into(),
+                ));
+            }
         }
     }
     Ok(())
@@ -761,6 +1000,7 @@ fn merge_entries_into(
             id: entry.id.clone(),
             address: entry.address,
             note: None,
+            inviter: entry.inviter.clone(),
         });
         outcome.registered += 1;
     }
@@ -786,7 +1026,13 @@ fn drop_member(
         return Err(ConfigError::Parse("unknown member".into()));
     }
     file.members.retain(|member| member.id != id);
-    file.removals.push(RemovalRecord { id, kind });
+    file.removals.push(RemovalRecord {
+        id: id.clone(),
+        kind,
+    });
+    // A removed member's visibility grants die with it (ticket 42).
+    file.shares
+        .retain(|grant| grant.subject != id && grant.target != id);
     Ok(())
 }
 
@@ -850,6 +1096,10 @@ impl MemberDirectory {
     }
 
     /// The export-safe members to advertise on the control plane (no notes).
+    ///
+    /// This is the unfiltered local view. Ticket 42: the control plane no
+    /// longer broadcasts it to every peer; use [`Self::visible_to`] to compute
+    /// the per-recipient directory a peer is authorized to see.
     pub fn public_members(&self) -> Result<Vec<PublicMember>, ConfigError> {
         Ok(self
             .store
@@ -878,6 +1128,63 @@ impl MemberDirectory {
     ) -> Result<DirectoryMergeOutcome, ConfigError> {
         self.store.merge_policy(&self.network_id, entries, policy)
     }
+
+    /// Explicitly grant `subject`'s visibility to `target` (ticket 42).
+    pub fn share(
+        &self,
+        actor: MemberId,
+        subject: MemberId,
+        target: MemberId,
+    ) -> Result<ShareGrant, ConfigError> {
+        self.store.share(&self.network_id, actor, subject, target)
+    }
+
+    /// Whether `actor` may share `subject`'s visibility (ticket 42).
+    pub fn can_share(&self, actor: MemberId, subject: MemberId) -> Result<bool, ConfigError> {
+        self.store.can_share(&self.network_id, actor, subject)
+    }
+
+    /// The members visible to `target`, as seen from `self_id` (ticket 42).
+    ///
+    /// This is the per-recipient directory the actor advertises on the control
+    /// plane: it replaces the pre-42 `public_members()` "everyone sees
+    /// everyone" broadcast, so a member only learns about members whose
+    /// visibility its inviter (or the creator) explicitly granted.
+    pub fn visible_to(
+        &self,
+        self_id: MemberId,
+        target: MemberId,
+    ) -> Result<Vec<PublicMember>, ConfigError> {
+        self.store.visible_to(&self.network_id, self_id, target)
+    }
+
+    /// The members visible to `target_address`, resolved from `self_address`.
+    ///
+    /// The actor only knows peers by virtual address at runtime, so this maps
+    /// both ends to their member ids through the directory itself before
+    /// computing the filtered view. An end that is not a known member yet
+    /// yields an empty view: without an identity there is nothing it is
+    /// authorized to see.
+    pub fn visible_to_address(
+        &self,
+        self_address: VirtualIp,
+        target_address: VirtualIp,
+    ) -> Result<Vec<PublicMember>, ConfigError> {
+        let members = self.store.list(&self.network_id)?;
+        let resolve = |address: VirtualIp| {
+            members
+                .iter()
+                .find(|member| member.address() == address)
+                .map(|member| member.id().to_string())
+        };
+        match (resolve(self_address), resolve(target_address)) {
+            (Some(self_id), Some(target_id)) => {
+                self.store
+                    .visible_to_hex(&self.network_id, &self_id, &target_id)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -893,6 +1200,7 @@ mod tests {
         PublicMember {
             id: id.hex(),
             address: address.parse().expect("valid test virtual ip"),
+            inviter: None,
         }
     }
 
@@ -1006,10 +1314,12 @@ mod tests {
         let bad_id = PublicMember {
             id: "zz".to_string(),
             address: "10.77.0.3".parse().unwrap(),
+            inviter: None,
         };
         let out_of_subnet = PublicMember {
             id: fingerprint(0x02).hex(),
             address: "10.88.0.3".parse().unwrap(),
+            inviter: None,
         };
         let duplicate_id = [
             public(fingerprint(0x03), "10.77.0.4"),

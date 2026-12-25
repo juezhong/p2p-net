@@ -40,10 +40,10 @@ fn invite_is_open_by_default_and_only_the_creator_can_close_it() {
     let creator = fingerprint(0x01);
     let member = fingerprint(0x02);
     store
-        .register(&network, creator, ip("10.77.0.1"), None)
+        .register(&network, creator, ip("10.77.0.1"), None, None)
         .unwrap();
     store
-        .register(&network, member, ip("10.77.0.2"), None)
+        .register(&network, member, ip("10.77.0.2"), None, Some(creator))
         .unwrap();
 
     // Default: every member may invite.
@@ -84,13 +84,13 @@ fn closing_invites_does_not_remove_or_block_existing_members() {
     let first = fingerprint(0x02);
     let second = fingerprint(0x03);
     store
-        .register(&network, creator, ip("10.77.0.1"), None)
+        .register(&network, creator, ip("10.77.0.1"), None, None)
         .unwrap();
     store
-        .register(&network, first, ip("10.77.0.2"), None)
+        .register(&network, first, ip("10.77.0.2"), None, Some(creator))
         .unwrap();
     store
-        .register(&network, second, ip("10.77.0.3"), None)
+        .register(&network, second, ip("10.77.0.3"), None, Some(creator))
         .unwrap();
 
     store.set_invite_open(&network, creator, false).unwrap();
@@ -120,13 +120,13 @@ fn creator_removes_a_member_without_a_majority_and_the_old_identity_is_refused()
     let first = fingerprint(0x02);
     let second = fingerprint(0x03);
     store
-        .register(&network, creator, ip("10.77.0.1"), None)
+        .register(&network, creator, ip("10.77.0.1"), None, None)
         .unwrap();
     store
-        .register(&network, first, ip("10.77.0.2"), None)
+        .register(&network, first, ip("10.77.0.2"), None, Some(creator))
         .unwrap();
     store
-        .register(&network, second, ip("10.77.0.3"), None)
+        .register(&network, second, ip("10.77.0.3"), None, Some(creator))
         .unwrap();
 
     // A regular member cannot remove anyone.
@@ -146,11 +146,12 @@ fn creator_removes_a_member_without_a_majority_and_the_old_identity_is_refused()
     // The removed member's old identity is refused on re-registration and on
     // re-sync, so an old record cannot restore it.
     assert!(store
-        .register(&network, second, ip("10.77.0.3"), None)
+        .register(&network, second, ip("10.77.0.3"), None, Some(creator))
         .is_err());
     let stale = vec![net_core::member_identity::PublicMember {
         id: second.hex(),
         address: ip("10.77.0.3"),
+        inviter: None,
     }];
     let outcome = store
         .merge_policy(&network, &stale, &MembershipPolicy::default())
@@ -174,13 +175,13 @@ fn a_removed_member_is_dropped_on_an_offline_member_when_it_reconnects() {
     let second = fingerprint(0x03);
 
     creator_store
-        .register(&network, creator, ip("10.77.0.1"), None)
+        .register(&network, creator, ip("10.77.0.1"), None, None)
         .unwrap();
     creator_store
-        .register(&network, first, ip("10.77.0.2"), None)
+        .register(&network, first, ip("10.77.0.2"), None, Some(creator))
         .unwrap();
     creator_store
-        .register(&network, second, ip("10.77.0.3"), None)
+        .register(&network, second, ip("10.77.0.3"), None, Some(creator))
         .unwrap();
 
     // The other member syncs the full directory, then goes offline.
@@ -238,7 +239,7 @@ fn creator_cannot_leave_the_network_ownerless() {
     let store = MemberStore::new(&dir);
     let creator = fingerprint(0x01);
     store
-        .register(&network, creator, ip("10.77.0.1"), None)
+        .register(&network, creator, ip("10.77.0.1"), None, None)
         .unwrap();
 
     assert!(
@@ -261,10 +262,10 @@ fn leave_local_delete_and_stop_produce_different_results() {
     let leave_dir = support::unique_dir("policy-leave").unwrap();
     let store = MemberStore::new(&leave_dir);
     store
-        .register(&network, creator, ip("10.77.0.1"), None)
+        .register(&network, creator, ip("10.77.0.1"), None, None)
         .unwrap();
     store
-        .register(&network, member, ip("10.77.0.2"), None)
+        .register(&network, member, ip("10.77.0.2"), None, Some(creator))
         .unwrap();
     let removal = store.leave(&network, member).unwrap();
     assert_eq!(removal.kind, RemovalKind::Left);
@@ -272,7 +273,7 @@ fn leave_local_delete_and_stop_produce_different_results() {
         .iter()
         .all(|m| m.id() != member.hex()));
     assert!(store
-        .register(&network, member, ip("10.77.0.2"), None)
+        .register(&network, member, ip("10.77.0.2"), None, Some(creator))
         .is_err());
     fs::remove_dir_all(leave_dir).unwrap();
 
@@ -283,17 +284,17 @@ fn leave_local_delete_and_stop_produce_different_results() {
     let delete_dir = support::unique_dir("policy-local-delete").unwrap();
     let store = MemberStore::new(&delete_dir);
     store
-        .register(&network, creator, ip("10.77.0.1"), None)
+        .register(&network, creator, ip("10.77.0.1"), None, None)
         .unwrap();
     store
-        .register(&network, member, ip("10.77.0.2"), None)
+        .register(&network, member, ip("10.77.0.2"), None, Some(creator))
         .unwrap();
     // The member deletes its local config only.
     fs::remove_dir_all(delete_dir.join("members")).unwrap();
     let fresh = MemberStore::new(&delete_dir);
     assert!(matches!(
         fresh
-            .register(&network, member, ip("10.77.0.2"), None)
+            .register(&network, member, ip("10.77.0.2"), None, None)
             .unwrap(),
         RegisterOutcome::Registered(_)
     ));
@@ -304,10 +305,10 @@ fn leave_local_delete_and_stop_produce_different_results() {
     let stop_dir = support::unique_dir("policy-stop").unwrap();
     let store = MemberStore::new(&stop_dir);
     store
-        .register(&network, creator, ip("10.77.0.1"), None)
+        .register(&network, creator, ip("10.77.0.1"), None, None)
         .unwrap();
     store
-        .register(&network, member, ip("10.77.0.2"), None)
+        .register(&network, member, ip("10.77.0.2"), None, Some(creator))
         .unwrap();
     let before = member_list(&store, &network);
     // (stopping the network mutates nothing in the member store)
@@ -327,10 +328,10 @@ fn the_creator_binding_is_not_derived_from_the_address() {
     let creator = fingerprint(0x05);
     let joiner = fingerprint(0x01);
     store
-        .register(&network, creator, ip("10.77.0.5"), None)
+        .register(&network, creator, ip("10.77.0.5"), None, None)
         .unwrap();
     store
-        .register(&network, joiner, ip("10.77.0.1"), None)
+        .register(&network, joiner, ip("10.77.0.1"), None, Some(creator))
         .unwrap();
 
     // The `.1` device is NOT the creator.
@@ -348,6 +349,7 @@ fn public(id: MemberId, address: &str) -> net_core::member_identity::PublicMembe
     net_core::member_identity::PublicMember {
         id: id.hex(),
         address: address.parse().expect("valid test virtual ip"),
+        inviter: None,
     }
 }
 
@@ -362,7 +364,7 @@ fn membership_policy_is_scoped_to_the_network_id() {
     let store = MemberStore::new(&dir);
     let creator = fingerprint(0x0a);
     store
-        .register(first_net.id(), creator, ip("10.77.0.1"), None)
+        .register(first_net.id(), creator, ip("10.77.0.1"), None, None)
         .unwrap();
 
     // The toggle is per network: a fresh network is still open.

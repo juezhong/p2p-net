@@ -4410,23 +4410,32 @@ impl Actor {
     async fn broadcast_roster(&mut self) {
         let members = roster::address_book(&self.config);
         let names = self.roster_names();
-        let (directory, policy) = match &self.member_directory {
-            Some(directory) => (
-                directory.public_members().ok().unwrap_or_default(),
-                directory.policy().unwrap_or_default(),
-            ),
-            None => (Vec::new(), MembershipPolicy::default()),
+        // The membership policy (creator, invite permission, removals) is
+        // network-wide and travels to every peer unchanged. The member
+        // directory is NOT: each peer only receives the members whose
+        // visibility its inviter (or the creator) explicitly granted
+        // (ticket 42), so sharing is never an automatic global broadcast.
+        let policy = match &self.member_directory {
+            Some(directory) => directory.policy().unwrap_or_default(),
+            None => MembershipPolicy::default(),
         };
         let epoch = self.message_counter;
         let peers: Vec<VirtualIp> = self.controls.keys().copied().collect();
         for peer in peers {
+            let directory = match &self.member_directory {
+                Some(directory) => directory
+                    .visible_to_address(self.config.virtual_ip, peer)
+                    .ok()
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
             let message = self.next_message(
                 peer,
                 ControlBody::Roster {
                     members: members.clone(),
                     epoch,
                     names: names.clone(),
-                    directory: directory.clone(),
+                    directory,
                     creator: policy.creator.clone(),
                     invite_open: policy.invite_open,
                     removals: policy.removals.clone(),
@@ -8338,6 +8347,7 @@ level = "debug"
                 .expect("non-zero fingerprint")
                 .hex(),
             address: ip(address),
+            inviter: None,
         }
     }
 
@@ -8548,6 +8558,98 @@ level = "debug"
             MemberId::from_remote_certificate_sha256([0x01; 32])
                 .expect("fingerprint")
                 .hex()
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_roster_broadcast_is_filtered_per_peer_so_members_are_not_auto_visible() {
+        let dir = unique_dir("dir-sync-sharing");
+        let network = network_id();
+        let self_ip = ip("10.77.0.1");
+        let c_ip = ip("10.77.0.2");
+        let d_ip = ip("10.77.0.3");
+        let self_id = MemberId::from_remote_certificate_sha256([0x01; 32]).expect("fingerprint");
+        let c_id = MemberId::from_remote_certificate_sha256([0x02; 32]).expect("fingerprint");
+        let d_id = MemberId::from_remote_certificate_sha256([0x03; 32]).expect("fingerprint");
+
+        // A invites C and D: the directory records the invite chain.
+        let store = MemberStore::new(&dir);
+        store
+            .register(&network, self_id, self_ip, None, None)
+            .unwrap();
+        store
+            .register(&network, c_id, c_ip, None, Some(self_id))
+            .unwrap();
+        store
+            .register(&network, d_id, d_ip, None, Some(self_id))
+            .unwrap();
+
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        actor.member_directory = Some(member_directory(&dir));
+
+        let net = Arc::new(MockNet::default());
+        let c_side = MockControlTransport::new(Arc::clone(&net), c_ip, self_ip);
+        let mut c_incoming = c_side.take_incoming().expect("C receiver");
+        actor.controls.insert(
+            c_ip,
+            MockControlTransport::new(Arc::clone(&net), self_ip, c_ip),
+        );
+        let d_side = MockControlTransport::new(Arc::clone(&net), d_ip, self_ip);
+        let mut d_incoming = d_side.take_incoming().expect("D receiver");
+        actor.controls.insert(
+            d_ip,
+            MockControlTransport::new(Arc::clone(&net), self_ip, d_ip),
+        );
+
+        actor.broadcast_roster().await;
+
+        let to_c = c_incoming.try_recv().expect("roster to C");
+        let to_d = d_incoming.try_recv().expect("roster to D");
+        let directory = |message: ControlMessage| match message.body {
+            ControlBody::Roster { directory, .. } => directory,
+            other => panic!("expected a roster, got {other:?}"),
+        };
+
+        // Before any share, neither C nor D sees the other: A invited both, but
+        // the broadcast is per-recipient, so each only gets its own entry plus
+        // A's own entry.
+        let to_c_ids: Vec<String> = directory(to_c).into_iter().map(|m| m.id).collect();
+        let to_d_ids: Vec<String> = directory(to_d).into_iter().map(|m| m.id).collect();
+        assert!(to_c_ids.contains(&self_id.hex()));
+        assert!(to_c_ids.contains(&c_id.hex()));
+        assert!(
+            !to_c_ids.contains(&d_id.hex()),
+            "D must not be broadcast to C before A shares it"
+        );
+        assert!(to_d_ids.contains(&self_id.hex()));
+        assert!(to_d_ids.contains(&d_id.hex()));
+        assert!(
+            !to_d_ids.contains(&c_id.hex()),
+            "C must not be broadcast to D before A shares it"
+        );
+
+        // A shares D with C: only C's next roster gains D; D's does not change.
+        actor
+            .member_directory
+            .as_ref()
+            .expect("directory")
+            .share(self_id, d_id, c_id)
+            .expect("A may share D with C");
+        actor.broadcast_roster().await;
+
+        let to_c_again = c_incoming.try_recv().expect("second roster to C");
+        let to_d_again = d_incoming.try_recv().expect("second roster to D");
+        let to_c_again_ids: Vec<String> = directory(to_c_again).into_iter().map(|m| m.id).collect();
+        let to_d_again_ids: Vec<String> = directory(to_d_again).into_iter().map(|m| m.id).collect();
+        assert!(
+            to_c_again_ids.contains(&d_id.hex()),
+            "D is broadcast to C only after the explicit share"
+        );
+        assert!(
+            !to_d_again_ids.contains(&c_id.hex()),
+            "the share does not leak C to D"
         );
         std::fs::remove_dir_all(dir).ok();
     }

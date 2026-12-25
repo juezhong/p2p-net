@@ -726,6 +726,7 @@ mod tests {
         let directory = vec![PublicMember {
             id: "ab".repeat(32),
             address: ip("10.77.0.2"),
+            inviter: None,
         }];
         let message = ControlMessage::new(
             "m-roster-directory",
