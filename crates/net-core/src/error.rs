@@ -230,6 +230,12 @@ pub enum TransportError {
     /// No direct path exists and no relay fallback is allowed.
     #[error("no direct path to peer")]
     NoDirectPath,
+    /// The target member identity is not in the local member directory, so no
+    /// identity-aware direct path can be confirmed (ticket 24). Distinct from
+    /// [`Self::NoDirectPath`] (known target whose common online members were
+    /// all exhausted) and from "no common member online" (manual exchange).
+    #[error("target member is unreachable: not in the local member directory")]
+    Unreachable,
     /// The peer/link does not support QUIC DATAGRAM.
     #[error("QUIC DATAGRAM is unsupported on this link")]
     DatagramUnsupported,
@@ -472,6 +478,11 @@ impl NetError {
                     "transport",
                     "无法建立直连路径（不回退中继）",
                 ),
+                TransportError::Unreachable => (
+                    "transport.unreachable",
+                    "transport",
+                    "目标成员不在本机成员目录中（不可达）；请完成目录同步或手动交换连接信息",
+                ),
                 TransportError::DatagramUnsupported => (
                     "transport.datagram_unsupported",
                     "transport",
@@ -529,6 +540,7 @@ mod tests {
             (NetError::Route(RouteError::Conflict("x".into())), 3),
             (NetError::Route(RouteError::RemoveFailed("x".into())), 3),
             (NetError::Transport(TransportError::NoDirectPath), 4),
+            (NetError::Transport(TransportError::Unreachable), 6),
             (NetError::Pairing(PairingError::Timeout), 5),
             (NetError::Pairing(PairingError::CodeMismatch), 5),
             (NetError::Pairing(PairingError::Rejected), 5),
@@ -672,6 +684,11 @@ mod tests {
             (
                 NetError::Transport(TransportError::ReconnectExhausted),
                 "transport.reconnect_exhausted",
+                "transport",
+            ),
+            (
+                NetError::Transport(TransportError::Unreachable),
+                "transport.unreachable",
                 "transport",
             ),
             (

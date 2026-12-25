@@ -24,12 +24,13 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::assisted::{
-    classify, coordinator_candidates, pair_role, AssistedPath, OnlineMember, PairRole, Reachability,
+    classify, coordinator_candidates, pair_role, verify_peer_identity, AssistedPath, OnlineMember,
+    PairRole, Reachability,
 };
 use crate::config::{load_config, NetworkConfig, PeerConfig, VirtualIp};
 use crate::config_init::derive_self_ip;
 use crate::config_store::{write_peers_atomic, Owner};
-use crate::connection_intent::{ConnectionIntent, MemberIntentState};
+use crate::connection_intent::{ConnectionIntent, IntentStore, MemberIntentState};
 #[cfg(all(unix, feature = "control-socket"))]
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
 use crate::credential::{JoinNonce, JoinReceipt};
@@ -39,7 +40,7 @@ use crate::domain::{
 };
 use crate::embedded::{ConfigStore, EngineSnapshot};
 use crate::engine::DataPlaneHandle;
-use crate::error::{ConfigError, NetError, PairingError};
+use crate::error::{ConfigError, NetError, PairingError, TransportError};
 use crate::event::{EventEmitter, SequencedEvent};
 use crate::introduction::{
     is_deterministic_creator, validate_address_reservation, validate_pair_offer, ControlBody,
@@ -647,6 +648,7 @@ impl ActorHandle {
             peer_failures: HashMap::new(),
             intents: HashMap::new(),
             banned: BTreeSet::new(),
+            banned_members: BTreeSet::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
             intro_stats: IntroductionStatus::default(),
@@ -1189,10 +1191,14 @@ struct Actor {
     /// per-run and keyed by address, matching the actor's session model.
     intents: HashMap<VirtualIp, MemberIntentState>,
     /// In-memory ban list (禁止连接): address-keyed for the current run.
-    /// The actor now carries identity (`self_member_id`/directory), so the
-    /// persistent `MemberId`-keyed store is [`crate::connection_intent::IntentStore`];
-    /// wiring this runtime map to it is still pending.
+    /// When a member directory with identity is present, bans are also stored
+    /// by [`MemberId`] in [`IntentStore`] (per network id) and reloaded on
+    /// start, so "禁止连接跨重启有效" (ticket 23). Without an identity context
+    /// (v0.1 CLI / address-only tests) the ban stays in memory only.
     banned: BTreeSet<VirtualIp>,
+    /// Persistent `MemberId` hexadecimal ids currently banned (ticket 23).
+    /// Loaded from [`IntentStore`] at startup and updated on ban/clear.
+    banned_members: BTreeSet<String>,
     /// In-flight introduced pairing per peer (creator or target side).
     introductions: HashMap<VirtualIp, IntroSession>,
     /// Bounded `(from, msg_id)` replay filter.
@@ -1216,6 +1222,9 @@ struct Actor {
 
 impl Actor {
     async fn run(mut self) {
+        // Ticket 23: reload persistent MemberId-keyed bans before serving so a
+        // ban survives an engine restart until explicitly lifted locally.
+        self.reload_persistent_bans();
         // A reservation whose address is already a persisted peer is stale
         // (the peer table is the committed state); drop it before serving.
         self.prune_persisted();
@@ -1467,7 +1476,7 @@ impl Actor {
             PairAction::JoinInvite { invite } => {
                 // Ticket 23: joining another member's invite is local consent
                 // to resume, but never lifts a ban.
-                if self.banned.contains(&peer) {
+                if self.is_banned(peer) {
                     return fail_command(
                         &self.events,
                         ConfigError::Membership(
@@ -1542,9 +1551,18 @@ impl Actor {
         success_prefix: Vec<Event>,
         reply: oneshot::Sender<CommandOutcome>,
     ) {
+        // Ticket 22: when this runtime carries a member directory and this
+        // device's identity, a closed invite permission refuses every new
+        // invitation from a non-creator member. The creator may always invite;
+        // when identity is absent (v0.1 CLI / tests without identity) the old
+        // address-only behavior is kept.
+        if let Err(error) = self.ensure_member_can_invite() {
+            fail_command(&self.events, error, reply);
+            return;
+        }
         // Ticket 23: a local ban refuses every connection attempt (manual
         // invite included) until the user explicitly clears it.
-        if self.banned.contains(&assigned) {
+        if self.is_banned(assigned) {
             fail_command(
                 &self.events,
                 ConfigError::Membership(
@@ -1574,6 +1592,45 @@ impl Actor {
                 let coordinator = plan.coordinators[0];
                 self.start_assisted_connect(assigned, coordinator, reply);
                 return;
+            }
+            // Ticket 24: distinguished reachability for a known member when no
+            // coordinated path exists. `Unreachable` (identity unknown to the
+            // directory) and `NoDirectPath` (every common online member tried)
+            // are distinct errors; `ManualExchange` (no common member) keeps
+            // the manual INVITE path and is logged.
+            match self.assisted_reachability(assigned) {
+                Some(Reachability::Unreachable) => {
+                    warn!(
+                        peer = %assigned,
+                        event = "assisted_reachability",
+                        category = "introduction",
+                        reachability = "unreachable",
+                        "target member identity is not in the local member directory"
+                    );
+                    fail_command(&self.events, TransportError::Unreachable.into(), reply);
+                    return;
+                }
+                Some(Reachability::NoDirectPath) => {
+                    warn!(
+                        peer = %assigned,
+                        event = "assisted_reachability",
+                        category = "introduction",
+                        reachability = "no_direct_path",
+                        "no direct path remains for this member"
+                    );
+                    fail_command(&self.events, TransportError::NoDirectPath.into(), reply);
+                    return;
+                }
+                Some(Reachability::ManualExchange) => {
+                    info!(
+                        peer = %assigned,
+                        event = "assisted_reachability",
+                        category = "introduction",
+                        reachability = "manual_exchange",
+                        "no common online member; manual exchange required"
+                    );
+                }
+                Some(Reachability::Reachable(_)) | None => {}
             }
         }
         // The INVITE roster names the inviter, every known member and the
@@ -3247,7 +3304,7 @@ impl Actor {
 
     /// The effective local intent shown by `status` for a peer.
     fn effective_intent(&self, peer: VirtualIp) -> Option<ConnectionIntent> {
-        if self.banned.contains(&peer) {
+        if self.is_banned(peer) {
             return Some(ConnectionIntent::Banned);
         }
         match self.intents.get(&peer) {
@@ -3262,7 +3319,7 @@ impl Actor {
     /// Automatic introduction can neither lift a pause/detach nor bypass a ban
     /// (decisions Q49/Q71, ticket 23).
     fn intent_automatic_connect_allowed(&self, peer: VirtualIp) -> bool {
-        !self.banned.contains(&peer)
+        !self.is_banned(peer)
             && !self
                 .intents
                 .get(&peer)
@@ -3273,7 +3330,7 @@ impl Actor {
     /// link closes (ticket 23). Only a plain disconnect (`paused && !detached`)
     /// does; a detach/ban or an ordinary close drops the control channel.
     fn intent_keeps_control(&self, peer: VirtualIp) -> bool {
-        !self.banned.contains(&peer)
+        !self.is_banned(peer)
             && self
                 .intents
                 .get(&peer)
@@ -3344,6 +3401,24 @@ impl Actor {
                 self.controls.remove(&peer);
                 self.introductions.remove(&peer);
                 self.banned.insert(peer);
+                if let Some(member_id) = self.directory_member_id(peer) {
+                    self.banned_members.insert(member_id.hex());
+                    if let Some((store, network_id)) = self.persistent_intent_context() {
+                        if let Err(error) = store.ban(&network_id, &member_id) {
+                            warn!(
+                                peer = %peer,
+                                event = "connection_intent_persist_failed",
+                                category = "session",
+                                error = %error,
+                                "ban kept in memory but could not be persisted across restart"
+                            );
+                            let error = NetError::Config(error);
+                            let _ = self.events.send(Event::Error(error.clone()));
+                            let _ = reply.send(CommandOutcome::failure(error));
+                            return;
+                        }
+                    }
+                }
                 info!(
                     peer = %peer,
                     intent = "banned",
@@ -3371,6 +3446,24 @@ impl Actor {
                 ConfigError::NotConfiguredPeer(peer.get()).into(),
                 reply,
             );
+        }
+        if let Some(member_id) = self.directory_member_id(peer) {
+            if let Some((store, network_id)) = self.persistent_intent_context() {
+                if let Err(error) = store.lift(&network_id, &member_id) {
+                    warn!(
+                        peer = %peer,
+                        event = "connection_intent_lift_failed",
+                        category = "session",
+                        error = %error,
+                        "could not lift the persisted ban"
+                    );
+                    let error = NetError::Config(error);
+                    let _ = self.events.send(Event::Error(error.clone()));
+                    let _ = reply.send(CommandOutcome::failure(error));
+                    return;
+                }
+            }
+            self.banned_members.remove(&member_id.hex());
         }
         self.banned.remove(&peer);
         self.intents.remove(&peer);
@@ -3762,6 +3855,89 @@ impl Actor {
             .or_else(|| self.directory_member_id(self.config.virtual_ip))
     }
 
+    /// Whether this device may invite new members under the local membership
+    /// policy (ticket 22).
+    ///
+    /// Returns `Ok(())` when no identity context is present (v0.1 CLI and
+    /// address-only tests). With a directory and a self identity, a closed
+    /// invite permission refuses a non-creator member before any pairing
+    /// state is created.
+    fn ensure_member_can_invite(&self) -> Result<(), NetError> {
+        let (Some(directory), Some(self_id)) = (
+            self.member_directory.as_ref(),
+            self.effective_self_member_id(),
+        ) else {
+            return Ok(());
+        };
+        match directory.can_invite(self_id) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ConfigError::Membership(
+                "网络创建者已关闭成员邀请权限，只有创建者可以邀请新成员".to_string(),
+            )
+            .into()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Persistent intent store plus network id, when this runtime carries a
+    /// member directory and its own identity (ticket 23). Without that context
+    /// (v0.1 CLI / address-only tests) bans stay in memory only.
+    fn persistent_intent_context(&self) -> Option<(IntentStore, String)> {
+        let directory = self.member_directory.as_ref()?;
+        self.effective_self_member_id()?;
+        Some((
+            IntentStore::new(directory.data_dir()),
+            directory.network_id().to_string(),
+        ))
+    }
+
+    /// Load persistent `MemberId`-keyed bans from [`IntentStore`] into the
+    /// in-memory sets (ticket 23), mapping each banned id to its directory
+    /// address when known.
+    ///
+    /// A read failure is logged and leaves the in-memory state unchanged; it
+    /// never silently treats an unreadable store as "no bans".
+    fn reload_persistent_bans(&mut self) {
+        self.banned.clear();
+        self.banned_members.clear();
+        let Some((store, network_id)) = self.persistent_intent_context() else {
+            return;
+        };
+        let ids = match store.list_banned(&network_id) {
+            Ok(ids) => ids,
+            Err(error) => {
+                warn!(
+                    event = "connection_intent_unavailable",
+                    category = "session",
+                    error = %error,
+                    "connection intent file is unreadable; persistent bans were not loaded"
+                );
+                return;
+            }
+        };
+        for id in ids {
+            if let Ok(member_id) = MemberId::from_hex(&id) {
+                if let Some(member) = self
+                    .member_directory
+                    .as_ref()
+                    .and_then(|directory| directory.resolve(member_id).ok().flatten())
+                {
+                    self.banned.insert(member.address());
+                }
+            }
+            self.banned_members.insert(id);
+        }
+    }
+
+    /// Whether `peer` is locally banned (禁止连接), including bans loaded from
+    /// the persistent `MemberId`-keyed store (ticket 23).
+    fn is_banned(&self, peer: VirtualIp) -> bool {
+        self.banned.contains(&peer)
+            || self
+                .directory_member_id(peer)
+                .is_some_and(|id| self.banned_members.contains(&id.hex()))
+    }
+
     /// Resolve the coordinated path to `target` using ticket 24's assisted
     /// decisions (identity-ordered common online members, directory-resolved
     /// target). Returns `None` when no identity-aware path is available.
@@ -3803,6 +3979,70 @@ impl Actor {
             return None;
         }
         Some(AssistedPlan { coordinators })
+    }
+
+    /// Classify how this node can reach `target` (ticket 24), exposing the
+    /// `Unreachable` / `NoDirectPath` / `ManualExchange` distinction that
+    /// [`Self::assisted_plan`] discards when no coordinated path exists.
+    ///
+    /// Returns `None` when this runtime has no identity context (v0.1 CLI /
+    /// tests without directory or self identity).
+    fn assisted_reachability(&self, target: VirtualIp) -> Option<Reachability> {
+        let directory = self.directory_snapshot()?;
+        self.effective_self_member_id()?;
+        let Some(target_id) = directory
+            .iter()
+            .find(|entry| entry.address == target)
+            .and_then(|entry| MemberId::from_hex(&entry.id).ok())
+        else {
+            return Some(Reachability::Unreachable);
+        };
+        let connected: Vec<VirtualIp> = self.controls.keys().copied().collect();
+        let roster = self.rosters.get(&target).map(Vec::as_slice);
+        let online: Vec<OnlineMember> = connected
+            .iter()
+            .copied()
+            .filter_map(|address| {
+                directory
+                    .iter()
+                    .find(|entry| entry.address == address)
+                    .and_then(|entry| MemberId::from_hex(&entry.id).ok())
+                    .map(|id| OnlineMember::new(id, address))
+            })
+            .collect();
+        let tried = self.intro_tried_introducers.get(&target);
+        let all_tried = |addresses: &[VirtualIp]| {
+            !addresses.is_empty()
+                && addresses
+                    .iter()
+                    .all(|address| tried.is_some_and(|set| set.contains(address)))
+        };
+        Some(match classify(target_id, &directory, &online, roster) {
+            Reachability::Reachable(AssistedPath::Coordinated {
+                target_address,
+                coordinators,
+            }) => {
+                let addresses: Vec<VirtualIp> =
+                    coordinators.iter().map(|member| member.address).collect();
+                if all_tried(&addresses) {
+                    Reachability::NoDirectPath
+                } else {
+                    Reachability::Reachable(AssistedPath::Coordinated {
+                        target_address,
+                        coordinators,
+                    })
+                }
+            }
+            Reachability::Unreachable => Reachability::Unreachable,
+            Reachability::ManualExchange | Reachability::NoDirectPath => {
+                let candidates = coordinator_candidates(target, &connected, roster);
+                if all_tried(&candidates) {
+                    Reachability::NoDirectPath
+                } else {
+                    Reachability::ManualExchange
+                }
+            }
+        })
     }
 
     /// Ordered coordinator addresses for an automatic/eager introduction.
@@ -3859,11 +4099,14 @@ impl Actor {
             }
             // Bind to the SDK certificate when the INVITE is a real SDK one;
             // the mock/legacy envelopes used in tests carry no certificate.
-            if let Ok(certificate_id) = MemberId::from_invite(&offer.invite, now_secs()) {
-                if certificate_id != claim {
-                    return Err(
-                        "offer creator identity differs from the invite certificate".to_string()
-                    );
+            // The offer carries the `p2pnet1` envelope, so decode it first;
+            // `verify_peer_identity` is the shared certificate-bound check.
+            if let Ok(envelope) = decode_envelope(&offer.invite) {
+                if let Ok(certificate_id) = MemberId::from_invite(&envelope.sdk, now_secs()) {
+                    if !verify_peer_identity(claim, certificate_id.digest()) {
+                        return Err("offer creator identity differs from the invite certificate"
+                            .to_string());
+                    }
                 }
             }
         }
@@ -4564,6 +4807,18 @@ impl Actor {
         }
     }
 
+    /// Handle the target's `PairAnswer` relayed by the introducer (ticket 24).
+    ///
+    /// Channel and correlation are authenticated: the channel must belong to
+    /// the recorded introducer, the session id must match, and the original
+    /// author must be the expected target. The target's SDK certificate
+    /// identity is verified by the SDK itself while consuming this REPLY
+    /// (`PendingCreator::receive_reply_now` pins the remote leaf certificate
+    /// and validates it during the QUIC handshake); the SDK exposes no
+    /// standalone API that returns the certificate SHA-256 of a REPLY before
+    /// that state machine consumes it, so `verify_peer_identity` cannot be
+    /// applied to the answer text at this layer. The creator-side INVITE
+    /// certificate is already bound via `validate_pair_offer_identity`.
     async fn handle_pair_answer(&mut self, channel_from: VirtualIp, message: ControlMessage) {
         let ControlBody::PairAnswer { session_id, reply } = &message.body else {
             return;
@@ -4850,6 +5105,18 @@ impl Actor {
                 .into_iter()
                 .find(|candidate| tried.is_none_or(|set| !set.contains(candidate)));
             let Some(introducer) = introducer else {
+                if matches!(
+                    self.assisted_reachability(target),
+                    Some(Reachability::NoDirectPath)
+                ) {
+                    warn!(
+                        peer = %target,
+                        event = "assisted_reachability",
+                        category = "introduction",
+                        reachability = "no_direct_path",
+                        "all common online members were tried without a direct path"
+                    );
+                }
                 continue;
             };
             self.start_introduction(target, introducer);
@@ -4871,7 +5138,7 @@ impl Actor {
         // user explicitly lifts it. A local pause/detach is consent to resume
         // only because the user is clicking connect right now, so the local
         // intent is cleared below instead of blocking.
-        if self.banned.contains(&target) {
+        if self.is_banned(target) {
             fail_command(
                 &self.events,
                 ConfigError::Membership(
@@ -10175,6 +10442,7 @@ level = "debug"
             peer_failures: HashMap::new(),
             intents: HashMap::new(),
             banned: BTreeSet::new(),
+            banned_members: BTreeSet::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
             intro_stats: IntroductionStatus::default(),
@@ -12978,5 +13246,438 @@ updated_at = 1
             a.handle.shutdown().await;
             b.handle.shutdown().await;
         }
+    }
+
+    // ---- Explicit invite permission enforcement (ticket 22) ----------------
+
+    #[tokio::test]
+    async fn closed_invite_permission_refuses_non_creator_but_allows_creator() {
+        let creator = member_id(0x01);
+        let member = member_id(0x02);
+        let directory = seeded_directory(
+            "ticket22-invite-permission",
+            &[
+                (creator, "10.77.0.1", None),
+                (member, "10.77.0.2", Some(creator)),
+            ],
+        );
+        directory
+            .set_invite_open(creator, false)
+            .expect("creator closes invites");
+        // A regular member is refused before any pairing state is created.
+        let (mut member_actor, _events) = bare_actor(test_config("10.77.0.2", &["10.77.0.1"]));
+        member_actor.member_directory = Some(seeded_directory(
+            "ticket22-invite-permission-member",
+            &[
+                (creator, "10.77.0.1", None),
+                (member, "10.77.0.2", Some(creator)),
+            ],
+        ));
+        member_actor
+            .member_directory
+            .as_ref()
+            .expect("directory")
+            .set_invite_open(creator, false)
+            .expect("close invites");
+        member_actor.self_member_id = Some(member);
+        let refused = run_bare(
+            &mut member_actor,
+            Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::CreateInvite,
+            },
+        )
+        .await;
+        let error = refused.error.expect("non-creator must be refused");
+        assert!(
+            matches!(error, NetError::Config(ConfigError::Membership(_))),
+            "expected membership refusal, got {error:?}"
+        );
+        assert_eq!(
+            member_actor.sessions.state(ip("10.77.0.1")),
+            SessionState::Idle,
+            "no pairing may start when the invite permission is closed"
+        );
+        assert!(refused
+            .events
+            .iter()
+            .all(|event| !matches!(event, Event::PairingPrompt(PairingPrompt::Invite { .. }))));
+
+        // The creator may still invite.
+        let (mut creator_actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        creator_actor.member_directory = Some(directory);
+        creator_actor.self_member_id = Some(creator);
+        let (reply, _outcome) = oneshot::channel();
+        creator_actor
+            .handle_command(
+                Command::Pair {
+                    peer: ip("10.77.0.2"),
+                    action: PairAction::CreateInvite,
+                },
+                reply,
+            )
+            .await;
+        assert_eq!(
+            creator_actor.sessions.state(ip("10.77.0.2")),
+            SessionState::Pairing
+        );
+    }
+
+    #[tokio::test]
+    async fn invite_permission_is_not_enforced_without_identity_context() {
+        // v0.1 CLI / tests without identity keep the old address-only behavior.
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let (reply, _outcome) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::Pair {
+                    peer: ip("10.77.0.2"),
+                    action: PairAction::CreateInvite,
+                },
+                reply,
+            )
+            .await;
+        assert_eq!(actor.sessions.state(ip("10.77.0.2")), SessionState::Pairing);
+    }
+
+    #[tokio::test]
+    async fn closed_invite_permission_also_blocks_bare_create_new_invite() {
+        // The legacy bare `CreateNewInvite` path also reaches
+        // `start_connection_invite` and must be refused for a non-creator.
+        let creator = member_id(0x01);
+        let member = member_id(0x02);
+        let dir = unique_dir("ticket22-bare-invite");
+        let path = dir.join("config.toml");
+        let config = NetworkConfig {
+            virtual_ip: ip("10.77.0.2"),
+            peers: vec![PeerConfig {
+                virtual_ip: ip("10.77.0.1"),
+                label: None,
+            }],
+            ..creator_config()
+        };
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        actor.member_directory = Some(member_directory(&dir));
+        actor
+            .member_directory
+            .as_ref()
+            .expect("directory")
+            .register(creator, ip("10.77.0.1"), None, None)
+            .expect("creator");
+        actor
+            .member_directory
+            .as_ref()
+            .expect("directory")
+            .register(member, ip("10.77.0.2"), None, Some(creator))
+            .expect("member");
+        actor
+            .member_directory
+            .as_ref()
+            .expect("directory")
+            .set_invite_open(creator, false)
+            .expect("close invites");
+        actor.self_member_id = Some(member);
+
+        let outcome = run_bare(&mut actor, Command::CreateNewInvite).await;
+        assert!(
+            matches!(
+                outcome.error,
+                Some(NetError::Config(ConfigError::Membership(_)))
+            ),
+            "{:?}",
+            outcome.error
+        );
+        assert_eq!(actor.sessions.state(ip("10.77.0.1")), SessionState::Idle);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- Assisted reachability classification (ticket 24) ------------------
+
+    #[tokio::test]
+    async fn assisted_reachability_distinguishes_unreachable_manual_and_no_direct_path() {
+        let self_id = member_id(0x01);
+        let target_id = member_id(0x03);
+        let target = ip("10.77.0.3");
+        let b = ip("10.77.0.2");
+        let b_id = member_id(0x02);
+
+        // 1. The target identity is unknown to the directory: unreachable,
+        // distinct from "no common member" and "no direct path", and the
+        // explicit invite is refused with its own UI error.
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.3"]));
+        actor.member_directory = Some(seeded_directory(
+            "ticket24-unreachable",
+            &[(self_id, "10.77.0.1", None)],
+        ));
+        actor.self_member_id = Some(self_id);
+        assert_eq!(
+            actor.assisted_reachability(target),
+            Some(Reachability::Unreachable)
+        );
+        let refused = run_bare(
+            &mut actor,
+            Command::Pair {
+                peer: target,
+                action: PairAction::CreateInvite,
+            },
+        )
+        .await;
+        let error = refused.error.expect("unreachable target must be refused");
+        assert!(
+            matches!(error, NetError::Transport(TransportError::Unreachable)),
+            "{error:?}"
+        );
+        assert_eq!(error.ui().code, "transport.unreachable");
+        assert_eq!(actor.sessions.state(target), SessionState::Idle);
+
+        // 2. The target identity is known but no common member is online:
+        // manual exchange, and the old manual INVITE path stays available.
+        let directory = seeded_directory(
+            "ticket24-manual",
+            &[
+                (self_id, "10.77.0.1", None),
+                (target_id, "10.77.0.3", Some(self_id)),
+            ],
+        );
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.3"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(self_id);
+        assert_eq!(
+            actor.assisted_reachability(target),
+            Some(Reachability::ManualExchange)
+        );
+        let (reply, _outcome) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::Pair {
+                    peer: target,
+                    action: PairAction::CreateInvite,
+                },
+                reply,
+            )
+            .await;
+        assert_eq!(actor.sessions.state(target), SessionState::Pairing);
+
+        // 3. A common member is online and listed by the target: reachable,
+        // then no-direct-path once that coordinator was tried and failed.
+        let directory = seeded_directory(
+            "ticket24-coordinator",
+            &[
+                (self_id, "10.77.0.1", None),
+                (b_id, "10.77.0.2", Some(self_id)),
+                (target_id, "10.77.0.3", Some(self_id)),
+            ],
+        );
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(self_id);
+        assert_eq!(
+            actor.assisted_reachability(target),
+            Some(Reachability::ManualExchange),
+            "offline target has no common online member"
+        );
+        let net = Arc::new(MockNet::default());
+        actor
+            .controls
+            .insert(b, MockControlTransport::new(net, ip("10.77.0.1"), b));
+        actor.rosters.insert(target, vec![b]);
+        assert!(matches!(
+            actor.assisted_reachability(target),
+            Some(Reachability::Reachable(_))
+        ));
+        actor
+            .intro_tried_introducers
+            .entry(target)
+            .or_default()
+            .insert(b);
+        assert_eq!(
+            actor.assisted_reachability(target),
+            Some(Reachability::NoDirectPath)
+        );
+    }
+
+    // ---- Persistent ban (ticket 23) ----------------------------------------
+
+    #[tokio::test]
+    async fn ban_persists_by_member_id_across_restart_and_is_cleared_only_explicitly() {
+        let dir = unique_dir("ticket23-ban-persist");
+        let creator = member_id(0x01);
+        let peer_id = member_id(0x02);
+        let store = MemberStore::new(&dir);
+        store
+            .register(&network_id(), creator, ip("10.77.0.1"), None, None)
+            .expect("creator");
+        store
+            .register(&network_id(), peer_id, ip("10.77.0.2"), None, Some(creator))
+            .expect("peer");
+        let peer = ip("10.77.0.2");
+
+        // First run: the ban is written to the member-keyed IntentStore.
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        actor.member_directory = Some(MemberDirectory::new(&dir, &network_id()).expect("dir"));
+        actor.self_member_id = Some(creator);
+        actor.reload_persistent_bans();
+        let outcome = run_bare(
+            &mut actor,
+            Command::SetConnectionIntent {
+                peer,
+                intent: ConnectionIntent::Banned,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(actor.is_banned(peer));
+        assert_eq!(actor.effective_intent(peer), Some(ConnectionIntent::Banned));
+        let persisted = IntentStore::new(&dir);
+        assert_eq!(
+            persisted.list_banned(&network_id()).expect("list"),
+            vec![peer_id.hex()]
+        );
+
+        // Restart: a fresh actor reloads the ban and refuses every connection
+        // attempt (manual invite included) until the local user lifts it.
+        let (mut restarted, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        restarted.member_directory = Some(MemberDirectory::new(&dir, &network_id()).expect("dir"));
+        restarted.self_member_id = Some(creator);
+        restarted.reload_persistent_bans();
+        assert!(restarted.is_banned(peer));
+        assert_eq!(
+            restarted.effective_intent(peer),
+            Some(ConnectionIntent::Banned)
+        );
+        let refused = run_bare(
+            &mut restarted,
+            Command::Pair {
+                peer,
+                action: PairAction::CreateInvite,
+            },
+        )
+        .await;
+        let error = refused.error.expect("banned peer must be refused");
+        assert!(
+            matches!(error, NetError::Config(ConfigError::Membership(_))),
+            "{error:?}"
+        );
+        assert_eq!(restarted.sessions.state(peer), SessionState::Idle);
+
+        // Explicit local clear lifts the persisted ban; another restart no
+        // longer refuses the member.
+        let cleared = run_bare(&mut restarted, Command::ClearConnectionIntent { peer }).await;
+        assert!(cleared.error.is_none(), "{:?}", cleared.error);
+        assert!(persisted
+            .list_banned(&network_id())
+            .expect("list")
+            .is_empty());
+        let (mut after_clear, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        after_clear.member_directory =
+            Some(MemberDirectory::new(&dir, &network_id()).expect("dir"));
+        after_clear.self_member_id = Some(creator);
+        after_clear.reload_persistent_bans();
+        assert!(!after_clear.is_banned(peer));
+        assert_eq!(after_clear.effective_intent(peer), None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ban_stays_in_memory_without_identity_context() {
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let peer = ip("10.77.0.2");
+        let outcome = run_bare(
+            &mut actor,
+            Command::SetConnectionIntent {
+                peer,
+                intent: ConnectionIntent::Banned,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(actor.is_banned(peer));
+        let (other, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        assert!(!other.is_banned(peer), "in-memory bans are per run");
+    }
+
+    // ---- Target identity verification (ticket 24/15) -----------------------
+
+    #[test]
+    fn offer_creator_identity_is_bound_to_the_sdk_invite_certificate() {
+        use p2p_sdk::ice_signaling::{IceCandidate, IceCandidateType, IceDescription, IceRole};
+        use p2p_sdk::manual_ice_v2::invite_with_certificate;
+        use p2p_sdk::peer_pin::PeerCertificatePin;
+
+        let certificate = b"ticket-24-offer-certificate-bytes";
+        let description = IceDescription {
+            role: IceRole::Controlling,
+            ufrag: "Abcd1234".into(),
+            password: "abcdefghijklmnopqrstuv012345".into(),
+            candidates: vec![IceCandidate {
+                address: "127.0.0.1:1234".parse().expect("addr"),
+                kind: IceCandidateType::Host,
+                priority: 1,
+            }],
+        };
+        let now = now_secs();
+        let (_, sdk_invite) =
+            invite_with_certificate(now, 600, certificate, &description).expect("invite");
+        let claim = MemberId::from_remote_certificate_sha256(
+            PeerCertificatePin::from_certificate_der(certificate)
+                .expect("pin")
+                .fingerprint(),
+        )
+        .expect("member id");
+        let a = ip("10.77.0.1");
+        let c = ip("10.77.0.2");
+        let self_ip = ip("10.77.0.3");
+        let self_id = member_id(0x03);
+        let invite = encode_invite_roster(&sdk_invite, a, &[a, c, self_ip]);
+        let offer = ValidatedPairOffer {
+            creator: a,
+            introducer: c,
+            session_id: "ticket24-cert".to_string(),
+            invite: invite.clone(),
+            roster: vec![a, c, self_ip],
+            creator_id: claim.hex(),
+            target_id: self_id.hex(),
+        };
+        // The directory knows the creator at its address with the matching id
+        // and this node's own identity.
+        let directory = seeded_directory(
+            "ticket24-cert-ok",
+            &[
+                (claim, "10.77.0.1", None),
+                (self_id, "10.77.0.3", Some(claim)),
+            ],
+        );
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.3", &["10.77.0.1", "10.77.0.2"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(self_id);
+        assert!(
+            actor.validate_pair_offer_identity(&offer).is_ok(),
+            "{:?}",
+            actor.validate_pair_offer_identity(&offer)
+        );
+
+        // A different claimed identity does not match the INVITE certificate.
+        let other = member_id(0x09);
+        let forged = ValidatedPairOffer {
+            creator_id: other.hex(),
+            ..offer.clone()
+        };
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.3", &["10.77.0.1", "10.77.0.2"]));
+        actor.member_directory = Some(seeded_directory(
+            "ticket24-cert-forged",
+            &[
+                (other, "10.77.0.1", None),
+                (self_id, "10.77.0.3", Some(other)),
+            ],
+        ));
+        actor.self_member_id = Some(self_id);
+        let error = actor
+            .validate_pair_offer_identity(&forged)
+            .expect_err("mismatched certificate must be rejected");
+        assert!(error.contains("invite certificate"), "{error}");
     }
 }
