@@ -27,6 +27,7 @@ fn same_name_devices_register_as_distinct_members() {
             fingerprint(0x0a),
             ip("10.77.0.2"),
             Some("游戏电脑"),
+            None,
         )
         .unwrap();
     let second = store
@@ -35,6 +36,7 @@ fn same_name_devices_register_as_distinct_members() {
             fingerprint(0x0b),
             ip("10.77.0.3"),
             Some("游戏电脑"),
+            Some(fingerprint(0x0a)),
         )
         .unwrap();
     assert!(matches!(first, RegisterOutcome::Registered(_)));
@@ -57,10 +59,10 @@ fn same_device_in_two_networks_is_isolated_by_network_id() {
     let store = MemberStore::new(&dir);
     let device = fingerprint(0x0c);
     store
-        .register(first_net.id(), device, ip("10.77.0.2"), None)
+        .register(first_net.id(), device, ip("10.77.0.2"), None, None)
         .unwrap();
     store
-        .register(second_net.id(), device, ip("10.77.0.2"), None)
+        .register(second_net.id(), device, ip("10.77.0.2"), None, None)
         .unwrap();
 
     let in_first = store.list(first_net.id()).unwrap();
@@ -78,7 +80,7 @@ fn restarted_device_is_reidentified_without_rebuilding() {
     let store = MemberStore::new(&dir);
     let device = fingerprint(0x0d);
     let first = store
-        .register(network.id(), device, ip("10.77.0.2"), Some("原备注"))
+        .register(network.id(), device, ip("10.77.0.2"), Some("原备注"), None)
         .unwrap();
     let original = match first {
         RegisterOutcome::Registered(member) => member,
@@ -88,7 +90,7 @@ fn restarted_device_is_reidentified_without_rebuilding() {
     // Restart + re-authenticate: the same fingerprint is recognised without a
     // rebuild, even when the local note differs.
     let again = store
-        .register(network.id(), device, ip("10.77.0.2"), Some("新备注"))
+        .register(network.id(), device, ip("10.77.0.2"), Some("新备注"), None)
         .unwrap();
     match again {
         RegisterOutcome::Known(member) => assert_eq!(member, original),
@@ -108,7 +110,7 @@ fn rename_and_reload_keep_member_identity() {
     let store = MemberStore::new(&dir);
     let device = fingerprint(0x0e);
     let RegisterOutcome::Registered(member) = store
-        .register(network.id(), device, ip("10.77.0.2"), None)
+        .register(network.id(), device, ip("10.77.0.2"), None, None)
         .unwrap()
     else {
         panic!("expected registration");
@@ -138,7 +140,7 @@ fn copied_config_identity_conflict_is_blocked_and_guides_recovery() {
     let original = fingerprint(0x0f);
     let copied = fingerprint(0x10);
     let RegisterOutcome::Registered(existing) = store
-        .register(network.id(), original, ip("10.77.0.2"), None)
+        .register(network.id(), original, ip("10.77.0.2"), None, None)
         .unwrap()
     else {
         panic!("expected registration");
@@ -147,7 +149,7 @@ fn copied_config_identity_conflict_is_blocked_and_guides_recovery() {
     // A device with a copied config presents a different certificate but the
     // same address: the claim is refused and the known member is not replaced.
     match store
-        .register(network.id(), copied, ip("10.77.0.2"), None)
+        .register(network.id(), copied, ip("10.77.0.2"), None, Some(original))
         .unwrap()
     {
         RegisterOutcome::Conflict { claimed, existing } => {
@@ -165,7 +167,7 @@ fn copied_config_identity_conflict_is_blocked_and_guides_recovery() {
 
     // Recovery path: the copied device registers under a different address.
     let recovered = store
-        .register(network.id(), copied, ip("10.77.0.3"), None)
+        .register(network.id(), copied, ip("10.77.0.3"), None, Some(original))
         .unwrap();
     assert!(matches!(recovered, RegisterOutcome::Registered(_)));
     assert_eq!(store.list(network.id()).unwrap().len(), 2);
@@ -183,6 +185,7 @@ fn local_note_is_never_exported_or_logged() {
             fingerprint(0x11),
             ip("10.77.0.2"),
             Some("私有备注"),
+            None,
         )
         .unwrap()
     else {
