@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use crate::assisted::coordinator_candidates;
 use crate::config::{load_config, NetworkConfig, PeerConfig, VirtualIp};
 use crate::config_init::derive_self_ip;
 use crate::config_store::{write_peers_atomic, Owner};
@@ -39,8 +40,8 @@ use crate::engine::DataPlaneHandle;
 use crate::error::{ConfigError, NetError, PairingError};
 use crate::event::{EventEmitter, SequencedEvent};
 use crate::introduction::{
-    is_deterministic_creator, select_introducer, validate_address_reservation, validate_pair_offer,
-    ControlBody, ControlDedup, ControlMessage, ControlTransport,
+    is_deterministic_creator, validate_address_reservation, validate_pair_offer, ControlBody,
+    ControlDedup, ControlMessage, ControlTransport,
 };
 use crate::link::{LinkStats, PacketLink};
 use crate::member_identity::{MemberDirectory, MembershipPolicy, PublicMember};
@@ -644,6 +645,7 @@ impl ActorHandle {
             intro_stats: IntroductionStatus::default(),
             intro_attempts: HashMap::new(),
             intro_next_at: HashMap::new(),
+            intro_tried_introducers: HashMap::new(),
             instance_id: random_instance_id(),
             message_counter: 1,
         };
@@ -1176,6 +1178,10 @@ struct Actor {
     intro_attempts: HashMap<VirtualIp, u32>,
     /// Earliest time the next automatic attempt may start.
     intro_next_at: HashMap<VirtualIp, Instant>,
+    /// Introducers already tried and failed for a target in this round
+    /// (ticket 24): the next evaluation skips them so B dropping out lets the
+    /// flow fall back to D.
+    intro_tried_introducers: HashMap<VirtualIp, BTreeSet<VirtualIp>>,
     /// Random id of this engine start (ticket 044). It is embedded in every
     /// control `msg_id` so counters that reset on restart cannot collide with a
     /// previous instance's ids.
@@ -3559,6 +3565,7 @@ impl Actor {
                             .unwrap_or_default();
                         self.intro_attempts.remove(&peer);
                         self.intro_next_at.remove(&peer);
+                        self.intro_tried_introducers.remove(&peer);
                         if origin == PairingOrigin::Introduced {
                             let introducer =
                                 introduced_by.unwrap_or_else(|| self.control_introducer(peer));
@@ -3672,6 +3679,11 @@ impl Actor {
                         session_id,
                         invite: text,
                         roster,
+                        // Ticket 24 wire seam: the actor fills these once it
+                        // learns its own and the target's `MemberId` at runtime;
+                        // the coordinator is never a basis for identity.
+                        creator_id: String::new(),
+                        target_id: String::new(),
                     },
                 );
                 if self.send_control(introducer, &message).await.is_err() {
@@ -3912,6 +3924,9 @@ impl Actor {
         // roster merge or the connection (ticket 039).
         self.learn_peer_names(&names);
         self.rosters.insert(from, members);
+        // A fresh roster may name different common members: reset the failed
+        // coordinator set so the fallback can reconsider them (ticket 24).
+        self.intro_tried_introducers.remove(&from);
         // Merge the member-identity directory and the membership policy by
         // stable member id (tickets 18/22). A malformed snapshot fails closed
         // and is logged; a refused entry is a conflict or a removed/left id
@@ -4365,6 +4380,12 @@ impl Actor {
             .remove(&peer)
             .map(|session| session.session_id().to_string())
             .unwrap_or_default();
+        // Remember the failed coordinator so the next evaluation tries a
+        // different common member (B -> D, ticket 24).
+        self.intro_tried_introducers
+            .entry(peer)
+            .or_default()
+            .insert(introducer);
         let mut failed_state = None;
         if let Some(record) = self.sessions.get_mut(peer) {
             if record.origin == PairingOrigin::Introduced {
@@ -4509,7 +4530,14 @@ impl Actor {
             }
             let connected: Vec<VirtualIp> = self.controls.keys().copied().collect();
             let roster = self.rosters.get(&target).map(Vec::as_slice);
-            let Some(introducer) = select_introducer(target, &connected, roster) else {
+            let tried = self.intro_tried_introducers.get(&target);
+            // Ordered candidates: prefer a common member the target lists, then
+            // any connected peer. Skip introducers that already failed this
+            // round so B dropping out falls back to D (ticket 24).
+            let introducer = coordinator_candidates(target, &connected, roster)
+                .into_iter()
+                .find(|candidate| tried.is_none_or(|set| !set.contains(candidate)));
+            let Some(introducer) = introducer else {
                 continue;
             };
             self.start_introduction(target, introducer);
@@ -9045,6 +9073,45 @@ level = "debug"
     }
 
     #[tokio::test]
+    async fn coordinator_falls_back_to_d_after_b_drops_mid_introduction() {
+        let (mut actor, _events) = bare_actor(test_config(
+            "10.77.0.1",
+            &["10.77.0.2", "10.77.0.3", "10.77.0.4"],
+        ));
+        let b = ip("10.77.0.2");
+        let target = ip("10.77.0.3");
+        let d = ip("10.77.0.4");
+        // A holds authenticated control channels to B and D, and C's roster
+        // lists both as common members.
+        let net = Arc::new(MockNet::default());
+        let to_b = MockControlTransport::new(net.clone(), actor.config.virtual_ip, b);
+        let to_d = MockControlTransport::new(net.clone(), actor.config.virtual_ip, d);
+        actor.controls.insert(b, to_b);
+        actor.controls.insert(d, to_d);
+        actor.rosters.insert(target, vec![b, d]);
+
+        actor.evaluate_introductions().await;
+        let first = match actor.introductions.get(&target) {
+            Some(IntroSession::Creator { introducer, .. }) => *introducer,
+            other => panic!("expected a creator introduction, got {other:?}"),
+        };
+        assert_eq!(first, b, "the first common member B is tried");
+
+        // B drops out mid-coordination: the failure is recorded and, once the
+        // backoff is past, the next evaluation falls back to D (ticket 24).
+        actor.fail_introduction(target, b, NetError::Internal("b dropped".to_string()));
+        actor.intro_next_at.remove(&target);
+
+        actor.evaluate_introductions().await;
+        let second = match actor.introductions.get(&target) {
+            Some(IntroSession::Creator { introducer, .. }) => *introducer,
+            other => panic!("expected a fallback introduction, got {other:?}"),
+        };
+        assert_eq!(second, d, "B dropping out falls back to D");
+        assert_eq!(actor.intro_stats.started, 2);
+    }
+
+    #[tokio::test]
     async fn target_rejects_a_pair_offer_that_contradicts_its_address_book() {
         let net = Arc::new(MockNet::default());
         let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.5"]));
@@ -9063,6 +9130,8 @@ level = "debug"
                 session_id: "forged-session".to_string(),
                 invite,
                 roster: vec![creator, b.ip],
+                creator_id: String::new(),
+                target_id: String::new(),
             },
         );
         let sender = net
@@ -9144,6 +9213,7 @@ level = "debug"
             intro_stats: IntroductionStatus::default(),
             intro_attempts: HashMap::new(),
             intro_next_at: HashMap::new(),
+            intro_tried_introducers: HashMap::new(),
             instance_id: random_instance_id(),
             message_counter: 1,
         };
@@ -11263,6 +11333,8 @@ updated_at = 1
                 session_id: "s-no-orphan".to_string(),
                 invite,
                 roster,
+                creator_id: String::new(),
+                target_id: String::new(),
             },
         );
         let sender = net
