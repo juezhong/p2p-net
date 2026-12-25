@@ -64,6 +64,11 @@ impl MemberId {
         Ok(Self(pin.fingerprint()))
     }
 
+    /// Raw fingerprint bytes (the SDK-authenticated certificate SHA-256).
+    pub fn digest(&self) -> [u8; 32] {
+        self.0
+    }
+
     /// Lowercase hex encoding of the fingerprint (64 characters).
     pub fn hex(&self) -> String {
         hex_lower(&self.0)
@@ -690,6 +695,101 @@ impl MemberStore {
         Ok(outcome)
     }
 
+    /// Merge a directory snapshot received from an authenticated peer
+    /// (ticket 18/22/42).
+    ///
+    /// Unlike [`Self::merge_policy`], which applies a locally trusted policy,
+    /// this trusts the *sender* for the policy half: the creator is only bound
+    /// when the sender itself claims that id, removals are only applied from
+    /// the creator (or a member leaving itself), and `invite_open` is only
+    /// changed by the known creator. Unauthorized records never take effect.
+    pub fn merge_remote_policy(
+        &self,
+        network_id: &str,
+        sender: Option<MemberId>,
+        entries: &[PublicMember],
+        policy: &MembershipPolicy,
+    ) -> Result<DirectoryMergeOutcome, ConfigError> {
+        validate_snapshot_entries(entries)?;
+        if let Some(creator) = &policy.creator {
+            if !valid_member_id(creator) {
+                return Err(ConfigError::Parse("invalid creator id".into()));
+            }
+        }
+        validate_removals(&policy.removals)?;
+
+        let mut file = self
+            .load_file(network_id)?
+            .unwrap_or_else(|| MemberFile::empty(network_id));
+        let mut outcome = DirectoryMergeOutcome::default();
+        let sender_hex = sender.map(|id| id.hex());
+
+        // Creator: learned once, and only from the sender that claims that
+        // very identity (an unrelated member cannot appoint itself creator).
+        if file.creator.is_none() {
+            if let Some(creator) = &policy.creator {
+                if sender_hex.as_deref() == Some(creator.as_str()) {
+                    file.creator = Some(creator.clone());
+                    outcome.changed = true;
+                }
+            }
+        }
+
+        // Removals: the known creator may remove anyone; a member may leave
+        // itself. Any other sender's removal record is ignored.
+        let known_creator = file.creator.clone();
+        for removal in &policy.removals {
+            let authorized = match sender_hex.as_deref() {
+                Some(sender) => {
+                    known_creator
+                        .as_deref()
+                        .is_some_and(|creator| creator == sender)
+                        || (removal.kind == RemovalKind::Left && removal.id == sender)
+                }
+                None => false,
+            };
+            if !authorized {
+                continue;
+            }
+            if file
+                .removals
+                .iter()
+                .any(|existing| existing.id == removal.id)
+            {
+                continue;
+            }
+            file.removals.push(removal.clone());
+            file.members.retain(|member| member.id != removal.id);
+            file.shares
+                .retain(|grant| grant.subject != removal.id && grant.target != removal.id);
+            outcome.removals_applied += 1;
+            outcome.changed = true;
+        }
+
+        merge_entries_into(&mut file, entries, &mut outcome);
+        if outcome.registered > 0 {
+            outcome.changed = true;
+        }
+
+        // Only the known creator's authenticated snapshot may change the
+        // invite permission.
+        if let (Some(creator), Some(sender)) = (&file.creator, sender_hex.as_deref()) {
+            if creator == sender
+                && policy.creator.as_deref() == Some(creator.as_str())
+                && policy.invite_open != file.invite_open
+            {
+                file.invite_open = policy.invite_open;
+                outcome.changed = true;
+            }
+        }
+
+        if !outcome.changed {
+            return Ok(outcome);
+        }
+        self.save_file(network_id, &file)?;
+        Ok(outcome)
+    }
+
     /// The network creator's authenticated member id, if bound yet.
     pub fn creator(&self, network_id: &str) -> Result<Option<String>, ConfigError> {
         Ok(self
@@ -1092,6 +1192,7 @@ pub struct DirectoryConflict {
 /// them to the network id of the network being run.
 pub struct MemberDirectory {
     store: MemberStore,
+    data_dir: PathBuf,
     network_id: String,
 }
 
@@ -1104,8 +1205,14 @@ impl MemberDirectory {
         }
         Ok(Self {
             store: MemberStore::new(data_dir),
+            data_dir: data_dir.to_path_buf(),
             network_id: network_id.to_string(),
         })
+    }
+
+    /// The data directory that holds this network's member records.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     /// The network this directory belongs to.
@@ -1145,6 +1252,60 @@ impl MemberDirectory {
         policy: &MembershipPolicy,
     ) -> Result<DirectoryMergeOutcome, ConfigError> {
         self.store.merge_policy(&self.network_id, entries, policy)
+    }
+
+    /// Merge a remote snapshot trusting the authenticated sender for policy
+    /// changes (ticket 18/22/42).
+    pub fn merge_remote_policy(
+        &self,
+        sender: Option<MemberId>,
+        entries: &[PublicMember],
+        policy: &MembershipPolicy,
+    ) -> Result<DirectoryMergeOutcome, ConfigError> {
+        self.store
+            .merge_remote_policy(&self.network_id, sender, entries, policy)
+    }
+
+    /// Register this device in the directory (creator on first boot, joiner
+    /// with its inviter). Returns the outcome; a conflict blocks nothing here.
+    pub fn register(
+        &self,
+        member_id: MemberId,
+        address: VirtualIp,
+        note: Option<&str>,
+        inviter: Option<MemberId>,
+    ) -> Result<RegisterOutcome, ConfigError> {
+        self.store
+            .register(&self.network_id, member_id, address, note, inviter)
+    }
+
+    /// Re-identify a known member by fingerprint.
+    pub fn resolve(&self, member_id: MemberId) -> Result<Option<Member>, ConfigError> {
+        self.store.resolve(&self.network_id, member_id)
+    }
+
+    /// Close or reopen invites for regular members (ticket 22).
+    pub fn set_invite_open(&self, actor: MemberId, open: bool) -> Result<(), ConfigError> {
+        self.store.set_invite_open(&self.network_id, actor, open)
+    }
+
+    /// Whether a member may invite new members (ticket 22).
+    pub fn can_invite(&self, member_id: MemberId) -> Result<bool, ConfigError> {
+        self.store.can_invite(&self.network_id, member_id)
+    }
+
+    /// Remove a member as the creator (ticket 22).
+    pub fn remove_member(
+        &self,
+        actor: MemberId,
+        target: MemberId,
+    ) -> Result<RemovalRecord, ConfigError> {
+        self.store.remove_member(&self.network_id, actor, target)
+    }
+
+    /// Leave the network voluntarily as a regular member (ticket 22).
+    pub fn leave(&self, actor: MemberId) -> Result<RemovalRecord, ConfigError> {
+        self.store.leave(&self.network_id, actor)
     }
 
     /// Explicitly grant `subject`'s visibility to `target` (ticket 42).

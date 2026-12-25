@@ -1464,6 +1464,22 @@ impl Actor {
         match action {
             PairAction::CreateInvite => self.create_invite(Some(peer), reply).await,
             PairAction::JoinInvite { invite } => {
+                // Ticket 23: joining another member's invite is local consent
+                // to resume, but never lifts a ban.
+                if self.banned.contains(&peer) {
+                    return fail_command(
+                        &self.events,
+                        ConfigError::Membership(
+                            "本机已禁止连接该成员，请先显式解除禁止后再连接".to_string(),
+                        )
+                        .into(),
+                        reply,
+                    );
+                }
+                if let Some(state) = self.intents.get_mut(&peer) {
+                    state.paused = false;
+                    state.detached = false;
+                }
                 let candidates = match self.merge_invite_roster(&invite, peer) {
                     Ok(candidates) => candidates,
                     Err(error) => return fail_command(&self.events, error, reply),
@@ -1525,6 +1541,24 @@ impl Actor {
         success_prefix: Vec<Event>,
         reply: oneshot::Sender<CommandOutcome>,
     ) {
+        // Ticket 23: a local ban refuses every connection attempt (manual
+        // invite included) until the user explicitly clears it.
+        if self.banned.contains(&assigned) {
+            fail_command(
+                &self.events,
+                ConfigError::Membership(
+                    "本机已禁止连接该成员，请先显式解除禁止后再连接".to_string(),
+                )
+                .into(),
+                reply,
+            );
+            return;
+        }
+        if let Some(state) = self.intents.get_mut(&assigned) {
+            // Explicit local connect is consent to resume a per-run pause.
+            state.paused = false;
+            state.detached = false;
+        }
         // Ticket 43: connecting (and retrying) a known member that a common
         // online coordinator can reach must exchange signaling through that
         // coordinator, not generate another manual INVITE code. A reserved
@@ -2005,6 +2039,14 @@ impl Actor {
         record.crossed_creator = None;
         record.commit = None;
         record.state = SessionState::Idle;
+        // Ticket 43: cancelling must also drop the coordination session so a
+        // later retry is not refused forever with `NotReady` while the stale
+        // introduction still names this peer.
+        self.introductions.remove(&peer);
+        self.introduced_by.remove(&peer);
+        self.intro_attempts.remove(&peer);
+        self.intro_next_at.remove(&peer);
+        self.intro_tried_introducers.remove(&peer);
         let event = Event::PeerState {
             peer,
             state: SessionState::Idle,
@@ -4133,8 +4175,9 @@ impl Actor {
         // stable member id (tickets 18/22). A malformed snapshot fails closed
         // and is logged; a refused entry is a conflict or a removed/left id
         // that never overwrites the existing member.
+        let sender = self.directory_member_id(from);
         let directory_changed = match &self.member_directory {
-            Some(store) => match store.merge_policy(&directory, &policy) {
+            Some(store) => match store.merge_remote_policy(sender, &directory, &policy) {
                 Ok(outcome) => {
                     if !outcome.conflicts.is_empty() {
                         warn!(
@@ -4396,6 +4439,29 @@ impl Actor {
                 introducer,
                 validated.session_id.clone(),
                 reason,
+            )
+            .await;
+            return;
+        }
+
+        // Ticket 23/24: an introduction may never bypass a local intent. A
+        // banned, paused or detached member is refused before any pairing
+        // state is created, so automatic recovery cannot re-open it.
+        if !self.intent_automatic_connect_allowed(validated.creator) {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            warn!(
+                peer = %validated.creator,
+                introducer = %introducer,
+                event = "introduction_rejected",
+                category = "introduction",
+                reason = "local connection intent blocks this member",
+                "rejected an introduced pair offer blocked by the local intent"
+            );
+            self.send_reject(
+                validated.creator,
+                introducer,
+                validated.session_id.clone(),
+                "local connection intent blocks this member".to_string(),
             )
             .await;
             return;
@@ -4800,6 +4866,21 @@ impl Actor {
         introducer: VirtualIp,
         reply: oneshot::Sender<CommandOutcome>,
     ) -> bool {
+        // Ticket 23: a local ban refuses every connection attempt until the
+        // user explicitly lifts it. A local pause/detach is consent to resume
+        // only because the user is clicking connect right now, so the local
+        // intent is cleared below instead of blocking.
+        if self.banned.contains(&target) {
+            fail_command(
+                &self.events,
+                ConfigError::Membership(
+                    "本机已禁止连接该成员，请先显式解除禁止后再连接".to_string(),
+                )
+                .into(),
+                reply,
+            );
+            return false;
+        }
         if let Err(error) = ensure_pairing_allowed(self.sessions.state(target)) {
             fail_command(&self.events, error, reply);
             return false;
@@ -4817,6 +4898,12 @@ impl Actor {
                 reply,
             );
             return false;
+        }
+        // A user-initiated connect is local consent to resume: lift only the
+        // per-run pause/detach (never a ban, which is cleared explicitly).
+        if let Some(state) = self.intents.get_mut(&target) {
+            state.paused = false;
+            state.detached = false;
         }
         // A user retry gets a fresh coordination budget: retries must still
         // use the coordinator path, never fall back to a manual invite code.
@@ -8797,7 +8884,9 @@ level = "debug"
             bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
         actor.member_directory = Some(member_directory(&dir));
 
-        // Seed the directory with two members.
+        // Seed the directory with two members; the peer at .2 is the creator
+        // (a removal may only be applied from the known creator).
+        let creator_id = directory_entry(0x01, "10.77.0.2").id;
         actor
             .handle_roster(
                 peer,
@@ -8807,7 +8896,11 @@ level = "debug"
                     directory_entry(0x01, "10.77.0.2"),
                     directory_entry(0x02, "10.77.0.3"),
                 ],
-                MembershipPolicy::default(),
+                MembershipPolicy {
+                    creator: Some(creator_id.clone()),
+                    invite_open: true,
+                    removals: vec![],
+                },
             )
             .await;
         assert_eq!(MemberStore::new(&dir).list(&network_id()).unwrap().len(), 2);
@@ -8832,7 +8925,7 @@ level = "debug"
                 BTreeMap::new(),
                 vec![directory_entry(0x01, "10.77.0.2")],
                 MembershipPolicy {
-                    creator: None,
+                    creator: Some(creator_id.clone()),
                     invite_open: true,
                     removals: vec![RemovalRecord {
                         id: removed.clone(),
