@@ -11,6 +11,7 @@ pub mod config_init;
 pub mod config_path;
 pub mod config_stage;
 pub mod config_store;
+pub mod connection_intent;
 /// Local Unix control socket. Double-gated: never compiled for Windows and
 /// only compiled when a Unix frontend (`net-cli`) enables `control-socket`
 /// (ticket 052, SPEC §18.4.1).
