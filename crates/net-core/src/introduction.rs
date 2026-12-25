@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use crate::config::VirtualIp;
 use crate::credential::JoinNonce;
 pub use crate::domain::GoingAwayReason;
+use crate::member_identity::PublicMember;
 use crate::pairing::{decode_envelope, PairingEnvelope};
 use crate::reservation::{
     validate_addresses, validate_host_address, validate_roster, Reservation, ReservationState,
@@ -56,6 +57,15 @@ pub enum ControlBody {
         /// messages decodable; `skip_serializing_if` keeps old JSON stable.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         names: BTreeMap<VirtualIp, String>,
+        /// Member-identity directory (ticket 18): `(id, address)` pairs only.
+        ///
+        /// This is the stable-identity half of the roster sync. A note (个人
+        /// 备注), ban list or invite secret never appears here: [`PublicMember`]
+        /// has no such field, so the type cannot carry one. Absent on old
+        /// messages defaults to empty; `skip_serializing_if` keeps old JSON
+        /// stable when there is nothing to advertise.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        directory: Vec<PublicMember>,
     },
     /// A creator's invitation for `to`, normally forwarded by an introducer.
     PairOffer {
@@ -625,6 +635,7 @@ mod tests {
                 members: members.iter().map(|member| ip(member)).collect(),
                 epoch: 7,
                 names: BTreeMap::new(),
+                directory: Vec::new(),
             },
         )
     }
@@ -647,10 +658,15 @@ mod tests {
                 members,
                 epoch,
                 names,
+                directory,
             } => {
                 assert_eq!(members, vec![ip("10.77.0.1"), ip("10.77.0.2")]);
                 assert_eq!(epoch, 7);
                 assert!(names.is_empty(), "absent names map defaults to empty");
+                assert!(
+                    directory.is_empty(),
+                    "absent directory defaults to empty (old message)"
+                );
             }
             other => panic!("expected a roster, got {other:?}"),
         }
@@ -668,6 +684,7 @@ mod tests {
                 members: vec![ip("10.77.0.1"), ip("10.77.0.2")],
                 epoch: 3,
                 names: names.clone(),
+                directory: Vec::new(),
             },
         );
 
@@ -678,6 +695,39 @@ mod tests {
             json.get("names").and_then(|value| value.get("10.77.0.1")),
             Some(&serde_json::Value::String("fedora-vm".to_string())),
             "names is a map keyed by virtual IP: {json}"
+        );
+    }
+
+    #[test]
+    fn roster_directory_roundtrips_without_a_note_field() {
+        let directory = vec![PublicMember {
+            id: "ab".repeat(32),
+            address: ip("10.77.0.2"),
+        }];
+        let message = ControlMessage::new(
+            "m-roster-directory",
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            ControlBody::Roster {
+                members: vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                epoch: 9,
+                names: BTreeMap::new(),
+                directory: directory.clone(),
+            },
+        );
+
+        assert_eq!(
+            decode_frame(&encode_frame(&message).expect("encode")).expect("decode"),
+            message
+        );
+
+        let json: serde_json::Value = serde_json::to_value(&message).expect("json");
+        let entry = &json["directory"][0];
+        assert_eq!(entry["id"], "ab".repeat(32));
+        assert_eq!(entry["address"], "10.77.0.2");
+        assert!(
+            entry.get("note").is_none(),
+            "a directory entry must not carry a note: {json}"
         );
     }
 

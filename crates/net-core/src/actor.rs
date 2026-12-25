@@ -43,6 +43,7 @@ use crate::introduction::{
     ControlBody, ControlDedup, ControlMessage, ControlTransport,
 };
 use crate::link::{LinkStats, PacketLink};
+use crate::member_identity::{MemberDirectory, PublicMember};
 use crate::pairing::{address_mismatch_message, decode_envelope, Pairing};
 use crate::reservation::{
     allocate_offered_for, bare_reserve_refusal, reservation_path_for, reservation_write_hint,
@@ -489,6 +490,7 @@ impl ActorHandle {
         events: EventEmitter,
         config_store: Option<Arc<dyn ConfigStore>>,
         hostname: Option<String>,
+        member_directory: Option<MemberDirectory>,
     ) -> Self {
         let config_path = config_store
             .as_ref()
@@ -505,6 +507,7 @@ impl ActorHandle {
             hostname,
             config_store,
             true,
+            member_directory,
         )
     }
 
@@ -527,6 +530,7 @@ impl ActorHandle {
             hostname,
             None,
             false,
+            None,
         )
     }
 
@@ -543,6 +547,7 @@ impl ActorHandle {
         hostname: Option<String>,
         config_store: Option<Arc<dyn ConfigStore>>,
         embedded: bool,
+        member_directory: Option<MemberDirectory>,
     ) -> Self {
         let (commands, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (feedback_tx, feedback_rx) = mpsc::unbounded_channel();
@@ -623,6 +628,7 @@ impl ActorHandle {
             backend,
             controls: HashMap::new(),
             rosters: HashMap::new(),
+            member_directory,
             reservations,
             reservation_path,
             reservation_error,
@@ -1110,6 +1116,13 @@ struct Actor {
     controls: HashMap<VirtualIp, Arc<dyn ControlTransport>>,
     /// Latest address book received from each peer.
     rosters: HashMap<VirtualIp, Vec<VirtualIp>>,
+    /// Member-identity directory for the network being run (ticket 18).
+    ///
+    /// `None` keeps the v0.1 Linux CLI / in-memory tests on the address-only
+    /// roster sync; the v0.2 embedded engine supplies the active network's
+    /// directory. The directory is exchanged as part of the roster sync and
+    /// merged by stable member id, never by clock or IP.
+    member_directory: Option<MemberDirectory>,
     /// Persistent reservation book: local owner entries plus remote entries
     /// (ticket 033). Loaded from `reservations.toml` at startup and written
     /// before a state change is broadcast or used by the allocator.
@@ -3742,12 +3755,18 @@ impl Actor {
         }
 
         match message.body.clone() {
-            ControlBody::Roster { members, names, .. } => {
+            ControlBody::Roster {
+                members,
+                names,
+                directory,
+                ..
+            } => {
                 if channel_from != message.from {
                     self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
                     return;
                 }
-                self.handle_roster(message.from, members, names).await;
+                self.handle_roster(message.from, members, names, directory)
+                    .await;
             }
             ControlBody::AddressReservation { .. } => {
                 self.handle_address_reservation(channel_from, message).await;
@@ -3868,6 +3887,7 @@ impl Actor {
         from: VirtualIp,
         members: Vec<VirtualIp>,
         names: BTreeMap<VirtualIp, String>,
+        directory: Vec<PublicMember>,
     ) {
         if let Err(error) = self.merge_peers_and_persist(&members) {
             warn!(
@@ -3883,9 +3903,45 @@ impl Actor {
         // roster merge or the connection (ticket 039).
         self.learn_peer_names(&names);
         self.rosters.insert(from, members);
+        // Merge the member-identity directory by stable member id (ticket 18).
+        // A malformed snapshot fails closed and is logged; a refused entry is a
+        // conflict that never overwrites the existing member.
+        let directory_changed = match &self.member_directory {
+            Some(store) => match store.merge(&directory) {
+                Ok(outcome) => {
+                    if !outcome.conflicts.is_empty() {
+                        warn!(
+                            peer = %from,
+                            event = "directory_conflict",
+                            category = "introduction",
+                            conflicts = outcome.conflicts.len(),
+                            "refused directory entries that claimed another member's address"
+                        );
+                    }
+                    outcome.changed
+                }
+                Err(error) => {
+                    warn!(
+                        peer = %from,
+                        event = "directory_merge_failed",
+                        category = "introduction",
+                        error = %error,
+                        "could not merge the received member directory"
+                    );
+                    false
+                }
+            },
+            None => false,
+        };
         // Exchange reservation snapshots alongside the roster sync; absence
         // from the snapshot never deletes existing entries (ticket 033).
         self.send_reservation_snapshot(from).await;
+        // A directory change propagates to the other connected peers exactly
+        // once; an unchanged snapshot is never rebroadcast, so a change cannot
+        // loop (ticket 18).
+        if directory_changed {
+            self.broadcast_roster().await;
+        }
         self.evaluate_introductions().await;
     }
 
@@ -4334,6 +4390,11 @@ impl Actor {
     async fn broadcast_roster(&mut self) {
         let members = roster::address_book(&self.config);
         let names = self.roster_names();
+        let directory = self
+            .member_directory
+            .as_ref()
+            .and_then(|directory| directory.public_members().ok())
+            .unwrap_or_default();
         let epoch = self.message_counter;
         let peers: Vec<VirtualIp> = self.controls.keys().copied().collect();
         for peer in peers {
@@ -4343,6 +4404,7 @@ impl Actor {
                     members: members.clone(),
                     epoch,
                     names: names.clone(),
+                    directory: directory.clone(),
                 },
             );
             let _ = self.send_control(peer, &message).await;
@@ -4920,6 +4982,7 @@ mod loopback {
                 None,
                 None,
                 true,
+                None,
             )
         }
     }
@@ -4934,6 +4997,7 @@ mod tests {
     use crate::engine::spawn_data_plane;
     use crate::error::TransportError;
     use crate::io_mock::MockIo;
+    use crate::member_identity::{MemberId, MemberStore};
     use std::sync::Arc;
 
     fn ip(addr: &str) -> VirtualIp {
@@ -5545,6 +5609,7 @@ level = "debug"
             None,
             None,
             true,
+            None,
         );
         TestNode { handle, io, ip }
     }
@@ -6065,6 +6130,7 @@ level = "debug"
                 members: vec![ip("10.77.0.1"), ip("10.77.0.2")],
                 epoch: 1,
                 names: BTreeMap::new(),
+                directory: Vec::new(),
             },
         );
         let sender = net
@@ -6934,6 +7000,7 @@ level = "debug"
                 ip("10.77.0.2"),
                 vec![ip("10.77.0.1"), ip("10.77.0.2")],
                 BTreeMap::new(),
+                Vec::new(),
             )
             .await;
         let assigned = actor
@@ -8035,6 +8102,7 @@ level = "debug"
                 ip("10.77.0.2"),
                 vec![ip("10.77.0.1"), ip("10.77.0.2")],
                 names,
+                Vec::new(),
             )
             .await;
         assert_eq!(
@@ -8127,9 +8195,9 @@ level = "debug"
                 ip("10.77.0.2"),
                 vec![ip("10.77.0.1"), ip("10.77.0.2")],
                 names,
+                Vec::new(),
             )
             .await;
-
         assert_eq!(
             actor.config.peers[0].label.as_deref(),
             Some("user-picked"),
@@ -8151,7 +8219,7 @@ level = "debug"
             let mut names = BTreeMap::new();
             names.insert(ip("10.77.0.2"), raw.to_string());
             actor
-                .handle_roster(ip("10.77.0.2"), roster.clone(), names)
+                .handle_roster(ip("10.77.0.2"), roster.clone(), names, Vec::new())
                 .await;
             assert!(
                 actor
@@ -8169,7 +8237,9 @@ level = "debug"
         let long = "x".repeat(crate::sys::MAX_DISPLAY_NAME_CHARS + 30);
         let mut names = BTreeMap::new();
         names.insert(ip("10.77.0.3"), long);
-        actor.handle_roster(ip("10.77.0.2"), roster, names).await;
+        actor
+            .handle_roster(ip("10.77.0.2"), roster, names, Vec::new())
+            .await;
         assert_eq!(
             actor
                 .config
@@ -8195,6 +8265,7 @@ level = "debug"
                 ip("10.77.0.2"),
                 vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.3")],
                 names,
+                Vec::new(),
             )
             .await;
 
@@ -8213,6 +8284,127 @@ level = "debug"
             BTreeMap::new(),
             "ticket 041: local aliases are never re-advertised to other members"
         );
+    }
+
+    // ---- Member directory sync (ticket 18) ---------------------------------
+
+    fn directory_entry(byte: u8, address: &str) -> PublicMember {
+        PublicMember {
+            id: MemberId::from_remote_certificate_sha256([byte; 32])
+                .expect("non-zero fingerprint")
+                .hex(),
+            address: ip(address),
+        }
+    }
+
+    fn network_id() -> String {
+        "ab".repeat(16)
+    }
+
+    fn member_directory(dir: &std::path::Path) -> MemberDirectory {
+        MemberDirectory::new(dir, &network_id()).expect("build member directory")
+    }
+
+    #[tokio::test]
+    async fn a_received_directory_merges_members_by_stable_identity() {
+        let dir = unique_dir("dir-sync-merge");
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        actor.member_directory = Some(member_directory(&dir));
+
+        actor
+            .handle_roster(
+                ip("10.77.0.2"),
+                vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                BTreeMap::new(),
+                vec![
+                    directory_entry(0x01, "10.77.0.2"),
+                    directory_entry(0x02, "10.77.0.3"),
+                ],
+            )
+            .await;
+
+        let members = MemberStore::new(&dir).list(&network_id()).expect("list");
+        assert_eq!(members.len(), 2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_directory_change_is_rebroadcast_but_an_unchanged_one_is_not() {
+        let dir = unique_dir("dir-sync-propagation");
+        let self_ip = ip("10.77.0.1");
+        let peer = ip("10.77.0.2");
+        let other = ip("10.77.0.3");
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        actor.member_directory = Some(member_directory(&dir));
+
+        let net = Arc::new(MockNet::default());
+        // The other peer's receive side for frames this node sends to it.
+        let other_side = MockControlTransport::new(Arc::clone(&net), other, self_ip);
+        let mut other_incoming = other_side.take_incoming().expect("other receiver");
+        actor.controls.insert(
+            other,
+            MockControlTransport::new(Arc::clone(&net), self_ip, other),
+        );
+
+        let members = vec![ip("10.77.0.1"), peer];
+        let first = vec![directory_entry(0x01, "10.77.0.2")];
+        actor
+            .handle_roster(peer, members.clone(), BTreeMap::new(), first.clone())
+            .await;
+        let propagated = other_incoming
+            .try_recv()
+            .expect("changed directory rebroadcast");
+        assert_eq!(propagated.kind(), "roster");
+
+        // The same snapshot arriving again changes nothing: no rebroadcast, so
+        // the change cannot loop between peers.
+        actor
+            .handle_roster(peer, members, BTreeMap::new(), first)
+            .await;
+        assert!(
+            other_incoming.try_recv().is_err(),
+            "an unchanged directory must not be rebroadcast"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_directory_entry_does_not_overwrite_the_existing_member() {
+        let dir = unique_dir("dir-sync-conflict");
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        actor.member_directory = Some(member_directory(&dir));
+
+        // Seed the store: device A already holds .2.
+        actor
+            .handle_roster(
+                ip("10.77.0.2"),
+                vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                BTreeMap::new(),
+                vec![directory_entry(0x01, "10.77.0.2")],
+            )
+            .await;
+
+        // Device B (a different fingerprint) now claims .2 in a fresh snapshot:
+        // it must be refused, not replace device A.
+        actor
+            .handle_roster(
+                ip("10.77.0.2"),
+                vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                BTreeMap::new(),
+                vec![directory_entry(0x02, "10.77.0.2")],
+            )
+            .await;
+
+        let members = MemberStore::new(&dir).list(&network_id()).expect("list");
+        assert_eq!(members.len(), 1, "the conflicting claim is refused");
+        assert_eq!(
+            members[0].id(),
+            MemberId::from_remote_certificate_sha256([0x01; 32])
+                .expect("fingerprint")
+                .hex()
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -8791,6 +8983,7 @@ level = "debug"
             }),
             controls: HashMap::new(),
             rosters: HashMap::new(),
+            member_directory: None,
             reservations: ReservationBook::new(),
             reservation_path: None,
             reservation_error: None,
@@ -10480,6 +10673,7 @@ updated_at = 1
                 members: vec![peer, self_ip],
                 epoch: 1,
                 names: BTreeMap::new(),
+                directory: Vec::new(),
             },
         );
 
@@ -10549,6 +10743,7 @@ updated_at = 1
                     members: vec![self_ip, peer, newcomer],
                     epoch,
                     names: BTreeMap::new(),
+                    directory: Vec::new(),
                 },
             )
         };
@@ -10594,6 +10789,7 @@ updated_at = 1
                 members: vec![self_ip, peer],
                 epoch: 1,
                 names: BTreeMap::new(),
+                directory: Vec::new(),
             },
         );
 
@@ -10641,6 +10837,7 @@ updated_at = 1
                         members: vec![self_ip, peer],
                         epoch: 1,
                         names: BTreeMap::new(),
+                        directory: Vec::new(),
                     },
                 ),
             )
@@ -10685,6 +10882,7 @@ updated_at = 1
                         members: vec![self_ip, peer, newcomer],
                         epoch: 2,
                         names: BTreeMap::new(),
+                        directory: Vec::new(),
                     },
                 ),
             )
