@@ -5,6 +5,7 @@
 //! client live in `p2p-net-gui-core`, where they are unit-tested on Linux.
 //! This crate supplies the OS launcher, the window lifecycle and Tauri commands.
 
+mod clipboard_permission;
 mod commands;
 mod engine_runtime;
 
@@ -78,6 +79,25 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        // Ticket 040: always grant WebView2 clipboard-read so the "allow/block"
+        // consent dialog never appears and a single "block" cannot be persisted
+        // (WebView2 would otherwise reuse the saved denial and stop re-asking).
+        // The policy itself lives in `p2p-net-gui-core::permission_policy`.
+        .on_permission_request(|_webview, kind| {
+            use p2p_net_gui_core::permission_policy::{
+                permission_response, PermissionKind as PolicyKind, PermissionResponse,
+            };
+            use tauri::webview::{PermissionKind, PermissionResponse as TauriResponse};
+            let policy_kind = match kind {
+                PermissionKind::ClipboardRead => PolicyKind::ClipboardRead,
+                _ => PolicyKind::Other,
+            };
+            match permission_response(policy_kind) {
+                PermissionResponse::Allow => TauriResponse::Allow,
+                PermissionResponse::Deny => TauriResponse::Deny,
+                PermissionResponse::Default => TauriResponse::Default,
+            }
+        })
         .manage(commands::AppState::new(build_runtime()))
         .invoke_handler(tauri::generate_handler![
             commands::get_app_state,
@@ -93,6 +113,7 @@ pub fn run() {
             commands::recover_session,
             commands::export_diagnostics,
             commands::clear_reservations,
+            commands::reset_clipboard_permission,
             commands::start_network,
             commands::stop_network,
             commands::dismiss_engine_notice,
