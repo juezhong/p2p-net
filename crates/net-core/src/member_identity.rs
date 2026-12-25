@@ -126,6 +126,63 @@ pub struct PublicMember {
     pub address: VirtualIp,
 }
 
+/// Why a member left the directory (ticket 22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalKind {
+    /// The creator removed the member.
+    Removed,
+    /// The member left voluntarily.
+    Left,
+}
+
+/// A durable record that a member identity was removed or left (ticket 22).
+///
+/// This is both the on-disk tombstone and the wire shape propagated with a
+/// directory snapshot. A receiving member drops the member with this id and
+/// keeps the record, so a stale directory snapshot can never restore the old
+/// identity ("已更新节点拒绝旧身份恢复"). It carries only the identity and
+/// the kind — no note, address, or secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalRecord {
+    pub id: String,
+    pub kind: RemovalKind,
+}
+
+/// Export-safe membership policy half of a directory snapshot (ticket 22).
+///
+/// It travels next to the [`PublicMember`] list on the control plane and never
+/// contains a note, ban list, or invite secret. `invite_open` defaults to
+/// `true` (members may invite) so an old message that predates the field keeps
+/// the default policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipPolicy {
+    /// The network creator's authenticated member id; learned once, first
+    /// writer wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
+    /// Whether regular members may invite new members.
+    #[serde(default = "default_invite_open")]
+    pub invite_open: bool,
+    /// Removal/leave records to apply (drop the member, keep the tombstone).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removals: Vec<RemovalRecord>,
+}
+
+pub(crate) fn default_invite_open() -> bool {
+    true
+}
+
+impl Default for MembershipPolicy {
+    fn default() -> Self {
+        Self {
+            creator: None,
+            invite_open: true,
+            removals: Vec::new(),
+        }
+    }
+}
+
 /// The note is local-only: `Debug` never prints its content, so a stray
 /// structured log cannot leak a note.
 impl fmt::Debug for Member {
@@ -168,6 +225,17 @@ struct MemberFile {
     network_id: String,
     #[serde(default)]
     members: Vec<Member>,
+    /// Authenticated member id of the network creator (ticket 22). Bound when
+    /// the first member registers and learned from snapshots; never an address
+    /// or display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creator: Option<String>,
+    /// Whether regular members may invite new members (default open).
+    #[serde(default = "default_invite_open")]
+    invite_open: bool,
+    /// Removal/leave tombstones that refuse the old identity on re-merge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removals: Vec<RemovalRecord>,
 }
 
 impl MemberFile {
@@ -176,6 +244,9 @@ impl MemberFile {
             version: VERSION,
             network_id: network_id.to_string(),
             members: Vec::new(),
+            creator: None,
+            invite_open: true,
+            removals: Vec::new(),
         }
     }
 }
@@ -268,6 +339,22 @@ impl MemberStore {
                 }
             }
         }
+        if let Some(creator) = &file.creator {
+            if !valid_member_id(creator) {
+                return Err(ConfigError::Parse("invalid member directory".into()));
+            }
+        }
+        let mut removals = std::collections::HashSet::new();
+        for removal in &file.removals {
+            if !valid_member_id(&removal.id) || !removals.insert(removal.id.as_str()) {
+                return Err(ConfigError::Parse("invalid member directory".into()));
+            }
+            // A tombstoned id must not still be a live member: the write paths
+            // drop the member and record the removal in one atomic save.
+            if ids.contains(removal.id.as_str()) {
+                return Err(ConfigError::Parse("invalid member directory".into()));
+            }
+        }
         Ok(())
     }
 
@@ -295,6 +382,15 @@ impl MemberStore {
         let mut file = self
             .load_file(network_id)?
             .unwrap_or_else(|| MemberFile::empty(network_id));
+        if file
+            .removals
+            .iter()
+            .any(|removal| removal.id == member_id.hex())
+        {
+            return Err(ConfigError::Membership(
+                "this member was removed or left the network".into(),
+            ));
+        }
         if let Some(known) = file.members.iter().find(|m| m.id == member_id.hex()) {
             return Ok(RegisterOutcome::Known(known.clone()));
         }
@@ -309,6 +405,13 @@ impl MemberStore {
             address,
             note,
         };
+        // The network is initialized by exactly one member: the first
+        // registration is the creator. A joiner learns the creator from a
+        // directory snapshot before it registers itself, so this stays bound to
+        // the device that created the network.
+        if file.creator.is_none() {
+            file.creator = Some(member.id.clone());
+        }
         file.members.push(member.clone());
         self.save_file(network_id, &file)?;
         Ok(RegisterOutcome::Registered(member))
@@ -366,6 +469,8 @@ impl MemberStore {
     ///   (and its address) is kept and the incoming address is ignored, so a
     ///   device rename or a replayed/out-of-order snapshot cannot rebuild the
     ///   member;
+    /// - an entry whose id was removed or left is refused (ticket 22): the
+    ///   tombstone outlives the member so a stale snapshot cannot restore it;
     /// - an unknown id with a free address is registered (the address in the
     ///   snapshot is only the claim; no note is imported);
     /// - an unknown id whose address is already bound to a **different** id is
@@ -380,59 +485,12 @@ impl MemberStore {
         network_id: &str,
         entries: &[PublicMember],
     ) -> Result<DirectoryMergeOutcome, ConfigError> {
-        let mut ids = std::collections::HashSet::new();
-        let mut addresses = std::collections::HashSet::new();
-        for entry in entries {
-            if !valid_member_id(&entry.id) {
-                return Err(ConfigError::Parse(
-                    "invalid member directory entry id".into(),
-                ));
-            }
-            if !address::is_host_address(entry.address) {
-                return Err(ConfigError::Parse(
-                    "invalid member directory address".into(),
-                ));
-            }
-            if !ids.insert(entry.id.as_str()) {
-                return Err(ConfigError::Parse(
-                    "member directory contains a duplicate id".into(),
-                ));
-            }
-            if !addresses.insert(entry.address) {
-                return Err(ConfigError::Parse(
-                    "member directory contains a duplicate address".into(),
-                ));
-            }
-        }
-
+        validate_snapshot_entries(entries)?;
         let mut file = self
             .load_file(network_id)?
             .unwrap_or_else(|| MemberFile::empty(network_id));
         let mut outcome = DirectoryMergeOutcome::default();
-        for entry in entries {
-            if file.members.iter().any(|member| member.id == entry.id) {
-                outcome.known += 1;
-                continue;
-            }
-            if let Some(existing) = file
-                .members
-                .iter()
-                .find(|member| member.address == entry.address)
-            {
-                outcome.conflicts.push(DirectoryConflict {
-                    claimed_id: entry.id.clone(),
-                    claimed_address: entry.address,
-                    existing_id: existing.id.clone(),
-                });
-                continue;
-            }
-            file.members.push(Member {
-                id: entry.id.clone(),
-                address: entry.address,
-                note: None,
-            });
-            outcome.registered += 1;
-        }
+        merge_entries_into(&mut file, entries, &mut outcome);
         if outcome.registered == 0 {
             return Ok(outcome);
         }
@@ -440,12 +498,302 @@ impl MemberStore {
         outcome.changed = true;
         Ok(outcome)
     }
+
+    /// Merge a full directory snapshot: member list plus the membership policy
+    /// (ticket 22). This is what the actor calls for each roster it receives.
+    ///
+    /// The policy half is merged with the same first-writer-wins trust model as
+    /// the member list:
+    ///
+    /// - the creator id is learned once and never replaced by a later message;
+    /// - removal records are applied (the member is dropped and the tombstone
+    ///   kept) and never removed;
+    /// - `invite_open` is only taken from a snapshot whose creator matches the
+    ///   locally known creator, so a regular member cannot flip the permission
+    ///   over the wire.
+    pub fn merge_policy(
+        &self,
+        network_id: &str,
+        entries: &[PublicMember],
+        policy: &MembershipPolicy,
+    ) -> Result<DirectoryMergeOutcome, ConfigError> {
+        validate_snapshot_entries(entries)?;
+        if let Some(creator) = &policy.creator {
+            if !valid_member_id(creator) {
+                return Err(ConfigError::Parse("invalid creator id".into()));
+            }
+        }
+        validate_removals(&policy.removals)?;
+
+        let mut file = self
+            .load_file(network_id)?
+            .unwrap_or_else(|| MemberFile::empty(network_id));
+        let mut outcome = DirectoryMergeOutcome::default();
+
+        // Creator: first writer wins. A later snapshot that names a different
+        // creator is ignored for the policy half.
+        if file.creator.is_none() {
+            if let Some(creator) = &policy.creator {
+                file.creator = Some(creator.clone());
+                outcome.changed = true;
+            }
+        }
+
+        // Apply removal records: drop the member and keep the tombstone.
+        for removal in &policy.removals {
+            if file
+                .removals
+                .iter()
+                .any(|existing| existing.id == removal.id)
+            {
+                continue;
+            }
+            file.removals.push(removal.clone());
+            file.members.retain(|member| member.id != removal.id);
+            outcome.removals_applied += 1;
+            outcome.changed = true;
+        }
+
+        merge_entries_into(&mut file, entries, &mut outcome);
+        if outcome.registered > 0 {
+            outcome.changed = true;
+        }
+
+        // Only the known creator's snapshot may change the invite permission.
+        if file.creator.is_some()
+            && policy.creator == file.creator
+            && policy.invite_open != file.invite_open
+        {
+            file.invite_open = policy.invite_open;
+            outcome.changed = true;
+        }
+
+        if !outcome.changed {
+            return Ok(outcome);
+        }
+        self.save_file(network_id, &file)?;
+        Ok(outcome)
+    }
+
+    /// The network creator's authenticated member id, if bound yet.
+    pub fn creator(&self, network_id: &str) -> Result<Option<String>, ConfigError> {
+        Ok(self
+            .load_file(network_id)?
+            .map(|file| file.creator)
+            .unwrap_or_default())
+    }
+
+    /// Whether regular members may invite new members (default open).
+    pub fn invite_open(&self, network_id: &str) -> Result<bool, ConfigError> {
+        Ok(self
+            .load_file(network_id)?
+            .map(|file| file.invite_open)
+            .unwrap_or(true))
+    }
+
+    /// The export-safe membership policy to advertise on the control plane.
+    pub fn policy(&self, network_id: &str) -> Result<MembershipPolicy, ConfigError> {
+        Ok(self
+            .load_file(network_id)?
+            .map(|file| MembershipPolicy {
+                creator: file.creator,
+                invite_open: file.invite_open,
+                removals: file.removals,
+            })
+            .unwrap_or_default())
+    }
+
+    /// Whether `member_id` may invite a new member: yes while the permission
+    /// is open, and always for the creator.
+    pub fn can_invite(&self, network_id: &str, member_id: MemberId) -> Result<bool, ConfigError> {
+        let file = self.load_file(network_id)?;
+        Ok(file
+            .as_ref()
+            .map(|file| {
+                file.invite_open || file.creator.as_deref() == Some(member_id.hex().as_str())
+            })
+            .unwrap_or(true))
+    }
+
+    /// Open or close the invite permission. Only the creator may change it.
+    pub fn set_invite_open(
+        &self,
+        network_id: &str,
+        actor: MemberId,
+        open: bool,
+    ) -> Result<(), ConfigError> {
+        let mut file = self
+            .load_file(network_id)?
+            .ok_or_else(|| ConfigError::Parse("unknown network".into()))?;
+        if file.creator.as_deref() != Some(actor.hex().as_str()) {
+            return Err(ConfigError::Membership(
+                "only the network creator can change the invite permission".into(),
+            ));
+        }
+        if file.invite_open == open {
+            return Ok(());
+        }
+        file.invite_open = open;
+        self.save_file(network_id, &file)
+    }
+
+    /// The creator removes a member (ticket 22). No majority is needed; the
+    /// removal is a durable tombstone that later snapshots propagate to
+    /// members that were offline. The returned record is what the caller
+    /// advertises next — it never claims the removal was applied network-wide.
+    pub fn remove_member(
+        &self,
+        network_id: &str,
+        actor: MemberId,
+        target: MemberId,
+    ) -> Result<RemovalRecord, ConfigError> {
+        let mut file = self
+            .load_file(network_id)?
+            .ok_or_else(|| ConfigError::Parse("unknown network".into()))?;
+        if file.creator.as_deref() != Some(actor.hex().as_str()) {
+            return Err(ConfigError::Membership(
+                "only the network creator can remove a member".into(),
+            ));
+        }
+        if file.creator.as_deref() == Some(target.hex().as_str()) {
+            return Err(ConfigError::Membership(
+                "the creator cannot be removed; transfer or dissolve the network first".into(),
+            ));
+        }
+        drop_member(&mut file, target, RemovalKind::Removed)?;
+        self.save_file(network_id, &file)?;
+        Ok(RemovalRecord {
+            id: target.hex(),
+            kind: RemovalKind::Removed,
+        })
+    }
+
+    /// A member leaves the network voluntarily (ticket 22). The creator cannot
+    /// leave this way: the network would be left ownerless, so the creator must
+    /// transfer or dissolve it first (ticket 33).
+    pub fn leave(&self, network_id: &str, actor: MemberId) -> Result<RemovalRecord, ConfigError> {
+        let mut file = self
+            .load_file(network_id)?
+            .ok_or_else(|| ConfigError::Parse("unknown network".into()))?;
+        if file.creator.as_deref() == Some(actor.hex().as_str()) {
+            return Err(ConfigError::Membership(
+                "the creator cannot leave; transfer or dissolve the network first".into(),
+            ));
+        }
+        drop_member(&mut file, actor, RemovalKind::Left)?;
+        self.save_file(network_id, &file)?;
+        Ok(RemovalRecord {
+            id: actor.hex(),
+            kind: RemovalKind::Left,
+        })
+    }
+}
+
+/// Validate the member half of a snapshot (shared by both merge paths).
+fn validate_snapshot_entries(entries: &[PublicMember]) -> Result<(), ConfigError> {
+    let mut ids = std::collections::HashSet::new();
+    let mut addresses = std::collections::HashSet::new();
+    for entry in entries {
+        if !valid_member_id(&entry.id) {
+            return Err(ConfigError::Parse(
+                "invalid member directory entry id".into(),
+            ));
+        }
+        if !address::is_host_address(entry.address) {
+            return Err(ConfigError::Parse(
+                "invalid member directory address".into(),
+            ));
+        }
+        if !ids.insert(entry.id.as_str()) {
+            return Err(ConfigError::Parse(
+                "member directory contains a duplicate id".into(),
+            ));
+        }
+        if !addresses.insert(entry.address) {
+            return Err(ConfigError::Parse(
+                "member directory contains a duplicate address".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate removal records: valid ids and no duplicates.
+fn validate_removals(removals: &[RemovalRecord]) -> Result<(), ConfigError> {
+    let mut ids = std::collections::HashSet::new();
+    for removal in removals {
+        if !valid_member_id(&removal.id) || !ids.insert(removal.id.as_str()) {
+            return Err(ConfigError::Parse("invalid removal record".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Merge member entries into `file`, recording the outcome. Tombstoned ids are
+/// refused (they were removed or left) and never rebuilt.
+fn merge_entries_into(
+    file: &mut MemberFile,
+    entries: &[PublicMember],
+    outcome: &mut DirectoryMergeOutcome,
+) {
+    for entry in entries {
+        if file.removals.iter().any(|removal| removal.id == entry.id) {
+            outcome.refused += 1;
+            continue;
+        }
+        if file.members.iter().any(|member| member.id == entry.id) {
+            outcome.known += 1;
+            continue;
+        }
+        if let Some(existing) = file
+            .members
+            .iter()
+            .find(|member| member.address == entry.address)
+        {
+            outcome.conflicts.push(DirectoryConflict {
+                claimed_id: entry.id.clone(),
+                claimed_address: entry.address,
+                existing_id: existing.id.clone(),
+            });
+            continue;
+        }
+        file.members.push(Member {
+            id: entry.id.clone(),
+            address: entry.address,
+            note: None,
+        });
+        outcome.registered += 1;
+    }
+}
+
+/// Remove `member_id` from the directory and record its tombstone in one
+/// in-memory mutation (the caller persists the file atomically).
+fn drop_member(
+    file: &mut MemberFile,
+    member_id: MemberId,
+    kind: RemovalKind,
+) -> Result<(), ConfigError> {
+    let id = member_id.hex();
+    if file.removals.iter().any(|removal| removal.id == id) {
+        // Idempotent refusal: a replayed removal of an already-removed member
+        // is reported the same way a stale identity re-claim is.
+        return Err(ConfigError::Membership(
+            "this member was already removed or left".into(),
+        ));
+    }
+    let present = file.members.iter().any(|member| member.id == id);
+    if !present {
+        return Err(ConfigError::Parse("unknown member".into()));
+    }
+    file.members.retain(|member| member.id != id);
+    file.removals.push(RemovalRecord { id, kind });
+    Ok(())
 }
 
 /// Outcome of merging a remote directory snapshot into a [`MemberStore`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DirectoryMergeOutcome {
-    /// Whether any member was newly persisted. Callers rebroadcast only when
+    /// Whether anything was newly persisted. Callers rebroadcast only when
     /// this is `true`, which is what stops a directory change from looping.
     pub changed: bool,
     /// Members newly registered from the snapshot.
@@ -454,6 +802,10 @@ pub struct DirectoryMergeOutcome {
     pub known: usize,
     /// Entries refused because their address is bound to another member.
     pub conflicts: Vec<DirectoryConflict>,
+    /// Entries refused because their id was removed or left (ticket 22).
+    pub refused: usize,
+    /// Removal records newly applied (the member was dropped, if present).
+    pub removals_applied: usize,
 }
 
 /// A directory entry refused because another device already holds the address.
@@ -510,6 +862,21 @@ impl MemberDirectory {
     /// Merge a received directory snapshot by stable member identity.
     pub fn merge(&self, entries: &[PublicMember]) -> Result<DirectoryMergeOutcome, ConfigError> {
         self.store.merge_public(&self.network_id, entries)
+    }
+
+    /// The export-safe membership policy to advertise on the control plane.
+    pub fn policy(&self) -> Result<MembershipPolicy, ConfigError> {
+        self.store.policy(&self.network_id)
+    }
+
+    /// Merge a received directory snapshot plus its membership policy
+    /// (ticket 22): creator, invite permission and removal records.
+    pub fn merge_policy(
+        &self,
+        entries: &[PublicMember],
+        policy: &MembershipPolicy,
+    ) -> Result<DirectoryMergeOutcome, ConfigError> {
+        self.store.merge_policy(&self.network_id, entries, policy)
     }
 }
 

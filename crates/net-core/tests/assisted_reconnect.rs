@@ -276,6 +276,9 @@ fn only_pairing_signaling_is_relayed_never_business_data() {
             epoch: 1,
             names: Default::default(),
             directory: Vec::new(),
+            creator: None,
+            invite_open: true,
+            removals: Vec::new(),
         },
     );
     assert!(!is_pairing_signal(&roster.body));

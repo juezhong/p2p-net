@@ -348,6 +348,9 @@ async fn three_node_control_streams_coexist_with_datagrams() {
                 epoch: 1,
                 names: BTreeMap::new(),
                 directory: Vec::new(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
             },
         );
         a_control_b
@@ -369,6 +372,9 @@ async fn three_node_control_streams_coexist_with_datagrams() {
                 epoch: 1,
                 names: BTreeMap::new(),
                 directory: Vec::new(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
             },
         );
         a_control_c
