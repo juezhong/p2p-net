@@ -118,3 +118,38 @@ it("keeps manual copy as a retry when the automatic clipboard write fails", asyn
   await vi.waitFor(() => expect(root.innerHTML).toContain("已复制，请发给对方。"));
   expect(writeText.mock.calls).toEqual([[invite], [invite]]);
 });
+
+it("shows the manual-copy notice when the clipboard API is missing", async () => {
+  const peer = "10.77.0.3";
+  const invite = "p2pnet1:AAAA";
+  api.onEngineChanged.mock.calls[0][0](running([member(peer)]));
+  api.createMemberInvite.mockResolvedValue({ view: running([member(peer)]), error: null });
+  vi.stubGlobal("navigator", { clipboard: undefined });
+
+  connect(peer);
+  deliverInvite(peer, invite);
+
+  await vi.waitFor(() => expect(root.innerHTML).toContain("无法写入剪贴板"));
+  expect(root.innerHTML).toContain("手动复制");
+  expect(root.innerHTML).toContain('data-action="copy-output"');
+  expect(root.innerHTML).toContain(invite);
+});
+
+it("auto-copies a refreshed INVITE even while already showing an invite", async () => {
+  const peer = "10.77.0.3";
+  const first = "p2pnet1:AAAA";
+  const refreshed = "p2pnet1:BBBB";
+  api.onEngineChanged.mock.calls[0][0](running([member(peer)]));
+  api.createMemberInvite.mockResolvedValue({ view: running([member(peer)]), error: null });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+
+  connect(peer);
+  deliverInvite(peer, first);
+  await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(first));
+
+  api.onEngineEvent.mock.calls[0][0]({ seq: "3", event: { PairingPrompt: { peer, kind: "invite", text: refreshed } } });
+  await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(refreshed));
+  expect(root.innerHTML).toContain(refreshed);
+});
+

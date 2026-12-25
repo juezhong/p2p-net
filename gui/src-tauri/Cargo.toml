@@ -31,6 +31,7 @@ tauri-plugin-single-instance.workspace = true
 # COM types unify; never built on Linux.
 [target.'cfg(windows)'.dependencies]
 webview2-com.workspace = true
+windows-core.workspace = true
 
 [lib]
 name = "p2p_net_gui_lib"

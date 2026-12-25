@@ -287,6 +287,14 @@ export interface Model {
   personalNote: string;
   memberNotes?: Record<string, string>;
   localDisplayName: string;
+  /**
+   * Version-2 network identity editor (ticket 14): the selected record's id
+   * plus its editable network and creator device names. `identityId` is
+   * `null` when no record is selected or none exists.
+   */
+  identityId: string | null;
+  identityNetworkName: string;
+  identityDeviceName: string;
   credential: string;
   preview: JoinPreview | null;
   receipt: string | null;
@@ -358,6 +366,9 @@ export function initialModel(): Model {
     creatorIp: "",
     personalNote: "",
     localDisplayName: "",
+    identityId: null,
+    identityNetworkName: "",
+    identityDeviceName: "",
     credential: "",
     preview: null,
     receipt: null,
@@ -1210,7 +1221,10 @@ export function applyEngineEvent(
       typeof prompt.peer === "string" &&
       typeof prompt.text === "string"
     ) {
-      if (prompt.kind === "invite" && next.screen.step === "await-invite") {
+      if (prompt.kind === "invite" && ["await-invite", "invite"].includes(next.screen.step)) {
+        // A freshly generated (or refreshed) INVITE is shown and auto-copied
+        // in both the waiting and already-showing states; stale prompts in
+        // reply/other steps stay ignored (ticket 41).
         next = enterConnectionInvite(next, prompt.peer, prompt.text);
       } else if (prompt.kind === "reply" && next.pendingJoin?.peer === prompt.peer && !next.pendingJoin.reply) {
         next.pendingJoin = { peer: prompt.peer, reply: prompt.text };
@@ -1364,12 +1378,68 @@ export function finishReceipt(model: Model, snapshot: AppSnapshot): Model {
 }
 
 export function openEdit(model: Model): Model {
+  const identities = networkIdentities(model.snapshot);
+  const first = identities[0] ?? null;
   return {
     ...model,
     screen: { kind: "edit" },
     networkName: model.snapshot?.config?.network_name ?? "",
     personalNote: model.snapshot?.personal_note ?? "",
     localDisplayName: model.snapshot?.local_display_name ?? "",
+    identityId: first?.id ?? null,
+    identityNetworkName: first?.name ?? "",
+    identityDeviceName: first?.creator_device ?? "",
+    error: null,
+  };
+}
+
+/** The selected version-2 network identity record, if any. */
+export function selectedNetworkIdentity(model: Model): NetworkIdentitySummary | null {
+  if (!model.identityId) return null;
+  return networkIdentities(model.snapshot).find(identity => identity.id === model.identityId) ?? null;
+}
+
+/** Select one identity record into the settings editor. */
+export function selectNetworkIdentity(model: Model, id: string): Model {
+  const identity = networkIdentities(model.snapshot).find(record => record.id === id);
+  if (!identity) return model;
+  return {
+    ...model,
+    identityId: identity.id,
+    identityNetworkName: identity.name,
+    identityDeviceName: identity.creator_device,
+    error: null,
+  };
+}
+
+export function updateIdentityNetworkName(model: Model, value: string): Model {
+  return { ...model, identityNetworkName: value };
+}
+
+export function updateIdentityDeviceName(model: Model, value: string): Model {
+  return { ...model, identityDeviceName: value };
+}
+
+/** Validation issue for saving the selected identity's names (ticket 14). */
+export function identityDraftIssue(model: Model): string | null {
+  if (!model.identityId) return "请先选择或创建网络身份";
+  return networkNameIssue(model.identityNetworkName) ?? networkIdentityDeviceIssue(model.identityDeviceName);
+}
+
+/** Merge a created/renamed identity summary into the snapshot and editor. */
+export function applyNetworkIdentity(model: Model, identity: NetworkIdentitySummary): Model {
+  const snapshot = model.snapshot;
+  if (!snapshot) return model;
+  const existing = networkIdentities(snapshot);
+  const networks = existing.some(record => record.id === identity.id)
+    ? existing.map(record => record.id === identity.id ? identity : record)
+    : [...existing, identity];
+  return {
+    ...model,
+    snapshot: { ...snapshot, networks, networks_error: null },
+    identityId: identity.id,
+    identityNetworkName: identity.name,
+    identityDeviceName: identity.creator_device,
     error: null,
   };
 }

@@ -1081,6 +1081,7 @@ mod tests {
                 display_name: None,
                 remote_left: None,
                 last_failure: None,
+                intent: None,
             })
             .collect();
         EngineSnapshot {

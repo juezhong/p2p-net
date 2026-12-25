@@ -67,3 +67,15 @@ export function restoreFieldFocus(root: HTMLElement, focus: FieldFocus | null): 
   }
   return true;
 }
+
+/**
+ * Whether the active element is a "no focus" placeholder.
+ *
+ * WebView2 can drop focus while the window is minimized and restore it to the
+ * document body (or leave no active element at all). Only that state means the
+ * user's focus was actually lost; an intentionally focused button, link or
+ * other control must never be stolen back to a previous text field (ticket 39).
+ */
+export function focusWasLost(active: Element | null, body: Element | null, documentElement: Element | null): boolean {
+  return active === null || active === body || active === documentElement;
+}

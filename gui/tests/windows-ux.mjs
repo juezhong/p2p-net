@@ -631,3 +631,26 @@ test('页面恢复可见后重新聚焦最后聚焦的字段', async context => 
   assert.equal(await app.page.evaluate(() => document.activeElement?.getAttribute('data-field')), 'network-name');
   assert.equal(await app.field('network-name').inputValue(), '工作室');
 });
+
+
+test('窗口重新聚焦时只恢复真正丢失的焦点，不抢走用户刚点的按钮', async context => {
+  const app = await desktop(context);
+  await app.click('role-create');
+  await app.field('network-name').fill('工作室');
+  // The user deliberately focused a button (not a text field) before the
+  // window was deactivated: the restore event must not steal it back.
+  await app.page.evaluate(() => document.querySelector('[data-action="cancel-wizard"]').focus());
+  await app.page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  assert.equal(
+    await app.page.evaluate(() => document.activeElement?.getAttribute('data-action')),
+    'cancel-wizard',
+  );
+  // A genuinely lost focus (body) is restored to the last text field.
+  await app.page.evaluate(() => document.activeElement?.blur());
+  await app.page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  assert.equal(
+    await app.page.evaluate(() => document.activeElement?.getAttribute('data-field')),
+    'network-name',
+  );
+  assert.equal(await app.field('network-name').inputValue(), '工作室');
+});

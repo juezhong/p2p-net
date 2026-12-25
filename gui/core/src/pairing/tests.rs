@@ -29,6 +29,7 @@ fn peer(addr: &str, state: SessionState) -> PeerStatus {
         display_name: None,
         remote_left: None,
         last_failure: None,
+        intent: None,
     }
 }
 

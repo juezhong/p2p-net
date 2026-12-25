@@ -11,6 +11,7 @@ import {
   backToMethod,
   beginRecovery,
   beginSavedInvite,
+  applyNetworkIdentity,
   cancelAddMember,
   cancelWizard,
   checkResult,
@@ -19,6 +20,7 @@ import {
   clearInviteAutoCopy,
   clearLostState,
   connectionHint,
+  identityDraftIssue,
   memberFailure,
   continueAddMember,
   copyJoinReceipt,
@@ -60,6 +62,7 @@ import {
   reservationCandidates,
   reservationPreview,
   secondaryActions,
+  selectNetworkIdentity,
   selectNewReservation,
   selectReservation,
   selectedReservation,
@@ -81,9 +84,13 @@ import {
   startWizard,
   toggleDiagnostics,
   updateCredential,
+  updateIdentityDeviceName,
+  updateIdentityNetworkName,
   updateLocalDisplayName,
   updateNetworkName,
   wizardDirty,
+  networkIdentities,
+  selectedNetworkIdentity,
   type Action,
   type AppSnapshot,
   type EngineView,
@@ -94,6 +101,7 @@ import {
 import {
   captureActiveField,
   fieldFocusOf,
+  focusWasLost,
   restoreFieldFocus,
   type FieldFocus,
 } from "./focus";
@@ -135,6 +143,12 @@ async function autoCopyInvite(text: string): Promise<void> {
   const clipboard =
     typeof navigator !== "undefined" ? navigator.clipboard : undefined;
   if (!clipboard || typeof clipboard.writeText !== "function") {
+    // No clipboard API (WebView2/older engines): do not fail silently; keep the
+    // same manual-copy guidance as a rejected write (ticket 41).
+    if (currentOutput() === text) {
+      model = setNotice(model, "无法写入剪贴板，请选中文本手动复制，或重试。");
+      render();
+    }
     return;
   }
   try {
@@ -826,10 +840,56 @@ function addMemberHtml(): string {
   }
 }
 
+/** Version-2 network identity display/rename (ticket 14). */
+function networkIdentitySection(): string {
+  const snapshot = model.snapshot;
+  if (!snapshot) return "";
+  const error = snapshot.networks_error;
+  if (error) {
+    return `<h2>网络身份</h2><p class="warn" role="alert">${esc(error.message_zh)}</p>`;
+  }
+  const identities = networkIdentities(snapshot);
+  const selected = selectedNetworkIdentity(model);
+  const issue = identityDraftIssue(model);
+  return `<h2>网络身份</h2>
+    <p class="hint">每个新版网络有独立稳定标识；改名只改显示名，网络标识与创建者不变。</p>
+    ${
+      identities.length
+        ? `<ul class="identities">${identities.map(identity =>
+            `<li class="identity-row">
+              <div><strong>${esc(identity.name)}</strong>
+                <span>创建者：${esc(identity.creator_device)}</span>
+                <code title="创建者标识">${esc(identity.creator_id)}</code></div>
+              <button class="btn secondary small" data-action="select-network-identity"
+                data-identity="${esc(identity.id)}" ${model.busy ? "disabled" : ""}>编辑</button>
+            </li>`).join("")}</ul>`
+        : `<p class="muted">还没有新版网络身份。创建后可与当前 config.toml 网络并行保存，互不影响。</p>`
+    }
+    <button class="btn secondary" data-action="create-network-identity" ${model.busy ? "disabled" : ""}>创建网络身份</button>
+    ${
+      selected
+        ? `<div class="identity-editor">
+            <p>创建者：${esc(selected.creator_device)} · <code>${esc(selected.creator_id)}</code></p>
+            <label class="field"><span>网络名</span>
+              <input data-field="identity-network-name" value="${esc(model.identityNetworkName)}"
+                autocomplete="off" ${model.busy ? "disabled" : ""} /></label>
+            <label class="field"><span>设备名</span>
+              <input data-field="identity-device-name" value="${esc(model.identityDeviceName)}"
+                autocomplete="off" ${model.busy ? "disabled" : ""} /></label>
+            ${issue ? `<p class="field-error">${esc(issue)}</p>` : ""}
+            <button class="btn primary" data-action="save-network-identity"
+              ${model.busy || issue ? "disabled" : ""}>保存网络身份</button>
+          </div>`
+        : ""
+    }`;
+}
+
 function editHtml(): string {
   const config = model.snapshot?.config;
   const tools = `<div class="status-row"><h1>网络设置</h1>
-    <button class="btn secondary" data-action="invitation-manager" ${model.busy ? "disabled" : ""}>邀请管理</button></div>
+    <button class="btn secondary" data-action="invitation-manager" ${model.busy ? "disabled" : ""}>邀请管理</button>
+    <button class="btn ghost" data-action="reset-clipboard-permission" ${model.busy ? "disabled" : ""}
+      title="只重置 WebView2 保存的粘贴权限，不删除成员备注">重新申请粘贴权限</button></div>
     ${model.receipt ? `<details class="saved-receipt" ${root.querySelector(".saved-receipt[open]") ? "open" : ""}>
       <summary>我的加入回执</summary>
       <p>请发回邀请方。复制不代表对方已接收，关闭或刷新应用后无法找回。</p>
@@ -859,6 +919,7 @@ function editHtml(): string {
       ${config.peers.map(({ ip, label }) => `<label class="field"><span>${esc(ip)} ${esc(label ?? "")}</span>
         <input data-field="member-note" data-peer="${esc(ip)}" maxlength="64" autocomplete="off"
           value="${esc(model.memberNotes?.[ip] ?? "")}" /></label>`).join("")}` : ""}
+    ${networkIdentitySection()}
     <div class="actions">${actionButton(primaryAction(model), "primary")}
       ${actionButton(secondaryActions(model)[0]!, "secondary")}
       <button class="btn ghost" data-action="open-delete" ${model.busy ? "disabled" : ""}>删除配置</button></div>
@@ -975,7 +1036,6 @@ function diagnosticsOverlay(): string {
         : `<p class="hint">暂无引擎日志。</p>`}
       <div class="actions">
         <button class="btn secondary" data-action="export-diagnostics">导出诊断包…</button>
-        <button class="btn secondary" data-action="reset-clipboard-permission">重新申请粘贴权限</button>
         <div class="action" data-action-wrap="open-clear-reservations">
           <button class="btn danger" data-action="open-clear-reservations" ${
             clearEnabled ? "" : "disabled"
@@ -1447,6 +1507,33 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       model = { ...openEdit(model), memberNotes: memberNotes(model.snapshot) };
       render();
       break;
+    case "select-network-identity":
+      if (model.busy) break;
+      model = selectNetworkIdentity(model, element.dataset.identity ?? "");
+      render();
+      break;
+    case "create-network-identity":
+      if (model.busy) break;
+      await withBusy(async () => {
+        const created = await api.createNetworkIdentity();
+        model = applyNetworkIdentity(model, created);
+        successNotice("已创建网络身份");
+      });
+      break;
+    case "save-network-identity":
+      if (model.busy || !model.identityId || identityDraftIssue(model)) break;
+      await withBusy(async () => {
+        const identityId = model.identityId;
+        if (!identityId) return;
+        const renamed = await api.renameNetworkIdentity(
+          identityId,
+          model.identityNetworkName,
+          model.identityDeviceName,
+        );
+        model = applyNetworkIdentity(model, renamed);
+        successNotice("网络身份已保存");
+      });
+      break;
     case "open-delete":
       model = openDelete(model);
       render();
@@ -1525,7 +1612,7 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       await withBusy(async () => {
         const outcome = await api.resetClipboardPermission();
         if (outcome === "Reset") {
-          successNotice("已重置粘贴权限；下次粘贴即可恢复，无需卸载重装。");
+          successNotice("已重置粘贴权限，成员备注未受影响；下次粘贴即可恢复，无需卸载重装。");
         } else {
           model = setNotice(model, "当前平台没有 WebView 级粘贴权限记录，无需重置。");
           render();
@@ -1952,6 +2039,16 @@ root.addEventListener("input", (event) => {
     case "personal-note":
       model = { ...model, personalNote: target.value };
       break;
+    case "identity-network-name":
+      model = updateIdentityNetworkName(model, target.value);
+      // Re-render so the identity validation message and the save button's
+      // disabled state follow the draft (ticket 14).
+      render();
+      return;
+    case "identity-device-name":
+      model = updateIdentityDeviceName(model, target.value);
+      render();
+      return;
     case "member-note": {
       const peer = target.dataset.peer;
       if (peer && model.snapshot?.config?.peers.some(item => item.ip === peer)) {
@@ -2007,9 +2104,14 @@ document.addEventListener("focusin", (event) => {
 // When the window is minimized and restored, WebView2 can drop focus while
 // keeping the DOM focus; re-assert the last focused field so it stays
 // clickable and does not lose focus after a short delay (ticket 39).
+//
+// Only a genuinely lost focus (body/null active element) is restored. When the
+// user deliberately focused a button or other control before the window was
+// deactivated, that control keeps focus instead of being pulled back to an old
+// text input by the restore event.
 function restoreFocusIfLost(): void {
   const active = document.activeElement;
-  if (!fieldFocusOf(active instanceof Element ? active : null)) {
+  if (focusWasLost(active, document.body, document.documentElement)) {
     restoreFieldFocus(root, lastFieldFocus);
   }
 }
