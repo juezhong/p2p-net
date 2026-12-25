@@ -2007,21 +2007,19 @@ document.addEventListener("focusin", (event) => {
 // When the window is minimized and restored, WebView2 can drop focus while
 // keeping the DOM focus; re-assert the last focused field so it stays
 // clickable and does not lose focus after a short delay (ticket 39).
+function restoreFocusIfLost(): void {
+  const active = document.activeElement;
+  if (!fieldFocusOf(active instanceof Element ? active : null)) {
+    restoreFieldFocus(root, lastFieldFocus);
+  }
+}
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") {
     return;
   }
-  const active = document.activeElement;
-  if (!fieldFocusOf(active instanceof Element ? active : null)) {
-    restoreFieldFocus(root, lastFieldFocus);
-  }
+  restoreFocusIfLost();
 });
-window.addEventListener("focus", () => {
-  const active = document.activeElement;
-  if (!fieldFocusOf(active instanceof Element ? active : null)) {
-    restoreFieldFocus(root, lastFieldFocus);
-  }
-});
+window.addEventListener("focus", restoreFocusIfLost);
 
 async function bootstrap(): Promise<void> {
   try {

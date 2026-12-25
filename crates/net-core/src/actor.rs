@@ -1188,9 +1188,10 @@ struct Actor {
     /// Runtime connection intent per peer (ticket 23): 断开/彻底断开 are
     /// per-run and keyed by address, matching the actor's session model.
     intents: HashMap<VirtualIp, MemberIntentState>,
-    /// In-memory ban list (禁止连接). The actor has no member identity at
-    /// runtime, so this is address-keyed; the persistent, `MemberId`-keyed
-    /// ban survives in [`crate::connection_intent::IntentStore`].
+    /// In-memory ban list (禁止连接): address-keyed for the current run.
+    /// The actor now carries identity (`self_member_id`/directory), so the
+    /// persistent `MemberId`-keyed store is [`crate::connection_intent::IntentStore`];
+    /// wiring this runtime map to it is still pending.
     banned: BTreeSet<VirtualIp>,
     /// In-flight introduced pairing per peer (creator or target side).
     introductions: HashMap<VirtualIp, IntroSession>,

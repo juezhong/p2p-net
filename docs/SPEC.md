@@ -636,8 +636,8 @@ level = "info"        # error|warn|info|debug
 
 | 消息 | 字段 | 语义 |
 | --- | --- | --- |
-| `Roster` | `members: [VirtualIp], epoch, names?: {VirtualIp: String}` | 发送方地址簿；接收方按 §9.3 合并，并可继续介绍。`names` 为可选的**仅显示**名称映射（票 039），只携带发送方本机 hostname；用户设置的本地别名不会重新转发（票 041）。旧消息无此字段仍可解码；名称可重名，不参与信任/路由/地址分配，接收方只在 peer `label` 为空时持久化。 |
-| `PairOffer` | `from, to, session_id, invite, roster` | 创建方发给目标；通常经介绍人单跳转发。 |
+| `Roster` | `members: [VirtualIp], epoch, names?: {VirtualIp: String}, directory?: [PublicMember], creator?: MemberId, invite_open?: bool, removals?: [RemovalRecord]` | 发送方地址簿；接收方按 §9.3 合并，并可继续介绍。`names` 为可选的**仅显示**名称映射（票 039），只携带发送方本机 hostname；用户设置的本地别名不会重新转发（票 041）。旧消息无此字段仍可解码；名称可重名，不参与信任/路由/地址分配，接收方只在 peer `label` 为空时持久化。 |
+| `PairOffer` | `from, to, session_id, invite, roster, creator_id?, target_id?` | 创建方发给目标；通常经介绍人单跳转发。 |
 | `PairAnswer` | `from, to, session_id, reply` | 加入方回复，沿介绍人回传。 |
 | `PairCommit` | `from, to, session_id` | 创建方已接受 REPLY，通知目标可以自动确认并连接；用于消除创建方尚未 Ready 的时序竞争。 |
 | `PairReject`（可选） | `from, to, session_id, reason` | 目标拒绝、校验失败，或介绍人无路径时由介绍人代发。接收方按 `(channel_from, session_id)` 关联，不以 `from` 关联。 |
@@ -649,7 +649,7 @@ level = "info"        # error|warn|info|debug
 #### 9.6.3 自动建链流程
 
 1. 直连配对确认后，向所有已连接 peer 发送 `Roster`。
-2. 对地址簿中尚未连接的 peer，按确定性规则发起：**虚拟 IP 较小的一方为创建方**，较大的一方等待，避免双向同时发起。
+2. 对地址簿中尚未连接的 peer，按确定性规则发起：已知成员身份时**按成员标识（MemberId）较小的一方为创建方**，较大的一方等待，避免双向同时发起；身份未知（旧对端）时沿用虚拟 IP 比较。
 3. 创建方生成针对目标 IP 的 INVITE，通过能到达目标的已连接 peer（介绍人）发送 `PairOffer`。介绍人收到 `to != self` 的消息只做**单跳转发**，不再向外扩散。
 4. 目标收到发给自己的 `PairOffer` 后校验字段，自动 `JoinInvite`，生成 `PairAnswer` 沿介绍人回传；创建方 `SubmitReply` 成功后发送 `PairCommit`，目标收到后才确认并连接，避免创建方尚未 Ready 的时序竞争。
 5. **自动确认**：介绍配对不要求人工比较码，`PairAnswer`（创建方）与 `PairCommit`（目标）到达后直接 `Confirm { accept: true }`；日志/事件记录 `introducer`、`session_id`，并明确标注“信任介绍人”。
@@ -1157,7 +1157,7 @@ pub trait ConfigStore: Send + Sync {
 
 - `Engine::start(config, tun, options)` 是 async，返回 `Result<Engine, NetError>`；失败时清理已创建资源，不留半启动状态。
 - `Engine` 提供 `handle() -> EngineHandle`、`snapshot()`、`subscribe()`、`shutdown(self)`。
-- `EngineHandle::send(Command)` 只接受启动后的业务命令（`Pair`、`CreateNewInvite`、`Reserve`、`ReserveNew`、`ReserveAck`、`ReserveCancel`、`ReserveForget`、`RenamePeer`、`Disconnect`、`DisconnectAll`、`QueryInviteCandidates`、`QueryStatus`）；`Start`/`Stop` 返回稳定错误 `engine.lifecycle_command`。管道层的 `stop` 帧由服务端拦截并调用 `request_shutdown()`。
+- `EngineHandle::send(Command)` 只接受启动后的业务命令（`Pair`、`CreateNewInvite`、`Reserve`、`ReserveNew`、`ReserveAck`、`ReserveCancel`、`ReserveForget`、`RenamePeer`、`Disconnect`、`DisconnectAll`、`QueryInviteCandidates`、`QueryStatus`；集成分支新增 `SetConnectionIntent`、`ClearConnectionIntent` 及成员策略命令）；`Start`/`Stop` 返回稳定错误 `engine.lifecycle_command`。管道层的 `stop` 帧由服务端拦截并调用 `request_shutdown()`。
 - `shutdown(self)` 顺序：停 ingress → 停每个 peer task → drop `TunHandle`（删适配器/路由）→ actor shutdown → 发 `EngineState::Stopped` 并关闭事件流；幂等，重复调用安全。`Drop` 只做 best-effort 清理并告警，不承担正确性。
 - `TunProvider::preflight` 对应 §18.3.3 的 **UAC 之后**检查；GUI 侧的 UAC 前 preflight 仍在引擎进程外。`TunProvider::open` 负责平台设备生命周期；drop `TunHandle` 时删适配器与路由。Windows provider 不暴露裸 fd。
 - 错误沿用 `NetError::Tun`/`NetError::Route`，不新增平台专属错误类型。
@@ -1553,7 +1553,7 @@ pub struct UiError {
 
 ### 18.13 Windows 虚拟局域网第一阶段【V3 已预发布，待真机验收】
 
-以 `v0.2.0` 为兼容基线。以下调整 §18.7 的 Windows 行为，RC1 的实现范围和验证结果见 [STATUS](STATUS.md)，不代表正式版已支持。沿用现有协议，不依赖新版身份协议或 16 台扩容。成员、地址、邀请和连接规则归 `net-core`，GUI 负责引导与反馈，直连和认证复用 SDK。
+以 `v0.2.0` 为兼容基线。以下调整 §18.7 的 Windows 行为，RC1 的实现范围和验证结果见 [STATUS](STATUS.md)，不代表正式版已支持。沿用现有协议版本；成员身份与目录字段以可选字段加入（旧对端忽略），不做 16 台扩容。成员、地址、邀请和连接规则归 `net-core`，GUI 负责引导与反馈，直连和认证复用 SDK。
 
 #### 18.13.1 从创建到再次连接
 
@@ -1583,7 +1583,7 @@ pub struct UiError {
 ##### Windows 直接交换与交叉邀请契约（第一阶段）
 
 - 两端均可在同一设备的连接窗口复制本端邀请、输入对方邀请或应答、复制本端应答，无须先选方向。主动粘贴、Ctrl+V 和手输只识别、校验和预览，不提交、不切换、不生成应答；剪贴板失败可手工操作，保留原尝试。
-- 用户点“核对回执”一次即校验并提交原回执；点“接受对方邀请”一次即校验并生成应答。普通流程均无第二次确认，不自动发送。校验身份、网络、对象、地址、时效及对应预留或尝试；拒绝自己的邀请、错配、过期和重放，不改变原状态。重复点击不重复提交。
+- 用户点“核对回执”一次即校验并提交原回执；点“接受对方邀请”一次即校验并生成应答。普通流程均无第二次确认，不自动发送。生成待发邀请码后自动复制到剪贴板并提示用户（失败可手动复制重试）；读取剪贴板被拒绝后可在设置中重新申请，不因一次拒绝永久锁死。校验身份、网络、对象、地址、时效及对应预留或尝试；拒绝自己的邀请、错配、过期和重放，不改变原状态。重复点击不重复提交。
 - 交叉邀请先显示目标和影响，“接受对方邀请”本身即确认切换，不再二次弹窗。任一端均可单独接受。只有双方都已接受并各自生成应答时，才按虚拟 IP 数值选定方向：较大 IP 端发送本机应答，较小 IP 端即使已在连接中也可提交对方应答。校验成功才替换指定尝试；反向误交时引导发送，不要求双方取消重来。校验失败、拒绝切换均保留原尝试，迟到结果不得覆盖新尝试或影响其他设备。
 - 断开、停止、运行中退出、删除配置、撤销邀请、丢弃未提交内容和破坏性切换保留确认。返回或稍后继续不等于丢弃。
 
@@ -1610,7 +1610,7 @@ pub struct UiError {
 - 正式 GUI 验证分区、无全局回执、质量三档与缺样、断开重采、直接邀请、双向同屏与剪贴板降级；断言粘贴零提交、显式点击一次提交或生成。双端并发验证交叉邀请只保留一个方向，覆盖拒绝、迟到及第三台设备隔离。
 - 在线、离线分别验证本机 `.5` 自动选 `.1`、`.1` 占用且 `.2` 预留时选 `.3`、存在 `.254` 仍能填低位空缺、真正耗尽不写入。
 
-### 18.14 第二阶段前置验证【未验证，不属第一阶段交付】
+### 18.14 第二阶段前置验证【集成分支已部分实现，未合入 main、未验收】
 
 - **票 14：直接创建独立网络。** 同名同网段的网络分别保存，改名和重启不改变网络标识。提供可编辑的默认网络名和创建者设备显示名。新网络不迁移旧配置。
 - **票 26：两次交换与跨重启恢复。** 固定 SDK 基线，在隔离双端实验中记录正常路径人工交换次数，判断一次邀请加一次应答能否安全入网。分别测试延迟数小时、双方重启、换网、错对象、旧邀请及重复应答。给出可重复步骤、脱敏结果和可行性结论，区分可恢复邀请、不可恢复临时状态与需刷新地址参数。不得明文保存秘密或跳过认证。SDK 缺口在 SDK 仓单独跟踪，列明依赖和安全回退；实验成功不代表产品已实现。
@@ -1622,4 +1622,4 @@ pub struct UiError {
 - `net-core` 在普通用户的数据目录内直接创建网络身份。每次创建用系统随机源分别生成 128 位网络标识和创建者标识，不依赖名称、IP、网段或已有网络。创建者标识仅供区分展示，不是认证凭据或管理权限。
 - 每个网络独立保存为 `networks/<网络标识>.json`，新建不覆盖已有记录。重启后可枚举并按标识加载，返回网络名、创建者设备名及各自标识。改名只原子更新目标记录的显示名，不改变标识。
 - 身份模块不检查、读取或改写旧配置与预留，不继承成员、权限或信任。缺失、损坏、版本不支持或标识不匹配时不得自动重建或回退旧协议。旧版创建、加入和运行流程保持不变。
-- 本票只提供配置层接口，正式 UI 待确认；不把本地身份记录作为跨端认证或启动数据面的依据。
+- 集成分支已接入 GUI 命令（create/rename/list）与控制台入口；真机与 CI 验收未完成。不把本地身份记录作为跨端认证或启动数据面的依据。

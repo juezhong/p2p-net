@@ -238,7 +238,7 @@ pub enum Command {
     /// Set or change the local connection intent for a member (ticket 23).
     ///
     /// The three intents control game data and direct control separately
-    /// (GLOSSARY): `Disconnected` stops game data both ways but keeps the
+    /// (SPEC §18.14): `Disconnected` stops game data both ways but keeps the
     /// restricted control channel for public-change sync; `Detached` also
     /// closes direct control; `Banned` persistently refuses the connection
     /// until [`Command::ClearConnectionIntent`] explicitly lifts it.

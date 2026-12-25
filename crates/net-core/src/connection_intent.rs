@@ -2,7 +2,7 @@
 //! connection policy).
 //!
 //! Three intents control game data and direct control separately, and
-//! reconnection honours both sides' wishes (GLOSSARY):
+//! reconnection honours both sides' wishes (SPEC §18.14):
 //!
 //! - [`ConnectionIntent::Disconnected`] (断开): game data stops in both
 //!   directions, but the restricted control channel stays for public-change
@@ -32,7 +32,7 @@ use crate::network_identity::valid_network_id;
 
 const VERSION: u8 = 1;
 
-/// The three connection intents, exactly as GLOSSARY distinguishes them.
+/// The three connection intents, exactly as SPEC §18.14 distinguishes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionIntent {

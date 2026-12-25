@@ -30,7 +30,7 @@ tauri-plugin-single-instance.workspace = true
 # denial (ticket 040). Pinned to the version tauri/wry already uses so the
 # COM types unify; never built on Linux.
 [target.'cfg(windows)'.dependencies]
-webview2-com = "=0.39.1"
+webview2-com.workspace = true
 
 [lib]
 name = "p2p_net_gui_lib"
