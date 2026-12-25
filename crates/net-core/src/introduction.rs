@@ -85,6 +85,20 @@ pub enum ControlBody {
         invite: String,
         /// Creator's address book, including the target.
         roster: Vec<VirtualIp>,
+        /// Creator's authenticated member identity (hex, ticket 24).
+        ///
+        /// Carried so the target can verify who is creating, independently of
+        /// the introducer's word. Absent on old messages (empty string) keeps
+        /// the wire backward-compatible.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        creator_id: String,
+        /// Target's authenticated member identity (hex, ticket 24).
+        ///
+        /// The target uses this to verify the offer is addressed to its own
+        /// identity, so a coordinator cannot silently redirect an offer to a
+        /// different device. Absent on old messages defaults to empty.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        target_id: String,
     },
     /// The target's reply, forwarded back to the creator.
     PairAnswer {
@@ -396,6 +410,10 @@ pub struct ValidatedPairOffer {
     pub invite: String,
     /// Creator's address book from the envelope.
     pub roster: Vec<VirtualIp>,
+    /// Creator's authenticated member identity (empty on a legacy offer).
+    pub creator_id: String,
+    /// Target's authenticated member identity (empty on a legacy offer).
+    pub target_id: String,
 }
 
 /// Validate a `PairOffer` at the target (SPEC §9.6.3).
@@ -419,6 +437,8 @@ pub fn validate_pair_offer(
         session_id,
         invite,
         roster,
+        creator_id,
+        target_id,
     } = &message.body
     else {
         return Err(ControlError::InvalidMessage(
@@ -491,6 +511,8 @@ pub fn validate_pair_offer(
         session_id: session_id.clone(),
         invite: invite.clone(),
         roster: roster.clone(),
+        creator_id: creator_id.clone(),
+        target_id: target_id.clone(),
     })
 }
 
@@ -808,6 +830,8 @@ mod tests {
                 session_id: "s-1".to_string(),
                 invite,
                 roster,
+                creator_id: String::new(),
+                target_id: String::new(),
             },
         )
     }
@@ -1062,6 +1086,8 @@ mod tests {
                 session_id: "s-1".to_string(),
                 invite,
                 roster: roster.to_vec(),
+                creator_id: String::new(),
+                target_id: String::new(),
             },
         )
     }
@@ -1094,6 +1120,66 @@ mod tests {
             validate_pair_offer(&offer(), ip("10.77.0.1"), target),
             Err(ControlError::InvalidOffer(_))
         ));
+    }
+
+    #[test]
+    fn pair_offer_carries_identity_and_old_offers_still_decode() {
+        let creator = ip("10.77.0.1");
+        let target = ip("10.77.0.3");
+        let roster = vec![creator, ip("10.77.0.2"), target];
+        let invite = crate::pairing::encode_invite_v2("raw-invite", creator, target, &roster);
+        let identified = ControlMessage::new(
+            "m-offer-id",
+            creator,
+            target,
+            ControlBody::PairOffer {
+                session_id: "s-id".to_string(),
+                invite,
+                roster,
+                creator_id: "ab".repeat(32),
+                target_id: "cd".repeat(32),
+            },
+        );
+        let decoded = decode_frame(&encode_frame(&identified).expect("encode")).expect("decode");
+        let ControlBody::PairOffer {
+            creator_id,
+            target_id,
+            ..
+        } = decoded.body
+        else {
+            panic!("expected a pair offer");
+        };
+        assert_eq!(creator_id, "ab".repeat(32));
+        assert_eq!(target_id, "cd".repeat(32));
+        // Validation surfaces the identity for the caller to verify.
+        let validated =
+            validate_pair_offer(&identified, ip("10.77.0.2"), target).expect("valid offer");
+        assert_eq!(validated.creator_id, "ab".repeat(32));
+        assert_eq!(validated.target_id, "cd".repeat(32));
+
+        // An old offer without the identity fields still decodes as empty, so
+        // an older peer's message is not a malformed frame (ticket 24).
+        let old_json = r#"{
+            "version": 1,
+            "msg_id": "m-offer-old",
+            "from": "10.77.0.1",
+            "to": "10.77.0.3",
+            "kind": "pair_offer",
+            "session_id": "s-old",
+            "invite": "raw-invite",
+            "roster": ["10.77.0.1", "10.77.0.2", "10.77.0.3"]
+        }"#;
+        let old: ControlMessage = serde_json::from_str(old_json).expect("an old offer decodes");
+        let ControlBody::PairOffer {
+            creator_id,
+            target_id,
+            ..
+        } = old.body
+        else {
+            panic!("expected a pair offer");
+        };
+        assert!(creator_id.is_empty(), "absent identity defaults to empty");
+        assert!(target_id.is_empty(), "absent identity defaults to empty");
     }
 
     #[test]
@@ -1142,6 +1228,8 @@ mod tests {
                 session_id: "s-1".to_string(),
                 invite: wrong,
                 roster: roster.clone(),
+                creator_id: String::new(),
+                target_id: String::new(),
             },
         );
         assert!(matches!(

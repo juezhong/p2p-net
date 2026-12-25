@@ -3,6 +3,7 @@
 
 pub mod actor;
 pub mod address;
+pub mod assisted;
 pub mod config;
 pub mod config_init;
 /// Unix-only configuration path resolution (`XDG`/`sudo` caller). Windows
