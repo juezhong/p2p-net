@@ -16,6 +16,7 @@ use net_core::reservation::{Reservation, ReservationBook, ReserveMode};
 
 use crate::data_dir::{validate_data_dir, DataDirError, DataDirFs};
 use crate::engine::{EngineView, LaunchContext};
+use crate::network_identity::{NetworkIdentityService, NetworkSummary};
 use crate::pairing::ReservationRow;
 use crate::settings::GuiSettings;
 
@@ -91,6 +92,13 @@ pub struct AppSnapshot {
     /// A corrupt/unreadable `reservations.toml`; fail closed, never treat it as
     /// an empty book (SPEC §18.6.4).
     pub reservations_error: Option<UiError>,
+    /// Version-2 network identities enumerated from `networks/` (ticket 14,
+    /// SPEC §18.14.1). Always present; empty while the data directory is not
+    /// ready.
+    pub networks: Vec<NetworkSummary>,
+    /// A corrupt or newer-version `networks/` record; fail closed, never treat
+    /// it as "no networks".
+    pub networks_error: Option<UiError>,
 }
 
 /// Result of validating a candidate data directory without persisting it.
@@ -255,6 +263,8 @@ impl AppService {
                 engine: EngineView::stopped(),
                 offline_reservations: Vec::new(),
                 reservations_error: None,
+                networks: Vec::new(),
+                networks_error: None,
             },
             DataDirStatus::Ready(dir) => {
                 let config_path = dir.join(CONFIG_FILE);
@@ -274,6 +284,7 @@ impl AppService {
                     (PHASE_UNCONFIGURED, None, None)
                 };
                 let (offline_reservations, reservations_error) = local_reservation_rows(&dir);
+                let (networks, networks_error) = local_network_identities(&dir);
                 AppSnapshot {
                     personal_note: local.personal_note,
                     phase,
@@ -288,6 +299,8 @@ impl AppService {
                     engine: EngineView::stopped(),
                     offline_reservations,
                     reservations_error,
+                    networks,
+                    networks_error,
                 }
             }
         }
@@ -461,6 +474,32 @@ impl AppService {
         let display_name = normalize_display_name(name)?;
         self.write_display_name(&display_name)?;
         Ok(self.snapshot())
+    }
+
+    /// Create a version-2 network identity with default editable names
+    /// (ticket 14). Independent of the legacy `config.toml` flow and of the
+    /// engine lifecycle.
+    pub fn create_network_identity(&self) -> Result<NetworkSummary, UiError> {
+        let service = NetworkIdentityService::new(&self.confirmed_data_dir()?);
+        service.create()
+    }
+
+    /// Rename a version-2 network identity's network name and creator device
+    /// name; the network id is never changed.
+    pub fn rename_network_identity(
+        &self,
+        id: &str,
+        name: &str,
+        device: &str,
+    ) -> Result<NetworkSummary, UiError> {
+        let service = NetworkIdentityService::new(&self.confirmed_data_dir()?);
+        service.rename(id, name, device)
+    }
+
+    /// Enumerate every version-2 network identity.
+    pub fn list_network_identities(&self) -> Result<Vec<NetworkSummary>, UiError> {
+        let service = NetworkIdentityService::new(&self.confirmed_data_dir()?);
+        service.list()
     }
 
     /// Delete `config.toml`, keeping `reservations.toml`.
@@ -809,6 +848,18 @@ fn summarize(config: &NetworkConfig, local: &net_core::config::LocalSettings) ->
                 label: peer.label.clone(),
             })
             .collect(),
+    }
+}
+
+/// Version-2 network identities for an engine-independent console, loaded from
+/// `networks/` (ticket 14, SPEC §18.14.1).
+///
+/// A missing directory is an empty list; a corrupt or newer-version record is
+/// reported and yields no rows so the UI can fail closed.
+fn local_network_identities(dir: &Path) -> (Vec<NetworkSummary>, Option<UiError>) {
+    match NetworkIdentityService::new(dir).list() {
+        Ok(networks) => (networks, None),
+        Err(error) => (Vec::new(), Some(error)),
     }
 }
 
@@ -1859,5 +1910,61 @@ mod tests {
                 .count(),
             net_core::sys::MAX_DISPLAY_NAME_CHARS
         );
+    }
+
+    #[test]
+    fn network_identity_snapshot_lists_creators_and_names() {
+        let fixture = fixture("identity-snapshot");
+        fixture.confirm();
+        let created = fixture
+            .service
+            .create_network_identity()
+            .expect("create identity");
+        assert!(!created.id.is_empty());
+        assert!(!created.creator_id.is_empty());
+        assert!(!created.name.is_empty());
+        assert!(!created.creator_device.is_empty());
+
+        let snapshot = fixture.service.snapshot();
+        assert_eq!(snapshot.networks.len(), 1);
+        assert_eq!(snapshot.networks[0].id, created.id);
+        assert_eq!(snapshot.networks[0].creator_id, created.creator_id);
+        assert_eq!(snapshot.networks[0].name, created.name);
+        assert!(snapshot.networks_error.is_none());
+    }
+
+    #[test]
+    fn network_identity_rename_updates_snapshot_without_changing_id() {
+        let fixture = fixture("identity-rename");
+        fixture.confirm();
+        let created = fixture
+            .service
+            .create_network_identity()
+            .expect("create identity");
+        let renamed = fixture
+            .service
+            .rename_network_identity(&created.id, "新网络", "台式机")
+            .expect("rename identity");
+        assert_eq!(renamed.id, created.id);
+        assert_eq!(renamed.creator_id, created.creator_id);
+        assert_eq!(renamed.name, "新网络");
+        assert_eq!(renamed.creator_device, "台式机");
+        assert_eq!(fixture.service.snapshot().networks[0].name, "新网络");
+    }
+
+    #[test]
+    fn network_identity_requires_a_confirmed_data_directory() {
+        let fixture = fixture("identity-no-dir");
+        let error = fixture
+            .service
+            .create_network_identity()
+            .expect_err("no data dir");
+        assert_eq!(error.code, "data_dir.required");
+        assert!(fixture
+            .service
+            .list_network_identities()
+            .expect_err("no data dir")
+            .code
+            .starts_with("data_dir."));
     }
 }
