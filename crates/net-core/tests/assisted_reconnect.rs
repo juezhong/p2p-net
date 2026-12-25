@@ -36,6 +36,7 @@ fn public(id: MemberId, address: &str) -> PublicMember {
     PublicMember {
         id: id.hex(),
         address: ip(address),
+        inviter: None,
     }
 }
 
