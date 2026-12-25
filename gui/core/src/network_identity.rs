@@ -48,10 +48,7 @@ impl NetworkIdentityService {
 
     /// Create a new network identity with default editable names.
     pub fn create(&self) -> Result<NetworkSummary, UiError> {
-        self.store
-            .create()
-            .map(summarize)
-            .map_err(create_error)
+        self.store.create().map(summarize).map_err(create_error)
     }
 
     /// Rename a network's display name and creator device name.
