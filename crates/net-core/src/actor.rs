@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 use crate::config::{load_config, NetworkConfig, PeerConfig, VirtualIp};
 use crate::config_init::derive_self_ip;
 use crate::config_store::{write_peers_atomic, Owner};
+use crate::connection_intent::{ConnectionIntent, MemberIntentState};
 #[cfg(all(unix, feature = "control-socket"))]
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
 use crate::credential::{JoinNonce, JoinReceipt};
@@ -249,6 +250,14 @@ pub struct PeerStatus {
     /// absent so old snapshots stay byte-for-byte stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<NetError>,
+    /// The local connection intent applied to this member (ticket 23).
+    ///
+    /// `Disconnected` stops game data but keeps control; `Detached` also
+    /// closes direct control; `Banned` persistently refuses the connection.
+    /// Omitted from JSON when absent so old snapshots stay byte-for-byte
+    /// stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<ConnectionIntent>,
 }
 
 fn is_manual_origin(origin: &PairingOrigin) -> bool {
@@ -628,6 +637,8 @@ impl ActorHandle {
             unpersisted: BTreeSet::new(),
             introduced_by: HashMap::new(),
             peer_failures: HashMap::new(),
+            intents: HashMap::new(),
+            banned: BTreeSet::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
             intro_stats: IntroductionStatus::default(),
@@ -1149,6 +1160,13 @@ struct Actor {
     /// peer stopped retrying (for example `ReconnectExhausted`). Cleared by a
     /// new pairing, a new `Connected` generation, or a local disconnect.
     peer_failures: HashMap<VirtualIp, NetError>,
+    /// Runtime connection intent per peer (ticket 23): 断开/彻底断开 are
+    /// per-run and keyed by address, matching the actor's session model.
+    intents: HashMap<VirtualIp, MemberIntentState>,
+    /// In-memory ban list (禁止连接). The actor has no member identity at
+    /// runtime, so this is address-keyed; the persistent, `MemberId`-keyed
+    /// ban survives in [`crate::connection_intent::IntentStore`].
+    banned: BTreeSet<VirtualIp>,
     /// In-flight introduced pairing per peer (creator or target side).
     introductions: HashMap<VirtualIp, IntroSession>,
     /// Bounded `(from, msg_id)` replay filter.
@@ -1275,6 +1293,10 @@ impl Actor {
             Command::RenamePeer { peer, label } => self.handle_rename_peer(peer, label, reply),
             Command::Disconnect { peer } => self.handle_disconnect(peer, reply).await,
             Command::DisconnectAll => self.handle_disconnect_all(reply).await,
+            Command::SetConnectionIntent { peer, intent } => {
+                self.handle_set_intent(peer, intent, reply).await
+            }
+            Command::ClearConnectionIntent { peer } => self.handle_clear_intent(peer, reply).await,
             Command::Reserve => self.handle_reserve(ReserveMode::Bare, reply).await,
             Command::ReserveNew => self.handle_reserve(ReserveMode::New, reply).await,
             Command::ReserveAt { peer } => self.handle_reserve(ReserveMode::At(peer), reply).await,
@@ -3120,6 +3142,159 @@ impl Actor {
         self.sessions.records.insert(peer, record);
     }
 
+    /// Whether a member is a known connection target: a configured peer or an
+    /// address with a live session. Identity is not required for the per-run
+    /// intents (断开/彻底断开); the persistent ban stays `MemberId`-keyed.
+    fn is_known_connection_target(&self, peer: VirtualIp) -> bool {
+        self.config
+            .peers
+            .iter()
+            .any(|entry| entry.virtual_ip == peer)
+            || self
+                .sessions
+                .records
+                .get(&peer)
+                .is_some_and(|record| record.state != SessionState::Idle)
+    }
+
+    /// The effective local intent shown by `status` for a peer.
+    fn effective_intent(&self, peer: VirtualIp) -> Option<ConnectionIntent> {
+        if self.banned.contains(&peer) {
+            return Some(ConnectionIntent::Banned);
+        }
+        match self.intents.get(&peer) {
+            Some(state) if state.detached => Some(ConnectionIntent::Detached),
+            Some(state) if state.paused => Some(ConnectionIntent::Disconnected),
+            _ => None,
+        }
+    }
+
+    /// Whether an automatic (non-consensual) connection may start for `peer`.
+    ///
+    /// Automatic introduction can neither lift a pause/detach nor bypass a ban
+    /// (decisions Q49/Q71, ticket 23).
+    fn intent_automatic_connect_allowed(&self, peer: VirtualIp) -> bool {
+        !self.banned.contains(&peer)
+            && !self
+                .intents
+                .get(&peer)
+                .is_some_and(|state| state.paused || state.detached)
+    }
+
+    /// Whether a 断开 intent keeps the control channel alive when the data
+    /// link closes (ticket 23). Only a plain disconnect (`paused && !detached`)
+    /// does; a detach/ban or an ordinary close drops the control channel.
+    fn intent_keeps_control(&self, peer: VirtualIp) -> bool {
+        !self.banned.contains(&peer)
+            && self
+                .intents
+                .get(&peer)
+                .is_some_and(|state| state.paused && !state.detached)
+    }
+
+    /// Set a connection intent for a known member (ticket 23).
+    ///
+    /// `Disconnected` removes the data-plane link (game data stops both ways)
+    /// but keeps the authenticated control channel; `Detached` also drops the
+    /// control channel; `Banned` drops both and records a local ban that blocks
+    /// every further connection attempt until [`Self::handle_clear_intent`].
+    async fn handle_set_intent(
+        &mut self,
+        peer: VirtualIp,
+        intent: ConnectionIntent,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
+        if !self.is_known_connection_target(peer) {
+            return fail_command(
+                &self.events,
+                ConfigError::NotConfiguredPeer(peer.get()).into(),
+                reply,
+            );
+        }
+        // An in-flight pairing must not complete after the intent is set: it
+        // would otherwise re-add the data link (or control) and bypass the
+        // user's decision. `cancel_active_pairing` is a no-op for a peer that
+        // is already Connected, which the branches below handle directly.
+        self.cancel_active_pairing(peer);
+        match intent {
+            ConnectionIntent::Disconnected => {
+                // Stop game data only; the control channel survives for
+                // public-change sync.
+                if let Some(plane) = self.data_plane.as_ref() {
+                    plane.remove_peer(peer);
+                }
+                let state = self.intents.entry(peer).or_default();
+                state.paused = true;
+                info!(
+                    peer = %peer,
+                    intent = "disconnected",
+                    event = "connection_intent",
+                    category = "session",
+                    "peer data paused; control kept"
+                );
+            }
+            ConnectionIntent::Detached => {
+                if let Some(plane) = self.data_plane.as_ref() {
+                    plane.remove_peer(peer);
+                }
+                self.controls.remove(&peer);
+                let state = self.intents.entry(peer).or_default();
+                state.paused = true;
+                state.detached = true;
+                info!(
+                    peer = %peer,
+                    intent = "detached",
+                    event = "connection_intent",
+                    category = "session",
+                    "peer data and direct control paused"
+                );
+            }
+            ConnectionIntent::Banned => {
+                if let Some(plane) = self.data_plane.as_ref() {
+                    plane.remove_peer(peer);
+                }
+                self.controls.remove(&peer);
+                self.introductions.remove(&peer);
+                self.banned.insert(peer);
+                info!(
+                    peer = %peer,
+                    intent = "banned",
+                    event = "connection_intent",
+                    category = "session",
+                    "peer connection banned"
+                );
+            }
+        }
+        let _ = reply.send(CommandOutcome::default());
+    }
+
+    /// Explicitly lift a local connection intent (ticket 23): consent to resume
+    /// after a disconnect/detach and remove a ban.
+    async fn handle_clear_intent(
+        &mut self,
+        peer: VirtualIp,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
+        // An unknown target is an error; a known peer with nothing set is a
+        // no-op success (mirrors `CancelPairing` on an idle peer).
+        if !self.is_known_connection_target(peer) {
+            return fail_command(
+                &self.events,
+                ConfigError::NotConfiguredPeer(peer.get()).into(),
+                reply,
+            );
+        }
+        self.banned.remove(&peer);
+        self.intents.remove(&peer);
+        info!(
+            peer = %peer,
+            event = "connection_intent_cleared",
+            category = "session",
+            "connection intent cleared"
+        );
+        let _ = reply.send(CommandOutcome::default());
+    }
+
     async fn handle_feedback(&mut self, feedback: Feedback) {
         match feedback {
             Feedback::PairingCreated {
@@ -4270,6 +4445,11 @@ impl Actor {
             .map(|peer| peer.virtual_ip)
             .collect();
         for target in targets {
+            // A local connection intent (断开/彻底断开/禁止) must stop
+            // automatic introduction (Q49/Q71, ticket 23).
+            if !self.intent_automatic_connect_allowed(target) {
+                continue;
+            }
             if !is_deterministic_creator(self_ip, target) {
                 continue;
             }
@@ -4580,7 +4760,11 @@ impl Actor {
             self.peer_failures.remove(&peer);
         }
         if state == SessionState::Closed {
-            self.controls.remove(&peer);
+            // 断开 (ticket 23) keeps the control channel for public-change
+            // sync; only a detach, a ban or a normal close drops it.
+            if !self.intent_keeps_control(peer) {
+                self.controls.remove(&peer);
+            }
             self.peer_failures.remove(&peer);
             if let Some(plane) = self.data_plane.as_ref() {
                 plane.remove_peer(peer);
@@ -4650,6 +4834,7 @@ impl Actor {
                         .get(&peer)
                         .and_then(|record| record.remote_left),
                     last_failure: self.peer_failures.get(&peer).cloned(),
+                    intent: self.effective_intent(peer),
                 }
             })
             .collect();
@@ -8547,6 +8732,173 @@ level = "debug"
         }
     }
 
+    // ---- Connection intent (ticket 23) -----------------------------------
+
+    #[tokio::test]
+    async fn disconnected_intent_stops_data_but_keeps_control() {
+        let net = Arc::new(MockNet::default());
+        let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.2"]));
+        let b = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+        manual_pair(&a, &b).await;
+        let before = status_of(&a).await;
+        let before_peer = before.peers.iter().find(|p| p.peer == b.ip).unwrap();
+        assert!(before_peer.control_available);
+        assert!(before_peer.generation.is_some(), "a data link exists");
+
+        let outcome = a
+            .handle
+            .execute(Command::SetConnectionIntent {
+                peer: b.ip,
+                intent: ConnectionIntent::Disconnected,
+            })
+            .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        let after = status_of(&a).await;
+        let peer = after.peers.iter().find(|p| p.peer == b.ip).unwrap();
+        assert_eq!(peer.intent, Some(ConnectionIntent::Disconnected));
+        assert!(peer.control_available, "断开 keeps the control channel");
+        assert!(peer.generation.is_none(), "断开 stops the data link");
+
+        a.handle.shutdown().await;
+        b.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn detached_intent_stops_data_and_direct_control() {
+        let net = Arc::new(MockNet::default());
+        let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.2"]));
+        let b = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+        manual_pair(&a, &b).await;
+
+        let outcome = a
+            .handle
+            .execute(Command::SetConnectionIntent {
+                peer: b.ip,
+                intent: ConnectionIntent::Detached,
+            })
+            .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        let after = status_of(&a).await;
+        let peer = after.peers.iter().find(|p| p.peer == b.ip).unwrap();
+        assert_eq!(peer.intent, Some(ConnectionIntent::Detached));
+        assert!(!peer.control_available, "彻底断开 closes direct control");
+        assert!(peer.generation.is_none(), "彻底断开 stops the data link");
+
+        a.handle.shutdown().await;
+        b.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cleared_intent_restores_the_status_and_a_ban_requires_clear() {
+        let net = Arc::new(MockNet::default());
+        let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.2"]));
+        let b = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+        manual_pair(&a, &b).await;
+
+        let ban = a
+            .handle
+            .execute(Command::SetConnectionIntent {
+                peer: b.ip,
+                intent: ConnectionIntent::Banned,
+            })
+            .await;
+        assert!(ban.error.is_none(), "{:?}", ban.error);
+        let banned = status_of(&a).await;
+        let peer = banned.peers.iter().find(|p| p.peer == b.ip).unwrap();
+        assert_eq!(peer.intent, Some(ConnectionIntent::Banned));
+        assert!(!peer.control_available);
+
+        let clear = a
+            .handle
+            .execute(Command::ClearConnectionIntent { peer: b.ip })
+            .await;
+        assert!(clear.error.is_none(), "{:?}", clear.error);
+        let cleared = status_of(&a).await;
+        let peer = cleared.peers.iter().find(|p| p.peer == b.ip).unwrap();
+        assert_eq!(peer.intent, None, "clearing lifts the ban");
+
+        a.handle.shutdown().await;
+        b.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn banned_target_is_skipped_by_evaluate_introductions() {
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        let introducer = ip("10.77.0.2");
+        let target = ip("10.77.0.3");
+        // A has an authenticated control channel to .2 and a roster for .3
+        // naming .2 as the relay, so an introduction is otherwise possible.
+        let control = MockControlTransport::new(
+            Arc::new(MockNet::default()),
+            actor.config.virtual_ip,
+            introducer,
+        );
+        actor.controls.insert(introducer, control);
+        actor.rosters.insert(target, vec![introducer]);
+
+        let banned = run_bare(
+            &mut actor,
+            Command::SetConnectionIntent {
+                peer: target,
+                intent: ConnectionIntent::Banned,
+            },
+        )
+        .await;
+        assert!(banned.error.is_none(), "{:?}", banned.error);
+
+        actor.evaluate_introductions().await;
+        assert!(
+            actor.introductions.is_empty(),
+            "a ban must block introduction"
+        );
+        assert_eq!(actor.intro_stats.started, 0);
+
+        // The explicit local lift makes the same evaluation start.
+        let cleared = run_bare(&mut actor, Command::ClearConnectionIntent { peer: target }).await;
+        assert!(cleared.error.is_none(), "{:?}", cleared.error);
+        actor.evaluate_introductions().await;
+        assert!(
+            actor.introductions.contains_key(&target),
+            "lifting the ban allows introduction"
+        );
+        assert_eq!(actor.intro_stats.started, 1);
+    }
+
+    #[tokio::test]
+    async fn disconnected_and_detached_targets_are_not_auto_introduced() {
+        for intent in [ConnectionIntent::Disconnected, ConnectionIntent::Detached] {
+            let (mut actor, _events) =
+                bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+            let introducer = ip("10.77.0.2");
+            let target = ip("10.77.0.3");
+            let control = MockControlTransport::new(
+                Arc::new(MockNet::default()),
+                actor.config.virtual_ip,
+                introducer,
+            );
+            actor.controls.insert(introducer, control);
+            actor.rosters.insert(target, vec![introducer]);
+
+            let set = run_bare(
+                &mut actor,
+                Command::SetConnectionIntent {
+                    peer: target,
+                    intent,
+                },
+            )
+            .await;
+            assert!(set.error.is_none(), "{:?}", set.error);
+            actor.evaluate_introductions().await;
+            assert!(
+                actor.introductions.is_empty(),
+                "{intent:?} must block automatic introduction"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn target_rejects_a_pair_offer_that_contradicts_its_address_book() {
         let net = Arc::new(MockNet::default());
@@ -8640,6 +8992,8 @@ level = "debug"
             unpersisted: BTreeSet::new(),
             introduced_by: HashMap::new(),
             peer_failures: HashMap::new(),
+            intents: HashMap::new(),
+            banned: BTreeSet::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
             intro_stats: IntroductionStatus::default(),
