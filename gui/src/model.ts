@@ -137,6 +137,14 @@ export interface PeerSummary {
   label: string | null;
 }
 
+/** Version-2 network identity (ticket 14): stable ids plus editable names. */
+export interface NetworkIdentitySummary {
+  id: string;
+  name: string;
+  creator_id: string;
+  creator_device: string;
+}
+
 export interface JoinPreview {
   inviter: string;
   assigned: string;
@@ -158,6 +166,9 @@ export interface AppSnapshot {
   offline_reservations: ReservationRow[];
   /** Corrupt/unreadable reservations.toml; fail closed. */
   reservations_error: UiError | null;
+  /** Version-2 network identities; fail closed via `networks_error`. */
+  networks?: NetworkIdentitySummary[];
+  networks_error?: UiError | null;
 }
 
 export interface Diagnostics {
@@ -394,6 +405,11 @@ export function hydrate(snapshot: AppSnapshot): Model {
     dataDirError: snapshot.data_dir_error,
     localDisplayName: snapshot.local_display_name ?? "",
   };
+}
+
+/** Version-2 network identities from a snapshot; empty when absent or unready. */
+export function networkIdentities(snapshot: AppSnapshot | null): NetworkIdentitySummary[] {
+  return snapshot?.networks ?? [];
 }
 
 export function screenForSnapshot(snapshot: AppSnapshot): Screen {
@@ -1454,6 +1470,25 @@ export function networkNameIssue(value: string): string | null {
 export function displayNameIssue(value: string): string | null {
   if (CONTROL_CHARS.test(value)) {
     return "显示名不能包含控制字符";
+  }
+  return null;
+}
+
+/**
+ * Required creator-device name for a version-2 network identity (ticket 14).
+ * Unlike the optional local display name, an identity record always carries a
+ * non-empty device name, so empty input is rejected.
+ */
+export function networkIdentityDeviceIssue(value: string): string | null {
+  const text = value.trim();
+  if (text === "") {
+    return "设备名不能为空";
+  }
+  if ([...text].length > MAX_NETWORK_NAME_CHARS) {
+    return "设备名最多 64 个字符";
+  }
+  if (CONTROL_CHARS.test(text)) {
+    return "设备名不能包含控制字符";
   }
   return null;
 }
