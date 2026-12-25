@@ -529,6 +529,7 @@ mod tests {
                 display_name: None,
                 remote_left: None,
                 last_failure: None,
+                intent: None,
             }],
             unpersisted_peers: Vec::new(),
             config_path: None,

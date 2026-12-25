@@ -500,6 +500,7 @@ impl EngineHandle {
                 display_name: peer.label.clone(),
                 remote_left: None,
                 last_failure: None,
+                intent: None,
             })
             .collect();
         EngineSnapshot {
