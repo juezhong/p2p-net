@@ -12,6 +12,7 @@ pub mod gui_log;
 pub mod ipc_client;
 pub mod network_identity;
 pub mod pairing;
+pub mod permission_policy;
 pub mod platform;
 pub mod settings;
 

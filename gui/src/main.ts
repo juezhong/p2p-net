@@ -975,6 +975,7 @@ function diagnosticsOverlay(): string {
         : `<p class="hint">暂无引擎日志。</p>`}
       <div class="actions">
         <button class="btn secondary" data-action="export-diagnostics">导出诊断包…</button>
+        <button class="btn secondary" data-action="reset-clipboard-permission">重新申请粘贴权限</button>
         <div class="action" data-action-wrap="open-clear-reservations">
           <button class="btn danger" data-action="open-clear-reservations" ${
             clearEnabled ? "" : "disabled"
@@ -1519,6 +1520,17 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "open-clear-reservations":
       model = setClearReservationsConfirm(model, true);
       render();
+      break;
+    case "reset-clipboard-permission":
+      await withBusy(async () => {
+        const outcome = await api.resetClipboardPermission();
+        if (outcome === "Reset") {
+          successNotice("已重置粘贴权限；下次粘贴即可恢复，无需卸载重装。");
+        } else {
+          model = setNotice(model, "当前平台没有 WebView 级粘贴权限记录，无需重置。");
+          render();
+        }
+      });
       break;
     case "clear-reservations-cancel":
       model = setClearReservationsConfirm(model, false);

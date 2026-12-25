@@ -347,6 +347,16 @@ pub async fn clear_reservations(state: State<'_, AppState>) -> Result<AppSnapsho
     run_blocking(move || service.clear_reservations()).await?
 }
 
+/// Reset a persisted WebView clipboard-read denial so pasting can recover
+/// without a reinstall (ticket 040). On Windows this clears the WebView2
+/// profile permission data; elsewhere it reports `unsupported`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reset_clipboard_permission(
+    app: AppHandle,
+) -> Result<p2p_net_gui_core::permission_policy::ClipboardResetOutcome, UiError> {
+    run_blocking(move || crate::clipboard_permission::reset_clipboard_permission(&app)).await?
+}
+
 /// Start the engine: pre-UAC preflight → UAC → hello → running.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn start_network(
