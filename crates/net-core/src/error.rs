@@ -85,6 +85,11 @@ pub enum ConfigError {
     /// A local rename named an address that is not a configured peer.
     #[error("peer {0} is not configured; only configured peers can be renamed")]
     NotConfiguredPeer(Ipv4Addr),
+    /// A membership-policy action was refused: the actor is not the network
+    /// creator, a removed/left identity tried to re-claim its place, or the
+    /// creator tried to leave the network ownerless (ticket 22).
+    #[error("membership refused: {0}")]
+    Membership(String),
 }
 
 /// Errors from the config-stage join credential/receipt (ticket 030).
@@ -314,6 +319,7 @@ fn config_ui(error: &ConfigError) -> (&'static str, &'static str, &'static str) 
         ConfigError::Parse(_) | ConfigError::UnknownField(_) => {
             ("config.invalid", "config", "配置文件语法无效")
         }
+        ConfigError::Membership(_) => ("config.membership", "config", "成员权限操作被拒绝"),
         ConfigError::NetworkOrBroadcast(_)
         | ConfigError::PeerNotInSubnet(_)
         | ConfigError::PeerIsSelf(_)

@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use crate::config::VirtualIp;
 use crate::credential::JoinNonce;
 pub use crate::domain::GoingAwayReason;
-use crate::member_identity::PublicMember;
+use crate::member_identity::{PublicMember, RemovalRecord};
 use crate::pairing::{decode_envelope, PairingEnvelope};
 use crate::reservation::{
     validate_addresses, validate_host_address, validate_roster, Reservation, ReservationState,
@@ -66,6 +66,16 @@ pub enum ControlBody {
         /// stable when there is nothing to advertise.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         directory: Vec<PublicMember>,
+        /// Membership policy (ticket 22): the network creator, the invite
+        /// permission and removal/leave records. Absent on old messages
+        /// defaults to the open policy; `skip_serializing_if` keeps old JSON
+        /// stable when nothing is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        creator: Option<String>,
+        #[serde(default = "crate::member_identity::default_invite_open")]
+        invite_open: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removals: Vec<RemovalRecord>,
     },
     /// A creator's invitation for `to`, normally forwarded by an introducer.
     PairOffer {
@@ -621,6 +631,7 @@ pub trait ControlTransport: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::member_identity::RemovalKind;
 
     fn ip(addr: &str) -> VirtualIp {
         addr.parse().expect("valid test virtual ip")
@@ -636,6 +647,9 @@ mod tests {
                 epoch: 7,
                 names: BTreeMap::new(),
                 directory: Vec::new(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
             },
         )
     }
@@ -659,6 +673,9 @@ mod tests {
                 epoch,
                 names,
                 directory,
+                creator,
+                invite_open,
+                removals,
             } => {
                 assert_eq!(members, vec![ip("10.77.0.1"), ip("10.77.0.2")]);
                 assert_eq!(epoch, 7);
@@ -667,6 +684,9 @@ mod tests {
                     directory.is_empty(),
                     "absent directory defaults to empty (old message)"
                 );
+                assert!(creator.is_none(), "absent creator defaults to none");
+                assert!(invite_open, "absent invite_open defaults to open");
+                assert!(removals.is_empty(), "absent removals defaults to empty");
             }
             other => panic!("expected a roster, got {other:?}"),
         }
@@ -685,6 +705,9 @@ mod tests {
                 epoch: 3,
                 names: names.clone(),
                 directory: Vec::new(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
             },
         );
 
@@ -713,6 +736,9 @@ mod tests {
                 epoch: 9,
                 names: BTreeMap::new(),
                 directory: directory.clone(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
             },
         );
 
@@ -728,6 +754,43 @@ mod tests {
         assert!(
             entry.get("note").is_none(),
             "a directory entry must not carry a note: {json}"
+        );
+    }
+
+    #[test]
+    fn roster_membership_policy_roundtrips_without_a_secret() {
+        let creator = "cd".repeat(32);
+        let message = ControlMessage::new(
+            "m-roster-policy",
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            ControlBody::Roster {
+                members: vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                epoch: 11,
+                names: BTreeMap::new(),
+                directory: Vec::new(),
+                creator: Some(creator.clone()),
+                invite_open: false,
+                removals: vec![RemovalRecord {
+                    id: "ef".repeat(32),
+                    kind: RemovalKind::Removed,
+                }],
+            },
+        );
+
+        assert_eq!(
+            decode_frame(&encode_frame(&message).expect("encode")).expect("decode"),
+            message
+        );
+
+        let json: serde_json::Value = serde_json::to_value(&message).expect("json");
+        assert_eq!(json["creator"], creator);
+        assert_eq!(json["invite_open"], false);
+        assert_eq!(json["removals"][0]["id"], "ef".repeat(32));
+        assert_eq!(json["removals"][0]["kind"], "removed");
+        assert!(
+            json.get("note").is_none(),
+            "the policy must not carry a note or secret: {json}"
         );
     }
 
