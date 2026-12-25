@@ -39,6 +39,18 @@ CI 任务 `windows-nsis` 做 bundle、布局、静默安装/卸载与 SHA256 smo
 v0.2 **未签名**：发布说明写明 SmartScreen 会显示“未知发布者”，并提供
 `SHA256SUMS` 校验命令；不把未签名产物描述为受信任发布者。
 
+<a id="win-rc1"></a>
+
+### 1.2 Windows 第一阶段 RC1（预发布）
+
+[windows-v0.2.1-rc.1](https://github.com/juezhong/p2p-net/releases/tag/windows-v0.2.1-rc.1) 仅供 Windows 10/11 x64 测试。来自 `c5e1e11` 的 [NSIS 产物 17758763722](https://github.com/juezhong/p2p-net/actions/runs/51565919290/artifacts/17758763722)，只重命名 EXE，安装器内部仍为 `0.2.0`。未签名，SmartScreen 可能提示未知发布者。两端安装前均应核对 Release 的 `SHA256SUMS`。
+
+```powershell
+Get-FileHash .\p2p-net-v0.2.1-rc.1-windows-x64-setup.exe -Algorithm SHA256
+```
+
+EXE SHA-256：`d317f9e4529730de917f51f54c5ad74391c061374cbf2295c0a9f91603713388`。不要与 §1.1 的正式版或 CI ZIP 的摘要混用。
+
 ## 2. 命名格式
 
 ```

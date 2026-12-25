@@ -1,8 +1,16 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 Linux CLI 已发布；v0.2 Windows GUI 已实现并随 `v0.2.0` 发布（Windows 10/11 x64 安装包 + Linux v0.1.0 资产同一 Release）。维护者于 2026-12-07 确认 Windows 10/11 均可正常使用；此前各轮真机证据与限制记录保留在下方，供追溯。Android v0.3 计划中。更新时间：**2026-12-24**。
+> 本文件是版本状态的权威记录：v0.1 Linux CLI 已发布；v0.2 Windows GUI 已实现并随 `v0.2.0` 发布（Windows 10/11 x64 安装包 + Linux v0.1.0 资产同一 Release）。维护者于 2026-12-07 确认 Windows 10/11 均可正常使用；此前各轮真机证据与限制记录保留在下方，供追溯。Android 进度不在本分支跟踪。更新时间：**2026-12-25**。
 
-## 2026-12-24：Windows 虚拟局域网集成【部分实现，未发布】
+## 2026-12-25：Windows 第一阶段 RC1【已预发布，待真机验收】
+
+2026-12-24 从 `feat/windows-ux-integration` 的 `c5e1e11fbe337c6e7af6aed6d6b557b590eec01e` 发布 [windows-v0.2.1-rc.1](https://github.com/juezhong/p2p-net/releases/tag/windows-v0.2.1-rc.1)。未合入 main，未替换正式版。安装器内部仍显示 `0.2.0`，以 [安装包校验值](ARTIFACTS.md#win-rc1) 区分。
+
+- [GitHub Actions 51565919290](https://github.com/juezhong/p2p-net/actions/runs/51565919290) 四项通过：工作区、Windows 引擎、GUI 和 NSIS 安装卸载。另有本地前端 134/134、GUI Core 116/116、正式前端配模拟引擎的 Chromium 15/15。双 SDK 回环验证了 GUI 自动确认后双方同时接受仍可连接，不等于穿越真实 NAT。
+- 相比下方初版：设备和邀请管理分开，回执仅在加入结果和本次会话设置中可复制。新预留在允许范围内从低到高选址。对方输入在上、本机输出在下；主动粘贴只预览，核对回执和接受邀请均一步完成。已连接行显示质量，缺样不判差。
+- 待 Windows 10/11 双机验证跨网通信、真实剪贴板与 UAC、断网取消和重连、停止后网卡及路由清理、重启后计数与批量撤销。长时运行和磁盘满仍未验证。第二阶段暂停；本版未提供按网络 ID 隔离网卡、跨重启恢复一次性文本或修改现有 IP。
+
+## 2026-12-24：Windows 虚拟局域网集成【RC1 前的历史基线】
 
 `feat/windows-ux-integration` 按 SPEC §18.13–18.14 分批集成。以下票号来自本地跟踪表，不代表整阶段验收。
 
