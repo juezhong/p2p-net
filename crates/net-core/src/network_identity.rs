@@ -57,7 +57,11 @@ fn display_name(raw: &str) -> Result<String, ConfigError> {
         .ok_or_else(|| ConfigError::Parse("invalid display name".into()))
 }
 
-fn valid_id(id: &str) -> bool {
+/// Network ids are 32 lowercase hex characters (128-bit, two hex per byte).
+///
+/// Shared with the member directory so both layers key off the same stable
+/// network id produced by [`NetworkStore`].
+pub(crate) fn valid_network_id(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()
@@ -99,7 +103,7 @@ impl NetworkStore {
 
     fn path(&self, id: &str) -> Result<PathBuf, ConfigError> {
         self.check_directory()?;
-        if !valid_id(id) {
+        if !valid_network_id(id) {
             return Err(ConfigError::Parse("invalid network id".into()));
         }
         Ok(self.dir.join(format!("{id}.json")))
@@ -115,7 +119,7 @@ impl NetworkStore {
                 .map_err(|_| ConfigError::Parse("invalid network identity".into()))?;
         if network.version != VERSION
             || network.id != id
-            || !valid_id(&network.creator_id)
+            || !valid_network_id(&network.creator_id)
             || display_name(&network.name)? != network.name
             || display_name(&network.creator_device)? != network.creator_device
         {
