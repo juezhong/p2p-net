@@ -375,3 +375,126 @@ fn membership_policy_is_scoped_to_the_network_id() {
     assert!(store.invite_open(second_net.id()).unwrap());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn unauthorized_remote_policy_records_do_not_take_effect() {
+    let dir = support::unique_dir("policy-remote-auth").unwrap();
+    let network = network_id();
+    let store = MemberStore::new(&dir);
+    let creator = fingerprint(0x11);
+    let member = fingerprint(0x12);
+    let other = fingerprint(0x13);
+    store
+        .register(&network, creator, ip("10.77.0.1"), None, None)
+        .unwrap();
+    store
+        .register(&network, member, ip("10.77.0.2"), None, Some(creator))
+        .unwrap();
+    let members = store
+        .list(&network)
+        .unwrap()
+        .iter()
+        .map(|m| m.to_public())
+        .collect::<Vec<_>>();
+
+    // A regular member cannot close invites, remove the creator, or bind
+    // itself as the creator over a network snapshot.
+    let forged = MembershipPolicy {
+        creator: Some(member.hex()),
+        invite_open: false,
+        removals: vec![net_core::member_identity::RemovalRecord {
+            id: creator.hex(),
+            kind: RemovalKind::Removed,
+        }],
+    };
+    let outcome = store
+        .merge_remote_policy(&network, Some(member), &members, &forged)
+        .unwrap();
+    assert!(!outcome.changed);
+    assert!(store.invite_open(&network).unwrap());
+    assert_eq!(
+        store.creator(&network).unwrap().as_deref(),
+        Some(creator.hex().as_str())
+    );
+    assert!(store
+        .list(&network)
+        .unwrap()
+        .iter()
+        .any(|m| m.id() == creator.hex()));
+
+    // A member may leave itself, but not remove someone else.
+    let self_leave = MembershipPolicy {
+        creator: None,
+        invite_open: true,
+        removals: vec![net_core::member_identity::RemovalRecord {
+            id: member.hex(),
+            kind: RemovalKind::Left,
+        }],
+    };
+    let outcome = store
+        .merge_remote_policy(&network, Some(member), &members, &self_leave)
+        .unwrap();
+    assert_eq!(outcome.removals_applied, 1);
+    assert!(store
+        .list(&network)
+        .unwrap()
+        .iter()
+        .all(|m| m.id() != member.hex()));
+    let still = store
+        .list(&network)
+        .unwrap()
+        .iter()
+        .map(|m| m.to_public())
+        .collect::<Vec<_>>();
+    let steal = MembershipPolicy {
+        creator: None,
+        invite_open: true,
+        removals: vec![net_core::member_identity::RemovalRecord {
+            id: other.hex(),
+            kind: RemovalKind::Removed,
+        }],
+    };
+    let outcome = store
+        .merge_remote_policy(&network, Some(member), &still, &steal)
+        .unwrap();
+    assert_eq!(outcome.removals_applied, 0);
+
+    // The creator's authenticated snapshot is accepted for invite_open.
+    let closed = MembershipPolicy {
+        creator: Some(creator.hex()),
+        invite_open: false,
+        removals: Vec::new(),
+    };
+    let outcome = store
+        .merge_remote_policy(&network, Some(creator), &still, &closed)
+        .unwrap();
+    assert!(outcome.changed);
+    assert!(!store.invite_open(&network).unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn directory_exposes_runtime_membership_operations() {
+    let dir = support::unique_dir("policy-dir-ops").unwrap();
+    let network = network_id();
+    let directory = net_core::member_identity::MemberDirectory::new(&dir, &network).unwrap();
+    let creator = fingerprint(0x21);
+    let member = fingerprint(0x22);
+    directory
+        .register(creator, ip("10.77.0.1"), None, None)
+        .unwrap();
+    directory
+        .register(member, ip("10.77.0.2"), Some("备注"), Some(creator))
+        .unwrap();
+    assert!(directory.can_invite(creator).unwrap());
+    assert!(directory.can_invite(member).unwrap());
+    assert!(directory.set_invite_open(member, false).is_err());
+    directory.set_invite_open(creator, false).unwrap();
+    assert!(!directory.can_invite(member).unwrap());
+    assert!(directory.can_invite(creator).unwrap());
+    directory.set_invite_open(creator, true).unwrap();
+    assert!(directory.remove_member(member, creator).is_err());
+    directory.remove_member(creator, member).unwrap();
+    assert!(directory.resolve(member).unwrap().is_none());
+    fs::remove_dir_all(dir).unwrap();
+}
