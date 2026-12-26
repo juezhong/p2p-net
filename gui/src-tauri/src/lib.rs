@@ -144,9 +144,8 @@ pub fn run() {
             // `visibilitychange`, so this only restores the OS-level focus.
             #[cfg(target_os = "windows")]
             if let WindowEvent::Focused(true) = event {
-                if let Some(webview) = window.get_webview("main") {
-                    let _ = webview.set_focus();
-                }
+                // `Window` (not the webview) exposes focus control in Tauri 2.
+                let _ = window.set_focus();
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<commands::AppState>();

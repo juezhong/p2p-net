@@ -36,10 +36,8 @@ pub fn reset_clipboard_permission(
     use std::sync::mpsc;
 
     use tauri::Manager;
+    use webview2_com::GetNonDefaultPermissionSettingsCompletedHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
-    use webview2_com::{
-        GetNonDefaultPermissionSettingsCompletedHandler, SetPermissionStateCompletedHandler,
-    };
     use windows_core::Interface;
 
     let window = app
