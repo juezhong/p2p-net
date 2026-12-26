@@ -4,9 +4,10 @@
 
 ## 2026-12-26：Windows 第二阶段候选 RC2【已预发布，待真机验收】
 
-从 `feat/windows-ux-integration` 的 `945538b` 发布 [windows-v0.2.1-rc.2](https://github.com/juezhong/p2p-net/releases/tag/windows-v0.2.1-rc.2)。未合入 main，未替换正式版。安装器内部仍显示 `0.2.0`，以 [安装包校验值](ARTIFACTS.md#win-rc2) 区分。
+从 `feat/windows-ux-integration` 的 `d7fd0fc` 发布 [windows-v0.2.1-rc.2](https://github.com/juezhong/p2p-net/releases/tag/windows-v0.2.1-rc.2)。未合入 main，未替换正式版。安装器内部仍显示 `0.2.0`，以 [安装包校验值](ARTIFACTS.md#win-rc2) 区分。
 
-- [GitHub Actions 51902945403](https://github.com/juezhong/p2p-net/actions/runs/51902945403) 四项通过：工作区、Windows 引擎、GUI 和 NSIS 安装卸载。本机 Linux：workspace 854 passed、GUI vitest 154、Chromium 18、gui-core 129。
+- [GitHub Actions 51939374472](https://github.com/juezhong/p2p-net/actions/runs/51939374472) 四项通过：工作区、Windows 引擎、GUI 和 NSIS 安装卸载。本机 Linux：workspace 854 passed、GUI vitest 170、Chromium 28、gui-core 129。
+- 本版为覆盖发布（tag 已移动）：相比首版 rc.2 新增票 44 修复（切换窗口按钮首次点击被吞 + 全部输入框在重渲染/切界面时丢焦点）。首版产物作废。
 - 相对 rc.1 新增：票 39/40/41 GUI 反馈修复，票 14/15/18/22/23/24/42/43 前置链与身份/目录/连接意图/协调直连，及审查修复（目录授权合并、意图拦截、取消重试、可达性分类、目标身份校验、net-engine 目录接线）。
 - 仍未验证：真实跨网双机、Windows 真机 UI（焦点/剪贴板/UAC/COM 重置）、真实剪贴板。`self_member_id` 未接（SDK 临时证书）；普通断开保留控制通道待改 SDK link；`self_member_id` 接线后 18/42/43 才在生产运行时完全生效。
 

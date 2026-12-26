@@ -43,13 +43,13 @@ v0.2 **未签名**：发布说明写明 SmartScreen 会显示“未知发布者�
 
 ### 1.3 Windows 第二阶段候选 RC2（预发布）
 
-[windows-v0.2.1-rc.2](https://github.com/juezhong/p2p-net/releases/tag/windows-v0.2.1-rc.2) 仅供 Windows 10/11 x64 测试。来自 `945538b` 的 [NSIS 产物 51902945403](https://github.com/juezhong/p2p-net/actions/runs/51902945403)，只重命名 EXE，安装器内部仍为 `0.2.0`。未签名，SmartScreen 可能提示未知发布者。两端安装前均应核对 Release 的 `SHA256SUMS`。
+[windows-v0.2.1-rc.2](https://github.com/juezhong/p2p-net/releases/tag/windows-v0.2.1-rc.2) 仅供 Windows 10/11 x64 测试。来自 `d7fd0fc` 的 [NSIS 产物 51939374472](https://github.com/juezhong/p2p-net/actions/runs/51939374472)，只重命名 EXE，安装器内部仍为 `0.2.0`。未签名，SmartScreen 可能提示未知发布者。两端安装前均应核对 Release 的 `SHA256SUMS`。
 
 ```powershell
 Get-FileHash .\p2p-net-v0.2.1-rc.2-windows-x64-setup.exe -Algorithm SHA256
 ```
 
-EXE SHA-256：`8980eb4288872b49d8ffc000431bcf9e5b72ce4ce13ea42c60d03c4b001fe1c1`。
+EXE SHA-256：`ee440dcaf733e16f2107492340754d0bc61d3e23b84d20cb544936daa26535d6`。
 
 <a id="win-rc1"></a>
 
