@@ -97,6 +97,9 @@ async function desktop(context, config = null) {
       },
     };
     window.deliver = (event, payload) => listeners.get(event)({ payload });
+    window.__stoppedStatus = { phase: 'stopped', message: null, engine_pid: null, engine_version: null,
+      instance_id: null, event_seq: null, exit_code: null, stop_timeout: false, status: null };
+    window.__status = window.__stoppedStatus;
     window.copies = [];
     window.clipboardReads = 0;
     Object.defineProperty(navigator, 'clipboard', { value: {
@@ -718,4 +721,208 @@ test('切回窗口时并发重绘或抢焦点，按钮仍一次点击命中且�
   assert.equal(during.field, null);
   await app.page.mouse.up();
   await app.action('start-network').waitFor();
+});
+
+// Ticket 44 part 2: every data-field input keeps focus, value and selection
+// while engine events and coalesced status refreshes arrive during typing.
+async function refreshFirehose(app) {
+  await app.page.evaluate(() => {
+    window.__firehose = setInterval(() => {
+      const seq = String(Date.now());
+      window.deliver('engine-event', { instance_id: 'a'.repeat(32), seq,
+        event: { PeerState: { peer: '10.77.0.1', state: 'idle' } } });
+      window.deliver('engine-changed', { ...window.__status, instance_id: 'a'.repeat(32), event_seq: seq });
+    }, 60);
+  });
+}
+
+async function stopFirehose(app) {
+  await app.page.evaluate(() => clearInterval(window.__firehose));
+}
+
+async function typeWhileRefreshing(app, field, text) {
+  const input = app.field(field);
+  await input.waitFor();
+  await input.click();
+  await app.page.keyboard.press('Control+A');
+  await app.page.keyboard.type(text, { delay: 25 });
+  await app.page.waitForTimeout(220);
+  return app.page.evaluate(name => ({
+    field: document.activeElement?.getAttribute('data-field') ?? null,
+    value: document.querySelector(`[data-field="${name}"]`)?.value ?? null,
+    start: document.activeElement?.selectionStart ?? null,
+    end: document.activeElement?.selectionEnd ?? null,
+  }), field);
+}
+
+test('票 44：新建邀请 → 新建预留 → 指定 IP 在并发刷新下保持焦点与已输入内容', async context => {
+  const app = await desktop(context, configured(creator));
+  // Reservations alternate []/[one row] so every refresh changes the markup.
+  let count = 0;
+  const row = { assigned, inviter: creator, state: 'offered', session: 'idle', epoch: '1',
+    owner: true, persisted: true, pending_broadcast: true };
+  app.handlers.refresh_engine_status = () => {
+    count++;
+    const view = count % 2 ? running([], [row], String(count + 1)) : running([], [], String(count + 1));
+    app.page.evaluate(status => { window.__status = status; }, view.status).catch(() => {});
+    return view;
+  };
+  await app.click('start-network');
+  await app.action('stop-network').waitFor();
+  await app.click('invite-device');
+  const field = app.field('requested-ip');
+  await field.waitFor();
+  assert.equal(await app.page.evaluate(() => document.activeElement?.getAttribute('data-field')), 'requested-ip');
+  await refreshFirehose(app);
+  const typed = await typeWhileRefreshing(app, 'requested-ip', '10.77.0.9');
+  assert.deepEqual(typed, { field: 'requested-ip', value: '10.77.0.9', start: 9, end: 9 });
+  // Mid-string edit keeps its caret too.
+  await app.page.evaluate(() => document.querySelector('[data-field="requested-ip"]').setSelectionRange(3, 4));
+  await app.page.keyboard.type('7');
+  await app.page.waitForTimeout(200);
+  assert.equal(await field.inputValue(), '10.77.0.9'.slice(0, 3) + '7' + '10.77.0.9'.slice(4));
+  assert.equal(await app.page.evaluate(() => document.activeElement?.selectionStart), 4);
+  await stopFirehose(app);
+});
+
+test('票 44：全部 data-field 输入框在并发重绘下保持焦点、值与选区', async context => {
+  const app = await desktop(context);
+  app.handlers.refresh_engine_status = () => stopped;
+  await app.click('role-create');
+  await refreshFirehose(app);
+  for (const [field, text] of [['network-name', 'my-net'], ['local-display-name', 'room'], ['creator-ip', '10.77.0.5']]) {
+    const typed = await typeWhileRefreshing(app, field, text);
+    assert.deepEqual(typed, { field, value: text, start: text.length, end: text.length }, field);
+  }
+  await stopFirehose(app);
+});
+
+test('票 44：新建预留立即聚焦地址框，跨界面切换后不把旧界面字段恢复到新界面', async context => {
+  const app = await desktop(context, configured(creator));
+  app.handlers.refresh_engine_status = () => stopped;
+  await app.click('invite-device');
+  await app.field('requested-ip').waitFor();
+  assert.equal(await app.page.evaluate(() => document.activeElement?.getAttribute('data-field')), 'requested-ip');
+  // Remember a field on the reservation screen, then leave for the console and
+  // lose focus there: the old screen's field must not be focused again.
+  await app.page.evaluate(() => document.activeElement?.blur());
+  await app.page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  assert.equal(await app.page.evaluate(() => document.activeElement?.getAttribute('data-field')), 'requested-ip');
+  await app.click('finish-add-member');
+  await app.action('start-network').waitFor();
+  await app.page.evaluate(() => document.activeElement?.blur());
+  await app.page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  assert.equal(await app.page.evaluate(() => document.activeElement?.getAttribute('data-field') ?? null), null);
+  assert.equal(await app.field('requested-ip').count(), 0);
+});
+
+test('票 44：设置右侧全部输入框（身份、备注、成员备注）在并发重绘下保持焦点、值与选区', async context => {
+  const app = await desktop(context, configured(creator, 'creator', [{ ip: other, label: '电脑' }]));
+  app.saved.networks = [{ id: 'a'.repeat(32), name: '周末', creator_id: 'b'.repeat(32), creator_device: '游戏电脑' }];
+  app.saved.personal_note = '原备注';
+  app.handlers.refresh_engine_status = () => stopped;
+  await app.page.reload();
+  await app.action('start-network').waitFor();
+  // The stopped engine view never turns the settings screen read-only.
+  await app.page.evaluate(() => { window.__status = { ...window.__stoppedStatus }; });
+  await app.click('open-edit');
+  await refreshFirehose(app);
+  for (const [field, text] of [
+    ['network-name', 'room-net'], ['local-display-name', 'box'], ['personal-note', 'note'],
+    ['member-note', 'spare'], ['identity-network-name', 'weekend'], ['identity-device-name', 'pc'],
+  ]) {
+    const typed = await typeWhileRefreshing(app, field, text);
+    assert.deepEqual(typed, { field, value: text, start: text.length, end: text.length }, field);
+  }
+  // Identity validation follows the draft in place while typing stays intact.
+  await app.field('identity-network-name').fill('');
+  assert.ok(await app.action('save-network-identity').isDisabled());
+  assert.equal(await app.field('identity-network-name').evaluate(el => document.activeElement === el), true);
+  await stopFirehose(app);
+});
+
+test('票 44：入网凭证输入框在并发重绘下保持焦点与选区', async context => {
+  const app = await desktop(context);
+  app.handlers.refresh_engine_status = () => stopped;
+  await app.click('role-join');
+  await refreshFirehose(app);
+  const credential = await typeWhileRefreshing(app, 'credential', 'p2pjoin1:AAAA');
+  assert.deepEqual(credential, { field: 'credential', value: 'p2pjoin1:AAAA', start: 13, end: 13 });
+  await stopFirehose(app);
+});
+
+test('票 44：回执输入在并发重绘下保持焦点与选区', async context => {
+  const app = await desktop(context, configured(creator));
+  const row = { assigned, inviter: creator, state: 'offered', session: 'idle', epoch: '1',
+    owner: true, persisted: true, pending_broadcast: true };
+  app.saved.offline_reservations = [row];
+  app.handlers.start_network = () => running([], [row], '2');
+  app.handlers.refresh_engine_status = () => running([], [row], '2');
+  await app.click('start-network');
+  await app.action('stop-network').waitFor();
+  await app.click('manage-invites');
+  const selectRes = app.page.locator('[data-action="select-reservation"]');
+  await selectRes.waitFor();
+  await selectRes.click();
+  await app.page.getByRole('button', { name: '粘贴对方回执', exact: true }).click();
+  await app.field('receipt-input').waitFor();
+  await app.page.evaluate(status => { window.__status = status; }, running([], [row], '2').status);
+  await refreshFirehose(app);
+  const receiptState = await typeWhileRefreshing(app, 'receipt-input', receipt);
+  assert.deepEqual(receiptState, { field: 'receipt-input', value: receipt, start: receipt.length, end: receipt.length });
+  await stopFirehose(app);
+});
+
+test('票 44：数据目录输入框在并发重绘下保持焦点与选区', async context => {
+  const app = await desktop(context);
+  app.saved.phase = 'needs_data_dir';
+  app.handlers.refresh_engine_status = () => stopped;
+  await app.page.reload();
+  await app.field('data-dir').waitFor();
+  await refreshFirehose(app);
+  const typed = await typeWhileRefreshing(app, 'data-dir', 'D:/net-data');
+  assert.deepEqual(typed, { field: 'data-dir', value: 'D:/net-data', start: 11, end: 11 });
+  await stopFirehose(app);
+});
+
+test('票 44：连接文本输入框（邀请管理/粘贴连接/应答）在并发重绘下保持焦点与选区', async context => {
+  const app = await desktop(context, configured(creator));
+  app.handlers.refresh_engine_status = () => stopped;
+  await app.click('start-network');
+  // paste-invite step (connection box)
+  await app.click('paste-connection');
+  await app.field('exchange').waitFor();
+  await refreshFirehose(app);
+  const invite = await typeWhileRefreshing(app, 'exchange', 'p2pnet1:abc');
+  assert.deepEqual(invite, { field: 'exchange', value: 'p2pnet1:abc', start: 11, end: 11 });
+  await stopFirehose(app);
+  // invitation manager without a selection also renders the connection box
+  await app.click('finish-add-member');
+  await app.click('manage-invites');
+  await app.field('exchange').waitFor();
+  await refreshFirehose(app);
+  const manager = await typeWhileRefreshing(app, 'exchange', 'hello');
+  assert.deepEqual(manager, { field: 'exchange', value: 'hello', start: 5, end: 5 });
+  await stopFirehose(app);
+});
+
+test('票 44：手动配对地址在并发重绘下保持焦点与选区', async context => {
+  const app = await desktop(context, configured(creator));
+  app.handlers.refresh_engine_status = () => stopped;
+  await app.click('start-network');
+  // The manual-pairing screen has no rendered trigger in this build (the
+  // method screen that hosts it is unreachable); dispatch its real action
+  // through the root click handler to exercise manual-peer's focus stability.
+  await app.page.evaluate(() => {
+    const trigger = document.createElement('button');
+    trigger.dataset.action = 'open-manual-pairing';
+    trigger.hidden = true;
+    document.querySelector('#app').appendChild(trigger);
+    trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  await app.field('manual-peer').waitFor();
+  await refreshFirehose(app);
+  const typed = await typeWhileRefreshing(app, 'manual-peer', '10.77.0.3');
+  assert.deepEqual(typed, { field: 'manual-peer', value: '10.77.0.3', start: 9, end: 9 });
+  await stopFirehose(app);
 });

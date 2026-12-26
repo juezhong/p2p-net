@@ -99,9 +99,13 @@ import {
   type UiError,
 } from "./model";
 import {
+  canAutoFocus,
   captureActiveField,
+  controlSignature,
   fieldFocusOf,
+  htmlHasField,
   restoreFieldFocus,
+  screenIdentity,
   shouldRestoreFieldFocus,
   type FieldFocus,
 } from "./focus";
@@ -114,8 +118,11 @@ const root: HTMLDivElement = rootElement;
 
 let model: Model = initialModel();
 
-/** Last field the user focused, kept across re-renders and visibility loss. */
+// Last field the user focused, kept across re-renders and visibility loss.
+// `lastFieldFocusScreen` scopes it to the screen it came from: a field from a
+// previous screen must never be restored after a screen change (ticket 44).
 let lastFieldFocus: FieldFocus | null = null;
+let lastFieldFocusScreen: string | null = null;
 
 // Pointer gesture state while a primary button is held down. Re-rendering or
 // stealing focus between pointerdown and click would replace the button node
@@ -123,6 +130,25 @@ let lastFieldFocus: FieldFocus | null = null;
 let pointerGestureActive = false;
 let renderDeferred = false;
 let lastRenderedHtml: string | null = null;
+// Signature of the controls (fields/actions) in the last committed markup, used
+// to decide whether a render may skip rebuilding while the user types.
+let lastRenderedControls: string | null = null;
+
+// True while an IME composition is in progress. A full innerHTML rebuild would
+// abort the composition and drop or duplicate the candidate text (ticket 44).
+let composing = false;
+let renderDeferredWhileComposing = false;
+// True when render() skipped a DOM rebuild because the user is typing into a
+// field that survives; the pending markup is flushed once the field loses focus.
+let typingRenderSkipped = false;
+// Set when the user switches to "new reservation" so the address field can take
+// focus after the next rebuild (ticket 44).
+let pendingReservationFocus = false;
+
+/** Screen key used to scope focus restoration. */
+function currentScreenKey(): string {
+  return screenIdentity(model.screen);
+}
 
 function esc(value: string): string {
   return value.replace(
@@ -192,6 +218,114 @@ function headerHtml(): string {
 }
 
 function render(): void {
+  renderClearPendingInviteCopy();
+  if (pointerGestureActive) {
+    renderDeferred = true;
+    return;
+  }
+  // An innerHTML swap aborts an active IME composition and drops its candidate
+  // text. Defer the rebuild until composition ends (ticket 44).
+  if (composing) {
+    renderDeferredWhileComposing = true;
+    return;
+  }
+  renderDeferred = false;
+  const focused = captureActiveField(root);
+  if (focused) {
+    lastFieldFocus = focused;
+    lastFieldFocusScreen = currentScreenKey();
+  }
+  const html = shellHtml();
+  const controls = controlSignature(html);
+  if (html === lastRenderedHtml) {
+    syncActions();
+    void syncWizardDirty();
+    return;
+  }
+  // While the user is typing, the value is already in the DOM and the markup
+  // came from the same model. Rebuilding would at best churn the node and at
+  // worst drop a keystroke; only rebuild when the screen's controls change
+  // (e.g. an action id flips or a field appears) or the focused field would
+  // disappear (ticket 44). Do not record the new markup: the DOM still shows
+  // the old one, so a later render (e.g. after focusout) must rebuild it.
+  if (focused && htmlHasField(html, focused) && controls === lastRenderedControls) {
+    typingRenderSkipped = true;
+    syncActions();
+    syncInlineFeedback();
+    void syncWizardDirty();
+    return;
+  }
+  lastRenderedHtml = html;
+  lastRenderedControls = controls;
+  root.innerHTML = html;
+  typingRenderSkipped = false;
+  syncActions();
+  if (!restoreFieldFocus(root, focused)) {
+    focusNewReservationField();
+  }
+  void syncWizardDirty();
+}
+
+/**
+ * When the user just switched to "new reservation", put the caret in the
+ * address field so they can type immediately — but never steal it from a
+ * pointer gesture, another text field or an active IME composition
+ * (ticket 44).
+ */
+function focusNewReservationField(): void {
+  if (!pendingReservationFocus) {
+    return;
+  }
+  if (model.screen.kind !== "add-member" || model.screen.step !== "reserve" ||
+      model.reservationSelection?.kind !== "new") {
+    pendingReservationFocus = false;
+    return;
+  }
+  const field = root.querySelector<HTMLInputElement>('[data-field="requested-ip"]');
+  if (!field) {
+    return;
+  }
+  const textInputFocused = isTextFieldLike(document.activeElement) && document.activeElement !== field;
+  if (!canAutoFocus({
+    exists: true,
+    disabled: field.disabled,
+    pointerDown: pointerGestureActive,
+    textInputFocused,
+    composing,
+  })) {
+    return;
+  }
+  pendingReservationFocus = false;
+  field.focus({ preventScroll: true });
+}
+
+/** Flush a render skipped while a text field was focused, once it loses focus. */
+function flushTypingRender(): void {
+  if (!typingRenderSkipped) {
+    return;
+  }
+  typingRenderSkipped = false;
+  render();
+}
+
+/** Full-page markup for the current model. */
+function shellHtml(): string {
+  return `
+    ${headerHtml()}
+    ${model.error ? errorBanner(model.error) : ""}
+    ${model.notice ? `<div class="banner info" data-notice role="status">${esc(model.notice)}</div>` : ""}
+    <main class="content">${screenHtml()}</main>
+    ${diagnosticsOverlay()}
+    ${closeModal()}
+    ${stopModal()}
+    ${disconnectModal()}
+    ${disconnectAllModal()}
+    ${clearReservationsModal()}
+  `;
+}
+
+/** Consume a pending one-time INVITE auto-copy and expire stale success banners. */
+function renderClearPendingInviteCopy(): void {
   const pendingInviteCopy = model.inviteAutoCopy;
   if (pendingInviteCopy !== null) {
     model = clearInviteAutoCopy(model);
@@ -212,37 +346,87 @@ function render(): void {
       root.querySelector("[data-notice]")?.remove();
     });
   }
-  if (pointerGestureActive) {
-    renderDeferred = true;
+}
+
+/**
+ * Update the two inline feedback slots that follow typed input without
+ * rebuilding the page (ticket 44): the join-credential preview and the
+ * connection-text hint. The focused input must survive untouched, so only
+ * their existing nodes' text changes in place.
+ */
+function syncInlineFeedback(): void {
+  if (!isTextFieldLike(document.activeElement)) {
     return;
   }
-  renderDeferred = false;
-  const focused = captureActiveField(root);
-  if (focused) {
-    lastFieldFocus = focused;
+  const preview = root.querySelector("#join-preview");
+  if (preview) {
+    preview.textContent = previewText();
   }
-  const html = `
-    ${headerHtml()}
-    ${model.error ? errorBanner(model.error) : ""}
-    ${model.notice ? `<div class="banner info" data-notice role="status">${esc(model.notice)}</div>` : ""}
-    <main class="content">${screenHtml()}</main>
-    ${diagnosticsOverlay()}
-    ${closeModal()}
-    ${stopModal()}
-    ${disconnectModal()}
-    ${disconnectAllModal()}
-    ${clearReservationsModal()}
-  `;
-  if (html !== lastRenderedHtml) {
-    lastRenderedHtml = html;
-    root.innerHTML = html;
-    syncActions();
-    restoreFieldFocus(root, focused);
-  } else {
-    syncActions();
+  const hint = root.querySelector("[data-exchange-hint]");
+  if (hint) {
+    hint.textContent = exchangeHintText();
   }
-  void syncWizardDirty();
 }
+
+/**
+ * Update the network-identity editor in place (ticket 14/44): follow the draft's
+ * validation message and the save button's disabled state without rebuilding
+ * the page and losing focus on every keystroke.
+ */
+function syncIdentityEditor(): boolean {
+  const issue = identityDraftIssue(model);
+  const message = root.querySelector<HTMLElement>("[data-identity-issue]");
+  const save = root.querySelector<HTMLButtonElement>('[data-action="save-network-identity"]');
+  if (!message && !save) {
+    return false;
+  }
+  if (message) {
+    message.textContent = issue ?? "";
+    message.hidden = !issue;
+  }
+  if (save) {
+    save.disabled = model.busy || issue !== null;
+  }
+  return true;
+}
+
+/**
+ * Apply a typing-only model change without rebuilding the page, or fall back to
+ * a full render when the affected nodes are not present (e.g. a non-DOM test
+ * stub). Returns whether the in-place update applied.
+ */
+function applyInplace(update: () => boolean): boolean {
+  if (update()) {
+    return true;
+  }
+  render();
+  return false;
+}
+
+function isTextFieldLike(element: Element | null): boolean {
+  return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement;
+}
+
+/** Flush a render deferred for an IME composition once it ends. */
+function flushCompositionRender(): void {
+  if (!renderDeferredWhileComposing || composing) {
+    return;
+  }
+  renderDeferredWhileComposing = false;
+  // Next task: the final `input`/`compositionend` for this IME session must
+  // update the model before the DOM is rebuilt.
+  window.setTimeout(() => {
+    if (!composing && model) render();
+  }, 0);
+}
+
+root.addEventListener("compositionstart", () => {
+  composing = true;
+});
+root.addEventListener("compositionend", () => {
+  composing = false;
+  flushCompositionRender();
+});
 
 function endPointerGesture(): void {
   if (!pointerGestureActive) {
@@ -731,6 +915,16 @@ function reservationListHtml(): string {
       : '<p class="hint">如需撤销，请先返回主控台启动网络。</p>'}`;
 }
 
+/** Preview paragraph for the connection steps (ticket 44: updated in place). */
+function connectionPreviewText(): string {
+  const hint = connectionHint(model.connectionInput);
+  if (!hint || connectionInputIssue(model)) {
+    return "";
+  }
+  return `${hint.peer} 的连接${hint.kind === "invite" ? "邀请" : "应答"}。${hint.kind === "invite" && waitingForReply(model, hint.peer)
+    ? "接受后可能替换与该设备的本次邀请，原邀请将失效。若对方已切换，请使用对方的有效应答。" : ""}`;
+}
+
 function pasteButton(): string {
   return `<button class="btn secondary" data-action="paste-text" ${model.busy ? "disabled" : ""}>粘贴</button>`;
 }
@@ -738,7 +932,7 @@ function pasteButton(): string {
 function exchangeField(locked = false): string {
   return `<label class="field"><span>粘贴对方发来的文本，自动识别下一步</span>
     <textarea data-field="exchange" rows="2" spellcheck="false" ${model.busy || locked ? "disabled" : ""}>${esc(model.connectionInput)}</textarea>
-    <span role="status" data-exchange-hint></span></label>${locked ? "" : pasteButton()}`;
+    <span role="status" data-exchange-hint>${esc(exchangeHintText())}</span></label>${locked ? "" : pasteButton()}`;
 }
 
 function connectionOutput(step: string): string {
@@ -844,14 +1038,10 @@ function addMemberHtml(): string {
     case "paste-invite":
     case "reply":
     case "await-confirmation": {
-      const hint = connectionHint(model.connectionInput);
-      const preview = hint && !connectionInputIssue(model)
-        ? `${hint.peer} 的连接${hint.kind === "invite" ? "邀请" : "应答"}。${hint.kind === "invite" && waitingForReply(model, hint.peer)
-          ? "接受后可能替换与该设备的本次邀请，原邀请将失效。若对方已切换，请使用对方的有效应答。" : ""}` : "";
       return `<section class="card">
         <h1>连接${esc(model.pairingPeer ?? "设备")}</h1>
         ${exchangeField((step === "reply" && !model.crossedReply) || step === "await-confirmation")}
-        <p role="status">${esc(preview)}</p>
+        <p role="status" data-connection-preview>${esc(connectionPreviewText())}</p>
         ${addMemberActions()}
         ${step === "paste-invite" ? Object.keys(model.paused).map(peer =>
           `<button class="btn secondary" data-action="resume-exchange" data-peer="${esc(peer)}" ${model.busy ? "disabled" : ""}>继续与 ${esc(peer)} 连接</button>`).join("") : ""}
@@ -919,7 +1109,8 @@ function networkIdentitySection(): string {
             <label class="field"><span>设备名</span>
               <input data-field="identity-device-name" value="${esc(model.identityDeviceName)}"
                 autocomplete="off" ${model.busy ? "disabled" : ""} /></label>
-            ${issue ? `<p class="field-error">${esc(issue)}</p>` : ""}
+            ${issue ? `<p class="field-error" data-identity-issue>${esc(issue)}</p>`
+              : `<p class="field-error" data-identity-issue hidden></p>`}
             <button class="btn primary" data-action="save-network-identity"
               ${model.busy || issue ? "disabled" : ""}>保存网络身份</button>
           </div>`
@@ -1717,6 +1908,9 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
     case "add-member-offline":
       if (model.busy) break;
       model = selectNewReservation(invitationManager(model));
+      // The user asked for a new reservation: focus its address field after the
+      // rebuild so they can type the IP immediately (ticket 44).
+      pendingReservationFocus = true;
       render();
       break;
     case "add-member":
@@ -1743,6 +1937,8 @@ async function handleAction(id: string, element: HTMLElement): Promise<void> {
       break;
     case "select-new-reservation":
       model = selectNewReservation(model);
+      // Explicit "new reservation" choice: focus the address field next (ticket 44).
+      pendingReservationFocus = true;
       render();
       break;
     case "reserve-new": {
@@ -2002,15 +2198,15 @@ function receiptHeader(text: string): string | null {
   return payload.charCodeAt(0) === 1 ? payload : null;
 }
 
-function routeExchange(text: string): string {
-  if (!text || model.busy) return "";
+/**
+ * Classify pasted connection/receipt text without touching state. Returns a
+ * hint to show, or `null` when the text is complete and should be dispatched
+ * (`p2pnet1:` connection text or a well-formed `p2pack1:` receipt).
+ */
+function exchangeHintFor(text: string): string | null {
+  if (!text || model.busy) return null;
   if (text.startsWith("p2pjoin1:")) return "这是入网凭证。本机已有配置，请让对方发送连接邀请。";
-  if (connectionHint(text)) {
-    const join = continueAddMember(chooseAddMemberMethod(startAddMember(model), "paste_invite"));
-    model = { ...join, connectionInput: text };
-    render();
-    return "";
-  }
+  if (connectionHint(text)) return null;
   if (text.startsWith("p2pack1:")) {
     const header = receiptHeader(text);
     if (!header) return "回执不完整，请重新复制。";
@@ -2024,40 +2220,71 @@ function routeExchange(text: string): string {
       return "与待核对的回执不同。请打开原邀请核实，原回执已保留。";
     }
     if (row.state === "acknowledged") return "此地址的回执已接收，请打开原邀请继续连接。";
-    if (selected.receiptInput) {
-      model = selected;
-      render();
-    } else {
-      model = setReceiptInput(receiptStepForAddMember(selected), text);
-      render();
-    }
-    return "";
+    return null;
   }
   return "无法识别，请重新复制完整文本。";
 }
 
-function updateExchange(value: string, target?: HTMLInputElement | HTMLTextAreaElement): void {
+/** Dispatch complete pasted text (connection invite/reply or a receipt). */
+function routeExchange(text: string): string {
+  const hint = exchangeHintFor(text);
+  if (hint !== null) return hint;
+  if (connectionHint(text)) {
+    const join = continueAddMember(chooseAddMemberMethod(startAddMember(model), "paste_invite"));
+    model = { ...join, connectionInput: text };
+    render();
+    return "";
+  }
+  const header = receiptHeader(text)!;
+  const peer = `10.77.0.${header.charCodeAt(2)}`;
+  const selected = selectReservation(invitationManager(model), peer);
+  if (selected.receiptInput) {
+    model = selected;
+    render();
+  } else {
+    model = setReceiptInput(receiptStepForAddMember(selected), text);
+    render();
+  }
+  return "";
+}
+
+function updateExchange(value: string): void {
   if (model.busy || model.screen.kind !== "add-member") return;
   if (["invite", "await-reply", "paste-invite"].includes(model.screen.step) ||
       (model.screen.step === "reply" && model.crossedReply)) {
     const receipt = !model.pairingPeer && value.trim().startsWith("p2pack1:");
-    const issue = receipt ? routeExchange(value.trim()) : null;
-    if (receipt && !issue) return;
-    model = { ...model, connectionInput: value, error: null, notice: issue };
-    render();
-    const field = root.querySelector<HTMLTextAreaElement>('[data-field="exchange"]');
-    field?.focus();
-    if (target) field?.setSelectionRange(target.selectionStart, target.selectionEnd);
-  } else if (["reserve", "method"].includes(model.screen.step)) {
-    const hint = routeExchange(value.trim());
-    if (hint && !target) {
-      model = setNotice(model, hint);
+    if (receipt) {
+      const issue = routeExchange(value.trim());
+      if (!issue) return;
+      model = { ...model, connectionInput: value, error: null, notice: issue };
       render();
-    } else {
-      const output = root.querySelector("[data-exchange-hint]");
-      if (output) output.textContent = hint;
+      return;
     }
+    model = { ...model, connectionInput: value, error: null, notice: null };
+    // The exchange box's action may flip (generate-reply ↔ submit-reply) as the
+    // text becomes valid. render() rebuilds that but keeps the caret when the
+    // controls are unchanged, so typing stays uninterrupted (ticket 44).
+    render();
+  } else if (["reserve", "method"].includes(model.screen.step)) {
+    model = { ...model, connectionInput: value };
+    const trimmed = value.trim();
+    // Complete, recognized text advances to another step; that exchange box is
+    // about to be replaced, so dispatching it with a rebuild is correct.
+    if (trimmed && exchangeHintFor(trimmed) === null) {
+      routeExchange(trimmed);
+      return;
+    }
+    const hint = exchangeHintFor(trimmed);
+    if (hint) {
+      model = setNotice(model, hint);
+    }
+    render();
   }
+}
+
+/** The hint below the exchange box for the current draft (ticket 44). */
+function exchangeHintText(): string {
+  return exchangeHintFor(model.connectionInput.trim()) ?? "";
 }
 
 root.addEventListener("input", (event) => {
@@ -2068,7 +2295,7 @@ root.addEventListener("input", (event) => {
   }
   switch (target.dataset.field) {
     case "exchange":
-      updateExchange(target.value, target);
+      updateExchange(target.value);
       break;
     case "data-dir":
       model = setDataDirInput(model, target.value);
@@ -2083,14 +2310,14 @@ root.addEventListener("input", (event) => {
       model = { ...model, personalNote: target.value };
       break;
     case "identity-network-name":
+      // Update the validation message and save button in place: a full rebuild
+      // would replace the focused input on every keystroke (ticket 14/44).
       model = updateIdentityNetworkName(model, target.value);
-      // Re-render so the identity validation message and the save button's
-      // disabled state follow the draft (ticket 14).
-      render();
+      applyInplace(syncIdentityEditor);
       return;
     case "identity-device-name":
       model = updateIdentityDeviceName(model, target.value);
-      render();
+      applyInplace(syncIdentityEditor);
       return;
     case "member-note": {
       const peer = target.dataset.peer;
@@ -2144,7 +2371,22 @@ document.addEventListener("focusin", (event) => {
   const focus = fieldFocusOf(event.target instanceof Element ? event.target : null);
   if (focus) {
     lastFieldFocus = focus;
+    lastFieldFocusScreen = currentScreenKey();
   }
+});
+
+// Once the user leaves the field they were typing in, apply any markup that was
+// skipped to protect their caret (ticket 44).
+document.addEventListener("focusout", (event) => {
+  if (!isTextFieldLike(event.target instanceof Element ? event.target : null)) {
+    return;
+  }
+  // Defer a task: a focusin on the next field (or a click) may still land.
+  window.setTimeout(() => {
+    if (!composing && !pointerGestureActive && !isTextFieldLike(document.activeElement)) {
+      flushTypingRender();
+    }
+  }, 0);
 });
 
 // When the window is minimized and restored, WebView2 can drop focus while
@@ -2155,13 +2397,20 @@ document.addEventListener("focusin", (event) => {
 // user deliberately focused a button or other control before the window was
 // deactivated, that control keeps focus instead of being pulled back to an old
 // text input by the restore event.
+//
+// The remembered field is also scoped to the screen it was captured on: after a
+// screen change the previous screen's field must never be focused again
+// (ticket 44).
 function restoreFocusIfLost(): void {
+  if (lastFieldFocusScreen !== null && lastFieldFocusScreen !== currentScreenKey()) {
+    return;
+  }
   if (
     shouldRestoreFieldFocus({
       active: document.activeElement,
       body: document.body,
       documentElement: document.documentElement,
-      pointerDown: pointerGestureActive,
+      pointerDown: pointerGestureActive || composing,
     })
   ) {
     restoreFieldFocus(root, lastFieldFocus);

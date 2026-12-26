@@ -222,3 +222,87 @@ it("cancels the deferred flush when the click lands before its timer runs", asyn
   for (const timer of timers) timer();
   expect(writes.length).toBe(before);
 });
+
+it("skips the DOM rebuild while a text field is focused and the controls are unchanged", async () => {
+  // Open settings with a text field focused; engine events that keep the same
+  // controls must not rewrite the root (which would replace the node).
+  const field = {
+    dataset: { field: "network-name" },
+    selectionStart: 2, selectionEnd: 2,
+    getAttribute(name: string) { return name === "data-field" ? "network-name" : null; },
+    focus() { (document as unknown as { activeElement: unknown }).activeElement = field; },
+    setSelectionRange() {},
+  };
+  class Field {
+    dataset = { field: "network-name" };
+    selectionStart = 2; selectionEnd = 2;
+    getAttribute(name: string) { return name === "data-field" ? "network-name" : null; }
+    focus() {}
+    setSelectionRange() {}
+  }
+  vi.stubGlobal("Element", Field);
+  vi.stubGlobal("HTMLInputElement", Field);
+  vi.stubGlobal("HTMLTextAreaElement", class extends Field {});
+  vi.stubGlobal("document", {
+    querySelector: () => root,
+    addEventListener: vi.fn(),
+    activeElement: field,
+    body: { getAttribute: () => null },
+    documentElement: { getAttribute: () => null },
+  });
+  const originalQS = root.querySelector;
+  root.querySelector = ((selector: string) => {
+    if (selector === '[data-field="network-name"]') return field;
+    if (selector === '[data-action="save-edit"]') return null;
+    return originalQS();
+  }) as unknown as typeof root.querySelector;
+  root.contains = (element: unknown) => element === field || (element as { isTyped?: boolean })?.isTyped === true;
+  vi.resetModules();
+  html = "";
+  writes = [];
+  rootListeners.clear();
+  windowListeners.clear();
+  timers = [];
+  api.state.mockResolvedValue(saved);
+  await import("./main");
+  await vi.waitFor(() => expect(api.setWizardDirty).toHaveBeenCalled());
+  // From the dashboard, open settings so the model is on the edit screen.
+  for (const handler of rootListeners.get("click") ?? []) {
+    handler({ target: { closest: () => ({ dataset: { action: "open-edit" } }) } });
+  }
+  await vi.waitFor(() => expect(html).toContain('data-action="save-edit"'));
+  // Simulate the user typing: the focused field is the network name and its
+  // model value is already in sync.
+  const inputHandler = rootListeners.get("input")?.[0];
+  class Input {
+    isTyped = true;
+    dataset = { field: "network-name" };
+    value = "home2";
+    selectionStart = 5; selectionEnd = 5;
+    getAttribute(name: string) { return name === "data-field" ? "network-name" : null; }
+  }
+  vi.stubGlobal("HTMLInputElement", Input);
+  const typed = new Input();
+  (document as unknown as { activeElement: unknown }).activeElement = typed;
+  writes = [];
+  inputHandler?.({ target: typed });
+  expect(writes).toEqual([]);
+  // An engine status change that keeps the same controls (still stopped, so
+  // the settings fields remain editable) also skips the rebuild.
+  api.onEngineChanged.mock.calls[0][0]({ ...stoppedEngine(), event_seq: "9" });
+  expect(writes).toEqual([]);
+  root.querySelector = originalQS;
+  root.contains = () => false;
+});
+
+it("defers a rebuild during IME composition and flushes after compositionend", () => {
+  // The root's composition listeners are registered at module load.
+  writes = [];
+  for (const handler of rootListeners.get("compositionstart") ?? []) handler({});
+  api.onEngineChanged.mock.calls[0][0](running());
+  expect(writes).toEqual([]);
+  for (const handler of rootListeners.get("compositionend") ?? []) handler({});
+  expect(timers.length).toBeGreaterThan(0);
+  timers[timers.length - 1]!();
+  expect(writes.length).toBeGreaterThan(0);
+});

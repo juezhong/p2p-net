@@ -44,16 +44,68 @@ export function captureActiveField(root: HTMLElement): FieldFocus | null {
   return fieldFocusOf(active);
 }
 
-/** Focus the field described by `focus` and restore its selection. */
+/** CSS attribute selector for a focus descriptor (values escaped). */
+function focusSelector(focus: FieldFocus): string {
+  const quote = (value: string) => value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const field = `[data-field="${quote(focus.field)}"]`;
+  return focus.peer === null ? field : `${field}[data-peer="${quote(focus.peer)}"]`;
+}
+
+/** HTML-escaped attribute value, matching `esc()` in main.ts. */
+function htmlAttr(value: string): string {
+  return value.replace(
+    /[&<>"']/g,
+    (char) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      })[char] ?? char,
+  );
+}
+
+/**
+ * Whether freshly rendered HTML still contains the field described by `focus`.
+ *
+ * `render()` may skip a DOM rebuild while the user is typing, but only when the
+ * focused field survives in the new markup. A screen change that drops the
+ * field must rebuild immediately so the user sees the new screen (ticket 44).
+ */
+export function htmlHasField(html: string, focus: FieldFocus): boolean {
+  const field = `data-field="${htmlAttr(focus.field)}"`;
+  if (!html.includes(field)) {
+    return false;
+  }
+  return focus.peer === null || html.includes(`data-peer="${htmlAttr(focus.peer)}"`);
+}
+
+/**
+ * The controls a screen offers, as a comparable signature (ticket 44).
+ *
+ * Skipping a rebuild while the user types is only safe when the set of inputs
+ * and actions is unchanged: if a button changes identity (e.g. `generate-reply`
+ * becomes `submit-reply`) or a field appears, the DOM must be rebuilt. Text
+ * inside existing nodes is updated in place and does not affect the signature.
+ */
+export function controlSignature(html: string): string {
+  const tokens = html.match(/data-(?:field|action|peer)="[^"]*"/g) ?? [];
+  return tokens.sort().join("|");
+}
+
+/**
+ * Focus the field described by `focus` and restore its selection.
+ *
+ * Refuses fields that can no longer accept input (`disabled`/`readonly`), so a
+ * rebuild never strands focus in a field that silently ignores keystrokes.
+ */
 export function restoreFieldFocus(root: HTMLElement, focus: FieldFocus | null): boolean {
   if (!focus) {
     return false;
   }
-  const selector = focus.peer
-    ? `[data-field="${focus.field}"][data-peer="${focus.peer}"]`
-    : `[data-field="${focus.field}"]`;
-  const element = root.querySelector(selector);
-  if (!isTextField(element)) {
+  const element = root.querySelector(focusSelector(focus));
+  if (!isTextField(element) || element.disabled || element.readOnly) {
     return false;
   }
   element.focus({ preventScroll: true });
@@ -66,6 +118,36 @@ export function restoreFieldFocus(root: HTMLElement, focus: FieldFocus | null): 
     }
   }
   return true;
+}
+
+/**
+ * Whether a form field may hold focus for typing right now (ticket 44):
+ * rendered, not disabled, the user is not holding the primary pointer button,
+ * no other text field is already focused, and no IME composition is running.
+ * Used before focusing a field programmatically (e.g. the new-reservation
+ * address) so the app never steals the caret.
+ */
+export function canAutoFocus(options: {
+  exists: boolean;
+  disabled: boolean;
+  pointerDown: boolean;
+  textInputFocused: boolean;
+  composing?: boolean;
+}): boolean {
+  return options.exists && !options.disabled && !options.pointerDown &&
+    !options.textInputFocused && !options.composing;
+}
+
+/**
+ * Whether a screen change must drop the remembered focus (ticket 44): a field
+ * from the previous screen must never be restored onto a different screen.
+ * The screen is keyed by kind and step (wizard/add-member), not by other state,
+ * so ordinary re-renders and async updates keep the remembered field.
+ */
+export function screenIdentity(screen: { kind: string; step?: string }): string {
+  return screen.kind === "wizard" || screen.kind === "add-member"
+    ? `${screen.kind}:${screen.step ?? ""}`
+    : screen.kind;
 }
 
 /**
