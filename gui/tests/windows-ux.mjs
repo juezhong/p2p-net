@@ -654,3 +654,68 @@ test('窗口重新聚焦时只恢复真正丢失的焦点，不抢走用户刚�
   );
   assert.equal(await app.field('network-name').inputValue(), '工作室');
 });
+
+test('切回窗口时并发重绘或抢焦点，按钮仍一次点击命中且不回归 39 的输入框聚焦', async context => {
+  const app = await desktop(context, configured(creator));
+  app.handlers.refresh_engine_status = () => stopped;
+  await app.click('start-network');
+  await app.action('stop-network').waitFor();
+  // Let the 120ms coalesced status refresh settle so this test drives re-renders itself.
+  await app.page.waitForTimeout(300);
+
+  // Re-render while the pointer is held down on a button: the node must stay
+  // alive until click so the action fires once with layout at a non-zero offset (ticket 44).
+  await app.page.evaluate(() => window.scrollTo(0, 80));
+  const rect = await app.page.evaluate(() => {
+    const button = document.querySelector('[data-action="open-edit"]');
+    const box = button.getBoundingClientRect();
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  });
+  assert.ok(rect.x > 0 && rect.y > 0, 'held button has a visible box');
+  await app.page.mouse.move(rect.x, rect.y);
+  await app.page.mouse.down();
+  await app.deliver('engine-changed', stopped);
+  await app.deliver('engine-event', { instance_id: 'a'.repeat(32), seq: '3',
+    event: { PeerState: { peer: assigned, state: 'idle' } } });
+  await app.page.mouse.up();
+  await app.field('network-name').waitFor();
+  // The deferred re-render flushes after the click without losing the edit screen,
+  // and the event's 120ms coalesced status refresh settles before typing below.
+  await app.page.waitForTimeout(300);
+  assert.equal(await app.field('network-name').count(), 1);
+  assert.equal(await app.requests('reserve_member').length, 0);
+
+  // Ticket 39 regression: an engine event re-render during typing keeps focus/selection.
+  const note = app.field('network-name');
+  await note.fill('工作室');
+  await note.evaluate(el => el.setSelectionRange(1, 2));
+  await app.deliver('engine-changed', { ...stopped, event_seq: '9' });
+  const preserved = await app.page.evaluate(() => ({
+    field: document.activeElement?.getAttribute('data-field'),
+    start: document.activeElement?.selectionStart,
+    end: document.activeElement?.selectionEnd,
+  }));
+  assert.deepEqual(preserved, { field: 'network-name', start: 1, end: 2 });
+
+  // Ticket 44 focus guard: switching back while pressing a button (focus lost
+  // to body) must not pull focus back to the previous field before the click lands.
+  const cancel = await app.page.evaluate(() => {
+    document.activeElement?.blur();
+    // Fires after main.ts's root pointerdown listener, before the browser's
+    // default mousedown→focus of the pressed button.
+    window.addEventListener('pointerdown', () => window.dispatchEvent(new Event('focus')), { once: true });
+    const button = document.querySelector('[data-action="cancel-edit"]');
+    const box = button.getBoundingClientRect();
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  });
+  assert.equal(await app.page.evaluate(() => document.activeElement?.getAttribute('data-field') ?? null), null);
+  await app.page.mouse.move(cancel.x, cancel.y);
+  await app.page.mouse.down();
+  const during = await app.page.evaluate(() => ({
+    field: document.activeElement?.getAttribute('data-field') ?? null,
+    action: document.activeElement?.getAttribute("data-action") ?? null,
+  }));
+  assert.equal(during.field, null);
+  await app.page.mouse.up();
+  await app.action('start-network').waitFor();
+});

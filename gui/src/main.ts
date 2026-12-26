@@ -101,8 +101,8 @@ import {
 import {
   captureActiveField,
   fieldFocusOf,
-  focusWasLost,
   restoreFieldFocus,
+  shouldRestoreFieldFocus,
   type FieldFocus,
 } from "./focus";
 
@@ -116,6 +116,13 @@ let model: Model = initialModel();
 
 /** Last field the user focused, kept across re-renders and visibility loss. */
 let lastFieldFocus: FieldFocus | null = null;
+
+// Pointer gesture state while a primary button is held down. Re-rendering or
+// stealing focus between pointerdown and click would replace the button node
+// or move focus away, swallowing the click after a window switch (ticket 44).
+let pointerGestureActive = false;
+let renderDeferred = false;
+let lastRenderedHtml: string | null = null;
 
 function esc(value: string): string {
   return value.replace(
@@ -205,11 +212,16 @@ function render(): void {
       root.querySelector("[data-notice]")?.remove();
     });
   }
+  if (pointerGestureActive) {
+    renderDeferred = true;
+    return;
+  }
+  renderDeferred = false;
   const focused = captureActiveField(root);
   if (focused) {
     lastFieldFocus = focused;
   }
-  root.innerHTML = `
+  const html = `
     ${headerHtml()}
     ${model.error ? errorBanner(model.error) : ""}
     ${model.notice ? `<div class="banner info" data-notice role="status">${esc(model.notice)}</div>` : ""}
@@ -221,10 +233,41 @@ function render(): void {
     ${disconnectAllModal()}
     ${clearReservationsModal()}
   `;
-  syncActions();
-  restoreFieldFocus(root, focused);
+  if (html !== lastRenderedHtml) {
+    lastRenderedHtml = html;
+    root.innerHTML = html;
+    syncActions();
+    restoreFieldFocus(root, focused);
+  } else {
+    syncActions();
+  }
   void syncWizardDirty();
 }
+
+function endPointerGesture(): void {
+  if (!pointerGestureActive) {
+    return;
+  }
+  // Flush in the next task so a click dispatched right after pointerup can
+  // render its action first and cancel this deferred render.
+  pointerGestureActive = false;
+  if (renderDeferred) {
+    window.setTimeout(() => {
+      if (!pointerGestureActive && renderDeferred) {
+        render();
+      }
+    }, 0);
+  }
+}
+
+root.addEventListener("pointerdown", (event) => {
+  if (event.button === 0 && event.pointerType !== "touch") {
+    pointerGestureActive = true;
+  }
+});
+window.addEventListener("pointerup", endPointerGesture);
+window.addEventListener("pointercancel", endPointerGesture);
+window.addEventListener("blur", endPointerGesture);
 
 function errorBanner(error: UiError): string {
   return `<div class="banner error" role="alert">${esc(error.message_zh)}${
@@ -2088,6 +2131,9 @@ root.addEventListener("click", (event) => {
   if (!id) {
     return;
   }
+  // The click landed on the deferred node: let the action's own render win
+  // instead of a stale deferred flush (ticket 44).
+  renderDeferred = false;
   void handleAction(id, element).catch((error) => {
     model = setBusy(setError(model, toUiError(error)), false);
     render();
@@ -2110,8 +2156,14 @@ document.addEventListener("focusin", (event) => {
 // deactivated, that control keeps focus instead of being pulled back to an old
 // text input by the restore event.
 function restoreFocusIfLost(): void {
-  const active = document.activeElement;
-  if (focusWasLost(active, document.body, document.documentElement)) {
+  if (
+    shouldRestoreFieldFocus({
+      active: document.activeElement,
+      body: document.body,
+      documentElement: document.documentElement,
+      pointerDown: pointerGestureActive,
+    })
+  ) {
     restoreFieldFocus(root, lastFieldFocus);
   }
 }

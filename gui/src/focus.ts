@@ -79,3 +79,23 @@ export function restoreFieldFocus(root: HTMLElement, focus: FieldFocus | null): 
 export function focusWasLost(active: Element | null, body: Element | null, documentElement: Element | null): boolean {
   return active === null || active === body || active === documentElement;
 }
+
+/**
+ * Whether `window.focus` / `visibilitychange` should put focus back into the
+ * last text field (ticket 44).
+ *
+ * Even a genuinely lost focus must not be restored while the user holds the
+ * primary pointer button down: the browser only moves focus to a button on
+ * mousedown, so restoring first would steal the click (ticket 44).
+ */
+export function shouldRestoreFieldFocus(options: {
+  active: Element | null;
+  body: Element | null;
+  documentElement: Element | null;
+  pointerDown: boolean;
+}): boolean {
+  if (options.pointerDown) {
+    return false;
+  }
+  return focusWasLost(options.active, options.body, options.documentElement);
+}
