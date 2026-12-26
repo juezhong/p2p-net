@@ -57,12 +57,13 @@ pub enum ReserveMode {
     Bare,
     /// Explicit `reserve new`.
     New,
+    At(VirtualIp),
 }
 
 impl ReserveMode {
     /// Whether allocation may proceed with an active local reservation.
     pub fn allows_existing(self) -> bool {
-        matches!(self, ReserveMode::New)
+        !matches!(self, ReserveMode::Bare)
     }
 }
 
@@ -675,13 +676,47 @@ pub fn allocate_offered(
     config: &NetworkConfig,
     book: &ReservationBook,
     pending_broadcast: bool,
+    mode: ReserveMode,
 ) -> Result<OfferedReservation, ConfigError> {
-    let reserved = book.active_assigned();
+    allocate_offered_for(config, book, pending_broadcast, mode, false, &[])
+}
+
+pub(crate) fn allocate_offered_for(
+    config: &NetworkConfig,
+    book: &ReservationBook,
+    pending_broadcast: bool,
+    mode: ReserveMode,
+    initial_creator: bool,
+    unsettled: &[VirtualIp],
+) -> Result<OfferedReservation, ConfigError> {
+    let members = roster::address_book(config).into_iter().collect();
+    if let Some(message) = book.pending_broadcast_conflict(&members) {
+        return Err(ConfigError::ReservationStore(message));
+    }
+    let mut reserved = book.active_assigned();
     let occupied = config.peers.len().saturating_add(reserved.len());
     if occupied >= MAX_PEERS {
         return Err(ConfigError::TooManyPeers(occupied));
     }
-    let assigned = roster::next_address_with_reserved(config, &reserved)?;
+    reserved.extend_from_slice(unsettled);
+    if !config.peers.is_empty() {
+        reserved.extend(
+            book.pending_broadcast_entries()
+                .filter(|entry| !entry.is_active())
+                .map(|entry| entry.assigned),
+        );
+    }
+    let mut available = roster::available_addresses(config, &reserved, initial_creator);
+    let assigned = if let ReserveMode::At(peer) = mode {
+        if !available.any(|candidate| candidate == peer) {
+            return Err(ConfigError::Reservation(format!(
+                "{peer} 越界、已占用或已预留，请改选可用地址"
+            )));
+        }
+        peer
+    } else {
+        available.next().ok_or(ConfigError::AddressExhausted)?
+    };
     let nonce =
         JoinNonce::generate().map_err(|error| ConfigError::Reservation(error.to_string()))?;
     let mut credential_roster = roster::address_book(config);
@@ -779,7 +814,7 @@ pub fn validate_addresses(inviter: VirtualIp, assigned: VirtualIp) -> Result<(),
     validate_host_address(inviter)?;
     if !address::is_joinable_address(assigned) {
         return Err(ReservationError::Corrupt(format!(
-            "{assigned} is not a joinable address (.2-.254)"
+            "{assigned} is not a joinable address (.1-.254)"
         )));
     }
     if inviter == assigned {
@@ -865,6 +900,31 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).expect("create temp dir");
         path
+    }
+
+    #[test]
+    fn members_must_receive_a_pending_release_before_the_hole_is_reused() {
+        let mut config = crate::config_init::config_for_creator();
+        roster::merge_peers(&mut config, &[ip("10.77.0.254")]).unwrap();
+        let mut book = ReservationBook::new();
+        let slot = ip("10.77.0.2");
+        book.merge(
+            entry(
+                "10.77.0.1",
+                "10.77.0.2",
+                1,
+                ReservationState::Released,
+                true,
+                2,
+            )
+            .with_pending_broadcast(true),
+        );
+        assert!(allocate_offered(&config, &book, true, ReserveMode::At(slot)).is_err());
+        let next = allocate_offered(&config, &book, true, ReserveMode::New).unwrap();
+        assert_eq!(next.reservation.assigned, ip("10.77.0.3"));
+        book.clear_pending_broadcast();
+        let next = allocate_offered(&config, &book, true, ReserveMode::New).unwrap();
+        assert_eq!(next.reservation.assigned, slot);
     }
 
     #[test]

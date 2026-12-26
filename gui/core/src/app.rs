@@ -7,7 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use net_core::config::{NetworkConfig, VirtualIp};
+use net_core::config::{read_config_file, NetworkConfig, VirtualIp};
+use net_core::config_store::{create_local_network, update_local_settings};
 use net_core::credential::{JoinCredential, JoinNonce};
 use net_core::embedded::{ConfigApi, FileConfigApi};
 use net_core::error::UiError;
@@ -15,6 +16,7 @@ use net_core::reservation::{Reservation, ReservationBook, ReserveMode};
 
 use crate::data_dir::{validate_data_dir, DataDirError, DataDirFs};
 use crate::engine::{EngineView, LaunchContext};
+use crate::network_identity::{NetworkIdentityService, NetworkSummary};
 use crate::pairing::ReservationRow;
 use crate::settings::GuiSettings;
 
@@ -39,7 +41,6 @@ pub struct ConfigSummary {
     pub network_name: String,
     /// Local virtual IP (`10.77.0.x`).
     pub virtual_ip: String,
-    /// `creator` for the initial `.1`, otherwise `joiner`.
     pub role: &'static str,
     /// Number of configured peers.
     pub peer_count: usize,
@@ -63,6 +64,7 @@ pub struct PeerSummary {
 /// One snapshot the frontend renders.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AppSnapshot {
+    pub personal_note: String,
     /// One of the `PHASE_*` strings.
     pub phase: &'static str,
     /// Confirmed data directory; `None` while a selection/repair is required.
@@ -90,6 +92,13 @@ pub struct AppSnapshot {
     /// A corrupt/unreadable `reservations.toml`; fail closed, never treat it as
     /// an empty book (SPEC §18.6.4).
     pub reservations_error: Option<UiError>,
+    /// Version-2 network identities enumerated from `networks/` (ticket 14,
+    /// SPEC §18.14.1). Always present; empty while the data directory is not
+    /// ready.
+    pub networks: Vec<NetworkSummary>,
+    /// A corrupt or newer-version `networks/` record; fail closed, never treat
+    /// it as "no networks".
+    pub networks_error: Option<UiError>,
 }
 
 /// Result of validating a candidate data directory without persisting it.
@@ -101,6 +110,12 @@ pub struct DataDirCheck {
     pub valid: bool,
     /// Structured reason when invalid.
     pub error: Option<UiError>,
+}
+
+#[derive(serde::Serialize)]
+pub struct JoinPreview {
+    pub inviter: String,
+    pub assigned: String,
 }
 
 /// Result of joining a network: the receipt is returned exactly once.
@@ -218,12 +233,24 @@ impl AppService {
         )
     }
 
+    pub fn first_open(&self) -> AppSnapshot {
+        let mut snapshot = self.snapshot();
+        if snapshot.phase == PHASE_NEEDS_DATA_DIR && snapshot.data_dir_error.is_none() {
+            match self.confirm_data_dir(&snapshot.default_data_dir) {
+                Ok(ready) => return ready,
+                Err(error) => snapshot.data_dir_error = Some(error),
+            }
+        }
+        snapshot
+    }
+
     /// Current application snapshot.
     pub fn snapshot(&self) -> AppSnapshot {
         let local_display_name = self.read_local_display_name();
         let log_dir = self.log_dir.to_string_lossy().into_owned();
         match self.resolve_data_dir() {
             DataDirStatus::NeedsSelection { reason, .. } => AppSnapshot {
+                personal_note: String::new(),
                 phase: PHASE_NEEDS_DATA_DIR,
                 data_dir: None,
                 default_data_dir: self.default_data_dir.to_string_lossy().into_owned(),
@@ -236,19 +263,30 @@ impl AppService {
                 engine: EngineView::stopped(),
                 offline_reservations: Vec::new(),
                 reservations_error: None,
+                networks: Vec::new(),
+                networks_error: None,
             },
             DataDirStatus::Ready(dir) => {
                 let config_path = dir.join(CONFIG_FILE);
+                let mut local = net_core::config::LocalSettings::default();
                 let (phase, config, config_error) = if config_path.exists() {
-                    match self.api.load(&config_path) {
-                        Ok(config) => (PHASE_CONFIGURED, Some(summarize(&config)), None),
+                    match read_config_file(&config_path)
+                        .and_then(|file| {
+                            local = file.local.clone();
+                            file.into_network_config()
+                        })
+                        .map_err(config_error_ui)
+                    {
+                        Ok(config) => (PHASE_CONFIGURED, Some(summarize(&config, &local)), None),
                         Err(error) => (PHASE_CONFIG_INVALID, None, Some(error)),
                     }
                 } else {
                     (PHASE_UNCONFIGURED, None, None)
                 };
                 let (offline_reservations, reservations_error) = local_reservation_rows(&dir);
+                let (networks, networks_error) = local_network_identities(&dir);
                 AppSnapshot {
+                    personal_note: local.personal_note,
                     phase,
                     data_dir: Some(dir.to_string_lossy().into_owned()),
                     default_data_dir: self.default_data_dir.to_string_lossy().into_owned(),
@@ -261,6 +299,8 @@ impl AppService {
                     engine: EngineView::stopped(),
                     offline_reservations,
                     reservations_error,
+                    networks,
+                    networks_error,
                 }
             }
         }
@@ -291,25 +331,112 @@ impl AppService {
         Ok(self.snapshot())
     }
 
+    fn new_config_path(&self) -> Result<PathBuf, UiError> {
+        let dir = self.confirmed_data_dir()?;
+        let path = dir.join(CONFIG_FILE);
+        if path.exists() {
+            return Err(config_exists());
+        }
+        if dir.join(RESERVATIONS_FILE).try_exists().unwrap_or(true) {
+            return Err(UiError::new(
+                "config.leftover_reservations",
+                "config",
+                "目录中可能有旧预留，请换目录或在诊断中核对后清理",
+                None,
+            ));
+        }
+        Ok(path)
+    }
+
     /// Create the initial `.1` configuration.
     pub fn create_network(
         &self,
         network_name: &str,
         display_name: &str,
     ) -> Result<AppSnapshot, UiError> {
-        let data_dir = self.confirmed_data_dir()?;
-        let config_path = data_dir.join(CONFIG_FILE);
-        if config_path.exists() {
-            return Err(config_exists());
-        }
+        self.create_network_at(network_name, display_name, "")
+    }
+
+    pub fn create_network_at(
+        &self,
+        network_name: &str,
+        display_name: &str,
+        address: &str,
+    ) -> Result<AppSnapshot, UiError> {
+        let config_path = self.new_config_path()?;
         let name = validate_network_name(network_name)?;
         let display_name = normalize_display_name(display_name)?;
-        let mut config = self.api.creator();
+        let mut config = if address.trim().is_empty() {
+            self.api.creator()
+        } else {
+            address
+                .trim()
+                .parse()
+                .ok()
+                .and_then(|ip| net_core::config_init::config_for_creator_at(ip).ok())
+                .ok_or_else(|| {
+                    UiError::new(
+                        "config.invalid_address",
+                        "config",
+                        "本机地址须为 10.77.0.1–254",
+                        None,
+                    )
+                })?
+        };
         config.name = name;
         self.api.validate(&config)?;
-        self.write_display_name(&display_name)?;
-        self.api.commit(&config_path, &config)?;
+        self.save_with_display(&display_name, || {
+            create_local_network(&config_path, &config).map_err(config_error_ui)
+        })?;
         Ok(self.snapshot())
+    }
+
+    pub fn save_settings(
+        &self,
+        name: &str,
+        display: &str,
+        note: &str,
+    ) -> Result<AppSnapshot, UiError> {
+        let path = self.confirmed_data_dir()?.join(CONFIG_FILE);
+        let config = self.api.load(&path)?;
+        let name = validate_network_name(name)?;
+        let display = normalize_display_name(display)?;
+        if note.chars().count() > 256 || note.chars().any(char::is_control) {
+            return Err(UiError::new(
+                "config.invalid_note",
+                "config",
+                "个人备注最多 256 个字符，不能包含控制字符",
+                None,
+            ));
+        }
+        let local = read_config_file(&path).map_err(config_error_ui)?.local;
+        if config.name != name && local.created_here != Some(true) {
+            return Err(UiError::new(
+                "config.rename_denied",
+                "config",
+                "只有本机创建的网络可改名",
+                None,
+            ));
+        }
+        self.save_with_display(&display, || {
+            update_local_settings(&path, &name, note.trim()).map_err(config_error_ui)
+        })?;
+        Ok(self.snapshot())
+    }
+
+    fn decode_join(&self, text: &str) -> Result<(NetworkConfig, JoinCredential), UiError> {
+        let config = self.api.joiner(text.trim())?;
+        let credential = JoinCredential::decode(text.trim())
+            .map_err(|_| UiError::new("config.invalid", "config", "入网凭证无效", None))?;
+        Ok((config, credential))
+    }
+
+    pub fn preview_join(&self, text: &str) -> Result<JoinPreview, UiError> {
+        let (config, credential) = self.decode_join(text)?;
+        Ok(JoinPreview {
+            inviter: credential.inviter().to_string(),
+            assigned: config.virtual_ip.to_string(),
+        })
     }
 
     /// Join with a `p2pjoin1:` credential and return the one-time receipt.
@@ -318,23 +445,8 @@ impl AppService {
         credential: &str,
         display_name: &str,
     ) -> Result<JoinOutcome, UiError> {
-        let data_dir = self.confirmed_data_dir()?;
-        let config_path = data_dir.join(CONFIG_FILE);
-        if config_path.exists() {
-            return Err(config_exists());
-        }
-
-        // Let the shared config API own credential validation and the address
-        // book import; decode again only to build the receipt.
-        let config = self.api.joiner(credential)?;
-        let credential = JoinCredential::decode(credential).map_err(|error| {
-            UiError::new(
-                "config.invalid",
-                "config",
-                "入网凭证无效",
-                Some(error.to_string()),
-            )
-        })?;
+        let config_path = self.new_config_path()?;
+        let (config, credential) = self.decode_join(credential)?;
         // Generate the joiner nonce before writing, so a randomness failure
         // cannot leave a config that cannot be acknowledged.
         let joiner_nonce = JoinNonce::generate().map_err(|error| {
@@ -346,8 +458,10 @@ impl AppService {
             )
         })?;
         let display_name = normalize_display_name(display_name)?;
-        self.write_display_name(&display_name)?;
-        self.api.commit(&config_path, &config)?;
+        self.save_with_display(&display_name, || {
+            net_core::config_store::join_local_network(&config_path, &config)
+                .map_err(config_error_ui)
+        })?;
         let receipt = credential.receipt(joiner_nonce).encode();
         Ok(JoinOutcome {
             snapshot: self.snapshot(),
@@ -362,6 +476,32 @@ impl AppService {
         Ok(self.snapshot())
     }
 
+    /// Create a version-2 network identity with default editable names
+    /// (ticket 14). Independent of the legacy `config.toml` flow and of the
+    /// engine lifecycle.
+    pub fn create_network_identity(&self) -> Result<NetworkSummary, UiError> {
+        let service = NetworkIdentityService::new(&self.confirmed_data_dir()?);
+        service.create()
+    }
+
+    /// Rename a version-2 network identity's network name and creator device
+    /// name; the network id is never changed.
+    pub fn rename_network_identity(
+        &self,
+        id: &str,
+        name: &str,
+        device: &str,
+    ) -> Result<NetworkSummary, UiError> {
+        let service = NetworkIdentityService::new(&self.confirmed_data_dir()?);
+        service.rename(id, name, device)
+    }
+
+    /// Enumerate every version-2 network identity.
+    pub fn list_network_identities(&self) -> Result<Vec<NetworkSummary>, UiError> {
+        let service = NetworkIdentityService::new(&self.confirmed_data_dir()?);
+        service.list()
+    }
+
     /// Delete `config.toml`, keeping `reservations.toml`.
     pub fn delete_config(&self) -> Result<AppSnapshot, UiError> {
         let data_dir = self.confirmed_data_dir()?;
@@ -370,7 +510,7 @@ impl AppService {
     }
 
     /// Whether the engine-stopped configuration face may reserve/acknowledge
-    /// (SPEC §18.6.5): initial `.1` with an empty peer table.
+    /// (SPEC §18.13.1): initial creator with an empty peer table.
     pub fn offline_reservation_eligible(&self) -> Result<(), UiError> {
         let data_dir = self.confirmed_data_dir()?;
         let config_path = data_dir.join(CONFIG_FILE);
@@ -379,17 +519,17 @@ impl AppService {
         }
         let config = self.api.load(&config_path)?;
         self.api.validate(&config)?;
-        if config.virtual_ip.get().octets() != [10, 77, 0, 1] {
-            return Err(engine_required(format!(
-                "本机是 {}，只有初始 10.77.0.1 可以在引擎停止时预留",
-                config.virtual_ip
-            )));
-        }
         if !config.peers.is_empty() {
             return Err(engine_required(format!(
                 "已有 {} 个成员，预留与回执必须由运行中的引擎同步",
                 config.peers.len()
             )));
+        }
+        let local = read_config_file(&config_path)
+            .map_err(config_error_ui)?
+            .local;
+        if !net_core::config::allows_initial_allocation(&config, local.created_here) {
+            return Err(engine_required("离线预留仅限尚无成员的创建者"));
         }
         Ok(())
     }
@@ -405,6 +545,31 @@ impl AppService {
             assigned: offered.reservation.assigned.to_string(),
             credential: offered.credential,
         })
+    }
+
+    pub fn review_receipt(&self, text: &str, peer: VirtualIp) -> Result<String, UiError> {
+        let local = self.local_virtual_ip()?;
+        let receipt = crate::pairing::validate_receipt_for_reservation(text, peer, local)?;
+        let path = self.confirmed_data_dir()?.join(RESERVATIONS_FILE);
+        let book = ReservationBook::load(&path).map_err(|_| {
+            UiError::new(
+                "config.reservation_store",
+                "config",
+                "无法查询预留，请检查数据目录后重试",
+                None,
+            )
+        })?;
+        book.find_local(peer)
+            .filter(|entry| entry.inviter == local && entry.nonce == receipt.nonce())
+            .map(|entry| entry.state.as_str().to_owned())
+            .ok_or_else(|| {
+                UiError::new(
+                    "pairing.receipt_mismatch",
+                    "pairing",
+                    "回执不属于本次邀请，请核对后重新粘贴",
+                    None,
+                )
+            })
     }
 
     /// Offline acknowledgement of a returned `p2pack1:` receipt. The caller
@@ -579,6 +744,23 @@ impl AppService {
         }
     }
 
+    fn save_with_display(
+        &self,
+        display: &Option<String>,
+        save: impl FnOnce() -> Result<(), UiError>,
+    ) -> Result<(), UiError> {
+        let previous = self
+            .settings
+            .read_display_name()
+            .map_err(|error| settings_error("settings.read_failed", "无法读取设备名设置", error))?;
+        self.write_display_name(display)?;
+        if let Err(error) = save() {
+            self.write_display_name(&previous)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn write_display_name(&self, name: &Option<String>) -> Result<(), UiError> {
         self.settings
             .write_display_name(name.as_deref())
@@ -641,11 +823,15 @@ pub fn normalize_display_name(raw: &str) -> Result<Option<String>, UiError> {
     }
 }
 
-fn summarize(config: &NetworkConfig) -> ConfigSummary {
-    let role = if config.virtual_ip.get().octets() == [10, 77, 0, 1] {
-        "creator"
-    } else {
-        "joiner"
+fn config_error_ui(error: net_core::error::ConfigError) -> UiError {
+    net_core::error::NetError::from(error).ui()
+}
+
+fn summarize(config: &NetworkConfig, local: &net_core::config::LocalSettings) -> ConfigSummary {
+    let role = match local.created_here {
+        Some(true) => "creator",
+        None if net_core::config::allows_initial_allocation(config, None) => "legacy",
+        _ => "joiner",
     };
     ConfigSummary {
         network_name: config.name.clone(),
@@ -662,6 +848,18 @@ fn summarize(config: &NetworkConfig) -> ConfigSummary {
                 label: peer.label.clone(),
             })
             .collect(),
+    }
+}
+
+/// Version-2 network identities for an engine-independent console, loaded from
+/// `networks/` (ticket 14, SPEC §18.14.1).
+///
+/// A missing directory is an empty list; a corrupt or newer-version record is
+/// reported and yields no rows so the UI can fail closed.
+fn local_network_identities(dir: &Path) -> (Vec<NetworkSummary>, Option<UiError>) {
+    match NetworkIdentityService::new(dir).list() {
+        Ok(networks) => (networks, None),
+        Err(error) => (Vec::new(), Some(error)),
     }
 }
 
@@ -690,6 +888,7 @@ fn local_reservation_rows(dir: &Path) -> (Vec<ReservationRow>, Option<UiError>) 
 
 fn reservation_row(entry: &Reservation) -> ReservationRow {
     ReservationRow {
+        epoch: entry.epoch.to_string(),
         assigned: entry.assigned.to_string(),
         inviter: entry.inviter.to_string(),
         state: entry.state.as_str().to_string(),
@@ -888,6 +1087,40 @@ mod tests {
     }
 
     #[test]
+    fn first_open_uses_default_without_creating_network() {
+        let fixture = fixture("first");
+        let opened = fixture.service.first_open();
+        assert_eq!(opened.phase, PHASE_UNCONFIGURED);
+        assert_eq!(
+            fixture.settings.data_dir(),
+            Some(fixture.default_data_dir.clone())
+        );
+        assert!(!fixture.default_data_dir.join(CONFIG_FILE).exists());
+        fixture.confirm();
+        assert_eq!(
+            fixture.service.first_open().data_dir,
+            fixture.service.snapshot().data_dir
+        );
+    }
+
+    #[test]
+    fn unusable_default_allows_custom_directory_without_touching_the_file() {
+        let fixture = fixture("bad-default");
+        std::fs::create_dir_all(fixture.default_data_dir.parent().unwrap()).unwrap();
+        std::fs::write(&fixture.default_data_dir, "occupied").unwrap();
+        let first = fixture.service.first_open();
+        assert_eq!(first.phase, PHASE_NEEDS_DATA_DIR);
+        assert!(first.data_dir_error.is_some());
+        assert!(fixture.settings.data_dir().is_none());
+        assert_eq!(fixture.confirm().phase, PHASE_UNCONFIGURED);
+        assert_eq!(fixture.settings.data_dir(), Some(fixture.data_dir()));
+        assert_eq!(
+            std::fs::read_to_string(&fixture.default_data_dir).unwrap(),
+            "occupied"
+        );
+    }
+
+    #[test]
     fn missing_pointer_requires_selection_and_creates_nothing() {
         let fixture = fixture("missing-pointer");
         let snapshot = fixture.service.snapshot();
@@ -914,7 +1147,7 @@ mod tests {
             root.join("install").join("logs"),
             "0.2.0-test",
         );
-        let snapshot = service.snapshot();
+        let snapshot = service.first_open();
         assert_eq!(snapshot.phase, PHASE_NEEDS_DATA_DIR);
         assert_eq!(snapshot.data_dir, None);
         let error = snapshot.data_dir_error.expect("reselect reason");
@@ -1053,6 +1286,27 @@ mod tests {
     }
 
     #[test]
+    fn explicit_creator_address_survives_reload_and_rejects_invalid_hosts() {
+        let creator = fixture("creator-address");
+        creator.confirm();
+        for invalid in ["10.77.0.0", "10.77.0.255", "10.88.0.5", "bad"] {
+            assert!(creator
+                .service
+                .create_network_at("home", "", invalid)
+                .is_err());
+            assert!(!creator.config_path().exists());
+        }
+        creator
+            .service
+            .create_network_at("home", "", "10.77.0.5")
+            .unwrap();
+        let config = creator.service.snapshot().config.unwrap();
+        assert_eq!(config.virtual_ip, "10.77.0.5");
+        assert_eq!(config.role, "creator");
+        creator.service.offline_reservation_eligible().unwrap();
+    }
+
+    #[test]
     fn create_network_writes_a_parseable_config_without_starting_anything() {
         let fixture = fixture("create");
         let snapshot = fixture.create();
@@ -1074,6 +1328,60 @@ mod tests {
         assert!(config.peers.is_empty());
         assert!(!fixture.reservations_path().exists());
         assert_eq!(fixture.settings.display_name().as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn settings_round_trip_without_changing_members_or_address() {
+        let creator = fixture("settings-creator");
+        creator.create();
+        creator
+            .service
+            .save_settings("新网络", "台式机", "个人备注")
+            .unwrap();
+        let saved = creator.service.snapshot();
+        assert_eq!(saved.local_display_name.as_deref(), Some("台式机"));
+        assert_eq!(saved.personal_note, "个人备注");
+        let config = load_config(&creator.config_path()).unwrap();
+        assert_eq!(config.name, "新网络");
+        assert_eq!(config.virtual_ip.to_string(), "10.77.0.1");
+
+        let member = fixture("settings-joiner");
+        member.confirm();
+        member
+            .service
+            .join_network(&credential().encode(), "Bob")
+            .unwrap();
+        let before = load_config(&member.config_path()).unwrap();
+        assert!(member
+            .service
+            .save_settings("越权", "Alice", "备注")
+            .is_err());
+        assert_eq!(
+            member.service.snapshot().local_display_name.as_deref(),
+            Some("Bob")
+        );
+        member
+            .service
+            .save_settings(&before.name, "手机", "备注")
+            .unwrap();
+        assert_eq!(member.service.snapshot().personal_note, "备注");
+        assert_eq!(load_config(&member.config_path()).unwrap(), before);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_new_file_write_preserves_device_name() {
+        let fixture = fixture("write-failure");
+        fixture.confirm();
+        fixture.service.set_local_display_name("原设备").unwrap();
+        std::os::unix::fs::symlink(fixture.root.join("missing"), fixture.config_path()).unwrap();
+        assert!(fixture.service.create_network("home", "新设备").is_err());
+        assert_eq!(fixture.settings.display_name().as_deref(), Some("原设备"));
+        assert!(fixture
+            .service
+            .join_network(&credential().encode(), "新设备")
+            .is_err());
+        assert_eq!(fixture.settings.display_name().as_deref(), Some("原设备"));
     }
 
     #[test]
@@ -1101,6 +1409,24 @@ mod tests {
             .expect_err("no data dir");
         assert_eq!(error.code, "data_dir.required");
         assert!(!fixture.config_path().exists());
+    }
+
+    #[test]
+    fn preview_validates_without_committing_and_join_refuses_overwrite() {
+        let fixture = fixture("preview");
+        fixture.confirm();
+        let text = credential().encode();
+        assert!(fixture.service.preview_join("p2pjoin1:AAAA").is_err());
+        let preview = fixture.service.preview_join(&text).unwrap();
+        assert_eq!(preview.inviter, "10.77.0.1");
+        assert_eq!(preview.assigned, "10.77.0.3");
+        assert!(!fixture.config_path().exists());
+        fixture.create();
+        assert!(fixture.service.join_network(&text, "Bob").is_err());
+        assert_eq!(
+            fixture.service.snapshot().config.unwrap().network_name,
+            "home"
+        );
     }
 
     #[test]
@@ -1180,6 +1506,20 @@ mod tests {
     }
 
     #[test]
+    fn leftover_reservations_block_both_new_network_paths() {
+        let fixture = fixture("leftovers");
+        fixture.create();
+        fixture.service.offline_reserve(ReserveMode::Bare).unwrap();
+        fixture.service.delete_config().unwrap();
+        assert!(fixture.service.create_network("other", "").is_err());
+        assert!(fixture
+            .service
+            .join_network(&credential().encode(), "")
+            .is_err());
+        assert!(!fixture.config_path().exists());
+    }
+
+    #[test]
     fn delete_removes_config_but_keeps_reservations() {
         let fixture = fixture("delete");
         fixture.create();
@@ -1249,7 +1589,7 @@ mod tests {
             .offline_reserve(ReserveMode::Bare)
             .expect_err("joiner requires the engine");
         assert_eq!(error.code, "pairing.engine_required");
-        assert!(error.detail.unwrap().contains("10.77.0.1"));
+        assert!(error.detail.unwrap().contains("已有"));
         assert!(!joiner.reservations_path().exists());
 
         let creator = fixture("offline-creator-peer");
@@ -1268,6 +1608,123 @@ mod tests {
         assert_eq!(error.code, "pairing.engine_required");
         assert!(error.detail.unwrap().contains("成员"));
         assert!(!creator.reservations_path().exists());
+    }
+
+    #[test]
+    fn receipt_review_checks_original_invitation_without_writing() {
+        let fixture = fixture("review");
+        fixture.create();
+        let service = &fixture.service;
+        let outcome = service.offline_reserve(ReserveMode::Bare).unwrap();
+        let credential = JoinCredential::decode(&outcome.credential).unwrap();
+        let receipt = credential.receipt(JoinNonce::from_bytes([9; 8])).encode();
+        let peer = outcome.assigned.parse().unwrap();
+        let wrong = net_core::credential::JoinReceipt::new(
+            credential.inviter(),
+            peer,
+            JoinNonce::from_bytes([2; 8]),
+            JoinNonce::from_bytes([3; 8]),
+        )
+        .unwrap();
+        assert!(service.review_receipt(&wrong.encode(), peer).is_err());
+        assert_eq!(service.review_receipt(&receipt, peer).unwrap(), "offered");
+        assert_eq!(service.snapshot().offline_reservations[0].state, "offered");
+        service.offline_acknowledge(&receipt).unwrap();
+        assert_eq!(
+            service.review_receipt(&receipt, peer).unwrap(),
+            "acknowledged"
+        );
+    }
+
+    #[test]
+    fn legacy_one_keeps_bootstrap_but_cannot_rename_even_after_saving_a_note() {
+        let legacy = fixture("legacy-one");
+        legacy.confirm();
+        let config = net_core::config_init::config_for_creator();
+        net_core::config_store::write_config_atomic_new(&legacy.config_path(), &config, None)
+            .unwrap();
+        let service = &legacy.service;
+        service.save_settings(&config.name, "", "备注").unwrap();
+        assert_eq!(service.snapshot().config.unwrap().role, "legacy");
+        assert!(service.save_settings("改名", "", "").is_err());
+        let offered = service.offline_reserve(ReserveMode::Bare).unwrap();
+        assert_eq!(offered.assigned, "10.77.0.2");
+        let receipt = JoinCredential::decode(&offered.credential)
+            .unwrap()
+            .receipt(JoinNonce::from_bytes([3; 8]));
+        service.offline_acknowledge(&receipt.encode()).unwrap();
+    }
+
+    #[test]
+    fn last_host_creator_wraps_around_and_skips_reserved_hosts() {
+        let owner = fixture("last-host");
+        owner.confirm();
+        owner
+            .service
+            .create_network_at("home", "", "10.77.0.254")
+            .unwrap();
+        for expected in ["10.77.0.1", "10.77.0.2"] {
+            assert_eq!(
+                owner
+                    .service
+                    .offline_reserve(ReserveMode::New)
+                    .unwrap()
+                    .assigned,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn five_invites_one_and_reloads_the_ack_without_granting_creator_rights() {
+        let owner = fixture("five");
+        owner.confirm();
+        owner
+            .service
+            .create_network_at("home", "", "10.77.0.5")
+            .unwrap();
+        let first = ReserveMode::At("10.77.0.1".parse().unwrap());
+        let offered = owner.service.offline_reserve(first).unwrap();
+        assert_eq!(offered.assigned, "10.77.0.1");
+        for address in ["10.77.0.1", "10.77.0.5", "10.78.0.2"] {
+            assert!(owner
+                .service
+                .offline_reserve(ReserveMode::At(address.parse().unwrap()))
+                .is_err());
+        }
+        let member = fixture("one");
+        member.confirm();
+        let preview = member.service.preview_join(&offered.credential).unwrap();
+        assert_eq!(preview.inviter, "10.77.0.5");
+        assert_eq!(preview.assigned, "10.77.0.1");
+        let joined = member
+            .service
+            .join_network(&offered.credential, "手机")
+            .unwrap();
+        assert!(owner
+            .service
+            .review_receipt(&joined.receipt, "10.77.0.2".parse().unwrap())
+            .is_err());
+        assert_eq!(
+            owner
+                .service
+                .review_receipt(&joined.receipt, "10.77.0.1".parse().unwrap())
+                .unwrap(),
+            "offered"
+        );
+        owner.service.offline_acknowledge(&joined.receipt).unwrap();
+        let saved = owner.service.snapshot();
+        assert_eq!(saved.offline_reservations.len(), 1);
+        assert_eq!(saved.config.unwrap().virtual_ip, "10.77.0.5");
+        assert_eq!(saved.offline_reservations[0].assigned, "10.77.0.1");
+        assert_eq!(saved.offline_reservations[0].state, "acknowledged");
+        let config = member.service.snapshot().config.unwrap();
+        assert_eq!(config.role, "joiner");
+        assert_eq!(config.virtual_ip, "10.77.0.1");
+        assert_eq!(config.peers[0].ip, "10.77.0.5");
+        assert!(member.service.save_settings("改名", "", "").is_err());
+        net_core::config_store::write_peers_atomic(&member.config_path(), &[], None).unwrap();
+        assert!(member.service.offline_reserve(ReserveMode::Bare).is_err());
     }
 
     #[test]
@@ -1453,5 +1910,61 @@ mod tests {
                 .count(),
             net_core::sys::MAX_DISPLAY_NAME_CHARS
         );
+    }
+
+    #[test]
+    fn network_identity_snapshot_lists_creators_and_names() {
+        let fixture = fixture("identity-snapshot");
+        fixture.confirm();
+        let created = fixture
+            .service
+            .create_network_identity()
+            .expect("create identity");
+        assert!(!created.id.is_empty());
+        assert!(!created.creator_id.is_empty());
+        assert!(!created.name.is_empty());
+        assert!(!created.creator_device.is_empty());
+
+        let snapshot = fixture.service.snapshot();
+        assert_eq!(snapshot.networks.len(), 1);
+        assert_eq!(snapshot.networks[0].id, created.id);
+        assert_eq!(snapshot.networks[0].creator_id, created.creator_id);
+        assert_eq!(snapshot.networks[0].name, created.name);
+        assert!(snapshot.networks_error.is_none());
+    }
+
+    #[test]
+    fn network_identity_rename_updates_snapshot_without_changing_id() {
+        let fixture = fixture("identity-rename");
+        fixture.confirm();
+        let created = fixture
+            .service
+            .create_network_identity()
+            .expect("create identity");
+        let renamed = fixture
+            .service
+            .rename_network_identity(&created.id, "新网络", "台式机")
+            .expect("rename identity");
+        assert_eq!(renamed.id, created.id);
+        assert_eq!(renamed.creator_id, created.creator_id);
+        assert_eq!(renamed.name, "新网络");
+        assert_eq!(renamed.creator_device, "台式机");
+        assert_eq!(fixture.service.snapshot().networks[0].name, "新网络");
+    }
+
+    #[test]
+    fn network_identity_requires_a_confirmed_data_directory() {
+        let fixture = fixture("identity-no-dir");
+        let error = fixture
+            .service
+            .create_network_identity()
+            .expect_err("no data dir");
+        assert_eq!(error.code, "data_dir.required");
+        assert!(fixture
+            .service
+            .list_network_identities()
+            .expect_err("no data dir")
+            .code
+            .starts_with("data_dir."));
     }
 }

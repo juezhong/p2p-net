@@ -34,8 +34,8 @@ use crate::platform::windows::{
 use crate::preflight::writable_directories;
 use crate::session::{handshake, ClientIdentity, HandshakeExpectations, ServeEnd, SessionHandler};
 use crate::{
-    EXIT_ALREADY_RUNNING, EXIT_GUI_ABSENT, EXIT_IPC, EXIT_NOT_ELEVATED, EXIT_PREFLIGHT,
-    EXIT_RUNTIME_FATAL, EXIT_USAGE, PIPE_PROTOCOL_VERSION,
+    EXIT_ALREADY_RUNNING, EXIT_CLEANUP_INCOMPLETE, EXIT_GUI_ABSENT, EXIT_IPC, EXIT_NOT_ELEVATED,
+    EXIT_PREFLIGHT, EXIT_RUNTIME_FATAL, EXIT_USAGE, PIPE_PROTOCOL_VERSION,
 };
 
 /// How long the engine waits for the GUI's single connection (SPEC §18.2.4).
@@ -409,6 +409,15 @@ async fn run_async(
     // tells the actor where `config.toml`/`reservations.toml` live.
     let store = FileConfigStore::new(engine_args.config.clone()).with_caller_identity(caller);
     let options = EngineOptions::new().with_config_store(Arc::new(store));
+    // Ticket 18/42/43: wire the active network's member-identity directory so
+    // the engine's directory sync, membership policy and assisted coordination
+    // use the same stable network id as the GUI. The SDK exposes no persisted
+    // local certificate fingerprint, so `self_member_id` is left unset and the
+    // actor resolves its own identity from the directory when available.
+    let options = match crate::identity_context::resolve_member_directory(&engine_args.data_dir) {
+        Some(directory) => options.with_member_directory(directory),
+        None => options,
+    };
     let options = match hostname {
         Some(hostname) => options.with_hostname(hostname),
         None => options,
@@ -468,7 +477,16 @@ async fn run_async(
         end
     };
     info!(event = "engine_session_ended", outcome = ?end, "session ended");
-    engine.shutdown().await;
+    if tokio::time::timeout(Duration::from_secs(15), engine.shutdown())
+        .await
+        .is_err()
+    {
+        error!(
+            event = "engine_shutdown_timeout",
+            "engine cleanup not confirmed"
+        );
+        return exit(EXIT_CLEANUP_INCOMPLETE);
+    }
 
     match end {
         Ok(end) if end.is_clean() => {

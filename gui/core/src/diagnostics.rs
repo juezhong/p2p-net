@@ -200,9 +200,11 @@ fn redacted_config(data_dir: Option<&Path>) -> String {
         return "config: data directory not confirmed\n".to_string();
     };
     let path = data_dir.join("config.toml");
-    match fs::read_to_string(&path) {
+    match net_core::config::load_config(&path)
+        .and_then(|config| net_core::config::render_config(&config))
+    {
         Ok(text) => sanitize_text(&text),
-        Err(error) => format!("config: unavailable ({error})\n"),
+        Err(_) => "config: unavailable\n".to_string(),
     }
 }
 
@@ -268,58 +270,7 @@ fn sanitized_logs(log_dir: &Path) -> Vec<(String, Vec<u8>)> {
 /// hide IPv4/ports, pairing texts and long hex tokens (a nonce or instance id)
 /// even though the writers already redact.
 pub fn sanitize_text(text: &str) -> String {
-    let redacted = Redaction::new(false).text(text).to_string();
-    let tokens = redact_pairing_tokens(&redacted);
-    redact_long_hex(&tokens)
-}
-
-fn redact_pairing_tokens(text: &str) -> String {
-    const PREFIXES: [&str; 3] = ["p2pjoin1:", "p2pack1:", "p2pnet1:"];
-    let mut output = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let earliest = PREFIXES
-            .iter()
-            .filter_map(|prefix| rest.find(prefix).map(|index| (index, *prefix)))
-            .min_by_key(|(index, _)| *index);
-        let Some((index, prefix)) = earliest else {
-            output.push_str(rest);
-            return output;
-        };
-        output.push_str(&rest[..index]);
-        let after = &rest[index + prefix.len()..];
-        let end = after
-            .find(|ch: char| {
-                ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ']' | '}' | '\n')
-            })
-            .unwrap_or(after.len());
-        output.push_str("<redacted>");
-        rest = &after[end..];
-    }
-}
-
-fn redact_long_hex(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut run = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_hexdigit() {
-            run.push(ch);
-            continue;
-        }
-        push_hex_run(&mut output, &run);
-        run.clear();
-        output.push(ch);
-    }
-    push_hex_run(&mut output, &run);
-    output
-}
-
-fn push_hex_run(output: &mut String, run: &str) {
-    if run.len() >= 32 {
-        output.push_str("<redacted>");
-    } else {
-        output.push_str(run);
-    }
+    Redaction::new(false).log_text(text)
 }
 
 fn reservation_path(data_dir: &Path) -> PathBuf {
@@ -562,6 +513,8 @@ mod tests {
         fs::write(
             data_dir.join("config.toml"),
             "[network]\nname = \"home\"\nvirtual_ip = \"10.77.0.1\"\n\
+             prefix_len = 24\nmtu = 1160\n[tun]\nname = \"p2pnet0\"\n\
+             [local]\ncreated_here = true\npersonal_note = \"PRIVATE_NOTE\"\n\
              [[peers]]\nip = \"10.77.0.2\"\nlabel = \"p2pjoin1:SECRET\"\n",
         )
         .unwrap();
@@ -573,7 +526,7 @@ mod tests {
         .unwrap();
         fs::write(
             log_dir.join("engine-1.log"),
-            "reply p2pack1:LEAK nonce=0123456789abcdef0123456789abcdef\n",
+            "reply p2pack1:LEAK nonce=0123456789abcdef0123456789abcdef\nrecovery_token=FAKE_BACKUP\n",
         )
         .unwrap();
         let destination = root.join("diag.zip");
@@ -594,6 +547,7 @@ mod tests {
         assert!(entries.contains_key("os.txt"));
         assert!(entries.contains_key("diagnostics.txt"));
         assert!(entries.contains_key("config.redacted.toml"));
+        assert!(String::from_utf8_lossy(&entries["config.redacted.toml"]).contains("home"));
         assert!(entries.contains_key("reservations.redacted.txt"));
         assert!(entries.contains_key("logs/gui-1.log"));
         assert!(entries.contains_key("logs/engine-1.log"));
@@ -604,9 +558,11 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for forbidden in [
+            "PRIVATE_NOTE",
             "SECRET",
             "INVITE",
             "LEAK",
+            "FAKE_BACKUP",
             "p2pjoin1:",
             "p2pack1:",
             "p2pnet1:",

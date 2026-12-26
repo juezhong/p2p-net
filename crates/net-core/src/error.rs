@@ -40,8 +40,8 @@ pub enum ConfigError {
     /// More than [`crate::config::MAX_PEERS`] peers were configured.
     #[error("too many peers: {0} (maximum 8)")]
     TooManyPeers(usize),
-    /// The sequential address space after `.254` is exhausted.
-    #[error("virtual address space exhausted: no address after .254 (253 available)")]
+    /// No eligible host remains in the virtual subnet.
+    #[error("virtual address space exhausted: no available host in 10.77.0.0/24")]
     AddressExhausted,
     /// The prefix length was not 24.
     #[error("unsupported prefix length {0}; v0.1 requires /24")]
@@ -85,6 +85,11 @@ pub enum ConfigError {
     /// A local rename named an address that is not a configured peer.
     #[error("peer {0} is not configured; only configured peers can be renamed")]
     NotConfiguredPeer(Ipv4Addr),
+    /// A membership-policy action was refused: the actor is not the network
+    /// creator, a removed/left identity tried to re-claim its place, or the
+    /// creator tried to leave the network ownerless (ticket 22).
+    #[error("membership refused: {0}")]
+    Membership(String),
 }
 
 /// Errors from the config-stage join credential/receipt (ticket 030).
@@ -225,6 +230,12 @@ pub enum TransportError {
     /// No direct path exists and no relay fallback is allowed.
     #[error("no direct path to peer")]
     NoDirectPath,
+    /// The target member identity is not in the local member directory, so no
+    /// identity-aware direct path can be confirmed (ticket 24). Distinct from
+    /// [`Self::NoDirectPath`] (known target whose common online members were
+    /// all exhausted) and from "no common member online" (manual exchange).
+    #[error("target member is unreachable: not in the local member directory")]
+    Unreachable,
     /// The peer/link does not support QUIC DATAGRAM.
     #[error("QUIC DATAGRAM is unsupported on this link")]
     DatagramUnsupported,
@@ -314,6 +325,7 @@ fn config_ui(error: &ConfigError) -> (&'static str, &'static str, &'static str) 
         ConfigError::Parse(_) | ConfigError::UnknownField(_) => {
             ("config.invalid", "config", "配置文件语法无效")
         }
+        ConfigError::Membership(_) => ("config.membership", "config", "成员权限操作被拒绝"),
         ConfigError::NetworkOrBroadcast(_)
         | ConfigError::PeerNotInSubnet(_)
         | ConfigError::PeerIsSelf(_)
@@ -466,6 +478,11 @@ impl NetError {
                     "transport",
                     "无法建立直连路径（不回退中继）",
                 ),
+                TransportError::Unreachable => (
+                    "transport.unreachable",
+                    "transport",
+                    "目标成员不在本机成员目录中（不可达）；请完成目录同步或手动交换连接信息",
+                ),
                 TransportError::DatagramUnsupported => (
                     "transport.datagram_unsupported",
                     "transport",
@@ -523,6 +540,7 @@ mod tests {
             (NetError::Route(RouteError::Conflict("x".into())), 3),
             (NetError::Route(RouteError::RemoveFailed("x".into())), 3),
             (NetError::Transport(TransportError::NoDirectPath), 4),
+            (NetError::Transport(TransportError::Unreachable), 6),
             (NetError::Pairing(PairingError::Timeout), 5),
             (NetError::Pairing(PairingError::CodeMismatch), 5),
             (NetError::Pairing(PairingError::Rejected), 5),
@@ -666,6 +684,11 @@ mod tests {
             (
                 NetError::Transport(TransportError::ReconnectExhausted),
                 "transport.reconnect_exhausted",
+                "transport",
+            ),
+            (
+                NetError::Transport(TransportError::Unreachable),
+                "transport.unreachable",
                 "transport",
             ),
             (

@@ -57,6 +57,16 @@ pub fn parse_reserve_mode(raw: &str) -> Result<ReserveMode, UiError> {
     match raw.trim() {
         "bare" => Ok(ReserveMode::Bare),
         "new" => Ok(ReserveMode::New),
+        value if value.starts_with("at:") => {
+            value[3..].parse().map(ReserveMode::At).map_err(|_| {
+                UiError::new(
+                    "pairing.invalid_address",
+                    "pairing",
+                    "请改选有效的虚拟地址",
+                    None,
+                )
+            })
+        }
         other => Err(UiError::new(
             "pairing.invalid_reserve_mode",
             "pairing",
@@ -113,14 +123,19 @@ pub struct PeerRow {
     /// Current RTT in milliseconds, when a link exists.
     pub rtt_ms: Option<u32>,
     /// Packets successfully sent.
+    #[serde(serialize_with = "crate::engine::serialize_counter")]
     pub sent_packets: u64,
     /// Packets received.
+    #[serde(serialize_with = "crate::engine::serialize_counter")]
     pub received_packets: u64,
     /// Bytes successfully sent.
+    #[serde(serialize_with = "crate::engine::serialize_counter")]
     pub sent_bytes: u64,
     /// Bytes received.
+    #[serde(serialize_with = "crate::engine::serialize_counter")]
     pub received_bytes: u64,
     /// Sum of per-link drop counters.
+    #[serde(serialize_with = "crate::engine::serialize_counter")]
     pub drop_total: u64,
     /// Effective MTU for this link.
     pub effective_mtu: u16,
@@ -137,6 +152,7 @@ pub struct PeerRow {
 /// One reservation shown by the inviter step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReservationRow {
+    pub epoch: String,
     /// Assigned address.
     pub assigned: String,
     /// Owner/inviter.
@@ -239,10 +255,11 @@ pub fn peer_rows(snapshot: &net_core::embedded::EngineSnapshot) -> Vec<PeerRow> 
                 received_packets: stats.received_packets,
                 sent_bytes: stats.sent_bytes,
                 received_bytes: stats.received_bytes,
-                drop_total: stats.drop_queue_full
-                    + stats.drop_too_large
-                    + stats.drop_invalid
-                    + stats.drop_reconnecting,
+                drop_total: stats
+                    .drop_queue_full
+                    .saturating_add(stats.drop_too_large)
+                    .saturating_add(stats.drop_invalid)
+                    .saturating_add(stats.drop_reconnecting),
                 effective_mtu: stats.effective_mtu,
                 last_failure: peer.last_failure.as_ref().map(|error| error.ui()),
                 remote_left: peer.remote_left.map(|reason| reason.as_str().to_string()),
@@ -260,6 +277,7 @@ pub fn reservation_rows(snapshot: &net_core::embedded::EngineSnapshot) -> Vec<Re
         .reservations
         .iter()
         .map(|entry| ReservationRow {
+            epoch: entry.epoch.to_string(),
             assigned: entry.peer.to_string(),
             inviter: entry.inviter.to_string(),
             state: entry.state.as_str().to_string(),
@@ -440,6 +458,7 @@ impl PairingService {
         let command = match mode {
             ReserveMode::Bare => Command::Reserve,
             ReserveMode::New => Command::ReserveNew,
+            ReserveMode::At(peer) => Command::ReserveAt { peer },
         };
         self.backend.request(command).await
     }
@@ -453,7 +472,7 @@ impl PairingService {
     ) -> Result<CommandResult, UiError> {
         validate_receipt_for_reservation(receipt, expected, local_ip)?;
         self.backend
-            .request(Command::ReserveAck {
+            .request(Command::ReserveAccept {
                 receipt: receipt.trim().to_string(),
             })
             .await
@@ -486,11 +505,7 @@ impl PairingService {
                 },
             })
             .await?;
-        if let Some(error) = result.error.take() {
-            // A failed join must not leave an actor pairing session behind.
-            // The address reservation itself stays.
-            let _ = self.backend.request(Command::CancelPairing { peer }).await;
-            result.error = Some(error);
+        if result.error.is_some() {
             return Ok(result);
         }
         if let Err(error) = self.confirm(peer).await {
@@ -533,8 +548,14 @@ impl PairingService {
 
     /// Explicitly release one owner reservation (used by the lost-credential
     /// recovery action). The engine is the only online writer.
-    pub async fn cancel_reservation(&self, peer: VirtualIp) -> Result<CommandResult, UiError> {
-        self.backend.request(Command::ReserveCancel { peer }).await
+    pub async fn cancel_reservation(
+        &self,
+        peer: VirtualIp,
+        epoch: u64,
+    ) -> Result<CommandResult, UiError> {
+        self.backend
+            .request(Command::RevokeInvitation { peer, epoch })
+            .await
     }
 
     /// Close one session; other peers and the TUN stay untouched.

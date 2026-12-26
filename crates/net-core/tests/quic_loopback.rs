@@ -7,19 +7,68 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use net_core::config::VirtualIp;
 use net_core::error::{NetError, PairingError};
 use net_core::introduction::{ControlBody, ControlMessage, ControlTransport};
 use net_core::link::{LinkState, PacketLink};
-use net_core::pairing::Pairing;
+use net_core::pairing::{decode_envelope, encode_pairing_text, Pairing};
 use net_core::sdk_link::{transport_tuning, QuicDatagramLink};
 use p2p_sdk::transport_session::ConnectedTransportPeer;
 
 fn ip(addr: &str) -> VirtualIp {
     addr.parse().expect("valid test virtual IP")
+}
+
+#[tokio::test]
+async fn manual_invites_survive_hours_of_human_waiting() {
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let owner = ip("10.77.0.1");
+    let friend = ip("10.77.0.2");
+    for with_roster in [true, false] {
+        let (mut creator, invite) = if with_roster {
+            Pairing::create_with_roster_with(friend, owner, vec![owner, friend], &[bind], &[]).await
+        } else {
+            Pairing::create_with(friend, owner, &[bind], &[]).await
+        }
+        .unwrap();
+        let morning = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let envelope = decode_envelope(&invite).unwrap();
+        let (joiner, reply) =
+            p2p_sdk::begin_joiner(&envelope.sdk, &[bind], &[], morning + 6 * 3600)
+                .await
+                .expect("a friend can answer in the afternoon");
+        p2p_sdk::manual_ice_v2::inspect_invite_with_certificate(&envelope.sdk, u64::MAX - 1)
+            .expect("manual invites have no finite deadline");
+        creator
+            .submit_reply(&encode_pairing_text(&reply, friend))
+            .unwrap();
+        assert!(creator.comparison_code() == Some(joiner.comparison_code().as_str()));
+    }
+}
+
+#[tokio::test]
+async fn expired_legacy_invite_is_not_upgraded_on_paste() {
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let owner = ip("10.77.0.1");
+    let friend = ip("10.77.0.2");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_pending, sdk) = p2p_sdk::begin_creator(&[bind], &[], now - 3600, 1200)
+        .await
+        .unwrap();
+    let invite = encode_pairing_text(&sdk, owner);
+    assert!(matches!(
+        Pairing::join_with(&invite, owner, friend, &[bind], &[]).await,
+        Err(NetError::Pairing(PairingError::InvalidText(_)))
+    ));
 }
 
 #[tokio::test]
@@ -298,6 +347,10 @@ async fn three_node_control_streams_coexist_with_datagrams() {
                 members: vec![a_ip, b_ip, c_ip],
                 epoch: 1,
                 names: BTreeMap::new(),
+                directory: Vec::new(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
             },
         );
         a_control_b
@@ -318,6 +371,10 @@ async fn three_node_control_streams_coexist_with_datagrams() {
                 members: vec![a_ip, b_ip, c_ip],
                 epoch: 1,
                 names: BTreeMap::new(),
+                directory: Vec::new(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
             },
         );
         a_control_c

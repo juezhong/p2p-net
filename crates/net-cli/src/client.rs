@@ -221,6 +221,7 @@ pub fn reserve(mode: ReserveMode) -> ExitCode {
     let command = match mode {
         ReserveMode::Bare => Command::Reserve,
         ReserveMode::New => Command::ReserveNew,
+        ReserveMode::At(peer) => Command::ReserveAt { peer },
     };
     match send(command) {
         Ok(response) => {
@@ -856,6 +857,7 @@ mod tests {
                     display_name: None,
                     remote_left: None,
                     last_failure: None,
+                    intent: None,
                 },
                 PeerStatus {
                     peer: vip("10.77.0.3"),
@@ -869,6 +871,7 @@ mod tests {
                     display_name: None,
                     remote_left: None,
                     last_failure: None,
+                    intent: None,
                 },
             ],
             unpersisted_peers: Vec::new(),
@@ -1118,6 +1121,7 @@ mod tests {
         let mut snapshot = snapshot();
         snapshot.reservations = vec![
             net_core::actor::ReservationStatus {
+                epoch: 1,
                 peer: vip("10.77.0.2"),
                 inviter: vip("10.77.0.1"),
                 state: ReservationState::Offered,
@@ -1127,6 +1131,7 @@ mod tests {
                 pending_broadcast: true,
             },
             net_core::actor::ReservationStatus {
+                epoch: 1,
                 peer: vip("10.77.0.4"),
                 inviter: vip("10.77.0.3"),
                 state: ReservationState::Acknowledged,
@@ -1369,6 +1374,7 @@ mod tests {
             unpersisted_peers: Vec::new(),
             config_path: None,
             reservations: vec![net_core::actor::ReservationStatus {
+                epoch: 1,
                 peer: vip("10.77.0.2"),
                 inviter: vip("10.77.0.1"),
                 state: ReservationState::Offered,
@@ -1397,6 +1403,7 @@ mod tests {
         let mut snapshot = snapshot();
         snapshot.reservations = vec![
             net_core::actor::ReservationStatus {
+                epoch: 1,
                 peer: vip("10.77.0.2"),
                 inviter: vip("10.77.0.1"),
                 state: ReservationState::Offered,
@@ -1406,6 +1413,7 @@ mod tests {
                 pending_broadcast: false,
             },
             net_core::actor::ReservationStatus {
+                epoch: 1,
                 peer: vip("10.77.0.3"),
                 inviter: vip("10.77.0.2"),
                 state: ReservationState::Acknowledged,

@@ -23,11 +23,14 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-#[cfg(test)]
-use crate::config::MAX_PEERS;
+use crate::assisted::{
+    classify, coordinator_candidates, pair_role, verify_peer_identity, AssistedPath, OnlineMember,
+    PairRole, Reachability,
+};
 use crate::config::{load_config, NetworkConfig, PeerConfig, VirtualIp};
 use crate::config_init::derive_self_ip;
 use crate::config_store::{write_peers_atomic, Owner};
+use crate::connection_intent::{ConnectionIntent, IntentStore, MemberIntentState};
 #[cfg(all(unix, feature = "control-socket"))]
 use crate::control::{ControlHandler, ControlRequest, ControlResponse};
 use crate::credential::{JoinNonce, JoinReceipt};
@@ -37,16 +40,17 @@ use crate::domain::{
 };
 use crate::embedded::{ConfigStore, EngineSnapshot};
 use crate::engine::DataPlaneHandle;
-use crate::error::{ConfigError, NetError, PairingError};
+use crate::error::{ConfigError, NetError, PairingError, TransportError};
 use crate::event::{EventEmitter, SequencedEvent};
 use crate::introduction::{
-    is_deterministic_creator, select_introducer, validate_address_reservation, validate_pair_offer,
-    ControlBody, ControlDedup, ControlMessage, ControlTransport,
+    is_deterministic_creator, validate_address_reservation, validate_pair_offer, ControlBody,
+    ControlDedup, ControlMessage, ControlTransport, ValidatedPairOffer,
 };
 use crate::link::{LinkStats, PacketLink};
+use crate::member_identity::{MemberDirectory, MemberId, MembershipPolicy, PublicMember};
 use crate::pairing::{address_mismatch_message, decode_envelope, Pairing};
 use crate::reservation::{
-    allocate_offered, bare_reserve_refusal, reservation_path_for, reservation_write_hint,
+    allocate_offered_for, bare_reserve_refusal, reservation_path_for, reservation_write_hint,
     Reservation, ReservationBook, ReservationError, ReservationKey, ReservationState, ReserveMode,
     DEFAULT_TTL,
 };
@@ -140,6 +144,7 @@ pub(crate) trait PairingBackend: Send + Sync {
         peer: VirtualIp,
         self_ip: VirtualIp,
         roster: Vec<VirtualIp>,
+        origin: PairingOrigin,
     ) -> Result<(Box<dyn PairingFlow>, String), NetError>;
 
     /// Joiner side.
@@ -161,8 +166,9 @@ impl PairingBackend for SdkPairingBackend {
         peer: VirtualIp,
         self_ip: VirtualIp,
         roster: Vec<VirtualIp>,
+        origin: PairingOrigin,
     ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
-        let (pairing, text) = Pairing::create_with_roster(peer, self_ip, roster).await?;
+        let (pairing, text) = Pairing::create_for_origin(peer, self_ip, roster, origin).await?;
         Ok((Box::new(pairing), text))
     }
 
@@ -248,6 +254,14 @@ pub struct PeerStatus {
     /// absent so old snapshots stay byte-for-byte stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<NetError>,
+    /// The local connection intent applied to this member (ticket 23).
+    ///
+    /// `Disconnected` stops game data but keeps control; `Detached` also
+    /// closes direct control; `Banned` persistently refuses the connection.
+    /// Omitted from JSON when absent so old snapshots stay byte-for-byte
+    /// stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<ConnectionIntent>,
 }
 
 fn is_manual_origin(origin: &PairingOrigin) -> bool {
@@ -282,6 +296,8 @@ fn looks_like_ip_address(name: &str) -> bool {
 /// handed out in a credential is never mistaken for a persisted member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReservationStatus {
+    #[serde(default)]
+    pub epoch: u64,
     /// Assigned virtual IP (kept first for display compatibility).
     pub peer: VirtualIp,
     /// Owner/inviter that generated the reservation.
@@ -478,6 +494,8 @@ impl ActorHandle {
         events: EventEmitter,
         config_store: Option<Arc<dyn ConfigStore>>,
         hostname: Option<String>,
+        member_directory: Option<MemberDirectory>,
+        self_member_id: Option<MemberId>,
     ) -> Self {
         let config_path = config_store
             .as_ref()
@@ -493,6 +511,9 @@ impl ActorHandle {
             Arc::new(SdkPairingBackend),
             hostname,
             config_store,
+            true,
+            member_directory,
+            self_member_id,
         )
     }
 
@@ -514,6 +535,9 @@ impl ActorHandle {
             backend,
             hostname,
             None,
+            false,
+            None,
+            None,
         )
     }
 
@@ -529,6 +553,9 @@ impl ActorHandle {
         backend: Arc<dyn PairingBackend>,
         hostname: Option<String>,
         config_store: Option<Arc<dyn ConfigStore>>,
+        embedded: bool,
+        member_directory: Option<MemberDirectory>,
+        self_member_id: Option<MemberId>,
     ) -> Self {
         let (commands, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (feedback_tx, feedback_rx) = mpsc::unbounded_channel();
@@ -577,7 +604,21 @@ impl ActorHandle {
         for peer in reservations.active_assigned() {
             data_plane.remember_address(peer);
         }
+        let created_here =
+            config_path
+                .as_deref()
+                .and_then(|path| match crate::config::read_config_file(path) {
+                    Ok(file)
+                        if file.network.virtual_ip == config.virtual_ip
+                            && file.peers.is_empty() =>
+                    {
+                        file.local.created_here
+                    }
+                    _ => Some(false),
+                });
         let actor = Actor {
+            embedded,
+            created_here,
             config,
             hostname: hostname.and_then(|name| crate::sys::sanitize_display_name(&name)),
             config_path,
@@ -595,6 +636,8 @@ impl ActorHandle {
             backend,
             controls: HashMap::new(),
             rosters: HashMap::new(),
+            member_directory,
+            self_member_id,
             reservations,
             reservation_path,
             reservation_error,
@@ -603,11 +646,15 @@ impl ActorHandle {
             unpersisted: BTreeSet::new(),
             introduced_by: HashMap::new(),
             peer_failures: HashMap::new(),
+            intents: HashMap::new(),
+            banned: BTreeSet::new(),
+            banned_members: BTreeSet::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
             intro_stats: IntroductionStatus::default(),
             intro_attempts: HashMap::new(),
             intro_next_at: HashMap::new(),
+            intro_tried_introducers: HashMap::new(),
             instance_id: random_instance_id(),
             message_counter: 1,
         };
@@ -789,6 +836,7 @@ enum Feedback {
         peer: VirtualIp,
         pairing_id: u64,
         kind: PromptKind,
+        rollback: Option<Box<PeerRecord>>,
         result: Result<(Box<dyn PairingFlow>, String), NetError>,
     },
     Connected {
@@ -804,10 +852,18 @@ enum Feedback {
     },
 }
 
+struct CrossedCreator {
+    flow: Box<dyn PairingFlow>,
+    commit: Option<Vec<VirtualIp>>,
+}
+
 struct PeerRecord {
     state: SessionState,
     pairing_id: u64,
     pairing: Option<Box<dyn PairingFlow>>,
+    prompt: Option<PromptKind>,
+    crossed_creator: Option<CrossedCreator>,
+    reply_accepted: bool,
     job: Option<JoinHandle<()>>,
     /// When this peer's pairing flow started, for `duration_ms` audit logs.
     started_at: Option<Instant>,
@@ -831,6 +887,9 @@ impl PeerRecord {
             state: SessionState::Idle,
             pairing_id: 0,
             pairing: None,
+            prompt: None,
+            crossed_creator: None,
+            reply_accepted: false,
             job: None,
             started_at: None,
             pending: None,
@@ -901,6 +960,9 @@ impl SessionTable {
                 state: SessionState::Pairing,
                 pairing_id,
                 pairing: None,
+                prompt: None,
+                crossed_creator: None,
+                reply_accepted: false,
                 job: None,
                 started_at: Some(Instant::now()),
                 pending: None,
@@ -964,6 +1026,12 @@ fn ensure_disconnectable(state: SessionState) -> Result<(), NetError> {
 fn fail_command(events: &EventEmitter, error: NetError, reply: oneshot::Sender<CommandOutcome>) {
     events.send(Event::Error(error.clone()));
     let _ = reply.send(CommandOutcome::failure(error));
+}
+
+/// A resolved coordinated path to a known member (ticket 43).
+struct AssistedPlan {
+    /// Ordered common-online coordinators (identity-aware when available).
+    coordinators: Vec<VirtualIp>,
 }
 
 /// Which half of an introduced pairing this node is running.
@@ -1033,6 +1101,8 @@ impl ReservationSaveError {
 }
 
 struct Actor {
+    embedded: bool,
+    created_here: Option<bool>,
     config: NetworkConfig,
     /// This host's display name read once at startup (ticket 039).
     ///
@@ -1063,6 +1133,23 @@ struct Actor {
     controls: HashMap<VirtualIp, Arc<dyn ControlTransport>>,
     /// Latest address book received from each peer.
     rosters: HashMap<VirtualIp, Vec<VirtualIp>>,
+    /// Member-identity directory for the network being run (ticket 18).
+    ///
+    /// `None` keeps the v0.1 Linux CLI / in-memory tests on the address-only
+    /// roster sync; the v0.2 embedded engine supplies the active network's
+    /// directory. The directory is exchanged as part of the roster sync and
+    /// merged by stable member id, never by clock or IP.
+    member_directory: Option<MemberDirectory>,
+    /// This device's own authenticated member identity (ticket 43).
+    ///
+    /// The SDK peer fingerprint that this node advertises as its `creator_id`
+    /// in an introduced `PairOffer` and checks as the expected `target_id` of
+    /// an incoming offer. `None` keeps the v0.1 address-only behavior: the
+    /// identity fields stay empty and an incoming offer with an identity is
+    /// not rejected (a node that does not know itself cannot confirm a target).
+    /// The stable identity source (a persisted SDK certificate) is supplied by
+    /// the embedder; the actor only consumes it, it never re-derives NAT/auth.
+    self_member_id: Option<MemberId>,
     /// Persistent reservation book: local owner entries plus remote entries
     /// (ticket 033). Loaded from `reservations.toml` at startup and written
     /// before a state change is broadcast or used by the allocator.
@@ -1100,6 +1187,18 @@ struct Actor {
     /// peer stopped retrying (for example `ReconnectExhausted`). Cleared by a
     /// new pairing, a new `Connected` generation, or a local disconnect.
     peer_failures: HashMap<VirtualIp, NetError>,
+    /// Runtime connection intent per peer (ticket 23): 断开/彻底断开 are
+    /// per-run and keyed by address, matching the actor's session model.
+    intents: HashMap<VirtualIp, MemberIntentState>,
+    /// In-memory ban list (禁止连接): address-keyed for the current run.
+    /// When a member directory with identity is present, bans are also stored
+    /// by [`MemberId`] in [`IntentStore`] (per network id) and reloaded on
+    /// start, so "禁止连接跨重启有效" (ticket 23). Without an identity context
+    /// (v0.1 CLI / address-only tests) the ban stays in memory only.
+    banned: BTreeSet<VirtualIp>,
+    /// Persistent `MemberId` hexadecimal ids currently banned (ticket 23).
+    /// Loaded from [`IntentStore`] at startup and updated on ban/clear.
+    banned_members: BTreeSet<String>,
     /// In-flight introduced pairing per peer (creator or target side).
     introductions: HashMap<VirtualIp, IntroSession>,
     /// Bounded `(from, msg_id)` replay filter.
@@ -1109,6 +1208,10 @@ struct Actor {
     intro_attempts: HashMap<VirtualIp, u32>,
     /// Earliest time the next automatic attempt may start.
     intro_next_at: HashMap<VirtualIp, Instant>,
+    /// Introducers already tried and failed for a target in this round
+    /// (ticket 24): the next evaluation skips them so B dropping out lets the
+    /// flow fall back to D.
+    intro_tried_introducers: HashMap<VirtualIp, BTreeSet<VirtualIp>>,
     /// Random id of this engine start (ticket 044). It is embedded in every
     /// control `msg_id` so counters that reset on restart cannot collide with a
     /// previous instance's ids.
@@ -1119,6 +1222,9 @@ struct Actor {
 
 impl Actor {
     async fn run(mut self) {
+        // Ticket 23: reload persistent MemberId-keyed bans before serving so a
+        // ban survives an engine restart until explicitly lifted locally.
+        self.reload_persistent_bans();
         // A reservation whose address is already a persisted peer is stale
         // (the peer table is the committed state); drop it before serving.
         self.prune_persisted();
@@ -1226,10 +1332,35 @@ impl Actor {
             Command::RenamePeer { peer, label } => self.handle_rename_peer(peer, label, reply),
             Command::Disconnect { peer } => self.handle_disconnect(peer, reply).await,
             Command::DisconnectAll => self.handle_disconnect_all(reply).await,
+            Command::SetConnectionIntent { peer, intent } => {
+                self.handle_set_intent(peer, intent, reply).await
+            }
+            Command::ClearConnectionIntent { peer } => self.handle_clear_intent(peer, reply).await,
             Command::Reserve => self.handle_reserve(ReserveMode::Bare, reply).await,
             Command::ReserveNew => self.handle_reserve(ReserveMode::New, reply).await,
-            Command::ReserveAck { receipt } => self.handle_reserve_ack(&receipt, reply).await,
+            Command::ReserveAt { peer } => self.handle_reserve(ReserveMode::At(peer), reply).await,
+            Command::ReserveAck { receipt } => self.handle_reserve_ack(&receipt, true, reply).await,
+            Command::ReserveAccept { receipt } => {
+                self.handle_reserve_ack(&receipt, false, reply).await
+            }
             Command::ReserveCancel { peer } => self.handle_reserve_cancel(peer, reply).await,
+            Command::RevokeInvitation { peer, epoch } => {
+                if self.reservations.find_local(peer).is_some_and(|entry| {
+                    entry.inviter == self.config.virtual_ip && entry.epoch == epoch
+                }) && !self.committed_addresses().contains(&peer)
+                {
+                    self.handle_reserve_cancel(peer, reply).await;
+                } else {
+                    fail_command(
+                        &self.events,
+                        ConfigError::Reservation(format!(
+                            "{peer} 不再是所选的本机邀请，请刷新后重新核对"
+                        ))
+                        .into(),
+                        reply,
+                    );
+                }
+            }
             Command::ReserveForget { inviter, peer } => {
                 self.handle_reserve_forget(inviter, peer, reply)
             }
@@ -1343,6 +1474,22 @@ impl Actor {
         match action {
             PairAction::CreateInvite => self.create_invite(Some(peer), reply).await,
             PairAction::JoinInvite { invite } => {
+                // Ticket 23: joining another member's invite is local consent
+                // to resume, but never lifts a ban.
+                if self.is_banned(peer) {
+                    return fail_command(
+                        &self.events,
+                        ConfigError::Membership(
+                            "本机已禁止连接该成员，请先显式解除禁止后再连接".to_string(),
+                        )
+                        .into(),
+                        reply,
+                    );
+                }
+                if let Some(state) = self.intents.get_mut(&peer) {
+                    state.paused = false;
+                    state.detached = false;
+                }
                 let candidates = match self.merge_invite_roster(&invite, peer) {
                     Ok(candidates) => candidates,
                     Err(error) => return fail_command(&self.events, error, reply),
@@ -1404,6 +1551,88 @@ impl Actor {
         success_prefix: Vec<Event>,
         reply: oneshot::Sender<CommandOutcome>,
     ) {
+        // Ticket 22: when this runtime carries a member directory and this
+        // device's identity, a closed invite permission refuses every new
+        // invitation from a non-creator member. The creator may always invite;
+        // when identity is absent (v0.1 CLI / tests without identity) the old
+        // address-only behavior is kept.
+        if let Err(error) = self.ensure_member_can_invite() {
+            fail_command(&self.events, error, reply);
+            return;
+        }
+        // Ticket 23: a local ban refuses every connection attempt (manual
+        // invite included) until the user explicitly clears it.
+        if self.is_banned(assigned) {
+            fail_command(
+                &self.events,
+                ConfigError::Membership(
+                    "本机已禁止连接该成员，请先显式解除禁止后再连接".to_string(),
+                )
+                .into(),
+                reply,
+            );
+            return;
+        }
+        if let Some(state) = self.intents.get_mut(&assigned) {
+            // Explicit local connect is consent to resume a per-run pause.
+            state.paused = false;
+            state.detached = false;
+        }
+        // Ticket 43: connecting (and retrying) a known member that a common
+        // online coordinator can reach must exchange signaling through that
+        // coordinator, not generate another manual INVITE code. A reserved
+        // address that is not a member yet keeps the manual invite path.
+        let known_member = self
+            .config
+            .peers
+            .iter()
+            .any(|entry| entry.virtual_ip == assigned);
+        if known_member {
+            if let Some(plan) = self.assisted_plan(assigned) {
+                let coordinator = plan.coordinators[0];
+                self.start_assisted_connect(assigned, coordinator, reply);
+                return;
+            }
+            // Ticket 24: distinguished reachability for a known member when no
+            // coordinated path exists. `Unreachable` (identity unknown to the
+            // directory) and `NoDirectPath` (every common online member tried)
+            // are distinct errors; `ManualExchange` (no common member) keeps
+            // the manual INVITE path and is logged.
+            match self.assisted_reachability(assigned) {
+                Some(Reachability::Unreachable) => {
+                    warn!(
+                        peer = %assigned,
+                        event = "assisted_reachability",
+                        category = "introduction",
+                        reachability = "unreachable",
+                        "target member identity is not in the local member directory"
+                    );
+                    fail_command(&self.events, TransportError::Unreachable.into(), reply);
+                    return;
+                }
+                Some(Reachability::NoDirectPath) => {
+                    warn!(
+                        peer = %assigned,
+                        event = "assisted_reachability",
+                        category = "introduction",
+                        reachability = "no_direct_path",
+                        "no direct path remains for this member"
+                    );
+                    fail_command(&self.events, TransportError::NoDirectPath.into(), reply);
+                    return;
+                }
+                Some(Reachability::ManualExchange) => {
+                    info!(
+                        peer = %assigned,
+                        event = "assisted_reachability",
+                        category = "introduction",
+                        reachability = "manual_exchange",
+                        "no common online member; manual exchange required"
+                    );
+                }
+                Some(Reachability::Reachable(_)) | None => {}
+            }
+        }
         // The INVITE roster names the inviter, every known member and the
         // reused reservation address (ticket 034). It never carries the
         // address as a recommendation on the wire.
@@ -1525,7 +1754,7 @@ impl Actor {
             .into());
         }
         self.reservations = next;
-        self.unpersisted_reservations.remove(&key);
+        self.unpersisted_reservations.clear();
         self.reservation_error = None;
         Ok(stored)
     }
@@ -1589,7 +1818,7 @@ impl Actor {
                 );
             }
         }
-        match self.reserve_inner().await {
+        match self.reserve_inner(mode).await {
             Ok((entry, credential)) => {
                 // Only the short credential and the joiner steps are printed;
                 // the assigned IP is embedded in the credential and must not
@@ -1608,21 +1837,58 @@ impl Actor {
         }
     }
 
-    async fn reserve_inner(&mut self) -> Result<(Reservation, String), NetError> {
-        self.ensure_may_allocate_new_address()?;
-        // Allocation, nonce, credential and `Offered` construction are shared
-        // with the offline config stage so the two paths cannot drift (ticket
-        // 035).
-        let draft = allocate_offered(&self.config, &self.reservations, true)?;
-        // `commit_owner_entry` writes before the book or network sees it.
+    async fn reserve_inner(
+        &mut self,
+        mode: ReserveMode,
+    ) -> Result<(Reservation, String), NetError> {
+        let draft = self.draft_reservation(mode)?;
         let stored = self.commit_owner_entry(draft.reservation)?;
         self.broadcast_reservation(&stored).await;
         Ok((stored, draft.credential))
     }
 
+    fn draft_reservation(
+        &self,
+        mode: ReserveMode,
+    ) -> Result<crate::reservation::OfferedReservation, NetError> {
+        self.ensure_may_allocate_new_address()?;
+        let mut allocation_config = self.config.clone();
+        let mut members: Vec<_> = self
+            .committed_addresses()
+            .into_iter()
+            .chain(self.rosters.keys().copied())
+            .collect();
+        members.sort_unstable();
+        roster::merge_peers(&mut allocation_config, &members)?;
+        // Allocation, nonce, credential and `Offered` construction are shared
+        // with the offline config stage so the two paths cannot drift (ticket
+        // 035).
+        let initial_creator =
+            self.created_here == Some(true) && self.rosters.is_empty() && self.controls.is_empty();
+        let unsettled: Vec<_> = self
+            .unpersisted_reservations
+            .iter()
+            .map(|(_, assigned, _)| *assigned)
+            .collect();
+        allocate_offered_for(
+            &allocation_config,
+            &self.reservations,
+            true,
+            mode,
+            initial_creator,
+            &unsettled,
+        )
+        .map_err(NetError::from)
+    }
+
     /// `reserve ack`: validate the returned short receipt and advance the
     /// owner reservation from `Offered` to `Acknowledged`.
-    async fn handle_reserve_ack(&mut self, text: &str, reply: oneshot::Sender<CommandOutcome>) {
+    async fn handle_reserve_ack(
+        &mut self,
+        text: &str,
+        connect: bool,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
         let receipt = match JoinReceipt::decode(text) {
             Ok(receipt) => receipt,
             Err(error) => {
@@ -1673,7 +1939,11 @@ impl Actor {
             // Ticket 037: a repeated acknowledgement still returns the
             // connection-stage INVITE for the same address (it never
             // allocates or rolls the reservation back).
-            self.start_connection_invite(entry.assigned, vec![event], reply);
+            if connect {
+                self.start_connection_invite(entry.assigned, vec![event], reply);
+            } else {
+                let _ = reply.send(CommandOutcome::success(vec![event]));
+            }
             return;
         }
         let updated =
@@ -1686,7 +1956,11 @@ impl Actor {
                 // same address. Never allocate a new one.
                 let event = self.reservation_event(&stored, true);
                 self.events.send_sequenced_only(event.clone());
-                self.start_connection_invite(stored.assigned, vec![event], reply);
+                if connect {
+                    self.start_connection_invite(stored.assigned, vec![event], reply);
+                } else {
+                    let _ = reply.send(CommandOutcome::success(vec![event]));
+                }
             }
             Err(error) => fail_command(&self.events, error, reply),
         }
@@ -1725,7 +1999,7 @@ impl Actor {
             Ok(stored) => {
                 // A live connection-stage invite for this address must not
                 // later commit the released slot.
-                self.cancel_pairing_silently(peer);
+                self.cancel_active_pairing(peer);
                 self.broadcast_reservation(&stored).await;
                 let event = self.reservation_event(&stored, true);
                 self.events.send_sequenced_only(event.clone());
@@ -1807,27 +2081,36 @@ impl Actor {
     }
 
     /// Stop an in-flight pairing session without touching reservations.
-    fn cancel_pairing_silently(&mut self, peer: VirtualIp) {
-        let Some(record) = self.sessions.get_mut(peer) else {
-            return;
-        };
+    fn cancel_active_pairing(&mut self, peer: VirtualIp) -> Option<Event> {
+        let record = self.sessions.get_mut(peer)?;
         if !matches!(
             record.state,
             SessionState::Pairing | SessionState::Connecting
         ) {
-            return;
+            return None;
         }
         record.abort_job();
         record.resolve(CommandOutcome::failure(
             PairingError::NoActiveSession.into(),
         ));
         record.pairing = None;
+        record.crossed_creator = None;
         record.commit = None;
         record.state = SessionState::Idle;
-        let _ = self.events.send(Event::PeerState {
+        // Ticket 43: cancelling must also drop the coordination session so a
+        // later retry is not refused forever with `NotReady` while the stale
+        // introduction still names this peer.
+        self.introductions.remove(&peer);
+        self.introduced_by.remove(&peer);
+        self.intro_attempts.remove(&peer);
+        self.intro_next_at.remove(&peer);
+        self.intro_tried_introducers.remove(&peer);
+        let event = Event::PeerState {
             peer,
             state: SessionState::Idle,
-        });
+        };
+        let _ = self.events.send(event.clone());
+        Some(event)
     }
 
     /// Broadcast one reservation to every currently connected control peer.
@@ -2078,13 +2361,13 @@ impl Actor {
     /// connection stage never calls it (ticket 034).
     ///
     /// Test-only helper: production allocation now goes through the shared
-    /// [`allocate_offered`] core.
+    /// [`allocate_offered_for`] core.
     #[cfg(test)]
     fn allocate_reservation_address(&self) -> Result<VirtualIp, NetError> {
-        self.ensure_may_allocate_new_address()?;
-        self.ensure_invite_capacity()?;
-        let reserved = self.reservations.active_assigned();
-        Ok(roster::next_address_with_reserved(&self.config, &reserved)?)
+        Ok(self
+            .draft_reservation(ReserveMode::New)?
+            .reservation
+            .assigned)
     }
 
     /// Resolve the address a **connection-stage** INVITE should reuse.
@@ -2387,24 +2670,8 @@ impl Actor {
         )
     }
 
-    /// Reject a new invitation when the persisted peers plus active
-    /// reservations already fill the hard peer limit. This is a
-    /// configuration-category error (exit 2), not an internal failure.
-    #[cfg(test)]
-    fn ensure_invite_capacity(&self) -> Result<(), NetError> {
-        let occupied = self
-            .config
-            .peers
-            .len()
-            .saturating_add(self.reservations.active_assigned().len());
-        if occupied >= MAX_PEERS {
-            return Err(ConfigError::TooManyPeers(occupied).into());
-        }
-        Ok(())
-    }
-
     /// A node may hand out a brand-new address only with a merged address
-    /// book and a synced reservation snapshot: either it is the initial `.1`
+    /// book and a synced reservation snapshot: either it is the initial
     /// creator with no peers, or it has a connected control stream, at least
     /// one roster from that peer, and has exchanged reservation snapshots. A
     /// control stream alone is not enough—it may still carry a stale book.
@@ -2427,11 +2694,14 @@ impl Actor {
         if !self.controls.is_empty() && !self.rosters.is_empty() && self.reservations_synced {
             return Ok(());
         }
-        if self.config.peers.is_empty() && self.config.virtual_ip.to_string() == "10.77.0.1" {
+        if crate::config::allows_initial_allocation(&self.config, self.created_here)
+            && (self.created_here.is_none()
+                || (self.controls.is_empty() && self.rosters.is_empty()))
+        {
             return Ok(());
         }
         Err(PairingError::NotReady(
-            "本机已有 peer（或不是初始 .1），但地址簿尚未合并（还没有完成已连接 peer 的 roster 与预留快照同步）；请先连接并完成同步后再分配新地址"
+            "本机已有 peer（或不是初始创建者），但地址簿尚未合并（还没有完成已连接 peer 的 roster 与预留快照同步）；请先连接并完成同步后再分配新地址"
                 .to_string(),
         )
         .into())
@@ -2628,7 +2898,22 @@ impl Actor {
             reply,
             success_prefix,
         } = start;
-        let (pairing_id, previous) = match self.sessions.start_pairing(peer) {
+        let switching = self.embedded
+            && kind == PromptKind::Reply
+            && origin == PairingOrigin::Manual
+            && self.sessions.records.get(&peer).is_some_and(|record| {
+                record.state == SessionState::Pairing
+                    && record.origin == PairingOrigin::Manual
+                    && record.prompt == Some(PromptKind::Invite)
+                    && !record.reply_accepted
+            });
+        let attempt =
+            if self.embedded && self.sessions.state(peer) == SessionState::Pairing && !switching {
+                Err(PairingError::NotReady("该成员正在配对，请先取消再重试".into()).into())
+            } else {
+                self.sessions.start_pairing(peer)
+            };
+        let (pairing_id, previous) = match attempt {
             Ok(started) => started,
             Err(error) => {
                 // Ticket 037: a command that already reported a config-stage
@@ -2658,7 +2943,10 @@ impl Actor {
             record.introduced_by = introduced_by;
             record.success_prefix = success_prefix;
         }
-        if let Some(mut previous) = previous {
+        let mut rollback = None;
+        if switching {
+            rollback = previous.map(Box::new);
+        } else if let Some(mut previous) = previous {
             previous.abort_job();
             previous.resolve(CommandOutcome::failure(
                 PairingError::NoActiveSession.into(),
@@ -2683,7 +2971,9 @@ impl Actor {
             let result = match (kind, invite, roster) {
                 // Ticket 034: the creator's INVITE carries the address book
                 // only; it never recommends a configuration address.
-                (PromptKind::Invite, _, roster) => backend.create(peer, self_ip, roster).await,
+                (PromptKind::Invite, _, roster) => {
+                    backend.create(peer, self_ip, roster, origin).await
+                }
                 (PromptKind::Reply, Some(invite), _) => backend.join(&invite, peer, self_ip).await,
                 (PromptKind::Reply, None, _) => {
                     Err(NetError::Internal("missing invite text".to_string()))
@@ -2693,6 +2983,7 @@ impl Actor {
                 peer,
                 pairing_id,
                 kind,
+                rollback,
                 result,
             });
         });
@@ -2728,16 +3019,55 @@ impl Actor {
         peer: VirtualIp,
         text: &str,
     ) -> Result<Option<String>, NetError> {
-        let Some(record) = self.sessions.get_mut(peer) else {
+        let Some(record) = self.sessions.records.get_mut(&peer) else {
             return Err(PairingError::NoActiveSession.into());
         };
-        if record.state != SessionState::Pairing {
+        let answering = self.embedded && record.prompt == Some(PromptKind::Reply);
+        if record.state != SessionState::Pairing
+            && !(answering && record.state == SessionState::Connecting)
+        {
             return Err(PairingError::NoActiveSession.into());
+        }
+        if record.reply_accepted {
+            return Err(PairingError::NotReady("已接受该成员的应答".into()).into());
+        }
+        if answering {
+            let Some(creator) = record.crossed_creator.as_mut() else {
+                return Err(PairingError::NotReady(format!(
+                    "请将本机应答发给 {peer}，由对方提交后等待连接。无需取消或重新邀请。"
+                ))
+                .into());
+            };
+            let envelope = decode_envelope(text)?;
+            if envelope.roster.is_some() || envelope.assigned_ip.is_some() {
+                return Err(
+                    PairingError::InvalidText("请提交对方的应答，而不是邀请".into()).into(),
+                );
+            }
+            let code = creator.flow.submit_reply(text)?;
+            let creator = record
+                .crossed_creator
+                .take()
+                .ok_or(PairingError::NoActiveSession)?;
+            record.abort_job();
+            record.pairing_id = self.sessions.next_pairing_id;
+            self.sessions.next_pairing_id += 1;
+            record.pairing = Some(creator.flow);
+            record.commit = creator.commit;
+            record.prompt = Some(PromptKind::Invite);
+            record.reply_accepted = true;
+            record.state = SessionState::Pairing;
+            let _ = self.events.send(Event::PeerState {
+                peer,
+                state: SessionState::Pairing,
+            });
+            return Ok(code);
         }
         let Some(pairing) = record.pairing.as_mut() else {
             return Err(PairingError::NotReady("配对文本尚未生成".to_string()).into());
         };
         let code = pairing.submit_reply(text)?;
+        record.reply_accepted = true;
         Ok(code)
     }
 
@@ -2786,6 +3116,7 @@ impl Actor {
             record.abort_job();
             record.resolve(CommandOutcome::failure(PairingError::Rejected.into()));
             record.pairing = None;
+            record.crossed_creator = None;
             record.commit = None;
             record.state = SessionState::Idle;
             let _ = self.events.send(idle_event.clone());
@@ -2802,6 +3133,7 @@ impl Actor {
             return Err(PairingError::NotReady("比较码尚未就绪".to_string()).into());
         }
         if let Err(error) = pairing.confirm() {
+            record.crossed_creator = None;
             record.state = SessionState::Failed;
             record.commit = None;
             let _ = self.events.send(Event::PeerState {
@@ -2819,14 +3151,19 @@ impl Actor {
         );
         record.abort_job();
         record.state = SessionState::Connecting;
-        if let Some(reply) = reply.take() {
-            record.pending = Some(reply);
-        }
         let pairing_id = record.pairing_id;
-        let _ = self.events.send(Event::PeerState {
+        let connecting = Event::PeerState {
             peer,
             state: SessionState::Connecting,
-        });
+        };
+        let _ = self.events.send(connecting.clone());
+        if let Some(reply) = reply.take() {
+            if self.embedded {
+                let _ = reply.send(CommandOutcome::success(vec![connecting]));
+            } else {
+                record.pending = Some(reply);
+            }
+        }
 
         let feedback = self.feedback_tx.clone();
         let job = tokio::spawn(async move {
@@ -2846,26 +3183,13 @@ impl Actor {
     }
 
     fn handle_cancel_pairing(&mut self, peer: VirtualIp, reply: oneshot::Sender<CommandOutcome>) {
-        let idle_event = Event::PeerState {
-            peer,
-            state: SessionState::Idle,
-        };
-        let Some(record) = self.sessions.get_mut(peer) else {
+        if let Some(event) = self.cancel_active_pairing(peer) {
+            let _ = reply.send(CommandOutcome::success(vec![event]));
+        } else if self.sessions.state(peer) == SessionState::Idle {
             let _ = reply.send(CommandOutcome::default());
-            return;
-        };
-        if record.state != SessionState::Pairing {
-            return fail_command(&self.events, PairingError::NoActiveSession.into(), reply);
+        } else {
+            fail_command(&self.events, PairingError::NoActiveSession.into(), reply);
         }
-        record.abort_job();
-        record.resolve(CommandOutcome::failure(
-            PairingError::NoActiveSession.into(),
-        ));
-        record.pairing = None;
-        record.commit = None;
-        record.state = SessionState::Idle;
-        let _ = self.events.send(idle_event.clone());
-        let _ = reply.send(CommandOutcome::success(vec![idle_event]));
     }
 
     async fn handle_disconnect(&mut self, peer: VirtualIp, reply: oneshot::Sender<CommandOutcome>) {
@@ -2963,12 +3287,202 @@ impl Actor {
         self.sessions.records.insert(peer, record);
     }
 
+    /// Whether a member is a known connection target: a configured peer or an
+    /// address with a live session. Identity is not required for the per-run
+    /// intents (断开/彻底断开); the persistent ban stays `MemberId`-keyed.
+    fn is_known_connection_target(&self, peer: VirtualIp) -> bool {
+        self.config
+            .peers
+            .iter()
+            .any(|entry| entry.virtual_ip == peer)
+            || self
+                .sessions
+                .records
+                .get(&peer)
+                .is_some_and(|record| record.state != SessionState::Idle)
+    }
+
+    /// The effective local intent shown by `status` for a peer.
+    fn effective_intent(&self, peer: VirtualIp) -> Option<ConnectionIntent> {
+        if self.is_banned(peer) {
+            return Some(ConnectionIntent::Banned);
+        }
+        match self.intents.get(&peer) {
+            Some(state) if state.detached => Some(ConnectionIntent::Detached),
+            Some(state) if state.paused => Some(ConnectionIntent::Disconnected),
+            _ => None,
+        }
+    }
+
+    /// Whether an automatic (non-consensual) connection may start for `peer`.
+    ///
+    /// Automatic introduction can neither lift a pause/detach nor bypass a ban
+    /// (decisions Q49/Q71, ticket 23).
+    fn intent_automatic_connect_allowed(&self, peer: VirtualIp) -> bool {
+        !self.is_banned(peer)
+            && !self
+                .intents
+                .get(&peer)
+                .is_some_and(|state| state.paused || state.detached)
+    }
+
+    /// Whether a 断开 intent keeps the control channel alive when the data
+    /// link closes (ticket 23). Only a plain disconnect (`paused && !detached`)
+    /// does; a detach/ban or an ordinary close drops the control channel.
+    fn intent_keeps_control(&self, peer: VirtualIp) -> bool {
+        !self.is_banned(peer)
+            && self
+                .intents
+                .get(&peer)
+                .is_some_and(|state| state.paused && !state.detached)
+    }
+
+    /// Set a connection intent for a known member (ticket 23).
+    ///
+    /// `Disconnected` removes the data-plane link (game data stops both ways)
+    /// but keeps the authenticated control channel; `Detached` also drops the
+    /// control channel; `Banned` drops both and records a local ban that blocks
+    /// every further connection attempt until [`Self::handle_clear_intent`].
+    async fn handle_set_intent(
+        &mut self,
+        peer: VirtualIp,
+        intent: ConnectionIntent,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
+        if !self.is_known_connection_target(peer) {
+            return fail_command(
+                &self.events,
+                ConfigError::NotConfiguredPeer(peer.get()).into(),
+                reply,
+            );
+        }
+        // An in-flight pairing must not complete after the intent is set: it
+        // would otherwise re-add the data link (or control) and bypass the
+        // user's decision. `cancel_active_pairing` is a no-op for a peer that
+        // is already Connected, which the branches below handle directly.
+        self.cancel_active_pairing(peer);
+        match intent {
+            ConnectionIntent::Disconnected => {
+                // Stop game data only; the control channel survives for
+                // public-change sync.
+                if let Some(plane) = self.data_plane.as_ref() {
+                    plane.remove_peer(peer);
+                }
+                let state = self.intents.entry(peer).or_default();
+                state.paused = true;
+                info!(
+                    peer = %peer,
+                    intent = "disconnected",
+                    event = "connection_intent",
+                    category = "session",
+                    "peer data paused; control kept"
+                );
+            }
+            ConnectionIntent::Detached => {
+                if let Some(plane) = self.data_plane.as_ref() {
+                    plane.remove_peer(peer);
+                }
+                self.controls.remove(&peer);
+                let state = self.intents.entry(peer).or_default();
+                state.paused = true;
+                state.detached = true;
+                info!(
+                    peer = %peer,
+                    intent = "detached",
+                    event = "connection_intent",
+                    category = "session",
+                    "peer data and direct control paused"
+                );
+            }
+            ConnectionIntent::Banned => {
+                if let Some(plane) = self.data_plane.as_ref() {
+                    plane.remove_peer(peer);
+                }
+                self.controls.remove(&peer);
+                self.introductions.remove(&peer);
+                self.banned.insert(peer);
+                if let Some(member_id) = self.directory_member_id(peer) {
+                    self.banned_members.insert(member_id.hex());
+                    if let Some((store, network_id)) = self.persistent_intent_context() {
+                        if let Err(error) = store.ban(&network_id, &member_id) {
+                            warn!(
+                                peer = %peer,
+                                event = "connection_intent_persist_failed",
+                                category = "session",
+                                error = %error,
+                                "ban kept in memory but could not be persisted across restart"
+                            );
+                            let error = NetError::Config(error);
+                            let _ = self.events.send(Event::Error(error.clone()));
+                            let _ = reply.send(CommandOutcome::failure(error));
+                            return;
+                        }
+                    }
+                }
+                info!(
+                    peer = %peer,
+                    intent = "banned",
+                    event = "connection_intent",
+                    category = "session",
+                    "peer connection banned"
+                );
+            }
+        }
+        let _ = reply.send(CommandOutcome::default());
+    }
+
+    /// Explicitly lift a local connection intent (ticket 23): consent to resume
+    /// after a disconnect/detach and remove a ban.
+    async fn handle_clear_intent(
+        &mut self,
+        peer: VirtualIp,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) {
+        // An unknown target is an error; a known peer with nothing set is a
+        // no-op success (mirrors `CancelPairing` on an idle peer).
+        if !self.is_known_connection_target(peer) {
+            return fail_command(
+                &self.events,
+                ConfigError::NotConfiguredPeer(peer.get()).into(),
+                reply,
+            );
+        }
+        if let Some(member_id) = self.directory_member_id(peer) {
+            if let Some((store, network_id)) = self.persistent_intent_context() {
+                if let Err(error) = store.lift(&network_id, &member_id) {
+                    warn!(
+                        peer = %peer,
+                        event = "connection_intent_lift_failed",
+                        category = "session",
+                        error = %error,
+                        "could not lift the persisted ban"
+                    );
+                    let error = NetError::Config(error);
+                    let _ = self.events.send(Event::Error(error.clone()));
+                    let _ = reply.send(CommandOutcome::failure(error));
+                    return;
+                }
+            }
+            self.banned_members.remove(&member_id.hex());
+        }
+        self.banned.remove(&peer);
+        self.intents.remove(&peer);
+        info!(
+            peer = %peer,
+            event = "connection_intent_cleared",
+            category = "session",
+            "connection intent cleared"
+        );
+        let _ = reply.send(CommandOutcome::default());
+    }
+
     async fn handle_feedback(&mut self, feedback: Feedback) {
         match feedback {
             Feedback::PairingCreated {
                 peer,
                 pairing_id,
                 kind,
+                rollback,
                 result,
             } => {
                 let current = self.sessions.records.get(&peer).is_some_and(|record| {
@@ -3011,6 +3525,15 @@ impl Actor {
                             }
                             if let Some(record) = self.sessions.get_mut(peer) {
                                 record.pairing = Some(pairing);
+                                record.prompt = Some(kind);
+                                if self.config.virtual_ip < peer {
+                                    record.crossed_creator = rollback.and_then(|previous| {
+                                        Some(CrossedCreator {
+                                            flow: previous.pairing?,
+                                            commit: previous.commit,
+                                        })
+                                    });
+                                }
                                 record.job = None;
                                 // Ticket 037: prefix with earlier-stage events
                                 // from the same command (e.g. the `reserve
@@ -3028,6 +3551,15 @@ impl Actor {
                         }
                     }
                     Err(error) => {
+                        if let Some(previous) = rollback {
+                            if let Some(record) = self.sessions.get_mut(peer) {
+                                record.resolve(CommandOutcome::failure(error.clone()));
+                                *record = *previous;
+                                record.pairing_id = pairing_id;
+                            }
+                            let _ = self.events.send(Event::Error(error));
+                            return;
+                        }
                         let duration_ms = self.sessions.elapsed_ms(peer).unwrap_or(0);
                         warn!(
                             peer = %peer,
@@ -3129,6 +3661,7 @@ impl Actor {
                         );
                         let commit = if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Connected;
+                            record.crossed_creator = None;
                             record.job = None;
                             // A successful (re)connection clears any earlier
                             // graceful-leave marker (ticket 040) and terminal
@@ -3207,6 +3740,7 @@ impl Actor {
                             .unwrap_or_default();
                         self.intro_attempts.remove(&peer);
                         self.intro_next_at.remove(&peer);
+                        self.intro_tried_introducers.remove(&peer);
                         if origin == PairingOrigin::Introduced {
                             let introducer =
                                 introduced_by.unwrap_or_else(|| self.control_introducer(peer));
@@ -3246,9 +3780,13 @@ impl Actor {
                         );
                         if let Some(record) = self.sessions.get_mut(peer) {
                             record.state = SessionState::Failed;
+                            record.crossed_creator = None;
                             record.job = None;
                             record.commit = None;
                             record.resolve(CommandOutcome::failure(error.clone()));
+                        }
+                        if self.embedded && origin == PairingOrigin::Manual {
+                            self.peer_failures.insert(peer, error.clone());
                         }
                         if origin == PairingOrigin::Introduced {
                             let introducer =
@@ -3295,6 +3833,314 @@ impl Actor {
             .unwrap_or(address_book)
     }
 
+    /// Export-safe member directory snapshot, if this runtime runs one.
+    fn directory_snapshot(&self) -> Option<Vec<PublicMember>> {
+        self.member_directory
+            .as_ref()
+            .and_then(|directory| directory.public_members().ok())
+    }
+
+    /// Resolve a member identity from the directory by virtual address.
+    fn directory_member_id(&self, address: VirtualIp) -> Option<MemberId> {
+        self.directory_snapshot()?
+            .iter()
+            .find(|entry| entry.address == address)
+            .and_then(|entry| MemberId::from_hex(&entry.id).ok())
+    }
+
+    /// This device's authenticated identity, supplied or resolved from the
+    /// directory entry bound to this node's configured address.
+    fn effective_self_member_id(&self) -> Option<MemberId> {
+        self.self_member_id
+            .or_else(|| self.directory_member_id(self.config.virtual_ip))
+    }
+
+    /// Whether this device may invite new members under the local membership
+    /// policy (ticket 22).
+    ///
+    /// Returns `Ok(())` when no identity context is present (v0.1 CLI and
+    /// address-only tests). With a directory and a self identity, a closed
+    /// invite permission refuses a non-creator member before any pairing
+    /// state is created.
+    fn ensure_member_can_invite(&self) -> Result<(), NetError> {
+        let (Some(directory), Some(self_id)) = (
+            self.member_directory.as_ref(),
+            self.effective_self_member_id(),
+        ) else {
+            return Ok(());
+        };
+        match directory.can_invite(self_id) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ConfigError::Membership(
+                "网络创建者已关闭成员邀请权限，只有创建者可以邀请新成员".to_string(),
+            )
+            .into()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Persistent intent store plus network id, when this runtime carries a
+    /// member directory and its own identity (ticket 23). Without that context
+    /// (v0.1 CLI / address-only tests) bans stay in memory only.
+    fn persistent_intent_context(&self) -> Option<(IntentStore, String)> {
+        let directory = self.member_directory.as_ref()?;
+        self.effective_self_member_id()?;
+        Some((
+            IntentStore::new(directory.data_dir()),
+            directory.network_id().to_string(),
+        ))
+    }
+
+    /// Load persistent `MemberId`-keyed bans from [`IntentStore`] into the
+    /// in-memory sets (ticket 23), mapping each banned id to its directory
+    /// address when known.
+    ///
+    /// A read failure is logged and leaves the in-memory state unchanged; it
+    /// never silently treats an unreadable store as "no bans".
+    fn reload_persistent_bans(&mut self) {
+        self.banned.clear();
+        self.banned_members.clear();
+        let Some((store, network_id)) = self.persistent_intent_context() else {
+            return;
+        };
+        let ids = match store.list_banned(&network_id) {
+            Ok(ids) => ids,
+            Err(error) => {
+                warn!(
+                    event = "connection_intent_unavailable",
+                    category = "session",
+                    error = %error,
+                    "connection intent file is unreadable; persistent bans were not loaded"
+                );
+                return;
+            }
+        };
+        for id in ids {
+            if let Ok(member_id) = MemberId::from_hex(&id) {
+                if let Some(member) = self
+                    .member_directory
+                    .as_ref()
+                    .and_then(|directory| directory.resolve(member_id).ok().flatten())
+                {
+                    self.banned.insert(member.address());
+                }
+            }
+            self.banned_members.insert(id);
+        }
+    }
+
+    /// Whether `peer` is locally banned (禁止连接), including bans loaded from
+    /// the persistent `MemberId`-keyed store (ticket 23).
+    fn is_banned(&self, peer: VirtualIp) -> bool {
+        self.banned.contains(&peer)
+            || self
+                .directory_member_id(peer)
+                .is_some_and(|id| self.banned_members.contains(&id.hex()))
+    }
+
+    /// Resolve the coordinated path to `target` using ticket 24's assisted
+    /// decisions (identity-ordered common online members, directory-resolved
+    /// target). Returns `None` when no identity-aware path is available.
+    fn assisted_plan(&self, target: VirtualIp) -> Option<AssistedPlan> {
+        self.effective_self_member_id()?;
+        let directory = self.directory_snapshot()?;
+        let target_id = directory
+            .iter()
+            .find(|entry| entry.address == target)
+            .and_then(|entry| MemberId::from_hex(&entry.id).ok())?;
+        let connected: Vec<VirtualIp> = self.controls.keys().copied().collect();
+        let roster = self.rosters.get(&target).map(Vec::as_slice);
+        let online: Vec<OnlineMember> = connected
+            .iter()
+            .copied()
+            .filter_map(|address| {
+                directory
+                    .iter()
+                    .find(|entry| entry.address == address)
+                    .and_then(|entry| MemberId::from_hex(&entry.id).ok())
+                    .map(|id| OnlineMember::new(id, address))
+            })
+            .collect();
+        let mut coordinators = match classify(target_id, &directory, &online, roster) {
+            Reachability::Reachable(AssistedPath::Coordinated { coordinators, .. }) => coordinators
+                .into_iter()
+                .map(|member| member.address)
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        if coordinators.is_empty() {
+            // Connected peers without a directory identity still cannot be the
+            // basis for identity; the address-level ordering is only a
+            // fallback for peers the directory has not named yet.
+            coordinators = coordinator_candidates(target, &connected, roster);
+        }
+        coordinators.retain(|address| *address != target);
+        if coordinators.is_empty() {
+            return None;
+        }
+        Some(AssistedPlan { coordinators })
+    }
+
+    /// Classify how this node can reach `target` (ticket 24), exposing the
+    /// `Unreachable` / `NoDirectPath` / `ManualExchange` distinction that
+    /// [`Self::assisted_plan`] discards when no coordinated path exists.
+    ///
+    /// Returns `None` when this runtime has no identity context (v0.1 CLI /
+    /// tests without directory or self identity).
+    fn assisted_reachability(&self, target: VirtualIp) -> Option<Reachability> {
+        let directory = self.directory_snapshot()?;
+        self.effective_self_member_id()?;
+        let Some(target_id) = directory
+            .iter()
+            .find(|entry| entry.address == target)
+            .and_then(|entry| MemberId::from_hex(&entry.id).ok())
+        else {
+            return Some(Reachability::Unreachable);
+        };
+        let connected: Vec<VirtualIp> = self.controls.keys().copied().collect();
+        let roster = self.rosters.get(&target).map(Vec::as_slice);
+        let online: Vec<OnlineMember> = connected
+            .iter()
+            .copied()
+            .filter_map(|address| {
+                directory
+                    .iter()
+                    .find(|entry| entry.address == address)
+                    .and_then(|entry| MemberId::from_hex(&entry.id).ok())
+                    .map(|id| OnlineMember::new(id, address))
+            })
+            .collect();
+        let tried = self.intro_tried_introducers.get(&target);
+        let all_tried = |addresses: &[VirtualIp]| {
+            !addresses.is_empty()
+                && addresses
+                    .iter()
+                    .all(|address| tried.is_some_and(|set| set.contains(address)))
+        };
+        Some(match classify(target_id, &directory, &online, roster) {
+            Reachability::Reachable(AssistedPath::Coordinated {
+                target_address,
+                coordinators,
+            }) => {
+                let addresses: Vec<VirtualIp> =
+                    coordinators.iter().map(|member| member.address).collect();
+                if all_tried(&addresses) {
+                    Reachability::NoDirectPath
+                } else {
+                    Reachability::Reachable(AssistedPath::Coordinated {
+                        target_address,
+                        coordinators,
+                    })
+                }
+            }
+            Reachability::Unreachable => Reachability::Unreachable,
+            Reachability::ManualExchange | Reachability::NoDirectPath => {
+                let candidates = coordinator_candidates(target, &connected, roster);
+                if all_tried(&candidates) {
+                    Reachability::NoDirectPath
+                } else {
+                    Reachability::ManualExchange
+                }
+            }
+        })
+    }
+
+    /// Ordered coordinator addresses for an automatic/eager introduction.
+    fn coordinator_candidates_for(&self, target: VirtualIp) -> Vec<VirtualIp> {
+        if let Some(plan) = self.assisted_plan(target) {
+            return plan.coordinators;
+        }
+        let connected: Vec<VirtualIp> = self.controls.keys().copied().collect();
+        let roster = self.rosters.get(&target).map(Vec::as_slice);
+        coordinator_candidates(target, &connected, roster)
+    }
+
+    /// Whether this node is the deterministic initiator for `target`.
+    ///
+    /// With identities on both sides (ticket 15 + directory) the role is the
+    /// identity-ordered [`pair_role`] rule from ticket 24, so any IP order can
+    /// initiate and simultaneous requests converge. Without identities, keep
+    /// the v0.1 smaller-IP rule.
+    fn introduction_initiator_for(&self, target: VirtualIp) -> bool {
+        match (
+            self.effective_self_member_id(),
+            self.directory_member_id(target),
+        ) {
+            (Some(local), Some(remote)) => pair_role(local, remote) == PairRole::Creator,
+            _ => is_deterministic_creator(self.config.virtual_ip, target),
+        }
+    }
+
+    /// Validate the identity fields of an introduced `PairOffer` (ticket 24/43).
+    ///
+    /// The coordinator is never the basis for identity: the target id must
+    /// name this node when known, and a creator id must match the directory
+    /// entry and the SDK INVITE certificate when those are available. Legacy
+    /// offers without identities remain decodable and accepted.
+    fn validate_pair_offer_identity(&self, offer: &ValidatedPairOffer) -> Result<(), String> {
+        if !offer.target_id.is_empty() {
+            let Ok(target_id) = MemberId::from_hex(&offer.target_id) else {
+                return Err("invalid target identity".to_string());
+            };
+            if let Some(self_id) = self.effective_self_member_id() {
+                if target_id != self_id {
+                    return Err("offer targets another member".to_string());
+                }
+            }
+        }
+        if !offer.creator_id.is_empty() {
+            let Ok(claim) = MemberId::from_hex(&offer.creator_id) else {
+                return Err("invalid creator identity".to_string());
+            };
+            if let Some(known) = self.directory_member_id(offer.creator) {
+                if known != claim {
+                    return Err("offer creator identity differs from the directory".to_string());
+                }
+            }
+            // Bind to the SDK certificate when the INVITE is a real SDK one;
+            // the mock/legacy envelopes used in tests carry no certificate.
+            // The offer carries the `p2pnet1` envelope, so decode it first;
+            // `verify_peer_identity` is the shared certificate-bound check.
+            if let Ok(envelope) = decode_envelope(&offer.invite) {
+                if let Ok(certificate_id) = MemberId::from_invite(&envelope.sdk, now_secs()) {
+                    if !verify_peer_identity(claim, certificate_id.digest()) {
+                        return Err("offer creator identity differs from the invite certificate"
+                            .to_string());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an incoming offer should replace our own outgoing creator offer
+    /// (ticket 24 simultaneous-request convergence).
+    fn incoming_offer_wins(&self, offer: &ValidatedPairOffer) -> bool {
+        let Some(local) = self.effective_self_member_id() else {
+            return false;
+        };
+        let Ok(remote) = MemberId::from_hex(&offer.creator_id) else {
+            return false;
+        };
+        pair_role(local, remote) == PairRole::Target
+    }
+
+    /// Drop our outgoing creator introduction in favour of the winning
+    /// incoming offer, so only one connection is attempted.
+    fn abandon_outgoing_introduction(&mut self, peer: VirtualIp) {
+        self.introductions.remove(&peer);
+        self.introduced_by.remove(&peer);
+        self.intro_tried_introducers.remove(&peer);
+        if let Some(record) = self.sessions.records.get_mut(&peer) {
+            record.abort_job();
+            record.pairing = None;
+            record.job = None;
+            record.commit = None;
+            record.crossed_creator = None;
+        }
+        self.sessions.records.remove(&peer);
+    }
+
     /// Send the appropriate control message after pairing text is ready.
     async fn dispatch_introduced_text(&mut self, peer: VirtualIp, kind: PromptKind, text: String) {
         let Some(session) = self.introductions.get(&peer).cloned() else {
@@ -3310,12 +4156,22 @@ impl Actor {
                 },
             ) if target == peer => {
                 let roster = Self::offer_roster(&text, roster::address_book(&self.config));
+                let creator_id = self
+                    .effective_self_member_id()
+                    .map(|id| id.hex())
+                    .unwrap_or_default();
+                let target_id = self
+                    .directory_member_id(target)
+                    .map(|id| id.hex())
+                    .unwrap_or_default();
                 let message = self.next_message(
                     target,
                     ControlBody::PairOffer {
                         session_id,
                         invite: text,
                         roster,
+                        creator_id,
+                        target_id,
                     },
                 );
                 if self.send_control(introducer, &message).await.is_err() {
@@ -3399,12 +4255,26 @@ impl Actor {
         }
 
         match message.body.clone() {
-            ControlBody::Roster { members, names, .. } => {
+            ControlBody::Roster {
+                members,
+                names,
+                directory,
+                creator,
+                invite_open,
+                removals,
+                ..
+            } => {
                 if channel_from != message.from {
                     self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
                     return;
                 }
-                self.handle_roster(message.from, members, names).await;
+                let policy = MembershipPolicy {
+                    creator,
+                    invite_open,
+                    removals,
+                };
+                self.handle_roster(message.from, members, names, directory, policy)
+                    .await;
             }
             ControlBody::AddressReservation { .. } => {
                 self.handle_address_reservation(channel_from, message).await;
@@ -3525,6 +4395,8 @@ impl Actor {
         from: VirtualIp,
         members: Vec<VirtualIp>,
         names: BTreeMap<VirtualIp, String>,
+        directory: Vec<PublicMember>,
+        policy: MembershipPolicy,
     ) {
         if let Err(error) = self.merge_peers_and_persist(&members) {
             warn!(
@@ -3540,9 +4412,60 @@ impl Actor {
         // roster merge or the connection (ticket 039).
         self.learn_peer_names(&names);
         self.rosters.insert(from, members);
+        // A fresh roster may name different common members: reset the failed
+        // coordinator set so the fallback can reconsider them (ticket 24).
+        self.intro_tried_introducers.remove(&from);
+        // Merge the member-identity directory and the membership policy by
+        // stable member id (tickets 18/22). A malformed snapshot fails closed
+        // and is logged; a refused entry is a conflict or a removed/left id
+        // that never overwrites the existing member.
+        let sender = self.directory_member_id(from);
+        let directory_changed = match &self.member_directory {
+            Some(store) => match store.merge_remote_policy(sender, &directory, &policy) {
+                Ok(outcome) => {
+                    if !outcome.conflicts.is_empty() {
+                        warn!(
+                            peer = %from,
+                            event = "directory_conflict",
+                            category = "introduction",
+                            conflicts = outcome.conflicts.len(),
+                            "refused directory entries that claimed another member's address"
+                        );
+                    }
+                    if outcome.refused > 0 {
+                        warn!(
+                            peer = %from,
+                            event = "directory_refused",
+                            category = "introduction",
+                            refused = outcome.refused,
+                            "refused directory entries for a removed or left member"
+                        );
+                    }
+                    outcome.changed
+                }
+                Err(error) => {
+                    warn!(
+                        peer = %from,
+                        event = "directory_merge_failed",
+                        category = "introduction",
+                        error = %error,
+                        "could not merge the received member directory"
+                    );
+                    false
+                }
+            },
+            None => false,
+        };
         // Exchange reservation snapshots alongside the roster sync; absence
         // from the snapshot never deletes existing entries (ticket 033).
         self.send_reservation_snapshot(from).await;
+        // A directory/policy change propagates to the other connected peers
+        // exactly once; an unchanged snapshot is never rebroadcast, so a change
+        // cannot loop (ticket 18/22). Only currently connected peers receive it
+        // here — the store never claims a removal is network-wide.
+        if directory_changed {
+            self.broadcast_roster().await;
+        }
         self.evaluate_introductions().await;
     }
 
@@ -3745,7 +4668,65 @@ impl Actor {
             }
         };
 
-        let state = self.sessions.state(validated.creator);
+        if let Err(reason) = self.validate_pair_offer_identity(&validated) {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            warn!(
+                peer = %validated.creator,
+                introducer = %introducer,
+                event = "introduction_rejected",
+                category = "introduction",
+                reason = %reason,
+                "rejected an introduced pair offer with a mismatched identity"
+            );
+            self.send_reject(
+                validated.creator,
+                introducer,
+                validated.session_id.clone(),
+                reason,
+            )
+            .await;
+            return;
+        }
+
+        // Ticket 23/24: an introduction may never bypass a local intent. A
+        // banned, paused or detached member is refused before any pairing
+        // state is created, so automatic recovery cannot re-open it.
+        if !self.intent_automatic_connect_allowed(validated.creator) {
+            self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
+            warn!(
+                peer = %validated.creator,
+                introducer = %introducer,
+                event = "introduction_rejected",
+                category = "introduction",
+                reason = "local connection intent blocks this member",
+                "rejected an introduced pair offer blocked by the local intent"
+            );
+            self.send_reject(
+                validated.creator,
+                introducer,
+                validated.session_id.clone(),
+                "local connection intent blocks this member".to_string(),
+            )
+            .await;
+            return;
+        }
+
+        let mut state = self.sessions.state(validated.creator);
+        let outgoing_creator = matches!(
+            self.introductions.get(&validated.creator),
+            Some(IntroSession::Creator { .. })
+        );
+        if state == SessionState::Pairing
+            && outgoing_creator
+            && !self.controls.contains_key(&validated.creator)
+            && self.incoming_offer_wins(&validated)
+        {
+            // Both sides clicked connect at once: the identity-ordered pair
+            // role picks this incoming creator, so abandon our own outgoing
+            // offer and join this one (ticket 24).
+            self.abandon_outgoing_introduction(validated.creator);
+            state = SessionState::Idle;
+        }
         let retryable = matches!(state, SessionState::Idle | SessionState::Failed);
         if !retryable || self.controls.contains_key(&validated.creator) {
             self.intro_stats.rejected = self.intro_stats.rejected.saturating_add(1);
@@ -3826,6 +4807,18 @@ impl Actor {
         }
     }
 
+    /// Handle the target's `PairAnswer` relayed by the introducer (ticket 24).
+    ///
+    /// Channel and correlation are authenticated: the channel must belong to
+    /// the recorded introducer, the session id must match, and the original
+    /// author must be the expected target. The target's SDK certificate
+    /// identity is verified by the SDK itself while consuming this REPLY
+    /// (`PendingCreator::receive_reply_now` pins the remote leaf certificate
+    /// and validates it during the QUIC handshake); the SDK exposes no
+    /// standalone API that returns the certificate SHA-256 of a REPLY before
+    /// that state machine consumes it, so `verify_peer_identity` cannot be
+    /// applied to the answer text at this layer. The creator-side INVITE
+    /// certificate is already bound via `validate_pair_offer_identity`.
     async fn handle_pair_answer(&mut self, channel_from: VirtualIp, message: ControlMessage) {
         let ControlBody::PairAnswer { session_id, reply } = &message.body else {
             return;
@@ -3946,6 +4939,12 @@ impl Actor {
             .remove(&peer)
             .map(|session| session.session_id().to_string())
             .unwrap_or_default();
+        // Remember the failed coordinator so the next evaluation tries a
+        // different common member (B -> D, ticket 24).
+        self.intro_tried_introducers
+            .entry(peer)
+            .or_default()
+            .insert(introducer);
         let mut failed_state = None;
         if let Some(record) = self.sessions.get_mut(peer) {
             if record.origin == PairingOrigin::Introduced {
@@ -3991,15 +4990,35 @@ impl Actor {
     async fn broadcast_roster(&mut self) {
         let members = roster::address_book(&self.config);
         let names = self.roster_names();
+        // The membership policy (creator, invite permission, removals) is
+        // network-wide and travels to every peer unchanged. The member
+        // directory is NOT: each peer only receives the members whose
+        // visibility its inviter (or the creator) explicitly granted
+        // (ticket 42), so sharing is never an automatic global broadcast.
+        let policy = match &self.member_directory {
+            Some(directory) => directory.policy().unwrap_or_default(),
+            None => MembershipPolicy::default(),
+        };
         let epoch = self.message_counter;
         let peers: Vec<VirtualIp> = self.controls.keys().copied().collect();
         for peer in peers {
+            let directory = match &self.member_directory {
+                Some(directory) => directory
+                    .visible_to_address(self.config.virtual_ip, peer)
+                    .ok()
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
             let message = self.next_message(
                 peer,
                 ControlBody::Roster {
                     members: members.clone(),
                     epoch,
                     names: names.clone(),
+                    directory,
+                    creator: policy.creator.clone(),
+                    invite_open: policy.invite_open,
+                    removals: policy.removals.clone(),
                 },
             );
             let _ = self.send_control(peer, &message).await;
@@ -4032,7 +5051,6 @@ impl Actor {
         if self.engine != EngineState::Running {
             return;
         }
-        let self_ip = self.config.virtual_ip;
         let targets: Vec<VirtualIp> = self
             .config
             .peers
@@ -4040,7 +5058,12 @@ impl Actor {
             .map(|peer| peer.virtual_ip)
             .collect();
         for target in targets {
-            if !is_deterministic_creator(self_ip, target) {
+            // A local connection intent (断开/彻底断开/禁止) must stop
+            // automatic introduction (Q49/Q71, ticket 23).
+            if !self.intent_automatic_connect_allowed(target) {
+                continue;
+            }
+            if !self.introduction_initiator_for(target) {
                 continue;
             }
             if self.controls.contains_key(&target) {
@@ -4072,13 +5095,98 @@ impl Actor {
             {
                 continue;
             }
-            let connected: Vec<VirtualIp> = self.controls.keys().copied().collect();
-            let roster = self.rosters.get(&target).map(Vec::as_slice);
-            let Some(introducer) = select_introducer(target, &connected, roster) else {
+            let tried = self.intro_tried_introducers.get(&target);
+            // Ordered candidates: identity-aware common members from the
+            // directory when known, then address-level connections. Skip
+            // introducers that already failed this round so B dropping out
+            // falls back to D (ticket 24).
+            let introducer = self
+                .coordinator_candidates_for(target)
+                .into_iter()
+                .find(|candidate| tried.is_none_or(|set| !set.contains(candidate)));
+            let Some(introducer) = introducer else {
+                if matches!(
+                    self.assisted_reachability(target),
+                    Some(Reachability::NoDirectPath)
+                ) {
+                    warn!(
+                        peer = %target,
+                        event = "assisted_reachability",
+                        category = "introduction",
+                        reachability = "no_direct_path",
+                        "all common online members were tried without a direct path"
+                    );
+                }
                 continue;
             };
             self.start_introduction(target, introducer);
         }
+    }
+
+    /// Start an explicit user-requested coordinated connection (ticket 43).
+    ///
+    /// Used by `invite`/row "connect"/"retry" for a known member with a common
+    /// online coordinator: it goes straight through the coordinator and never
+    /// falls back to generating another manual INVITE code.
+    fn start_assisted_connect(
+        &mut self,
+        target: VirtualIp,
+        introducer: VirtualIp,
+        reply: oneshot::Sender<CommandOutcome>,
+    ) -> bool {
+        // Ticket 23: a local ban refuses every connection attempt until the
+        // user explicitly lifts it. A local pause/detach is consent to resume
+        // only because the user is clicking connect right now, so the local
+        // intent is cleared below instead of blocking.
+        if self.is_banned(target) {
+            fail_command(
+                &self.events,
+                ConfigError::Membership(
+                    "本机已禁止连接该成员，请先显式解除禁止后再连接".to_string(),
+                )
+                .into(),
+                reply,
+            );
+            return false;
+        }
+        if let Err(error) = ensure_pairing_allowed(self.sessions.state(target)) {
+            fail_command(&self.events, error, reply);
+            return false;
+        }
+        if self.controls.contains_key(&target) {
+            fail_command(&self.events, PairingError::AlreadyConnected.into(), reply);
+            return false;
+        }
+        if self.introductions.contains_key(&target)
+            || (self.embedded && self.sessions.state(target) == SessionState::Pairing)
+        {
+            fail_command(
+                &self.events,
+                PairingError::NotReady("该成员正在连接，请先取消再重试".into()).into(),
+                reply,
+            );
+            return false;
+        }
+        // A user-initiated connect is local consent to resume: lift only the
+        // per-run pause/detach (never a ban, which is cleared explicitly).
+        if let Some(state) = self.intents.get_mut(&target) {
+            state.paused = false;
+            state.detached = false;
+        }
+        // A user retry gets a fresh coordination budget: retries must still
+        // use the coordinator path, never fall back to a manual invite code.
+        self.intro_attempts.remove(&target);
+        self.intro_next_at.remove(&target);
+        self.intro_tried_introducers.remove(&target);
+        self.start_introduction(target, introducer);
+        if !self.introductions.contains_key(&target) {
+            let _ = reply.send(CommandOutcome::failure(
+                PairingError::NotReady("无法启动协调连接".to_string()).into(),
+            ));
+            return false;
+        }
+        let _ = reply.send(CommandOutcome::default());
+        true
     }
 
     fn start_introduction(&mut self, target: VirtualIp, introducer: VirtualIp) {
@@ -4350,7 +5458,11 @@ impl Actor {
             self.peer_failures.remove(&peer);
         }
         if state == SessionState::Closed {
-            self.controls.remove(&peer);
+            // 断开 (ticket 23) keeps the control channel for public-change
+            // sync; only a detach, a ban or a normal close drops it.
+            if !self.intent_keeps_control(peer) {
+                self.controls.remove(&peer);
+            }
             self.peer_failures.remove(&peer);
             if let Some(plane) = self.data_plane.as_ref() {
                 plane.remove_peer(peer);
@@ -4420,6 +5532,7 @@ impl Actor {
                         .get(&peer)
                         .and_then(|record| record.remote_left),
                     last_failure: self.peer_failures.get(&peer).cloned(),
+                    intent: self.effective_intent(peer),
                 }
             })
             .collect();
@@ -4427,6 +5540,7 @@ impl Actor {
             .reservations
             .active()
             .map(|entry| ReservationStatus {
+                epoch: entry.epoch,
                 peer: entry.assigned,
                 inviter: entry.inviter,
                 state: entry.state,
@@ -4512,14 +5626,77 @@ impl Actor {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
+mod loopback {
+    use super::*;
+
+    pub(super) struct LoopbackBackend;
+
+    #[async_trait]
+    impl PairingBackend for LoopbackBackend {
+        async fn create(
+            &self,
+            peer: VirtualIp,
+            self_ip: VirtualIp,
+            roster: Vec<VirtualIp>,
+            _origin: PairingOrigin,
+        ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let (flow, text) =
+                Pairing::create_with_roster_with(peer, self_ip, roster, &[bind], &[]).await?;
+            Ok((Box::new(flow), text))
+        }
+
+        async fn join(
+            &self,
+            invite: &str,
+            peer: VirtualIp,
+            self_ip: VirtualIp,
+        ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let (flow, text) = Pairing::join_with(invite, peer, self_ip, &[bind], &[]).await?;
+            Ok((Box::new(flow), text))
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    impl ActorHandle {
+        pub fn spawn_embedded_loopback(config: NetworkConfig) -> Self {
+            let io = crate::io_mock::MockIo::new();
+            let (events, _) = broadcast::channel(256);
+            let plane = crate::engine::spawn_data_plane(
+                &config,
+                Box::new(io.clone()),
+                Arc::new(io),
+                events.clone(),
+            );
+            Self::spawn_inner_with_emitter(
+                config,
+                plane,
+                EventEmitter::sequenced(events, 256).0,
+                None,
+                None,
+                Arc::new(LoopbackBackend),
+                None,
+                None,
+                true,
+                None,
+                None,
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::loopback::LoopbackBackend;
     use super::*;
     use crate::config::PeerConfig;
     use crate::credential::JoinCredential;
     use crate::engine::spawn_data_plane;
     use crate::error::TransportError;
     use crate::io_mock::MockIo;
+    use crate::member_identity::{MemberId, MemberStore, RemovalKind, RemovalRecord};
     use std::sync::Arc;
 
     fn ip(addr: &str) -> VirtualIp {
@@ -4766,9 +5943,11 @@ level = "debug"
         // fail without touching any other node's data. The reservation file
         // lives beside it in the same (writable) directory.
         let path = dir.join("config.toml");
-        std::fs::create_dir(&path).expect("blocker directory");
+        seed_config_file(&path, &creator_config());
         let net = Arc::new(MockNet::default());
         let node = spawn_node_persistent(&net, creator_config(), &path);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).expect("blocker directory");
         let mut events = node.handle.subscribe();
         let peer = reserve_and_acknowledge(&node).await;
         assert_eq!(peer, ip("10.77.0.2"));
@@ -5021,6 +6200,9 @@ level = "debug"
 
         let cancel = node.handle.execute(Command::CancelPairing { peer }).await;
         assert!(cancel.error.is_none());
+        let repeated = node.handle.execute(Command::CancelPairing { peer }).await;
+        assert!(repeated.error.is_none(), "{:?}", repeated.error);
+        assert!(repeated.events.is_empty());
         assert!(
             crate::config::load_config(&path)
                 .expect("load after cancel")
@@ -5044,6 +6226,484 @@ level = "debug"
 
         node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_stalled_connection_keeps_the_reservation_for_retry() {
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node(&net, creator_config());
+        let peer = reserve_and_acknowledge(&node).await;
+        let blocked_link = net.connect_pair(node.ip, peer).await;
+        let invite = node.handle.execute(Command::CreateNewInvite).await;
+        assert_eq!(invite_peer(&invite), peer);
+        let submitted = node
+            .handle
+            .execute(Command::Pair {
+                peer,
+                action: PairAction::SubmitReply {
+                    reply: encode_pairing_text("reply", peer),
+                },
+            })
+            .await;
+        assert!(submitted.error.is_none(), "{:?}", submitted.error);
+        let mut events = node.handle.subscribe();
+        let confirm = node.handle.execute(Command::Pair {
+            peer,
+            action: PairAction::Confirm { accept: true },
+        });
+        let cancel = async {
+            while !matches!(
+                events.recv().await.unwrap(),
+                Event::PeerState { peer: target, state: SessionState::Connecting } if target == peer
+            ) {}
+            node.handle.execute(Command::CancelPairing { peer }).await
+        };
+        let (confirmed, cancelled) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(confirm, cancel)
+        })
+        .await
+        .expect("cancel must release the pending confirmation");
+        assert!(cancelled.error.is_none(), "{:?}", cancelled.error);
+        assert!(confirmed.error.is_some());
+        let status = status_of(&node).await;
+        assert_eq!(status.reservations.len(), 1);
+        assert_eq!(status.reservations[0].peer, peer);
+        drop(blocked_link);
+        drop(net.connect_pair(peer, node.ip).await);
+        let remote = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+        assert_eq!(remote.ip, peer);
+        tokio::time::timeout(Duration::from_secs(10), manual_pair(&node, &remote))
+            .await
+            .expect("retry connects both peers at the original address");
+        node.handle.shutdown().await;
+        remote.handle.shutdown().await;
+    }
+
+    fn embedded_node(net: &Arc<MockNet>, config: NetworkConfig) -> TestNode {
+        embedded_with_backend(
+            config,
+            Arc::new(MockPairingBackend {
+                net: Arc::clone(net),
+            }),
+        )
+    }
+
+    fn embedded_with_backend(config: NetworkConfig, backend: Arc<dyn PairingBackend>) -> TestNode {
+        let ip = config.virtual_ip;
+        let io = MockIo::new();
+        let (events, _) = broadcast::channel(256);
+        let plane = spawn_data_plane(
+            &config,
+            Box::new(io.clone()),
+            Arc::new(io.clone()),
+            events.clone(),
+        );
+        let handle = ActorHandle::spawn_inner_with_emitter(
+            config,
+            plane,
+            EventEmitter::sequenced(events, 256).0,
+            None,
+            None,
+            backend,
+            None,
+            None,
+            true,
+            None,
+            None,
+        );
+        TestNode { handle, io, ip }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn embedded_confirmation_releases_commands_while_another_peer_is_connecting() {
+        let net = Arc::new(MockNet::default());
+        let node = embedded_node(&net, test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        let waiting = ip("10.77.0.2");
+        let remote = spawn_node(&net, test_config("10.77.0.3", &["10.77.0.1"]));
+        let _blocked = net.connect_pair(node.ip, waiting).await;
+        for action in [
+            PairAction::CreateInvite,
+            PairAction::SubmitReply {
+                reply: encode_pairing_text("reply", waiting),
+            },
+            PairAction::Confirm { accept: true },
+        ] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                node.handle.execute(Command::Pair {
+                    peer: waiting,
+                    action,
+                }),
+            )
+            .await
+            .expect("connecting must not hold the IPC command");
+            assert!(result.error.is_none(), "{:?}", result.error);
+        }
+        let invite = node
+            .handle
+            .execute(Command::Pair {
+                peer: remote.ip,
+                action: PairAction::CreateInvite,
+            })
+            .await;
+        assert_eq!(invite_peer(&invite), remote.ip);
+        assert!(node
+            .handle
+            .execute(Command::CancelPairing { peer: remote.ip })
+            .await
+            .error
+            .is_none());
+        manual_pair(&node, &remote).await;
+        assert!(node
+            .handle
+            .execute(Command::CancelPairing { peer: waiting })
+            .await
+            .error
+            .is_none());
+        wait_connected(&node, remote.ip).await;
+        node.handle.shutdown().await;
+        remote.handle.shutdown().await;
+    }
+
+    fn loopback_node(local: &str, remote: &str) -> TestNode {
+        embedded_with_backend(test_config(local, &[remote]), Arc::new(LoopbackBackend))
+    }
+
+    #[tokio::test]
+    async fn embedded_crossed_invites_reject_bad_input_without_losing_creator() {
+        let node = loopback_node("10.77.0.1", "10.77.0.2");
+        let peer = ip("10.77.0.2");
+        let pair = |action| node.handle.execute(Command::Pair { peer, action });
+        let invite = extract_prompt(&pair(PairAction::CreateInvite).await, "invite");
+        let wrong = ip("10.77.0.3");
+        for invalid in [
+            invite.clone(),
+            encode_invite_roster("wrong peer", wrong, &[wrong, node.ip]),
+            encode_invite_roster("invalid SDK invite", peer, &[node.ip, peer]),
+        ] {
+            let rejected = pair(PairAction::JoinInvite { invite: invalid }).await;
+            assert!(rejected.error.is_some());
+        }
+        let (remote, reply) = LoopbackBackend.join(&invite, node.ip, peer).await.unwrap();
+        let submitted = pair(PairAction::SubmitReply { reply }).await;
+        assert!(submitted.error.is_none(), "{:?}", submitted.error);
+        assert!(extract_prompt(&submitted, "code") == remote.comparison_code().unwrap());
+        node.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn embedded_crossed_invites_simultaneous_switch_converges_without_cancel() {
+        let left = loopback_node("10.77.0.1", "10.77.0.2");
+        let right = loopback_node("10.77.0.2", "10.77.0.1");
+        let from_left = |action| {
+            left.handle.execute(Command::Pair {
+                peer: right.ip,
+                action,
+            })
+        };
+        let from_right = |action| {
+            right.handle.execute(Command::Pair {
+                peer: left.ip,
+                action,
+            })
+        };
+        let (first, second) = tokio::join!(
+            from_left(PairAction::CreateInvite),
+            from_right(PairAction::CreateInvite)
+        );
+        let (left_answer, right_answer) = tokio::join!(
+            from_left(PairAction::JoinInvite {
+                invite: extract_prompt(&second, "invite")
+            }),
+            from_right(PairAction::JoinInvite {
+                invite: extract_prompt(&first, "invite")
+            })
+        );
+        for reply in [
+            extract_prompt(&left_answer, "reply"),
+            extract_prompt(&second, "invite"),
+        ] {
+            assert!(from_left(PairAction::SubmitReply { reply })
+                .await
+                .error
+                .is_some());
+        }
+        let selected = PairAction::SubmitReply {
+            reply: extract_prompt(&right_answer, "reply"),
+        };
+        let (accepted, rejected) = tokio::join!(
+            from_left(selected.clone()),
+            from_right(PairAction::SubmitReply {
+                reply: extract_prompt(&left_answer, "reply")
+            })
+        );
+        assert!(accepted.error.is_none(), "{:?}", accepted.error);
+        assert!(extract_prompt(&accepted, "code") == extract_prompt(&right_answer, "code"));
+        assert!(rejected
+            .error
+            .unwrap()
+            .ui()
+            .detail
+            .unwrap()
+            .contains("将本机应答发给"));
+        assert!(from_left(selected).await.error.is_some());
+        for node in [&left, &right] {
+            assert_eq!(status_of(node).await.peers[0].state, SessionState::Pairing);
+        }
+        let (first, second) = tokio::join!(
+            from_left(PairAction::Confirm { accept: true }),
+            from_right(PairAction::Confirm { accept: true })
+        );
+        assert!(first.error.is_none() && second.error.is_none());
+        wait_connected(&left, right.ip).await;
+        wait_connected(&right, left.ip).await;
+        left.handle.shutdown().await;
+        right.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn embedded_crossed_invites_lower_address_can_answer_even_after_a_stale_reply() {
+        let lower = loopback_node("10.77.0.1", "10.77.0.2");
+        let higher = loopback_node("10.77.0.2", "10.77.0.1");
+        let answer = |action| {
+            lower.handle.execute(Command::Pair {
+                peer: higher.ip,
+                action,
+            })
+        };
+        let invite = |action| {
+            higher.handle.execute(Command::Pair {
+                peer: lower.ip,
+                action,
+            })
+        };
+        let old = extract_prompt(&answer(PairAction::CreateInvite).await, "invite");
+        let (_, stale) = LoopbackBackend
+            .join(&old, lower.ip, higher.ip)
+            .await
+            .unwrap();
+        assert!(lower
+            .handle
+            .execute(Command::CancelPairing { peer: higher.ip })
+            .await
+            .error
+            .is_none());
+        assert!(answer(PairAction::CreateInvite).await.error.is_none());
+        let created = invite(PairAction::CreateInvite).await;
+        let joined = answer(PairAction::JoinInvite {
+            invite: extract_prompt(&created, "invite"),
+        })
+        .await;
+        assert!(answer(PairAction::SubmitReply { reply: stale })
+            .await
+            .error
+            .is_some());
+        let accepted = invite(PairAction::SubmitReply {
+            reply: extract_prompt(&joined, "reply"),
+        })
+        .await;
+        assert!(extract_prompt(&accepted, "code") == extract_prompt(&joined, "code"));
+        let (first, second) = tokio::join!(
+            answer(PairAction::Confirm { accept: true }),
+            invite(PairAction::Confirm { accept: true })
+        );
+        assert!(first.error.is_none() && second.error.is_none());
+        wait_connected(&lower, higher.ip).await;
+        wait_connected(&higher, lower.ip).await;
+        lower.handle.shutdown().await;
+        higher.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn embedded_crossed_invites_switch_without_cancelling() {
+        let creator = loopback_node("10.77.0.1", "10.77.0.2");
+        let joiner = loopback_node("10.77.0.2", "10.77.0.1");
+        let create = Command::Pair {
+            peer: joiner.ip,
+            action: PairAction::CreateInvite,
+        };
+        let (first, other) = tokio::join!(
+            creator.handle.execute(create.clone()),
+            joiner.handle.execute(Command::Pair {
+                peer: creator.ip,
+                action: PairAction::CreateInvite
+            })
+        );
+        let invite = extract_prompt(&first, "invite");
+        assert!(creator.handle.execute(create).await.error.is_some());
+        let superseded = extract_prompt(&other, "invite");
+        let (_, late_reply) = LoopbackBackend
+            .join(&superseded, joiner.ip, creator.ip)
+            .await
+            .unwrap();
+        let join = Command::Pair {
+            peer: creator.ip,
+            action: PairAction::JoinInvite { invite },
+        };
+        let joined = joiner.handle.execute(join.clone()).await;
+        assert!(joined.error.is_none(), "{:?}", joined.error);
+        assert!(joiner.handle.execute(join).await.error.is_some());
+        assert!(joiner
+            .handle
+            .execute(Command::Pair {
+                peer: creator.ip,
+                action: PairAction::SubmitReply { reply: late_reply },
+            })
+            .await
+            .error
+            .is_some());
+        let submit = Command::Pair {
+            peer: joiner.ip,
+            action: PairAction::SubmitReply {
+                reply: extract_prompt(&joined, "reply"),
+            },
+        };
+        let submitted = creator.handle.execute(submit.clone()).await;
+        assert!(submitted.error.is_none());
+        assert!(extract_prompt(&submitted, "code") == extract_prompt(&joined, "code"));
+        assert!(creator
+            .handle
+            .execute(Command::Pair {
+                peer: joiner.ip,
+                action: PairAction::JoinInvite { invite: superseded },
+            })
+            .await
+            .error
+            .is_some());
+        assert!(creator.handle.execute(submit.clone()).await.error.is_some());
+        let confirm = |peer| Command::Pair {
+            peer,
+            action: PairAction::Confirm { accept: true },
+        };
+        let (left, right) = tokio::join!(
+            creator.handle.execute(confirm(joiner.ip)),
+            joiner.handle.execute(confirm(creator.ip))
+        );
+        assert!(left.error.is_none() && right.error.is_none());
+        assert!(creator.handle.execute(submit).await.error.is_some());
+        for (node, peer) in [(&creator, joiner.ip), (&joiner, creator.ip)] {
+            wait_connected(node, peer).await;
+            assert_eq!(status_of(node).await.peers.len(), 1);
+        }
+        creator.handle.shutdown().await;
+        joiner.handle.shutdown().await;
+    }
+
+    async fn hold_connection_success(
+        actor: &mut Actor,
+        peer: VirtualIp,
+    ) -> (oneshot::Receiver<CommandOutcome>, Feedback) {
+        actor.backend = Arc::new(MockPairingBackend {
+            net: Arc::new(MockNet::default()),
+        });
+        let (reply, invite) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::Pair {
+                    peer,
+                    action: PairAction::CreateInvite,
+                },
+                reply,
+            )
+            .await;
+        let created = tokio::time::timeout(Duration::from_secs(5), actor.feedback_rx.recv())
+            .await
+            .expect("invite creation timed out")
+            .unwrap();
+        actor.handle_feedback(created).await;
+        assert_eq!(invite_peer(&invite.await.unwrap()), peer);
+        let submitted = run_bare(
+            actor,
+            Command::Pair {
+                peer,
+                action: PairAction::SubmitReply {
+                    reply: encode_pairing_text("reply", peer),
+                },
+            },
+        )
+        .await;
+        assert!(submitted.error.is_none(), "{:?}", submitted.error);
+        let (reply, confirmed) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::Pair {
+                    peer,
+                    action: PairAction::Confirm { accept: true },
+                },
+                reply,
+            )
+            .await;
+        let success = tokio::time::timeout(Duration::from_secs(5), actor.feedback_rx.recv())
+            .await
+            .expect("connection timed out")
+            .unwrap();
+        assert!(matches!(success, Feedback::Connected { result: Ok(_), .. }));
+        (confirmed, success)
+    }
+
+    #[tokio::test]
+    async fn late_failure_cannot_fail_a_retry_or_another_peer() {
+        let waiting = ip("10.77.0.2");
+        let peer = ip("10.77.0.3");
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        actor.embedded = true;
+        let fail = |mut feedback: Feedback| {
+            let Feedback::Connected { result, .. } = &mut feedback else {
+                unreachable!()
+            };
+            *result = Err(TransportError::NoDirectPath.into());
+            feedback
+        };
+        let (_, blocked) = hold_connection_success(&mut actor, waiting).await;
+        let (_, late) = hold_connection_success(&mut actor, peer).await;
+        assert!(run_bare(&mut actor, Command::CancelPairing { peer })
+            .await
+            .error
+            .is_none());
+        let (_, retry) = hold_connection_success(&mut actor, peer).await;
+        actor.handle_feedback(fail(blocked)).await;
+        actor.handle_feedback(retry).await;
+        actor.handle_feedback(fail(late)).await;
+        let status = actor.status();
+        assert_eq!(status.peers.len(), 2);
+        assert_eq!(status.peers[0].state, SessionState::Failed);
+        assert_eq!(
+            status.peers[0].last_failure,
+            Some(TransportError::NoDirectPath.into())
+        );
+        assert_eq!(status.peers[1].state, SessionState::Connected);
+        assert!(status.peers[1].last_failure.is_none());
+        assert!(run_bare(&mut actor, Command::Disconnect { peer })
+            .await
+            .error
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_connecting_ignores_late_success_during_retry() {
+        let peer = ip("10.77.0.2");
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let (mut first, late) = hold_connection_success(&mut actor, peer).await;
+        let cancel = run_bare(&mut actor, Command::CancelPairing { peer }).await;
+        assert!(cancel.error.is_none(), "{:?}", cancel.error);
+        assert!(first.try_recv().unwrap().error.is_some());
+        let repeated = run_bare(&mut actor, Command::CancelPairing { peer }).await;
+        assert!(repeated.error.is_none() && repeated.events.is_empty());
+        let (mut retry, success) = hold_connection_success(&mut actor, peer).await;
+        actor.handle_feedback(late).await;
+        assert_eq!(actor.status().peers[0].state, SessionState::Connecting);
+        assert!(matches!(
+            retry.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        actor.handle_feedback(success).await;
+        assert!(retry.try_recv().unwrap().error.is_none());
+        let too_late = run_bare(&mut actor, Command::CancelPairing { peer }).await;
+        assert!(too_late.error.is_some());
+        assert_eq!(actor.status().peers[0].state, SessionState::Connected);
+        let disconnect = run_bare(&mut actor, Command::Disconnect { peer }).await;
+        assert!(disconnect.error.is_none(), "{:?}", disconnect.error);
     }
 
     #[tokio::test]
@@ -5170,6 +6830,10 @@ level = "debug"
                 members: vec![ip("10.77.0.1"), ip("10.77.0.2")],
                 epoch: 1,
                 names: BTreeMap::new(),
+                directory: Vec::new(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
             },
         );
         let sender = net
@@ -5911,8 +7575,8 @@ level = "debug"
         );
     }
 
-    #[test]
-    fn the_actor_reports_address_exhaustion_without_allocating() {
+    #[tokio::test]
+    async fn online_reserve_fills_holes_but_skips_roster_only_members_and_high_hosts() {
         let config = test_config("10.77.0.1", &["10.77.0.254"]);
         let (mut actor, _events) = bare_actor(config);
         // A connected control stream satisfies the fresh-address-book rule,
@@ -5925,18 +7589,22 @@ level = "debug"
                 ip("10.77.0.9"),
             ),
         );
-        actor
-            .rosters
-            .insert(ip("10.77.0.9"), vec![ip("10.77.0.1"), ip("10.77.0.254")]);
-
-        let error = actor
-            .allocate_reservation_address()
-            .expect_err("the address book is full");
-        assert!(
-            matches!(error, NetError::Config(ConfigError::AddressExhausted)),
-            "unexpected error: {error:?}"
+        actor.rosters.insert(
+            ip("10.77.0.9"),
+            vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.9")],
         );
-        assert!(actor.reservations.is_empty(), "nothing may be reserved");
+        for occupied in ["10.77.0.1", "10.77.0.2", "10.77.0.254"] {
+            assert!(actor
+                .reserve_inner(ReserveMode::At(ip(occupied)))
+                .await
+                .is_err());
+        }
+        let (entry, text) = actor.reserve_inner(ReserveMode::Bare).await.unwrap();
+        assert_eq!(entry.assigned, ip("10.77.0.3"));
+        assert_eq!(
+            JoinCredential::decode(&text).unwrap().assigned(),
+            entry.assigned
+        );
     }
 
     #[test]
@@ -6035,6 +7703,8 @@ level = "debug"
                 ip("10.77.0.2"),
                 vec![ip("10.77.0.1"), ip("10.77.0.2")],
                 BTreeMap::new(),
+                Vec::new(),
+                MembershipPolicy::default(),
             )
             .await;
         let assigned = actor
@@ -6664,6 +8334,7 @@ level = "debug"
             peer: VirtualIp,
             self_ip: VirtualIp,
             roster: Vec<VirtualIp>,
+            _origin: PairingOrigin,
         ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
             let token = format!("mock-invite:{self_ip}:{peer}");
             let text = encode_invite_roster(&token, self_ip, &roster);
@@ -6777,6 +8448,46 @@ level = "debug"
         }
     }
 
+    /// Spawn a simulated node with a member directory and own identity
+    /// (tickets 15/18/43).
+    fn spawn_identified_node(
+        net: &Arc<MockNet>,
+        config: NetworkConfig,
+        directory: MemberDirectory,
+        self_id: MemberId,
+    ) -> TestNode {
+        let self_ip = config.virtual_ip;
+        let io = MockIo::new();
+        let (events, _events_rx) = broadcast::channel(256);
+        let plane = spawn_data_plane(
+            &config,
+            Box::new(io.clone()),
+            Arc::new(io.clone()),
+            events.clone(),
+        );
+        let backend = Arc::new(MockPairingBackend {
+            net: Arc::clone(net),
+        });
+        let handle = ActorHandle::spawn_inner_with_emitter(
+            config,
+            plane,
+            EventEmitter::sequenced(events, 256).0,
+            None,
+            None,
+            backend,
+            None,
+            None,
+            true,
+            Some(directory),
+            Some(self_id),
+        );
+        TestNode {
+            handle,
+            io,
+            ip: self_ip,
+        }
+    }
+
     /// Spawn a simulated node whose actor persists peers to `path`.
     fn spawn_node_persistent(
         net: &Arc<MockNet>,
@@ -6827,6 +8538,7 @@ level = "debug"
                 match (want, prompt) {
                     ("invite", PairingPrompt::Invite { text, .. }) => return text.clone(),
                     ("reply", PairingPrompt::Reply { text, .. }) => return text.clone(),
+                    ("code", PairingPrompt::ComparisonCode { code, .. }) => return code.clone(),
                     _ => {}
                 }
             }
@@ -7134,6 +8846,8 @@ level = "debug"
                 ip("10.77.0.2"),
                 vec![ip("10.77.0.1"), ip("10.77.0.2")],
                 names,
+                Vec::new(),
+                MembershipPolicy::default(),
             )
             .await;
         assert_eq!(
@@ -7226,9 +8940,10 @@ level = "debug"
                 ip("10.77.0.2"),
                 vec![ip("10.77.0.1"), ip("10.77.0.2")],
                 names,
+                Vec::new(),
+                MembershipPolicy::default(),
             )
             .await;
-
         assert_eq!(
             actor.config.peers[0].label.as_deref(),
             Some("user-picked"),
@@ -7250,7 +8965,13 @@ level = "debug"
             let mut names = BTreeMap::new();
             names.insert(ip("10.77.0.2"), raw.to_string());
             actor
-                .handle_roster(ip("10.77.0.2"), roster.clone(), names)
+                .handle_roster(
+                    ip("10.77.0.2"),
+                    roster.clone(),
+                    names,
+                    Vec::new(),
+                    MembershipPolicy::default(),
+                )
                 .await;
             assert!(
                 actor
@@ -7268,7 +8989,15 @@ level = "debug"
         let long = "x".repeat(crate::sys::MAX_DISPLAY_NAME_CHARS + 30);
         let mut names = BTreeMap::new();
         names.insert(ip("10.77.0.3"), long);
-        actor.handle_roster(ip("10.77.0.2"), roster, names).await;
+        actor
+            .handle_roster(
+                ip("10.77.0.2"),
+                roster,
+                names,
+                Vec::new(),
+                MembershipPolicy::default(),
+            )
+            .await;
         assert_eq!(
             actor
                 .config
@@ -7294,6 +9023,8 @@ level = "debug"
                 ip("10.77.0.2"),
                 vec![ip("10.77.0.1"), ip("10.77.0.2"), ip("10.77.0.3")],
                 names,
+                Vec::new(),
+                MembershipPolicy::default(),
             )
             .await;
 
@@ -7312,6 +9043,327 @@ level = "debug"
             BTreeMap::new(),
             "ticket 041: local aliases are never re-advertised to other members"
         );
+    }
+
+    // ---- Member directory sync (ticket 18) ---------------------------------
+
+    fn directory_entry(byte: u8, address: &str) -> PublicMember {
+        PublicMember {
+            id: MemberId::from_remote_certificate_sha256([byte; 32])
+                .expect("non-zero fingerprint")
+                .hex(),
+            address: ip(address),
+            inviter: None,
+        }
+    }
+
+    fn network_id() -> String {
+        "ab".repeat(16)
+    }
+
+    fn member_directory(dir: &std::path::Path) -> MemberDirectory {
+        MemberDirectory::new(dir, &network_id()).expect("build member directory")
+    }
+
+    #[tokio::test]
+    async fn a_received_directory_merges_members_by_stable_identity() {
+        let dir = unique_dir("dir-sync-merge");
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        actor.member_directory = Some(member_directory(&dir));
+
+        actor
+            .handle_roster(
+                ip("10.77.0.2"),
+                vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                BTreeMap::new(),
+                vec![
+                    directory_entry(0x01, "10.77.0.2"),
+                    directory_entry(0x02, "10.77.0.3"),
+                ],
+                MembershipPolicy::default(),
+            )
+            .await;
+
+        let members = MemberStore::new(&dir).list(&network_id()).expect("list");
+        assert_eq!(members.len(), 2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_directory_change_is_rebroadcast_but_an_unchanged_one_is_not() {
+        let dir = unique_dir("dir-sync-propagation");
+        let self_ip = ip("10.77.0.1");
+        let peer = ip("10.77.0.2");
+        let other = ip("10.77.0.3");
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        actor.member_directory = Some(member_directory(&dir));
+
+        let net = Arc::new(MockNet::default());
+        // The other peer's receive side for frames this node sends to it.
+        let other_side = MockControlTransport::new(Arc::clone(&net), other, self_ip);
+        let mut other_incoming = other_side.take_incoming().expect("other receiver");
+        actor.controls.insert(
+            other,
+            MockControlTransport::new(Arc::clone(&net), self_ip, other),
+        );
+
+        let members = vec![ip("10.77.0.1"), peer];
+        let first = vec![directory_entry(0x01, "10.77.0.2")];
+        actor
+            .handle_roster(
+                peer,
+                members.clone(),
+                BTreeMap::new(),
+                first.clone(),
+                MembershipPolicy::default(),
+            )
+            .await;
+        let propagated = other_incoming
+            .try_recv()
+            .expect("changed directory rebroadcast");
+        assert_eq!(propagated.kind(), "roster");
+
+        // The same snapshot arriving again changes nothing: no rebroadcast, so
+        // the change cannot loop between peers.
+        actor
+            .handle_roster(
+                peer,
+                members,
+                BTreeMap::new(),
+                first,
+                MembershipPolicy::default(),
+            )
+            .await;
+        assert!(
+            other_incoming.try_recv().is_err(),
+            "an unchanged directory must not be rebroadcast"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_received_removal_drops_the_member_and_is_rebroadcast() {
+        let dir = unique_dir("dir-sync-removal");
+        let self_ip = ip("10.77.0.1");
+        let peer = ip("10.77.0.2");
+        let other = ip("10.77.0.3");
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        actor.member_directory = Some(member_directory(&dir));
+
+        // Seed the directory with two members; the peer at .2 is the creator
+        // (a removal may only be applied from the known creator).
+        let creator_id = directory_entry(0x01, "10.77.0.2").id;
+        actor
+            .handle_roster(
+                peer,
+                vec![self_ip, peer],
+                BTreeMap::new(),
+                vec![
+                    directory_entry(0x01, "10.77.0.2"),
+                    directory_entry(0x02, "10.77.0.3"),
+                ],
+                MembershipPolicy {
+                    creator: Some(creator_id.clone()),
+                    invite_open: true,
+                    removals: vec![],
+                },
+            )
+            .await;
+        assert_eq!(MemberStore::new(&dir).list(&network_id()).unwrap().len(), 2);
+
+        // A connected peer's snapshot carries a removal record: the member is
+        // dropped and the change is rebroadcast to the other online peer.
+        let net = Arc::new(MockNet::default());
+        let other_side = MockControlTransport::new(Arc::clone(&net), other, self_ip);
+        let mut other_incoming = other_side.take_incoming().expect("other receiver");
+        actor.controls.insert(
+            other,
+            MockControlTransport::new(Arc::clone(&net), self_ip, other),
+        );
+
+        let removed = MemberId::from_remote_certificate_sha256([0x02; 32])
+            .expect("non-zero fingerprint")
+            .hex();
+        actor
+            .handle_roster(
+                peer,
+                vec![self_ip, peer, other],
+                BTreeMap::new(),
+                vec![directory_entry(0x01, "10.77.0.2")],
+                MembershipPolicy {
+                    creator: Some(creator_id.clone()),
+                    invite_open: true,
+                    removals: vec![RemovalRecord {
+                        id: removed.clone(),
+                        kind: RemovalKind::Removed,
+                    }],
+                },
+            )
+            .await;
+
+        let members = MemberStore::new(&dir).list(&network_id()).unwrap();
+        assert!(
+            members.iter().all(|member| member.id() != removed),
+            "the removed member must be dropped from the directory"
+        );
+        let propagated = other_incoming
+            .try_recv()
+            .expect("a removal change is rebroadcast to online peers");
+        assert_eq!(propagated.kind(), "roster");
+
+        // A stale snapshot carrying the removed identity later is refused.
+        actor
+            .handle_roster(
+                peer,
+                vec![self_ip, peer, other],
+                BTreeMap::new(),
+                vec![directory_entry(0x02, "10.77.0.3")],
+                MembershipPolicy::default(),
+            )
+            .await;
+        assert!(
+            MemberStore::new(&dir)
+                .list(&network_id())
+                .unwrap()
+                .iter()
+                .all(|member| member.id() != removed),
+            "the removed identity must not be restored by a stale snapshot"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_directory_entry_does_not_overwrite_the_existing_member() {
+        let dir = unique_dir("dir-sync-conflict");
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        actor.member_directory = Some(member_directory(&dir));
+
+        // Seed the store: device A already holds .2.
+        actor
+            .handle_roster(
+                ip("10.77.0.2"),
+                vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                BTreeMap::new(),
+                vec![directory_entry(0x01, "10.77.0.2")],
+                MembershipPolicy::default(),
+            )
+            .await;
+
+        // Device B (a different fingerprint) now claims .2 in a fresh snapshot:
+        // it must be refused, not replace device A.
+        actor
+            .handle_roster(
+                ip("10.77.0.2"),
+                vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                BTreeMap::new(),
+                vec![directory_entry(0x02, "10.77.0.2")],
+                MembershipPolicy::default(),
+            )
+            .await;
+
+        let members = MemberStore::new(&dir).list(&network_id()).expect("list");
+        assert_eq!(members.len(), 1, "the conflicting claim is refused");
+        assert_eq!(
+            members[0].id(),
+            MemberId::from_remote_certificate_sha256([0x01; 32])
+                .expect("fingerprint")
+                .hex()
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_roster_broadcast_is_filtered_per_peer_so_members_are_not_auto_visible() {
+        let dir = unique_dir("dir-sync-sharing");
+        let network = network_id();
+        let self_ip = ip("10.77.0.1");
+        let c_ip = ip("10.77.0.2");
+        let d_ip = ip("10.77.0.3");
+        let self_id = MemberId::from_remote_certificate_sha256([0x01; 32]).expect("fingerprint");
+        let c_id = MemberId::from_remote_certificate_sha256([0x02; 32]).expect("fingerprint");
+        let d_id = MemberId::from_remote_certificate_sha256([0x03; 32]).expect("fingerprint");
+
+        // A invites C and D: the directory records the invite chain.
+        let store = MemberStore::new(&dir);
+        store
+            .register(&network, self_id, self_ip, None, None)
+            .unwrap();
+        store
+            .register(&network, c_id, c_ip, None, Some(self_id))
+            .unwrap();
+        store
+            .register(&network, d_id, d_ip, None, Some(self_id))
+            .unwrap();
+
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        actor.member_directory = Some(member_directory(&dir));
+
+        let net = Arc::new(MockNet::default());
+        let c_side = MockControlTransport::new(Arc::clone(&net), c_ip, self_ip);
+        let mut c_incoming = c_side.take_incoming().expect("C receiver");
+        actor.controls.insert(
+            c_ip,
+            MockControlTransport::new(Arc::clone(&net), self_ip, c_ip),
+        );
+        let d_side = MockControlTransport::new(Arc::clone(&net), d_ip, self_ip);
+        let mut d_incoming = d_side.take_incoming().expect("D receiver");
+        actor.controls.insert(
+            d_ip,
+            MockControlTransport::new(Arc::clone(&net), self_ip, d_ip),
+        );
+
+        actor.broadcast_roster().await;
+
+        let to_c = c_incoming.try_recv().expect("roster to C");
+        let to_d = d_incoming.try_recv().expect("roster to D");
+        let directory = |message: ControlMessage| match message.body {
+            ControlBody::Roster { directory, .. } => directory,
+            other => panic!("expected a roster, got {other:?}"),
+        };
+
+        // Before any share, neither C nor D sees the other: A invited both, but
+        // the broadcast is per-recipient, so each only gets its own entry plus
+        // A's own entry.
+        let to_c_ids: Vec<String> = directory(to_c).into_iter().map(|m| m.id).collect();
+        let to_d_ids: Vec<String> = directory(to_d).into_iter().map(|m| m.id).collect();
+        assert!(to_c_ids.contains(&self_id.hex()));
+        assert!(to_c_ids.contains(&c_id.hex()));
+        assert!(
+            !to_c_ids.contains(&d_id.hex()),
+            "D must not be broadcast to C before A shares it"
+        );
+        assert!(to_d_ids.contains(&self_id.hex()));
+        assert!(to_d_ids.contains(&d_id.hex()));
+        assert!(
+            !to_d_ids.contains(&c_id.hex()),
+            "C must not be broadcast to D before A shares it"
+        );
+
+        // A shares D with C: only C's next roster gains D; D's does not change.
+        actor
+            .member_directory
+            .as_ref()
+            .expect("directory")
+            .share(self_id, d_id, c_id)
+            .expect("A may share D with C");
+        actor.broadcast_roster().await;
+
+        let to_c_again = c_incoming.try_recv().expect("second roster to C");
+        let to_d_again = d_incoming.try_recv().expect("second roster to D");
+        let to_c_again_ids: Vec<String> = directory(to_c_again).into_iter().map(|m| m.id).collect();
+        let to_d_again_ids: Vec<String> = directory(to_d_again).into_iter().map(|m| m.id).collect();
+        assert!(
+            to_c_again_ids.contains(&d_id.hex()),
+            "D is broadcast to C only after the explicit share"
+        );
+        assert!(
+            !to_d_again_ids.contains(&c_id.hex()),
+            "the share does not leak C to D"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -7639,6 +9691,659 @@ level = "debug"
         }
     }
 
+    // ---- Connection intent (ticket 23) -----------------------------------
+
+    #[tokio::test]
+    async fn disconnected_intent_stops_data_but_keeps_control() {
+        let net = Arc::new(MockNet::default());
+        let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.2"]));
+        let b = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+        manual_pair(&a, &b).await;
+        let before = status_of(&a).await;
+        let before_peer = before.peers.iter().find(|p| p.peer == b.ip).unwrap();
+        assert!(before_peer.control_available);
+        assert!(before_peer.generation.is_some(), "a data link exists");
+
+        let outcome = a
+            .handle
+            .execute(Command::SetConnectionIntent {
+                peer: b.ip,
+                intent: ConnectionIntent::Disconnected,
+            })
+            .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        let after = status_of(&a).await;
+        let peer = after.peers.iter().find(|p| p.peer == b.ip).unwrap();
+        assert_eq!(peer.intent, Some(ConnectionIntent::Disconnected));
+        assert!(peer.control_available, "断开 keeps the control channel");
+        assert!(peer.generation.is_none(), "断开 stops the data link");
+
+        a.handle.shutdown().await;
+        b.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn detached_intent_stops_data_and_direct_control() {
+        let net = Arc::new(MockNet::default());
+        let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.2"]));
+        let b = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+        manual_pair(&a, &b).await;
+
+        let outcome = a
+            .handle
+            .execute(Command::SetConnectionIntent {
+                peer: b.ip,
+                intent: ConnectionIntent::Detached,
+            })
+            .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        let after = status_of(&a).await;
+        let peer = after.peers.iter().find(|p| p.peer == b.ip).unwrap();
+        assert_eq!(peer.intent, Some(ConnectionIntent::Detached));
+        assert!(!peer.control_available, "彻底断开 closes direct control");
+        assert!(peer.generation.is_none(), "彻底断开 stops the data link");
+
+        a.handle.shutdown().await;
+        b.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cleared_intent_restores_the_status_and_a_ban_requires_clear() {
+        let net = Arc::new(MockNet::default());
+        let a = spawn_node(&net, test_config("10.77.0.1", &["10.77.0.2"]));
+        let b = spawn_node(&net, test_config("10.77.0.2", &["10.77.0.1"]));
+        manual_pair(&a, &b).await;
+
+        let ban = a
+            .handle
+            .execute(Command::SetConnectionIntent {
+                peer: b.ip,
+                intent: ConnectionIntent::Banned,
+            })
+            .await;
+        assert!(ban.error.is_none(), "{:?}", ban.error);
+        let banned = status_of(&a).await;
+        let peer = banned.peers.iter().find(|p| p.peer == b.ip).unwrap();
+        assert_eq!(peer.intent, Some(ConnectionIntent::Banned));
+        assert!(!peer.control_available);
+
+        let clear = a
+            .handle
+            .execute(Command::ClearConnectionIntent { peer: b.ip })
+            .await;
+        assert!(clear.error.is_none(), "{:?}", clear.error);
+        let cleared = status_of(&a).await;
+        let peer = cleared.peers.iter().find(|p| p.peer == b.ip).unwrap();
+        assert_eq!(peer.intent, None, "clearing lifts the ban");
+
+        a.handle.shutdown().await;
+        b.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn banned_target_is_skipped_by_evaluate_introductions() {
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        let introducer = ip("10.77.0.2");
+        let target = ip("10.77.0.3");
+        // A has an authenticated control channel to .2 and a roster for .3
+        // naming .2 as the relay, so an introduction is otherwise possible.
+        let control = MockControlTransport::new(
+            Arc::new(MockNet::default()),
+            actor.config.virtual_ip,
+            introducer,
+        );
+        actor.controls.insert(introducer, control);
+        actor.rosters.insert(target, vec![introducer]);
+
+        let banned = run_bare(
+            &mut actor,
+            Command::SetConnectionIntent {
+                peer: target,
+                intent: ConnectionIntent::Banned,
+            },
+        )
+        .await;
+        assert!(banned.error.is_none(), "{:?}", banned.error);
+
+        actor.evaluate_introductions().await;
+        assert!(
+            actor.introductions.is_empty(),
+            "a ban must block introduction"
+        );
+        assert_eq!(actor.intro_stats.started, 0);
+
+        // The explicit local lift makes the same evaluation start.
+        let cleared = run_bare(&mut actor, Command::ClearConnectionIntent { peer: target }).await;
+        assert!(cleared.error.is_none(), "{:?}", cleared.error);
+        actor.evaluate_introductions().await;
+        assert!(
+            actor.introductions.contains_key(&target),
+            "lifting the ban allows introduction"
+        );
+        assert_eq!(actor.intro_stats.started, 1);
+    }
+
+    #[tokio::test]
+    async fn disconnected_and_detached_targets_are_not_auto_introduced() {
+        for intent in [ConnectionIntent::Disconnected, ConnectionIntent::Detached] {
+            let (mut actor, _events) =
+                bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+            let introducer = ip("10.77.0.2");
+            let target = ip("10.77.0.3");
+            let control = MockControlTransport::new(
+                Arc::new(MockNet::default()),
+                actor.config.virtual_ip,
+                introducer,
+            );
+            actor.controls.insert(introducer, control);
+            actor.rosters.insert(target, vec![introducer]);
+
+            let set = run_bare(
+                &mut actor,
+                Command::SetConnectionIntent {
+                    peer: target,
+                    intent,
+                },
+            )
+            .await;
+            assert!(set.error.is_none(), "{:?}", set.error);
+            actor.evaluate_introductions().await;
+            assert!(
+                actor.introductions.is_empty(),
+                "{intent:?} must block automatic introduction"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinator_falls_back_to_d_after_b_drops_mid_introduction() {
+        let (mut actor, _events) = bare_actor(test_config(
+            "10.77.0.1",
+            &["10.77.0.2", "10.77.0.3", "10.77.0.4"],
+        ));
+        let b = ip("10.77.0.2");
+        let target = ip("10.77.0.3");
+        let d = ip("10.77.0.4");
+        // A holds authenticated control channels to B and D, and C's roster
+        // lists both as common members.
+        let net = Arc::new(MockNet::default());
+        let to_b = MockControlTransport::new(net.clone(), actor.config.virtual_ip, b);
+        let to_d = MockControlTransport::new(net.clone(), actor.config.virtual_ip, d);
+        actor.controls.insert(b, to_b);
+        actor.controls.insert(d, to_d);
+        actor.rosters.insert(target, vec![b, d]);
+
+        actor.evaluate_introductions().await;
+        let first = match actor.introductions.get(&target) {
+            Some(IntroSession::Creator { introducer, .. }) => *introducer,
+            other => panic!("expected a creator introduction, got {other:?}"),
+        };
+        assert_eq!(first, b, "the first common member B is tried");
+
+        // B drops out mid-coordination: the failure is recorded and, once the
+        // backoff is past, the next evaluation falls back to D (ticket 24).
+        actor.fail_introduction(target, b, NetError::Internal("b dropped".to_string()));
+        actor.intro_next_at.remove(&target);
+
+        actor.evaluate_introductions().await;
+        let second = match actor.introductions.get(&target) {
+            Some(IntroSession::Creator { introducer, .. }) => *introducer,
+            other => panic!("expected a fallback introduction, got {other:?}"),
+        };
+        assert_eq!(second, d, "B dropping out falls back to D");
+        assert_eq!(actor.intro_stats.started, 2);
+    }
+
+    fn member_id(byte: u8) -> MemberId {
+        MemberId::from_remote_certificate_sha256([byte; 32]).expect("non-zero fingerprint")
+    }
+
+    fn seeded_directory(
+        tag: &str,
+        entries: &[(MemberId, &str, Option<MemberId>)],
+    ) -> MemberDirectory {
+        let dir = unique_dir(tag);
+        let store = MemberStore::new(&dir);
+        for (id, address, inviter) in entries {
+            store
+                .register(&network_id(), *id, ip(address), None, *inviter)
+                .expect("register member");
+        }
+        MemberDirectory::new(&dir, &network_id()).expect("build member directory")
+    }
+
+    #[tokio::test]
+    async fn explicit_connect_to_known_member_routes_through_coordinator_not_invite() {
+        let a = ip("10.77.0.4");
+        let c = ip("10.77.0.2");
+        let f = ip("10.77.0.3");
+        let a_id = member_id(0x01);
+        let c_id = member_id(0x02);
+        let f_id = member_id(0x03);
+        let directory = seeded_directory(
+            "ticket43-explicit",
+            &[
+                (a_id, "10.77.0.4", None),
+                (c_id, "10.77.0.2", Some(a_id)),
+                (f_id, "10.77.0.3", Some(c_id)),
+            ],
+        );
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.4", &["10.77.0.2", "10.77.0.3"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(a_id);
+
+        // A holds an authenticated control channel to C; the capture mailbox
+        // receives the PairOffer A sends through C.
+        let net = Arc::new(MockNet::default());
+        let (tx, mut routed) = mpsc::channel(8);
+        net.mailboxes
+            .lock()
+            .expect("mock mailbox lock")
+            .insert((c, a), tx);
+        actor
+            .controls
+            .insert(c, MockControlTransport::new(Arc::clone(&net), a, c));
+
+        let outcome = run_bare(
+            &mut actor,
+            Command::Pair {
+                peer: f,
+                action: PairAction::CreateInvite,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(
+            !outcome
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::PairingPrompt(PairingPrompt::Invite { peer, .. }) if *peer == f)),
+            "coordinated connect must not fall back to a manual INVITE code"
+        );
+        assert!(
+            matches!(
+                actor.introductions.get(&f),
+                Some(IntroSession::Creator { target, introducer, .. }) if *target == f && *introducer == c
+            ),
+            "A must start an introduced pairing through C: {:?}",
+            actor.introductions.get(&f)
+        );
+
+        // The generated offer travels through C with both identities filled.
+        let created = tokio::time::timeout(Duration::from_secs(2), actor.feedback_rx.recv())
+            .await
+            .expect("pairing created feedback")
+            .expect("feedback channel");
+        actor.handle_feedback(created).await;
+        let routed_message = tokio::time::timeout(Duration::from_secs(2), routed.recv())
+            .await
+            .expect("pair offer routed to C")
+            .expect("routed message");
+        assert_eq!(routed_message.from, a);
+        assert_eq!(routed_message.to, f);
+        match routed_message.body {
+            ControlBody::PairOffer {
+                creator_id,
+                target_id,
+                ..
+            } => {
+                assert_eq!(creator_id, a_id.hex());
+                assert_eq!(target_id, f_id.hex());
+            }
+            other => panic!("expected a pair offer, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_failure_keeps_coordination_and_never_reinvites() {
+        let a = ip("10.77.0.4");
+        let c = ip("10.77.0.2");
+        let f = ip("10.77.0.3");
+        let a_id = member_id(0x01);
+        let c_id = member_id(0x02);
+        let f_id = member_id(0x03);
+        let directory = seeded_directory(
+            "ticket43-retry",
+            &[
+                (a_id, "10.77.0.4", None),
+                (c_id, "10.77.0.2", Some(a_id)),
+                (f_id, "10.77.0.3", Some(c_id)),
+            ],
+        );
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.4", &["10.77.0.2", "10.77.0.3"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(a_id);
+        let net = Arc::new(MockNet::default());
+        let (tx, mut routed) = mpsc::channel(8);
+        net.mailboxes
+            .lock()
+            .expect("mock mailbox lock")
+            .insert((c, a), tx);
+        actor
+            .controls
+            .insert(c, MockControlTransport::new(Arc::clone(&net), a, c));
+
+        // A previous introduced attempt through C failed and exhausted every
+        // automatic retry budget.
+        {
+            let record = actor
+                .sessions
+                .records
+                .entry(f)
+                .or_insert_with(PeerRecord::idle);
+            record.state = SessionState::Failed;
+            record.origin = PairingOrigin::Introduced;
+            record.introduced_by = Some(c);
+        }
+        actor.intro_attempts.insert(f, MAX_INTRODUCTIONS);
+        actor
+            .intro_tried_introducers
+            .entry(f)
+            .or_default()
+            .insert(c);
+        actor
+            .intro_next_at
+            .insert(f, Instant::now() + Duration::from_secs(60));
+
+        let outcome = run_bare(
+            &mut actor,
+            Command::Pair {
+                peer: f,
+                action: PairAction::CreateInvite,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(
+            !outcome
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::PairingPrompt(PairingPrompt::Invite { peer, .. }) if *peer == f)),
+            "retry must not fall back to re-invite code generation"
+        );
+        assert!(matches!(
+            actor.introductions.get(&f),
+            Some(IntroSession::Creator { target, introducer, .. }) if *target == f && *introducer == c
+        ));
+        assert_eq!(actor.intro_attempts.get(&f), Some(&1));
+        assert!(actor
+            .intro_tried_introducers
+            .get(&f)
+            .is_none_or(|tried| !tried.contains(&c)));
+
+        let created = tokio::time::timeout(Duration::from_secs(2), actor.feedback_rx.recv())
+            .await
+            .expect("pairing created feedback")
+            .expect("feedback channel");
+        actor.handle_feedback(created).await;
+        let routed_message = tokio::time::timeout(Duration::from_secs(2), routed.recv())
+            .await
+            .expect("retry offer routed to C")
+            .expect("routed message");
+        assert!(matches!(routed_message.body, ControlBody::PairOffer { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_connects_f_through_c_with_identity_fields_and_no_invite_code() {
+        let net = Arc::new(MockNet::default());
+        let a_id = member_id(0x01);
+        let c_id = member_id(0x02);
+        let f_id = member_id(0x03);
+
+        // A invited C, and C invited F (ticket 42 invite chain). F's identity
+        // reaches A only because C explicitly shares F's visibility with A.
+        let c_directory = seeded_directory(
+            "ticket43-c",
+            &[
+                (a_id, "10.77.0.4", None),
+                (c_id, "10.77.0.2", Some(a_id)),
+                (f_id, "10.77.0.3", Some(c_id)),
+            ],
+        );
+        c_directory
+            .share(c_id, f_id, a_id)
+            .expect("C invited F so C may share F with A");
+        // A config: only C is connected initially; F arrives via C's roster.
+        let a_node = spawn_identified_node(
+            &net,
+            test_config("10.77.0.4", &["10.77.0.2"]),
+            seeded_directory(
+                "ticket43-a",
+                &[(a_id, "10.77.0.4", None), (c_id, "10.77.0.2", Some(a_id))],
+            ),
+            a_id,
+        );
+        // C already knows the offline member F and its identity.
+        let c_node = spawn_identified_node(
+            &net,
+            test_config("10.77.0.2", &["10.77.0.4", "10.77.0.3"]),
+            c_directory,
+            c_id,
+        );
+        // F knows the invite chain (A creator, C inviter, F invitee).
+        let f_node = spawn_identified_node(
+            &net,
+            test_config("10.77.0.3", &["10.77.0.2"]),
+            seeded_directory(
+                "ticket43-f",
+                &[
+                    (a_id, "10.77.0.4", None),
+                    (c_id, "10.77.0.2", Some(a_id)),
+                    (f_id, "10.77.0.3", Some(c_id)),
+                ],
+            ),
+            f_id,
+        );
+        let mut a_events = a_node.handle.subscribe();
+
+        // C -> F connected first, then A -> C connects; A learns F (address
+        // and identity) from C's roster and coordinates through C.
+        manual_pair(&c_node, &f_node).await;
+        wait_connected(&c_node, f_node.ip).await;
+        wait_connected(&f_node, c_node.ip).await;
+        manual_pair(&a_node, &c_node).await;
+        wait_connected(&a_node, c_node.ip).await;
+        wait_connected(&c_node, a_node.ip).await;
+        wait_connected(&a_node, f_node.ip).await;
+        wait_connected(&f_node, a_node.ip).await;
+
+        let a_status = status_of(&a_node).await;
+        let f_peer = a_status
+            .peers
+            .iter()
+            .find(|peer| peer.peer == f_node.ip)
+            .expect("A lists F");
+        assert_eq!(f_peer.origin, PairingOrigin::Introduced);
+        assert_eq!(f_peer.introduced_by, Some(c_node.ip));
+        assert!(f_peer.control_available);
+
+        let f_status = status_of(&f_node).await;
+        let a_peer = f_status
+            .peers
+            .iter()
+            .find(|peer| peer.peer == a_node.ip)
+            .expect("F lists A");
+        assert_eq!(a_peer.origin, PairingOrigin::Introduced);
+        assert_eq!(a_peer.introduced_by, Some(c_node.ip));
+
+        let mut a_prompts = Vec::new();
+        while let Ok(event) = a_events.try_recv() {
+            if let Event::PairingPrompt(PairingPrompt::Invite { peer, .. }) = event {
+                a_prompts.push(peer);
+            }
+        }
+        assert!(
+            !a_prompts.contains(&f_node.ip),
+            "A never generated a manual INVITE for F: {a_prompts:?}"
+        );
+
+        // The coordinator forwards signaling only; its data-plane counters
+        // stay at zero.
+        let c_status = status_of(&c_node).await;
+        for peer in &c_status.peers {
+            assert_eq!(peer.stats.sent_packets, 0, "C must not relay data");
+            assert_eq!(peer.stats.received_packets, 0, "C must not relay data");
+        }
+
+        // The A-F link is direct: after C disconnects, traffic still flows.
+        c_node.handle.execute(Command::DisconnectAll).await;
+        let packet = ipv4_packet(a_node.ip, f_node.ip, 24);
+        a_node.io.inject(packet.clone());
+        wait_until("F receives A's packet after C left", || {
+            let f_io = f_node.io.clone();
+            let expected = packet.clone();
+            Box::pin(async move { f_io.written().iter().any(|written| written == &expected) })
+        })
+        .await;
+
+        for node in [&a_node, &c_node, &f_node] {
+            node.handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn introduced_offer_must_target_this_identity_not_the_coordinators_claim() {
+        let a = ip("10.77.0.1");
+        let c = ip("10.77.0.2");
+        let f = ip("10.77.0.3");
+        let a_id = member_id(0x0a);
+        let c_id = member_id(0x0c);
+        let f_id = member_id(0x0f);
+        let directory = seeded_directory(
+            "ticket43-target-id",
+            &[
+                (a_id, "10.77.0.1", None),
+                (c_id, "10.77.0.2", Some(a_id)),
+                (f_id, "10.77.0.3", Some(c_id)),
+            ],
+        );
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.3", &["10.77.0.1", "10.77.0.2"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(f_id);
+
+        let roster = vec![a, c, f];
+        let invite = encode_invite_roster("offer-identity", a, &roster);
+        // The coordinator C tries to redirect an offer meant for another
+        // device identity to F.
+        let redirected = ControlMessage::new(
+            "offer-wrong-target",
+            a,
+            f,
+            ControlBody::PairOffer {
+                session_id: "s-redirected".to_string(),
+                invite: invite.clone(),
+                roster: roster.clone(),
+                creator_id: a_id.hex(),
+                target_id: c_id.hex(),
+            },
+        );
+        actor.handle_pair_offer(c, redirected).await;
+        assert_eq!(actor.intro_stats.rejected, 1);
+        assert!(actor.introductions.is_empty());
+        assert_eq!(actor.sessions.state(a), SessionState::Idle);
+
+        // Even addressed to F, a creator identity that contradicts the
+        // directory entry is refused.
+        let forged_creator = ControlMessage::new(
+            "offer-wrong-creator",
+            a,
+            f,
+            ControlBody::PairOffer {
+                session_id: "s-forged".to_string(),
+                invite,
+                roster,
+                creator_id: c_id.hex(),
+                target_id: f_id.hex(),
+            },
+        );
+        actor.handle_pair_offer(c, forged_creator).await;
+        assert_eq!(actor.intro_stats.rejected, 2);
+        assert!(actor.introductions.is_empty());
+        assert_eq!(actor.sessions.state(a), SessionState::Idle);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_explicit_requests_converge_on_the_identity_ordered_creator() {
+        let a = ip("10.77.0.3");
+        let c = ip("10.77.0.2");
+        let f = ip("10.77.0.1");
+        // A has the larger identity, so F is the deterministic creator.
+        let a_id = member_id(0x03);
+        let c_id = member_id(0x02);
+        let f_id = member_id(0x01);
+        let directory = seeded_directory(
+            "ticket43-simultaneous",
+            &[
+                (f_id, "10.77.0.1", None),
+                (c_id, "10.77.0.2", Some(f_id)),
+                (a_id, "10.77.0.3", Some(c_id)),
+            ],
+        );
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.3", &["10.77.0.1", "10.77.0.2"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(a_id);
+        let net = Arc::new(MockNet::default());
+        let (tx, _routed) = mpsc::channel(8);
+        net.mailboxes
+            .lock()
+            .expect("mock mailbox lock")
+            .insert((c, a), tx);
+        actor
+            .controls
+            .insert(c, MockControlTransport::new(Arc::clone(&net), a, c));
+
+        // A clicks connect and starts its own outgoing offer.
+        let outcome = run_bare(
+            &mut actor,
+            Command::Pair {
+                peer: f,
+                action: PairAction::CreateInvite,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(matches!(
+            actor.introductions.get(&f),
+            Some(IntroSession::Creator { .. })
+        ));
+        assert_eq!(actor.sessions.state(f), SessionState::Pairing);
+
+        // F's simultaneous offer arrives through C. The identity-ordered role
+        // says F is the creator, so A abandons its offer and joins this one.
+        let roster = vec![f, c, a];
+        let invite = encode_invite_roster("f-invite", f, &roster);
+        let incoming = ControlMessage::new(
+            "offer-simultaneous",
+            f,
+            a,
+            ControlBody::PairOffer {
+                session_id: "s-incoming".to_string(),
+                invite,
+                roster,
+                creator_id: f_id.hex(),
+                target_id: a_id.hex(),
+            },
+        );
+        actor.handle_pair_offer(c, incoming).await;
+        assert!(
+            matches!(
+                actor.introductions.get(&f),
+                Some(IntroSession::Target { creator, introducer, session_id })
+                    if *creator == f && *introducer == c && session_id == "s-incoming"
+            ),
+            "A must join F's winning offer: {:?}",
+            actor.introductions.get(&f)
+        );
+        assert_eq!(actor.sessions.state(f), SessionState::Pairing);
+    }
+
     #[tokio::test]
     async fn target_rejects_a_pair_offer_that_contradicts_its_address_book() {
         let net = Arc::new(MockNet::default());
@@ -7658,6 +10363,8 @@ level = "debug"
                 session_id: "forged-session".to_string(),
                 invite,
                 roster: vec![creator, b.ip],
+                creator_id: String::new(),
+                target_id: String::new(),
             },
         );
         let sender = net
@@ -7702,6 +10409,8 @@ level = "debug"
         let (_engine_tx, engine_events) = broadcast::channel(4);
         let (_fatal_tx, fatal) = tokio::sync::watch::channel(false);
         let actor = Actor {
+            embedded: false,
+            created_here: None,
             config,
             hostname: None,
             config_path: None,
@@ -7721,6 +10430,8 @@ level = "debug"
             }),
             controls: HashMap::new(),
             rosters: HashMap::new(),
+            member_directory: None,
+            self_member_id: None,
             reservations: ReservationBook::new(),
             reservation_path: None,
             reservation_error: None,
@@ -7729,11 +10440,15 @@ level = "debug"
             unpersisted: BTreeSet::new(),
             introduced_by: HashMap::new(),
             peer_failures: HashMap::new(),
+            intents: HashMap::new(),
+            banned: BTreeSet::new(),
+            banned_members: BTreeSet::new(),
             introductions: HashMap::new(),
             dedup: ControlDedup::default(),
             intro_stats: IntroductionStatus::default(),
             intro_attempts: HashMap::new(),
             intro_next_at: HashMap::new(),
+            intro_tried_introducers: HashMap::new(),
             instance_id: random_instance_id(),
             message_counter: 1,
         };
@@ -8008,6 +10723,7 @@ level = "debug"
                 _peer: VirtualIp,
                 _self_ip: VirtualIp,
                 _roster: Vec<VirtualIp>,
+                _origin: PairingOrigin,
             ) -> Result<(Box<dyn PairingFlow>, String), NetError> {
                 Err(NetError::Internal("sdk create failed".to_string()))
             }
@@ -8118,6 +10834,125 @@ level = "debug"
             "reserve new explicitly allocates another address"
         );
 
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn accept_receipt_does_not_start_pairing() {
+        let dir = unique_dir("accept-only");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+        let (assigned, text) = credential_event(&node.handle.execute(Command::Reserve).await);
+        let receipt = JoinCredential::decode(&text)
+            .unwrap()
+            .receipt(JoinNonce::from_bytes([9; 8]))
+            .encode();
+        for _ in 0..2 {
+            let result = node
+                .handle
+                .execute(Command::ReserveAccept {
+                    receipt: receipt.clone(),
+                })
+                .await;
+            assert!(result.error.is_none());
+            assert!(matches!(
+                result.events.as_slice(),
+                [Event::ReservationState {
+                    state: ReservationState::Acknowledged,
+                    ..
+                }]
+            ));
+            assert_eq!(
+                load_book(&path).find_local(assigned).unwrap().state,
+                ReservationState::Acknowledged
+            );
+        }
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn joiner_on_one_cannot_allocate_after_losing_the_peer_table() {
+        let dir = unique_dir("joiner-one");
+        let path = dir.join("config.toml");
+        let config = test_config("10.77.0.1", &["10.77.0.5"]);
+        crate::config_store::join_local_network(&path, &config).unwrap();
+        crate::config_store::write_peers_atomic(&path, &[], None).unwrap();
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, load_config(&path).unwrap(), &path);
+        assert!(node.handle.execute(Command::Reserve).await.error.is_some());
+        assert!(status_of(&node).await.reservations.is_empty());
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn online_creator_five_gets_one_then_two_around_a_manual_high_reservation() {
+        let dir = unique_dir("reserve-automatic");
+        let path = dir.join("config.toml");
+        let config = crate::config_init::config_for_creator_at(ip("10.77.0.5")).unwrap();
+        crate::config_store::create_local_network(&path, &config).unwrap();
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, load_config(&path).unwrap(), &path);
+        for (command, expected) in [
+            (Command::Reserve, "10.77.0.1"),
+            (
+                Command::ReserveAt {
+                    peer: ip("10.77.0.254"),
+                },
+                "10.77.0.254",
+            ),
+            (Command::ReserveNew, "10.77.0.2"),
+        ] {
+            let (assigned, text) = credential_event(&node.handle.execute(command).await);
+            assert_eq!(assigned, ip(expected));
+            assert_eq!(JoinCredential::decode(&text).unwrap().assigned(), assigned);
+            assert!(load_book(&path).find_local(assigned).is_some());
+        }
+        node.handle.shutdown().await;
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn explicit_creator_reserves_one_online_and_rejects_conflicts() {
+        let dir = unique_dir("reserve-explicit");
+        let path = dir.join("config.toml");
+        let config = crate::config_init::config_for_creator_at(ip("10.77.0.5")).unwrap();
+        crate::config_store::create_local_network(&path, &config).unwrap();
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, load_config(&path).unwrap(), &path);
+        let request = Command::ReserveAt {
+            peer: ip("10.77.0.1"),
+        };
+        let result = node.handle.execute(request.clone()).await;
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let (assigned, text) = credential_event(&result);
+        assert_eq!(assigned, ip("10.77.0.1"));
+        for conflict in [
+            request,
+            Command::ReserveAt {
+                peer: ip("10.77.0.5"),
+            },
+            Command::ReserveAt {
+                peer: ip("10.88.0.2"),
+            },
+        ] {
+            assert!(node.handle.execute(conflict).await.error.is_some());
+        }
+        let receipt = JoinCredential::decode(&text)
+            .unwrap()
+            .receipt(JoinNonce::from_bytes([6; 8]))
+            .encode();
+        assert!(node
+            .handle
+            .execute(Command::ReserveAccept { receipt })
+            .await
+            .error
+            .is_none());
+        assert_eq!(status_of(&node).await.reservations.len(), 1);
         node.handle.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -8238,6 +11073,39 @@ level = "debug"
             "no new address may be allocated before the reservation snapshot syncs"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn revoke_invitation_rejects_stale_confirmation_and_keeps_other_addresses() {
+        let dir = unique_dir("revoke-selected");
+        let path = dir.join("config.toml");
+        seed_config_file(&path, &creator_config());
+        let net = Arc::new(MockNet::default());
+        let node = spawn_node_persistent(&net, creator_config(), &path);
+        let peer = ip("10.77.0.5");
+        assert!(node
+            .handle
+            .execute(Command::ReserveAt { peer })
+            .await
+            .error
+            .is_none());
+        let epoch = status_of(&node).await.reservations[0].epoch;
+        let (other, _) = credential_event(&node.handle.execute(Command::ReserveNew).await);
+        let revoke = Command::RevokeInvitation { peer, epoch };
+        assert!(node.handle.execute(revoke.clone()).await.error.is_none());
+        assert!(load_book(&path).find_local(peer).is_none());
+        assert!(node
+            .handle
+            .execute(Command::ReserveAt { peer })
+            .await
+            .error
+            .is_none());
+        assert!(node.handle.execute(revoke).await.error.is_some());
+        node.handle.shutdown().await;
+        let book = load_book(&path);
+        assert!(book.find_local(other).is_some());
+        assert!(book.find_local(peer).is_some());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -8456,6 +11324,31 @@ level = "debug"
     }
 
     #[tokio::test]
+    async fn a_remote_release_that_failed_to_persist_cannot_be_reallocated() {
+        let dir = unique_dir("unwritten-release");
+        let path = dir.join("config.toml");
+        let (mut actor, _events) = bare_actor_with_path(creator_config(), &path);
+        let remote = ip("10.77.0.9");
+        let slot = ip("10.77.0.2");
+        let message = |state, epoch| {
+            remote_reservation_message(ip("10.77.0.1"), remote, slot, 7, state, epoch, 0)
+        };
+        actor
+            .handle_address_reservation(remote, message(ReservationState::Offered, 1))
+            .await;
+        crate::reservation::inject_write_failure();
+        actor
+            .handle_address_reservation(remote, message(ReservationState::Released, 2))
+            .await;
+        assert_eq!(load_book(&path).active_assigned(), vec![slot]);
+        assert!(actor.reserve_inner(ReserveMode::At(slot)).await.is_err());
+        let (entry, _) = actor.reserve_inner(ReserveMode::Bare).await.unwrap();
+        assert_eq!(entry.assigned, ip("10.77.0.3"));
+        assert!(actor.reserve_inner(ReserveMode::At(slot)).await.is_ok());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn a_corrupt_reservation_file_blocks_allocation() {
         let dir = unique_dir("corrupt-store");
         let path = dir.join("config.toml");
@@ -8562,7 +11455,10 @@ level = "debug"
             MockControlTransport::new(Arc::clone(&net), ip("10.77.0.1"), member),
         );
 
-        let (entry, credential) = actor.reserve_inner().await.expect("reserve");
+        let (entry, credential) = actor
+            .reserve_inner(ReserveMode::Bare)
+            .await
+            .expect("reserve");
         assert_eq!(entry.assigned, ip("10.77.0.2"));
         assert!(credential.starts_with("p2pjoin1:"));
 
@@ -8979,6 +11875,10 @@ updated_at = 1
         )
         .expect("seed conflicting reservations");
 
+        for mode in [ReserveMode::New, ReserveMode::At(ip("10.77.0.4"))] {
+            assert!(crate::config_stage::reserve_offline(&path, None, mode).is_err());
+        }
+        assert_eq!(load_book(&path).entries().len(), 2);
         let (mut actor, _events) = bare_actor_with_path(config, &path);
         actor.detect_pending_broadcast_conflicts();
 
@@ -9046,7 +11946,10 @@ updated_at = 1
         actor.rosters.insert(peer, vec![ip("10.77.0.1"), peer]);
         actor.reservations_synced = true;
 
-        let (entry, _credential) = actor.reserve_inner().await.expect("online reserve");
+        let (entry, _credential) = actor
+            .reserve_inner(ReserveMode::Bare)
+            .await
+            .expect("online reserve");
 
         assert_eq!(
             entry.assigned,
@@ -9072,7 +11975,7 @@ updated_at = 1
 
         crate::config_store::inject_readback_failure();
         let error = actor
-            .reserve_inner()
+            .reserve_inner(ReserveMode::Bare)
             .await
             .expect_err("injected read-back failure is reported");
         assert!(
@@ -9108,7 +12011,7 @@ updated_at = 1
 
         crate::reservation::inject_write_failure();
         let error = actor
-            .reserve_inner()
+            .reserve_inner(ReserveMode::Bare)
             .await
             .expect_err("a failed write must fail closed");
 
@@ -9220,6 +12123,10 @@ updated_at = 1
                 members: vec![peer, self_ip],
                 epoch: 1,
                 names: BTreeMap::new(),
+                directory: Vec::new(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
             },
         );
 
@@ -9289,6 +12196,10 @@ updated_at = 1
                     members: vec![self_ip, peer, newcomer],
                     epoch,
                     names: BTreeMap::new(),
+                    directory: Vec::new(),
+                    creator: None,
+                    invite_open: true,
+                    removals: Vec::new(),
                 },
             )
         };
@@ -9334,6 +12245,10 @@ updated_at = 1
                 members: vec![self_ip, peer],
                 epoch: 1,
                 names: BTreeMap::new(),
+                directory: Vec::new(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
             },
         );
 
@@ -9381,6 +12296,10 @@ updated_at = 1
                         members: vec![self_ip, peer],
                         epoch: 1,
                         names: BTreeMap::new(),
+                        directory: Vec::new(),
+                        creator: None,
+                        invite_open: true,
+                        removals: Vec::new(),
                     },
                 ),
             )
@@ -9425,6 +12344,10 @@ updated_at = 1
                         members: vec![self_ip, peer, newcomer],
                         epoch: 2,
                         names: BTreeMap::new(),
+                        directory: Vec::new(),
+                        creator: None,
+                        invite_open: true,
+                        removals: Vec::new(),
                     },
                 ),
             )
@@ -9645,6 +12568,8 @@ updated_at = 1
                 session_id: "s-no-orphan".to_string(),
                 invite,
                 roster,
+                creator_id: String::new(),
+                target_id: String::new(),
             },
         );
         let sender = net
@@ -10321,5 +13246,438 @@ updated_at = 1
             a.handle.shutdown().await;
             b.handle.shutdown().await;
         }
+    }
+
+    // ---- Explicit invite permission enforcement (ticket 22) ----------------
+
+    #[tokio::test]
+    async fn closed_invite_permission_refuses_non_creator_but_allows_creator() {
+        let creator = member_id(0x01);
+        let member = member_id(0x02);
+        let directory = seeded_directory(
+            "ticket22-invite-permission",
+            &[
+                (creator, "10.77.0.1", None),
+                (member, "10.77.0.2", Some(creator)),
+            ],
+        );
+        directory
+            .set_invite_open(creator, false)
+            .expect("creator closes invites");
+        // A regular member is refused before any pairing state is created.
+        let (mut member_actor, _events) = bare_actor(test_config("10.77.0.2", &["10.77.0.1"]));
+        member_actor.member_directory = Some(seeded_directory(
+            "ticket22-invite-permission-member",
+            &[
+                (creator, "10.77.0.1", None),
+                (member, "10.77.0.2", Some(creator)),
+            ],
+        ));
+        member_actor
+            .member_directory
+            .as_ref()
+            .expect("directory")
+            .set_invite_open(creator, false)
+            .expect("close invites");
+        member_actor.self_member_id = Some(member);
+        let refused = run_bare(
+            &mut member_actor,
+            Command::Pair {
+                peer: ip("10.77.0.1"),
+                action: PairAction::CreateInvite,
+            },
+        )
+        .await;
+        let error = refused.error.expect("non-creator must be refused");
+        assert!(
+            matches!(error, NetError::Config(ConfigError::Membership(_))),
+            "expected membership refusal, got {error:?}"
+        );
+        assert_eq!(
+            member_actor.sessions.state(ip("10.77.0.1")),
+            SessionState::Idle,
+            "no pairing may start when the invite permission is closed"
+        );
+        assert!(refused
+            .events
+            .iter()
+            .all(|event| !matches!(event, Event::PairingPrompt(PairingPrompt::Invite { .. }))));
+
+        // The creator may still invite.
+        let (mut creator_actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        creator_actor.member_directory = Some(directory);
+        creator_actor.self_member_id = Some(creator);
+        let (reply, _outcome) = oneshot::channel();
+        creator_actor
+            .handle_command(
+                Command::Pair {
+                    peer: ip("10.77.0.2"),
+                    action: PairAction::CreateInvite,
+                },
+                reply,
+            )
+            .await;
+        assert_eq!(
+            creator_actor.sessions.state(ip("10.77.0.2")),
+            SessionState::Pairing
+        );
+    }
+
+    #[tokio::test]
+    async fn invite_permission_is_not_enforced_without_identity_context() {
+        // v0.1 CLI / tests without identity keep the old address-only behavior.
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let (reply, _outcome) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::Pair {
+                    peer: ip("10.77.0.2"),
+                    action: PairAction::CreateInvite,
+                },
+                reply,
+            )
+            .await;
+        assert_eq!(actor.sessions.state(ip("10.77.0.2")), SessionState::Pairing);
+    }
+
+    #[tokio::test]
+    async fn closed_invite_permission_also_blocks_bare_create_new_invite() {
+        // The legacy bare `CreateNewInvite` path also reaches
+        // `start_connection_invite` and must be refused for a non-creator.
+        let creator = member_id(0x01);
+        let member = member_id(0x02);
+        let dir = unique_dir("ticket22-bare-invite");
+        let path = dir.join("config.toml");
+        let config = NetworkConfig {
+            virtual_ip: ip("10.77.0.2"),
+            peers: vec![PeerConfig {
+                virtual_ip: ip("10.77.0.1"),
+                label: None,
+            }],
+            ..creator_config()
+        };
+        seed_config_file(&path, &config);
+        let (mut actor, _events) = bare_actor_with_path(config, &path);
+        actor.member_directory = Some(member_directory(&dir));
+        actor
+            .member_directory
+            .as_ref()
+            .expect("directory")
+            .register(creator, ip("10.77.0.1"), None, None)
+            .expect("creator");
+        actor
+            .member_directory
+            .as_ref()
+            .expect("directory")
+            .register(member, ip("10.77.0.2"), None, Some(creator))
+            .expect("member");
+        actor
+            .member_directory
+            .as_ref()
+            .expect("directory")
+            .set_invite_open(creator, false)
+            .expect("close invites");
+        actor.self_member_id = Some(member);
+
+        let outcome = run_bare(&mut actor, Command::CreateNewInvite).await;
+        assert!(
+            matches!(
+                outcome.error,
+                Some(NetError::Config(ConfigError::Membership(_)))
+            ),
+            "{:?}",
+            outcome.error
+        );
+        assert_eq!(actor.sessions.state(ip("10.77.0.1")), SessionState::Idle);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- Assisted reachability classification (ticket 24) ------------------
+
+    #[tokio::test]
+    async fn assisted_reachability_distinguishes_unreachable_manual_and_no_direct_path() {
+        let self_id = member_id(0x01);
+        let target_id = member_id(0x03);
+        let target = ip("10.77.0.3");
+        let b = ip("10.77.0.2");
+        let b_id = member_id(0x02);
+
+        // 1. The target identity is unknown to the directory: unreachable,
+        // distinct from "no common member" and "no direct path", and the
+        // explicit invite is refused with its own UI error.
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.3"]));
+        actor.member_directory = Some(seeded_directory(
+            "ticket24-unreachable",
+            &[(self_id, "10.77.0.1", None)],
+        ));
+        actor.self_member_id = Some(self_id);
+        assert_eq!(
+            actor.assisted_reachability(target),
+            Some(Reachability::Unreachable)
+        );
+        let refused = run_bare(
+            &mut actor,
+            Command::Pair {
+                peer: target,
+                action: PairAction::CreateInvite,
+            },
+        )
+        .await;
+        let error = refused.error.expect("unreachable target must be refused");
+        assert!(
+            matches!(error, NetError::Transport(TransportError::Unreachable)),
+            "{error:?}"
+        );
+        assert_eq!(error.ui().code, "transport.unreachable");
+        assert_eq!(actor.sessions.state(target), SessionState::Idle);
+
+        // 2. The target identity is known but no common member is online:
+        // manual exchange, and the old manual INVITE path stays available.
+        let directory = seeded_directory(
+            "ticket24-manual",
+            &[
+                (self_id, "10.77.0.1", None),
+                (target_id, "10.77.0.3", Some(self_id)),
+            ],
+        );
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.3"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(self_id);
+        assert_eq!(
+            actor.assisted_reachability(target),
+            Some(Reachability::ManualExchange)
+        );
+        let (reply, _outcome) = oneshot::channel();
+        actor
+            .handle_command(
+                Command::Pair {
+                    peer: target,
+                    action: PairAction::CreateInvite,
+                },
+                reply,
+            )
+            .await;
+        assert_eq!(actor.sessions.state(target), SessionState::Pairing);
+
+        // 3. A common member is online and listed by the target: reachable,
+        // then no-direct-path once that coordinator was tried and failed.
+        let directory = seeded_directory(
+            "ticket24-coordinator",
+            &[
+                (self_id, "10.77.0.1", None),
+                (b_id, "10.77.0.2", Some(self_id)),
+                (target_id, "10.77.0.3", Some(self_id)),
+            ],
+        );
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.1", &["10.77.0.2", "10.77.0.3"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(self_id);
+        assert_eq!(
+            actor.assisted_reachability(target),
+            Some(Reachability::ManualExchange),
+            "offline target has no common online member"
+        );
+        let net = Arc::new(MockNet::default());
+        actor
+            .controls
+            .insert(b, MockControlTransport::new(net, ip("10.77.0.1"), b));
+        actor.rosters.insert(target, vec![b]);
+        assert!(matches!(
+            actor.assisted_reachability(target),
+            Some(Reachability::Reachable(_))
+        ));
+        actor
+            .intro_tried_introducers
+            .entry(target)
+            .or_default()
+            .insert(b);
+        assert_eq!(
+            actor.assisted_reachability(target),
+            Some(Reachability::NoDirectPath)
+        );
+    }
+
+    // ---- Persistent ban (ticket 23) ----------------------------------------
+
+    #[tokio::test]
+    async fn ban_persists_by_member_id_across_restart_and_is_cleared_only_explicitly() {
+        let dir = unique_dir("ticket23-ban-persist");
+        let creator = member_id(0x01);
+        let peer_id = member_id(0x02);
+        let store = MemberStore::new(&dir);
+        store
+            .register(&network_id(), creator, ip("10.77.0.1"), None, None)
+            .expect("creator");
+        store
+            .register(&network_id(), peer_id, ip("10.77.0.2"), None, Some(creator))
+            .expect("peer");
+        let peer = ip("10.77.0.2");
+
+        // First run: the ban is written to the member-keyed IntentStore.
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        actor.member_directory = Some(MemberDirectory::new(&dir, &network_id()).expect("dir"));
+        actor.self_member_id = Some(creator);
+        actor.reload_persistent_bans();
+        let outcome = run_bare(
+            &mut actor,
+            Command::SetConnectionIntent {
+                peer,
+                intent: ConnectionIntent::Banned,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(actor.is_banned(peer));
+        assert_eq!(actor.effective_intent(peer), Some(ConnectionIntent::Banned));
+        let persisted = IntentStore::new(&dir);
+        assert_eq!(
+            persisted.list_banned(&network_id()).expect("list"),
+            vec![peer_id.hex()]
+        );
+
+        // Restart: a fresh actor reloads the ban and refuses every connection
+        // attempt (manual invite included) until the local user lifts it.
+        let (mut restarted, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        restarted.member_directory = Some(MemberDirectory::new(&dir, &network_id()).expect("dir"));
+        restarted.self_member_id = Some(creator);
+        restarted.reload_persistent_bans();
+        assert!(restarted.is_banned(peer));
+        assert_eq!(
+            restarted.effective_intent(peer),
+            Some(ConnectionIntent::Banned)
+        );
+        let refused = run_bare(
+            &mut restarted,
+            Command::Pair {
+                peer,
+                action: PairAction::CreateInvite,
+            },
+        )
+        .await;
+        let error = refused.error.expect("banned peer must be refused");
+        assert!(
+            matches!(error, NetError::Config(ConfigError::Membership(_))),
+            "{error:?}"
+        );
+        assert_eq!(restarted.sessions.state(peer), SessionState::Idle);
+
+        // Explicit local clear lifts the persisted ban; another restart no
+        // longer refuses the member.
+        let cleared = run_bare(&mut restarted, Command::ClearConnectionIntent { peer }).await;
+        assert!(cleared.error.is_none(), "{:?}", cleared.error);
+        assert!(persisted
+            .list_banned(&network_id())
+            .expect("list")
+            .is_empty());
+        let (mut after_clear, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        after_clear.member_directory =
+            Some(MemberDirectory::new(&dir, &network_id()).expect("dir"));
+        after_clear.self_member_id = Some(creator);
+        after_clear.reload_persistent_bans();
+        assert!(!after_clear.is_banned(peer));
+        assert_eq!(after_clear.effective_intent(peer), None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ban_stays_in_memory_without_identity_context() {
+        let (mut actor, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        let peer = ip("10.77.0.2");
+        let outcome = run_bare(
+            &mut actor,
+            Command::SetConnectionIntent {
+                peer,
+                intent: ConnectionIntent::Banned,
+            },
+        )
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(actor.is_banned(peer));
+        let (other, _events) = bare_actor(test_config("10.77.0.1", &["10.77.0.2"]));
+        assert!(!other.is_banned(peer), "in-memory bans are per run");
+    }
+
+    // ---- Target identity verification (ticket 24/15) -----------------------
+
+    #[test]
+    fn offer_creator_identity_is_bound_to_the_sdk_invite_certificate() {
+        use p2p_sdk::ice_signaling::{IceCandidate, IceCandidateType, IceDescription, IceRole};
+        use p2p_sdk::manual_ice_v2::invite_with_certificate;
+        use p2p_sdk::peer_pin::PeerCertificatePin;
+
+        let certificate = b"ticket-24-offer-certificate-bytes";
+        let description = IceDescription {
+            role: IceRole::Controlling,
+            ufrag: "Abcd1234".into(),
+            password: "abcdefghijklmnopqrstuv012345".into(),
+            candidates: vec![IceCandidate {
+                address: "127.0.0.1:1234".parse().expect("addr"),
+                kind: IceCandidateType::Host,
+                priority: 1,
+            }],
+        };
+        let now = now_secs();
+        let (_, sdk_invite) =
+            invite_with_certificate(now, 600, certificate, &description).expect("invite");
+        let claim = MemberId::from_remote_certificate_sha256(
+            PeerCertificatePin::from_certificate_der(certificate)
+                .expect("pin")
+                .fingerprint(),
+        )
+        .expect("member id");
+        let a = ip("10.77.0.1");
+        let c = ip("10.77.0.2");
+        let self_ip = ip("10.77.0.3");
+        let self_id = member_id(0x03);
+        let invite = encode_invite_roster(&sdk_invite, a, &[a, c, self_ip]);
+        let offer = ValidatedPairOffer {
+            creator: a,
+            introducer: c,
+            session_id: "ticket24-cert".to_string(),
+            invite: invite.clone(),
+            roster: vec![a, c, self_ip],
+            creator_id: claim.hex(),
+            target_id: self_id.hex(),
+        };
+        // The directory knows the creator at its address with the matching id
+        // and this node's own identity.
+        let directory = seeded_directory(
+            "ticket24-cert-ok",
+            &[
+                (claim, "10.77.0.1", None),
+                (self_id, "10.77.0.3", Some(claim)),
+            ],
+        );
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.3", &["10.77.0.1", "10.77.0.2"]));
+        actor.member_directory = Some(directory);
+        actor.self_member_id = Some(self_id);
+        assert!(
+            actor.validate_pair_offer_identity(&offer).is_ok(),
+            "{:?}",
+            actor.validate_pair_offer_identity(&offer)
+        );
+
+        // A different claimed identity does not match the INVITE certificate.
+        let other = member_id(0x09);
+        let forged = ValidatedPairOffer {
+            creator_id: other.hex(),
+            ..offer.clone()
+        };
+        let (mut actor, _events) =
+            bare_actor(test_config("10.77.0.3", &["10.77.0.1", "10.77.0.2"]));
+        actor.member_directory = Some(seeded_directory(
+            "ticket24-cert-forged",
+            &[
+                (other, "10.77.0.1", None),
+                (self_id, "10.77.0.3", Some(other)),
+            ],
+        ));
+        actor.self_member_id = Some(self_id);
+        let error = actor
+            .validate_pair_offer_identity(&forged)
+            .expect_err("mismatched certificate must be rejected");
+        assert!(error.contains("invite certificate"), "{error}");
     }
 }

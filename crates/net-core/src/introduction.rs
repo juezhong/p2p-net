@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use crate::config::VirtualIp;
 use crate::credential::JoinNonce;
 pub use crate::domain::GoingAwayReason;
+use crate::member_identity::{PublicMember, RemovalRecord};
 use crate::pairing::{decode_envelope, PairingEnvelope};
 use crate::reservation::{
     validate_addresses, validate_host_address, validate_roster, Reservation, ReservationState,
@@ -56,6 +57,25 @@ pub enum ControlBody {
         /// messages decodable; `skip_serializing_if` keeps old JSON stable.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         names: BTreeMap<VirtualIp, String>,
+        /// Member-identity directory (ticket 18): `(id, address)` pairs only.
+        ///
+        /// This is the stable-identity half of the roster sync. A note (个人
+        /// 备注), ban list or invite secret never appears here: [`PublicMember`]
+        /// has no such field, so the type cannot carry one. Absent on old
+        /// messages defaults to empty; `skip_serializing_if` keeps old JSON
+        /// stable when there is nothing to advertise.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        directory: Vec<PublicMember>,
+        /// Membership policy (ticket 22): the network creator, the invite
+        /// permission and removal/leave records. Absent on old messages
+        /// defaults to the open policy; `skip_serializing_if` keeps old JSON
+        /// stable when nothing is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        creator: Option<String>,
+        #[serde(default = "crate::member_identity::default_invite_open")]
+        invite_open: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removals: Vec<RemovalRecord>,
     },
     /// A creator's invitation for `to`, normally forwarded by an introducer.
     PairOffer {
@@ -65,6 +85,20 @@ pub enum ControlBody {
         invite: String,
         /// Creator's address book, including the target.
         roster: Vec<VirtualIp>,
+        /// Creator's authenticated member identity (hex, ticket 24).
+        ///
+        /// Carried so the target can verify who is creating, independently of
+        /// the introducer's word. Absent on old messages (empty string) keeps
+        /// the wire backward-compatible.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        creator_id: String,
+        /// Target's authenticated member identity (hex, ticket 24).
+        ///
+        /// The target uses this to verify the offer is addressed to its own
+        /// identity, so a coordinator cannot silently redirect an offer to a
+        /// different device. Absent on old messages defaults to empty.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        target_id: String,
     },
     /// The target's reply, forwarded back to the creator.
     PairAnswer {
@@ -376,6 +410,10 @@ pub struct ValidatedPairOffer {
     pub invite: String,
     /// Creator's address book from the envelope.
     pub roster: Vec<VirtualIp>,
+    /// Creator's authenticated member identity (empty on a legacy offer).
+    pub creator_id: String,
+    /// Target's authenticated member identity (empty on a legacy offer).
+    pub target_id: String,
 }
 
 /// Validate a `PairOffer` at the target (SPEC §9.6.3).
@@ -399,6 +437,8 @@ pub fn validate_pair_offer(
         session_id,
         invite,
         roster,
+        creator_id,
+        target_id,
     } = &message.body
     else {
         return Err(ControlError::InvalidMessage(
@@ -471,6 +511,8 @@ pub fn validate_pair_offer(
         session_id: session_id.clone(),
         invite: invite.clone(),
         roster: roster.clone(),
+        creator_id: creator_id.clone(),
+        target_id: target_id.clone(),
     })
 }
 
@@ -611,6 +653,7 @@ pub trait ControlTransport: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::member_identity::RemovalKind;
 
     fn ip(addr: &str) -> VirtualIp {
         addr.parse().expect("valid test virtual ip")
@@ -625,6 +668,10 @@ mod tests {
                 members: members.iter().map(|member| ip(member)).collect(),
                 epoch: 7,
                 names: BTreeMap::new(),
+                directory: Vec::new(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
             },
         )
     }
@@ -647,10 +694,21 @@ mod tests {
                 members,
                 epoch,
                 names,
+                directory,
+                creator,
+                invite_open,
+                removals,
             } => {
                 assert_eq!(members, vec![ip("10.77.0.1"), ip("10.77.0.2")]);
                 assert_eq!(epoch, 7);
                 assert!(names.is_empty(), "absent names map defaults to empty");
+                assert!(
+                    directory.is_empty(),
+                    "absent directory defaults to empty (old message)"
+                );
+                assert!(creator.is_none(), "absent creator defaults to none");
+                assert!(invite_open, "absent invite_open defaults to open");
+                assert!(removals.is_empty(), "absent removals defaults to empty");
             }
             other => panic!("expected a roster, got {other:?}"),
         }
@@ -668,6 +726,10 @@ mod tests {
                 members: vec![ip("10.77.0.1"), ip("10.77.0.2")],
                 epoch: 3,
                 names: names.clone(),
+                directory: Vec::new(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
             },
         );
 
@@ -678,6 +740,80 @@ mod tests {
             json.get("names").and_then(|value| value.get("10.77.0.1")),
             Some(&serde_json::Value::String("fedora-vm".to_string())),
             "names is a map keyed by virtual IP: {json}"
+        );
+    }
+
+    #[test]
+    fn roster_directory_roundtrips_without_a_note_field() {
+        let directory = vec![PublicMember {
+            id: "ab".repeat(32),
+            address: ip("10.77.0.2"),
+            inviter: None,
+        }];
+        let message = ControlMessage::new(
+            "m-roster-directory",
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            ControlBody::Roster {
+                members: vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                epoch: 9,
+                names: BTreeMap::new(),
+                directory: directory.clone(),
+                creator: None,
+                invite_open: true,
+                removals: Vec::new(),
+            },
+        );
+
+        assert_eq!(
+            decode_frame(&encode_frame(&message).expect("encode")).expect("decode"),
+            message
+        );
+
+        let json: serde_json::Value = serde_json::to_value(&message).expect("json");
+        let entry = &json["directory"][0];
+        assert_eq!(entry["id"], "ab".repeat(32));
+        assert_eq!(entry["address"], "10.77.0.2");
+        assert!(
+            entry.get("note").is_none(),
+            "a directory entry must not carry a note: {json}"
+        );
+    }
+
+    #[test]
+    fn roster_membership_policy_roundtrips_without_a_secret() {
+        let creator = "cd".repeat(32);
+        let message = ControlMessage::new(
+            "m-roster-policy",
+            ip("10.77.0.1"),
+            ip("10.77.0.2"),
+            ControlBody::Roster {
+                members: vec![ip("10.77.0.1"), ip("10.77.0.2")],
+                epoch: 11,
+                names: BTreeMap::new(),
+                directory: Vec::new(),
+                creator: Some(creator.clone()),
+                invite_open: false,
+                removals: vec![RemovalRecord {
+                    id: "ef".repeat(32),
+                    kind: RemovalKind::Removed,
+                }],
+            },
+        );
+
+        assert_eq!(
+            decode_frame(&encode_frame(&message).expect("encode")).expect("decode"),
+            message
+        );
+
+        let json: serde_json::Value = serde_json::to_value(&message).expect("json");
+        assert_eq!(json["creator"], creator);
+        assert_eq!(json["invite_open"], false);
+        assert_eq!(json["removals"][0]["id"], "ef".repeat(32));
+        assert_eq!(json["removals"][0]["kind"], "removed");
+        assert!(
+            json.get("note").is_none(),
+            "the policy must not carry a note or secret: {json}"
         );
     }
 
@@ -694,6 +830,8 @@ mod tests {
                 session_id: "s-1".to_string(),
                 invite,
                 roster,
+                creator_id: String::new(),
+                target_id: String::new(),
             },
         )
     }
@@ -948,6 +1086,8 @@ mod tests {
                 session_id: "s-1".to_string(),
                 invite,
                 roster: roster.to_vec(),
+                creator_id: String::new(),
+                target_id: String::new(),
             },
         )
     }
@@ -980,6 +1120,66 @@ mod tests {
             validate_pair_offer(&offer(), ip("10.77.0.1"), target),
             Err(ControlError::InvalidOffer(_))
         ));
+    }
+
+    #[test]
+    fn pair_offer_carries_identity_and_old_offers_still_decode() {
+        let creator = ip("10.77.0.1");
+        let target = ip("10.77.0.3");
+        let roster = vec![creator, ip("10.77.0.2"), target];
+        let invite = crate::pairing::encode_invite_v2("raw-invite", creator, target, &roster);
+        let identified = ControlMessage::new(
+            "m-offer-id",
+            creator,
+            target,
+            ControlBody::PairOffer {
+                session_id: "s-id".to_string(),
+                invite,
+                roster,
+                creator_id: "ab".repeat(32),
+                target_id: "cd".repeat(32),
+            },
+        );
+        let decoded = decode_frame(&encode_frame(&identified).expect("encode")).expect("decode");
+        let ControlBody::PairOffer {
+            creator_id,
+            target_id,
+            ..
+        } = decoded.body
+        else {
+            panic!("expected a pair offer");
+        };
+        assert_eq!(creator_id, "ab".repeat(32));
+        assert_eq!(target_id, "cd".repeat(32));
+        // Validation surfaces the identity for the caller to verify.
+        let validated =
+            validate_pair_offer(&identified, ip("10.77.0.2"), target).expect("valid offer");
+        assert_eq!(validated.creator_id, "ab".repeat(32));
+        assert_eq!(validated.target_id, "cd".repeat(32));
+
+        // An old offer without the identity fields still decodes as empty, so
+        // an older peer's message is not a malformed frame (ticket 24).
+        let old_json = r#"{
+            "version": 1,
+            "msg_id": "m-offer-old",
+            "from": "10.77.0.1",
+            "to": "10.77.0.3",
+            "kind": "pair_offer",
+            "session_id": "s-old",
+            "invite": "raw-invite",
+            "roster": ["10.77.0.1", "10.77.0.2", "10.77.0.3"]
+        }"#;
+        let old: ControlMessage = serde_json::from_str(old_json).expect("an old offer decodes");
+        let ControlBody::PairOffer {
+            creator_id,
+            target_id,
+            ..
+        } = old.body
+        else {
+            panic!("expected a pair offer");
+        };
+        assert!(creator_id.is_empty(), "absent identity defaults to empty");
+        assert!(target_id.is_empty(), "absent identity defaults to empty");
     }
 
     #[test]
@@ -1028,6 +1228,8 @@ mod tests {
                 session_id: "s-1".to_string(),
                 invite: wrong,
                 roster: roster.clone(),
+                creator_id: String::new(),
+                target_id: String::new(),
             },
         );
         assert!(matches!(

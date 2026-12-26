@@ -84,6 +84,52 @@ pub fn write_config_atomic_new(
     )
 }
 
+pub fn create_local_network(path: &Path, config: &NetworkConfig) -> Result<(), ConfigError> {
+    write_local_network(path, config, true)
+}
+
+pub fn join_local_network(path: &Path, config: &NetworkConfig) -> Result<(), ConfigError> {
+    write_local_network(path, config, false)
+}
+
+fn write_local_network(
+    path: &Path,
+    config: &NetworkConfig,
+    created_here: bool,
+) -> Result<(), ConfigError> {
+    let mut file = crate::config::ConfigFile::from(config.clone());
+    file.local.created_here = Some(created_here);
+    write_local_file(path, file, WriteMode::CreateNew)
+}
+
+pub fn update_local_settings(path: &Path, name: &str, note: &str) -> Result<(), ConfigError> {
+    let mut file = read_config_file(path)?;
+    if file.network.name != name && file.local.created_here != Some(true) {
+        return Err(ConfigError::Io("只有本机创建的网络可改名".into()));
+    }
+    file.network.name = name.to_owned();
+    file.local.personal_note = note.to_owned();
+    write_local_file(path, file, WriteMode::Replace)
+}
+
+fn write_local_file(
+    path: &Path,
+    file: crate::config::ConfigFile,
+    mode: WriteMode,
+) -> Result<(), ConfigError> {
+    let text = render_config_file(&file)?;
+    let expected = file.into_network_config()?;
+    write_network_config_verified(
+        path,
+        &text,
+        &expected,
+        None,
+        mode,
+        read_file_network,
+        "local settings",
+    )
+}
+
 /// Replace only `[[peers]]` in an existing configuration file.
 ///
 /// The actor registers peers at runtime; rewriting the whole runtime
@@ -156,6 +202,10 @@ pub fn write_secret_file(
     owner: Option<Owner>,
 ) -> Result<(), ConfigError> {
     write_secret_file_inner(path, contents, owner, WriteMode::Replace, None)
+}
+
+pub(crate) fn create_secret_file(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
+    write_secret_file_inner(path, contents, None, WriteMode::CreateNew, None)
 }
 
 /// Reader used by [`write_network_config_verified`] to validate a file.

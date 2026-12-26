@@ -51,10 +51,10 @@ pub enum ConfigInitError {
     InvalidAddress(String),
 }
 
-/// Whether `address` is a valid address handed to a joiner by the inviter.
+/// Validate a legacy manual join without a credential.
 ///
 /// v0.1 is fixed to `10.77.0.0/24`; joinable addresses are `.2`–`.254`
-/// (`.1` belongs to the inviter). `.0`/`.255` are already rejected by
+/// in this mode. `.0`/`.255` are already rejected by
 /// [`VirtualIp`](crate::config::VirtualIp), so this only has to reject the
 /// wrong subnet and `.1`.
 pub fn validate_join_address(address: VirtualIp) -> Result<(), ConfigInitError> {
@@ -112,6 +112,15 @@ pub fn config_for_credential(
 /// joiner's address from the address book and persists it (SPEC §8.1).
 pub fn config_for_creator() -> NetworkConfig {
     config_with_peers(default_ip(DEFAULT_CREATOR_IP), Vec::new())
+}
+
+pub fn config_for_creator_at(address: VirtualIp) -> Result<NetworkConfig, ConfigInitError> {
+    if !crate::address::is_host_address(address) {
+        return Err(ConfigInitError::InvalidAddress(format!(
+            "{address} 不在 10.77.0.0/24 子网内"
+        )));
+    }
+    Ok(config_with_peers(address, Vec::new()))
 }
 
 /// Build the joining side's validated config from the creator's INVITE.

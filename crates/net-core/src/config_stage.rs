@@ -2,11 +2,11 @@
 //!
 //! `reserve` and `reserve ack` normally run inside the engine actor, which
 //! serializes allocation and broadcasts each change. The config stage needs no
-//! root and no TUN, so this module lets the **initial creator** (`10.77.0.1`
-//! with an empty peer table) generate the first credential offline.
+//! root and no TUN, so the initial creator with an empty peer table can
+//! generate the first credential offline.
 //!
 //! Scheme A (ticket 035): offline allocation is allowed only for that initial
-//! `.1` bootstrap. Every other node/scenario must start the engine, complete the
+//! bootstrap. Every other node/scenario must start the engine, complete the
 //! roster and reservation-snapshot sync, and reserve online. Without a
 //! coordinator, two offline nodes could otherwise hand out the same address.
 //!
@@ -17,13 +17,13 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::{load_config, NetworkConfig, VirtualIp};
+use crate::config::{read_config_file, NetworkConfig};
 use crate::config_init::DEFAULT_CREATOR_IP;
 use crate::config_store::Owner;
 use crate::credential::JoinReceipt;
 use crate::error::ConfigError;
 use crate::reservation::{
-    allocate_offered, bare_reserve_refusal, reservation_path_for, reservation_write_hint,
+    allocate_offered_for, bare_reserve_refusal, reservation_path_for, reservation_write_hint,
     Reservation, ReservationBook, ReservationState, ReserveMode,
 };
 
@@ -35,7 +35,7 @@ pub type OfflineReservation = crate::reservation::OfferedReservation;
 
 /// Allocate and persist an `Offered` reservation without a running engine.
 ///
-/// Fails closed unless this node is the initial creator (`10.77.0.1`) with an
+/// Fails closed unless this node is the initial creator with an
 /// empty peer table. A missing/corrupt config or reservation file is an error,
 /// never treated as "empty".
 ///
@@ -47,8 +47,7 @@ pub fn reserve_offline(
     owner: Option<Owner>,
     mode: ReserveMode,
 ) -> Result<OfflineReservation, ConfigError> {
-    let config = load_offline_config(config_path)?;
-    ensure_offline_allowed(&config)?;
+    let (config, creator) = load_offline_config(config_path)?;
     let book_path = reservation_path_for(config_path);
     let book = load_offline_book(&book_path)?;
 
@@ -58,7 +57,7 @@ pub fn reserve_offline(
         return Err(ConfigError::Reservation(message));
     }
 
-    let draft = allocate_offered(&config, &book, true)?;
+    let draft = allocate_offered_for(&config, &book, true, mode, creator, &[])?;
     let assigned = draft.reservation.assigned;
     let mut next = book;
     let outcome = next.merge(draft.reservation.clone());
@@ -94,8 +93,7 @@ pub fn acknowledge_offline(
     receipt: &str,
     owner: Option<Owner>,
 ) -> Result<Reservation, ConfigError> {
-    let config = load_offline_config(config_path)?;
-    ensure_offline_allowed(&config)?;
+    let (config, _) = load_offline_config(config_path)?;
     let receipt = JoinReceipt::decode(receipt)
         .map_err(|error| ConfigError::Reservation(format!("回执无效：{error}")))?;
     if receipt.inviter() != config.virtual_ip {
@@ -141,30 +139,25 @@ pub fn acknowledge_offline(
     Ok(next.find(&updated.key()).cloned().unwrap_or(updated))
 }
 
-/// The fixed creator address; offline allocation is only allowed here.
-fn ensure_offline_allowed(config: &NetworkConfig) -> Result<(), ConfigError> {
-    let creator: VirtualIp = DEFAULT_CREATOR_IP
-        .parse()
-        .expect("the creator address constant is valid");
-    if config.virtual_ip == creator && config.peers.is_empty() {
-        return Ok(());
-    }
-    Err(ConfigError::Reservation(format!(
-        "config 模式离线预留仅限初始 {DEFAULT_CREATOR_IP} 且 peer 表为空；本机为 {}，已有 {} 个 peer。\
-         请先启动引擎并完成 roster 与预留快照同步，再在线执行 reserve；已有 peer 的节点不能离线分配新地址",
-        config.virtual_ip,
-        config.peers.len()
-    )))
-}
-
-fn load_offline_config(path: &Path) -> Result<NetworkConfig, ConfigError> {
-    load_config(path).map_err(|error| match error {
+fn load_offline_config(path: &Path) -> Result<(NetworkConfig, bool), ConfigError> {
+    let file = read_config_file(path).map_err(|error| match error {
         ConfigError::Io(message) => ConfigError::Io(format!(
             "读取配置 {} 失败（请先运行 `p2p-net config init`）：{message}",
             path.display()
         )),
         other => other,
-    })
+    })?;
+    let created_here = file.local.created_here;
+    let config = file.into_network_config()?;
+    if crate::config::allows_initial_allocation(&config, created_here) {
+        return Ok((config, created_here == Some(true)));
+    }
+    Err(ConfigError::Reservation(format!(
+        "config 模式离线预留仅限创建者（旧配置初始 {DEFAULT_CREATOR_IP}）且 peer 表为空；本机为 {}，已有 {} 个 peer。\
+         请先启动引擎并完成 roster 与预留快照同步，再在线执行 reserve；已有 peer 的节点不能离线分配新地址",
+        config.virtual_ip,
+        config.peers.len()
+    )))
 }
 
 fn load_offline_book(path: &Path) -> Result<ReservationBook, ConfigError> {
@@ -182,7 +175,7 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::NetworkConfig;
+    use crate::config::{NetworkConfig, VirtualIp};
     use crate::config_init;
     use crate::config_store::write_config_atomic;
     use crate::credential::{JoinCredential, JoinNonce, JoinReceipt};
@@ -228,6 +221,48 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    #[test]
+    fn creator_five_allocates_the_lowest_free_address_after_reload() {
+        let dir = unique_dir("lowest-free");
+        let path = dir.join("config.toml");
+        let creator = config_init::config_for_creator_at(ip("10.77.0.5")).unwrap();
+        crate::config_store::create_local_network(&path, &creator).unwrap();
+        let first = reserve_offline(&path, None, ReserveMode::Bare).unwrap();
+        let credential = JoinCredential::decode(&first.credential).unwrap();
+        assert_eq!(credential.assigned(), ip("10.77.0.1"));
+        let receipt = credential.receipt(JoinNonce::from_bytes([7; 8])).encode();
+        acknowledge_offline(&path, &receipt, None).unwrap();
+        for address in ["10.77.0.254", "10.77.0.3"] {
+            let manual = reserve_offline(&path, None, ReserveMode::At(ip(address))).unwrap();
+            assert_eq!(manual.reservation.assigned, ip(address));
+        }
+        for expected in ["10.77.0.2", "10.77.0.4", "10.77.0.6"] {
+            let next = reserve_offline(&path, None, ReserveMode::New).unwrap();
+            assert_eq!(next.reservation.assigned, ip(expected));
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn specified_reservation_rejects_conflicts_and_allows_reselection() {
+        let dir = unique_dir("specified");
+        let path = seed_config(&dir, &creator_config());
+        let reserve = |address| reserve_offline(&path, None, ReserveMode::At(ip(address)));
+        let first = reserve("10.77.0.5").unwrap();
+        assert_eq!(first.reservation.assigned, ip("10.77.0.5"));
+        for invalid in ["10.77.0.5", "10.77.0.1"] {
+            assert!(reserve(invalid).is_err());
+        }
+        let second = reserve("10.77.0.3").unwrap();
+        assert_eq!(
+            JoinCredential::decode(&second.credential)
+                .unwrap()
+                .assigned(),
+            ip("10.77.0.3")
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

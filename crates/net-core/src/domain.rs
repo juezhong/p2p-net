@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::VirtualIp;
+use crate::connection_intent::ConnectionIntent;
 use crate::error::NetError;
 use crate::reservation::ReservationState;
 
@@ -184,6 +185,16 @@ pub enum Command {
     /// Explicit `reserve new`: allocate a further address even when this node
     /// already owns an active local reservation (ticket 036).
     ReserveNew,
+    ReserveAt {
+        peer: VirtualIp,
+    },
+    RevokeInvitation {
+        peer: VirtualIp,
+        epoch: u64,
+    },
+    ReserveAccept {
+        receipt: String,
+    },
     /// Acknowledge a returned `p2pack1:` receipt; advances the owner's
     /// reservation to `Acknowledged`. No roster/peer change.
     ReserveAck {
@@ -224,6 +235,25 @@ pub enum Command {
     },
     /// Close every peer session, keeping the engine and TUN alive.
     DisconnectAll,
+    /// Set or change the local connection intent for a member (ticket 23).
+    ///
+    /// The three intents control game data and direct control separately
+    /// (SPEC §18.14): `Disconnected` stops game data both ways but keeps the
+    /// restricted control channel for public-change sync; `Detached` also
+    /// closes direct control; `Banned` persistently refuses the connection
+    /// until [`Command::ClearConnectionIntent`] explicitly lifts it.
+    SetConnectionIntent {
+        /// Peer whose connection intent is set.
+        peer: VirtualIp,
+        /// The intent to apply.
+        intent: ConnectionIntent,
+    },
+    /// Explicitly lift the local connection intent for a member (ticket 23):
+    /// consent to resume after a disconnect/detach and remove a ban.
+    ClearConnectionIntent {
+        /// Peer whose connection intent is cleared.
+        peer: VirtualIp,
+    },
     /// Ask the engine for a status snapshot.
     QueryStatus,
     /// Read-only `invite` candidate query (ticket 038).
@@ -792,6 +822,21 @@ mod tests {
                 peer: ip("10.77.0.2"),
             },
             Command::DisconnectAll,
+            Command::SetConnectionIntent {
+                peer: ip("10.77.0.2"),
+                intent: ConnectionIntent::Disconnected,
+            },
+            Command::SetConnectionIntent {
+                peer: ip("10.77.0.2"),
+                intent: ConnectionIntent::Detached,
+            },
+            Command::SetConnectionIntent {
+                peer: ip("10.77.0.2"),
+                intent: ConnectionIntent::Banned,
+            },
+            Command::ClearConnectionIntent {
+                peer: ip("10.77.0.2"),
+            },
             Command::QueryStatus,
             Command::QueryInviteCandidates,
             Command::Reserve,

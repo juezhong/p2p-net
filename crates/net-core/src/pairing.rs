@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use p2p_sdk::manual_pairing::UNLIMITED_INVITE_LIFETIME;
 use p2p_sdk::peer_pin::ManualConfirmation;
 use p2p_sdk::transport_session::ConnectedTransportPeer;
 use p2p_sdk::{
@@ -23,17 +24,13 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::config::VirtualIp;
+use crate::domain::PairingOrigin;
 use crate::error::{NetError, PairingError, TransportError};
 
 /// Prefix of every p2p-net pairing text.
 pub const PAIRING_ENVELOPE_PREFIX: &str = "p2pnet1:";
 
-/// How long a generated INVITE/REPLY text stays valid, in seconds.
-///
-/// This bounds the SDK signaling text only. Manual pairing has no
-/// application-level timeout: the actor keeps the session until the user
-/// cancels it, the engine stops, or the connection succeeds/fails.
-const INVITE_VALIDITY_SECS: u64 = 1200;
+const INTRODUCED_INVITE_VALIDITY_SECS: u64 = 1200;
 
 /// Fixed `10.77.0` prefix of the v0.1 virtual network (SPEC §8.1).
 const VIRTUAL_PREFIX: [u8; 3] = [10, 77, 0];
@@ -455,19 +452,15 @@ impl Pairing {
         local_interfaces: &[SocketAddr],
         stun: &[SocketAddr],
     ) -> Result<(Self, String), NetError> {
-        let (pending, invite) =
-            begin_creator(local_interfaces, stun, unix_now()?, INVITE_VALIDITY_SECS)
-                .await
-                .map_err(map_direct_peer_error)?;
-        let text = encode_pairing_text(&invite, self_ip);
-        let pairing = Self {
+        Self::create_invite(
             peer,
             self_ip,
-            state: Some(State::AwaitingReply(pending)),
-            confirmation: None,
-            comparison_code: None,
-        };
-        Ok((pairing, text))
+            None,
+            PairingOrigin::Manual,
+            local_interfaces,
+            stun,
+        )
+        .await
     }
 
     /// Generate a ticket 034 connection-stage INVITE carrying the creator's
@@ -478,9 +471,18 @@ impl Pairing {
         self_ip: VirtualIp,
         roster: Vec<VirtualIp>,
     ) -> Result<(Self, String), NetError> {
+        Self::create_for_origin(peer, self_ip, roster, PairingOrigin::Manual).await
+    }
+
+    pub(crate) async fn create_for_origin(
+        peer: VirtualIp,
+        self_ip: VirtualIp,
+        roster: Vec<VirtualIp>,
+        origin: PairingOrigin,
+    ) -> Result<(Self, String), NetError> {
         let interfaces = discover_local_interfaces()?;
         let stun = p2p_sdk::direct_peer::discover_default_stun().await;
-        Self::create_with_roster_with(peer, self_ip, roster, &interfaces, &stun).await
+        Self::create_invite(peer, self_ip, Some(roster), origin, &interfaces, &stun).await
     }
 
     /// Generate a roster-only INVITE with explicit local interfaces and STUN.
@@ -491,19 +493,44 @@ impl Pairing {
         local_interfaces: &[SocketAddr],
         stun: &[SocketAddr],
     ) -> Result<(Self, String), NetError> {
+        Self::create_invite(
+            peer,
+            self_ip,
+            Some(roster),
+            PairingOrigin::Manual,
+            local_interfaces,
+            stun,
+        )
+        .await
+    }
+
+    async fn create_invite(
+        peer: VirtualIp,
+        self_ip: VirtualIp,
+        roster: Option<Vec<VirtualIp>>,
+        origin: PairingOrigin,
+        local_interfaces: &[SocketAddr],
+        stun: &[SocketAddr],
+    ) -> Result<(Self, String), NetError> {
         // Validate the roster before touching the network.
-        PairingEnvelope {
+        let envelope = PairingEnvelope {
             sdk: String::new(),
             ip: self_ip,
             assigned_ip: None,
-            roster: Some(roster.clone()),
-        }
-        .validate()?;
-        let (pending, invite) =
-            begin_creator(local_interfaces, stun, unix_now()?, INVITE_VALIDITY_SECS)
-                .await
-                .map_err(map_direct_peer_error)?;
-        let text = encode_invite_roster(&invite, self_ip, &roster);
+            roster,
+        };
+        envelope.validate()?;
+        let lifetime = match origin {
+            PairingOrigin::Manual => UNLIMITED_INVITE_LIFETIME,
+            PairingOrigin::Introduced => INTRODUCED_INVITE_VALIDITY_SECS,
+        };
+        let (pending, invite) = begin_creator(local_interfaces, stun, unix_now()?, lifetime)
+            .await
+            .map_err(map_direct_peer_error)?;
+        let text = match envelope.roster {
+            Some(roster) => encode_invite_roster(&invite, self_ip, &roster),
+            None => encode_pairing_text(&invite, self_ip),
+        };
         let pairing = Self {
             peer,
             self_ip,
@@ -722,6 +749,28 @@ mod tests {
 
     fn ip(addr: &str) -> VirtualIp {
         addr.parse().expect("valid test virtual ip")
+    }
+
+    #[tokio::test]
+    async fn introduced_invites_keep_their_finite_lifetime() {
+        use p2p_sdk::manual_ice_v2::inspect_invite_with_certificate;
+
+        let owner = ip("10.77.0.1");
+        let friend = ip("10.77.0.2");
+        let before = unix_now().unwrap();
+        let (_creator, invite) = Pairing::create_invite(
+            friend,
+            owner,
+            Some(vec![owner, friend]),
+            PairingOrigin::Introduced,
+            &["127.0.0.1:0".parse().unwrap()],
+            &[],
+        )
+        .await
+        .unwrap();
+        let sdk = decode_envelope(&invite).unwrap().sdk;
+        assert!(inspect_invite_with_certificate(&sdk, before + 1199).is_ok());
+        assert!(inspect_invite_with_certificate(&sdk, unix_now().unwrap() + 1200).is_err());
     }
 
     fn v2() -> String {

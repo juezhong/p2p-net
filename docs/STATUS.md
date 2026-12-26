@@ -1,6 +1,59 @@
 # p2p-net 状态交接
 
-> 本文件是版本状态的权威记录：v0.1 Linux CLI 已发布；v0.2 Windows GUI 已实现并随 `v0.2.0` 发布（Windows 10/11 x64 安装包 + Linux v0.1.0 资产同一 Release）。维护者于 2026-12-07 确认 Windows 10/11 均可正常使用；此前各轮真机证据与限制记录保留在下方，供追溯。Android v0.3 计划中。更新时间：**2026-12-07**。
+> 本文件是版本状态的权威记录：v0.1 Linux CLI 已发布；v0.2 Windows GUI 已实现并随 `v0.2.0` 发布（Windows 10/11 x64 安装包 + Linux v0.1.0 资产同一 Release）。维护者于 2026-12-07 确认 Windows 10/11 均可正常使用；此前各轮真机证据与限制记录保留在下方，供追溯。Android 进度不在本分支跟踪。更新时间：**2026-12-26**。
+
+## 2026-12-26：Windows 第二阶段候选 RC2【已预发布，待真机验收】
+
+从 `feat/windows-ux-integration` 的 `d7fd0fc` 发布 [windows-v0.2.1-rc.2](https://github.com/juezhong/p2p-net/releases/tag/windows-v0.2.1-rc.2)。未合入 main，未替换正式版。安装器内部仍显示 `0.2.0`，以 [安装包校验值](ARTIFACTS.md#win-rc2) 区分。
+
+- [GitHub Actions 51939374472](https://github.com/juezhong/p2p-net/actions/runs/51939374472) 四项通过：工作区、Windows 引擎、GUI 和 NSIS 安装卸载。本机 Linux：workspace 854 passed、GUI vitest 170、Chromium 28、gui-core 129。
+- 本版为覆盖发布（tag 已移动）：相比首版 rc.2 新增票 44 修复（切换窗口按钮首次点击被吞 + 全部输入框在重渲染/切界面时丢焦点）。首版产物作废。
+- 相对 rc.1 新增：票 39/40/41 GUI 反馈修复，票 14/15/18/22/23/24/42/43 前置链与身份/目录/连接意图/协调直连，及审查修复（目录授权合并、意图拦截、取消重试、可达性分类、目标身份校验、net-engine 目录接线）。
+- 仍未验证：真实跨网双机、Windows 真机 UI（焦点/剪贴板/UAC/COM 重置）、真实剪贴板。`self_member_id` 未接（SDK 临时证书）；普通断开保留控制通道待改 SDK link；`self_member_id` 接线后 18/42/43 才在生产运行时完全生效。
+
+## 2026-12-25：集成分支新增身份、目录、连接意图与协调直连（票 15/18/22/23/24/42/43）
+
+在 `feat/windows-ux-integration`（未合入 main、未发布）上按票序实现第二轮：成员按 SDK 认证指纹登记（15）、认证后目录同步（18）、邀请权限/移除/退出（22）、断开三态与禁止（23）、共同在线成员协助直连（24）、邀请链共享可见性（42）、协调直连且重试不回退重邀（43），另有 GUI 侧 14/39/40/41。
+
+- 本机 Linux 验证：`cargo fmt`/`clippy -D warnings`/`cargo test --workspace` 全绿，前端 vitest 通过；票内真机、真实 NAT、Windows GUI 与 GitHub Actions CI 项均未验收，不得据此宣称完成。
+- 已知未接线：`EngineOptions.member_directory`/`self_member_id` 尚未在 `net-engine` 生产构造处填充，目录同步、共享过滤、协调直连在真实运行时可能退化为旧行为（待后续接线）。
+- 复审记录：Spec/Standards 双轴审查已执行，第一批修复（目录授权合并、意图拦截、取消后重试）已合入；其余项见各票 Status。
+
+## 2026-12-25：Windows 第一阶段 RC1【已预发布，待真机验收】
+
+2026-12-24 从 `feat/windows-ux-integration` 的 `c5e1e11fbe337c6e7af6aed6d6b557b590eec01e` 发布 [windows-v0.2.1-rc.1](https://github.com/juezhong/p2p-net/releases/tag/windows-v0.2.1-rc.1)。未合入 main，未替换正式版。安装器内部仍显示 `0.2.0`，以 [安装包校验值](ARTIFACTS.md#win-rc1) 区分。
+
+- [GitHub Actions 51565919290](https://github.com/juezhong/p2p-net/actions/runs/51565919290) 四项通过：工作区、Windows 引擎、GUI 和 NSIS 安装卸载。另有本地前端 134/134、GUI Core 116/116、正式前端配模拟引擎的 Chromium 15/15。双 SDK 回环验证了 GUI 自动确认后双方同时接受仍可连接，不等于穿越真实 NAT。
+- 相比下方初版：设备和邀请管理分开，回执仅在加入结果和本次会话设置中可复制。新预留在允许范围内从低到高选址。对方输入在上、本机输出在下；主动粘贴只预览，核对回执和接受邀请均一步完成。已连接行显示质量，缺样不判差。
+- 待 Windows 10/11 双机验证跨网通信、真实剪贴板与 UAC、断网取消和重连、停止后网卡及路由清理、重启后计数与批量撤销。长时运行和磁盘满仍未验证。第二阶段大部分仍暂停；本集成分支新增实现 15 设备身份、18 成员目录同步、22 邀请权限、23 连接意图、24 协助直连、42 共享授权、43 协调直连（见下方新增小节）。本版仍未提供按网络 ID 隔离网卡、跨重启恢复一次性文本或修改现有 IP。
+
+## 2026-12-24：Windows 虚拟局域网集成【RC1 前的历史基线】
+
+`feat/windows-ux-integration` 按 SPEC §18.13–18.14 分批集成。以下票号来自本地跟踪表，不代表整阶段验收。
+
+- 01（`b6814b5`）：核心收到取消命令后可退出配对或连接，保留成员和地址预留。空闲时重复取消无副作用；迟到成功不覆盖重试，已连接时仍需显式断开。
+- 02（`cd57fbe8`）：普通 IPC 请求保持串行，取消和停止可在原回复未到时送达，按发送顺序匹配回复。双工模拟覆盖迟到回复、断管、超时和恢复；未确认不等于已停止，未据此认定原用户故障是死锁。
+- 03（`17e9e3e`）：按成员独立连接，处理重复提交、交叉邀请，隔离旧实例结果。
+- 04：用户认可原型整体方向，未逐场景签收。原型留在产品仓外，未提交；05–10 是正式代码，独立实现和测试。
+- 05（`2e73b43`）：启动前可见已保存成员，连接或重试指定成员不重新分配地址。
+- 06（`3ad28b9`）：网络设置中管理邀请、指定地址、逐项撤销并反馈部分失败。邀请方按原邀请保留待核对回执，返回不取消；明确接收后再询问是否发连接邀请，重开不重复提交。
+- 07（`b160b8ef`、`e211281`）：首次创建或预览加入，取消提权保留输入，停止后可编辑设置。创建默认 `.1`，可手选 `10.77.0.1–254`；创建者选 `.5` 后可在线或离线首次邀请 `.1`，加入者不因此取得创建者权限。已有成员同步限制仍在，未解决分区并发分配。
+- 08（`48a9d06`）：连续识别入网凭证、回执、连接邀请和应答，提示错贴或重复，支持手动复制。加入方可在当前会话返回复制回执，刷新、切换目录或重启不保证恢复。新手动配对等人应答不限时，自动介绍仍限 1200 秒；旧邀请沿用原时效，认证、一次性状态和 I/O 超时不变。
+- 09（`3457f4d`）：启停前后使用同一主控台，成员行提供重试、取消、断开和停止重连；支持本机备注。成功提示约 3 秒消失，不清除错误或行状态。
+- 10（`bf4b292`）：核对状态，区分等待、无直连路径和引擎失联并提供恢复操作。
+- 11（`2e534523`）：诊断集中显示路径、事件序号和包统计，序号缺口或实例变化时清除旧结果。计数采用饱和累加，日志限制轮转和重复错误，常规日志和导出共用敏感信息过滤。模拟写入失败不等于真机磁盘写满或长时间运行验收。
+- 14（`92569fb`）：独立网络按稳定标识创建、枚举、加载和改名，不读取或更改旧配置。配置层已实现，独立身份界面已在集成分支接入（命令 create/rename/list 已注册），重新打开存储不等于真机重启验收。
+- 26（`8a819ea`，仅实验）：[九项回环实验](INVITE-FEASIBILITY.md)表明一次邀请和一次应答仍需可信渠道核对比较码；旧文本可读不代表重启后能恢复临时状态。模拟时间和换网不等于真实长时或 NAT 验证。
+
+**已完成的 CI**（Linux 工作区、Windows 引擎生命周期、GUI 构建与测试、NSIS 冒烟）：
+
+- `9665c50` [Push](https://github.com/juezhong/p2p-net/actions/runs/51534363672) / [PR](https://github.com/juezhong/p2p-net/actions/runs/51534373024) 通过，覆盖 01、26 和旧版 14 草稿，不计入新版 14 验收。
+- `6dc25ca` [Push 引擎冒烟](https://github.com/juezhong/p2p-net/actions/runs/51535414182/job/159271397582) 未收到 `JoinCredential`，[PR](https://github.com/juezhong/p2p-net/actions/runs/51535422502) 通过。02 修复凭证事件与回复顺序并避免持续事件阻塞取消、停止后，`265af44` [Push](https://github.com/juezhong/p2p-net/actions/runs/51538294537) / [PR](https://github.com/juezhong/p2p-net/actions/runs/51538305602) 均通过，含 11。
+- 03 `17e9e3e` [Push](https://github.com/juezhong/p2p-net/actions/runs/51541350869) / [PR](https://github.com/juezhong/p2p-net/actions/runs/51541359022) 通过。
+- 新版 14 `92569fb` [Push](https://github.com/juezhong/p2p-net/actions/runs/51544538816) / [PR](https://github.com/juezhong/p2p-net/actions/runs/51544547700) 通过，含独立身份测试 4/4。
+- `3ad28b9` [Push](https://github.com/juezhong/p2p-net/actions/runs/51550942920) / [PR](https://github.com/juezhong/p2p-net/actions/runs/51550953760) 通过，前端 107/107、GUI Core 108/108。覆盖 05、06、07 初版和 10，不覆盖后续手选地址、08 或 09。
+
+新增行为尚未在 Windows 10/11 真机或真实 NAT 下验收。`v0.2.0` 的结论不覆盖本轮，也不代表成员重连、邀请管理或跨重启恢复已交付。
 
 ## 2026-12-07：`v0.2.0` 发布
 

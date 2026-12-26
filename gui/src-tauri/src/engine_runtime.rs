@@ -26,7 +26,7 @@ use p2p_net_gui_core::gui_log::GuiLog;
 use p2p_net_gui_core::ipc_client::{
     self, ConnectedSession, PipeConnector, SessionEnd, SessionEvent, SessionHandle,
 };
-use p2p_net_gui_core::pairing::PairingBackend;
+use p2p_net_gui_core::pairing::{PairingBackend, PairingService};
 use p2p_net_gui_core::platform::{self, RandomSource};
 use tauri::{AppHandle, Emitter};
 
@@ -138,7 +138,7 @@ impl EngineRuntime {
     /// Attach the current engine view to a configuration snapshot.
     pub fn app_snapshot(&self) -> AppSnapshot {
         let view = self.view();
-        let mut snapshot = self.service.snapshot();
+        let mut snapshot = self.service.first_open();
         snapshot.engine = view;
         snapshot
     }
@@ -151,28 +151,27 @@ impl EngineRuntime {
         diagnostics
     }
 
-    /// Clone of the single live pipe session, if the engine is running.
-    fn session_handle(&self) -> Result<SessionHandle, UiError> {
-        self.lock().session.clone().ok_or_else(not_running)
-    }
-
-    /// Send one business command over the existing pipe. Never opens a second
-    /// connection (SPEC §18.3.1).
-    pub async fn send_command(&self, command: Command) -> Result<CommandResult, UiError> {
-        self.session_handle()?.request(command).await
+    pub fn pairing_service(&self) -> PairingService {
+        PairingService::new(Arc::new(PairingSession(self.lock().session.clone())))
     }
 
     /// Re-query `QueryStatus`, merge the snapshot into the global view and
     /// notify the frontend. Used after every add-member/pairing command so
     /// peer rows and reservations are fresh without a separate poll.
     pub async fn refresh_view(self: &Arc<Self>, app: &AppHandle) -> Result<EngineView, UiError> {
-        let session = self.session_handle()?;
+        let (session, generation) = {
+            let state = self.lock();
+            (
+                state.session.clone().ok_or_else(not_running)?,
+                state.generation,
+            )
+        };
         let snapshot = query_status_snapshot(&session, Some(20), Duration::from_millis(50)).await?;
         {
             let mut state = self.lock();
             // The process may have exited while the request was in
             // flight; never resurrect a stopped view.
-            if state.session.is_some() {
+            if state.session.is_some() && state.generation == generation {
                 state.machine.apply_snapshot(&snapshot);
             } else {
                 return Err(not_running());
@@ -516,12 +515,16 @@ impl EngineRuntime {
     ) {
         let runtime = Arc::clone(self);
         let handle = session.handle.clone();
+        let instance_id = session.info.instance_id;
         let mut events = session.events;
         let mut end = session.end;
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::select! {
                     event = events.recv() => {
+                        if runtime.lock().generation != generation {
+                            return;
+                        }
                         match event {
                             Ok(SessionEvent::Event(sequenced)) => {
                                 if let Ok(mut state) = runtime.state.lock() {
@@ -529,7 +532,11 @@ impl EngineRuntime {
                                         state.machine.note_event_seq(sequenced.seq.get());
                                     }
                                 }
-                                let _ = app.emit(ENGINE_EVENT, &sequenced);
+                                let _ = app.emit(ENGINE_EVENT, serde_json::json!({
+                                    "instance_id": instance_id,
+                                    "seq": sequenced.seq,
+                                    "event": sequenced.event,
+                                }));
                             }
                             Ok(SessionEvent::Gap { expected, got }) => {
                                 runtime.log_error(&format!(
@@ -795,9 +802,15 @@ async fn query_status_snapshot(
     }
 }
 
+struct PairingSession(Option<SessionHandle>);
+
 #[async_trait::async_trait]
-impl PairingBackend for EngineRuntime {
+impl PairingBackend for PairingSession {
     async fn request(&self, command: Command) -> Result<CommandResult, UiError> {
-        self.send_command(command).await
+        self.0
+            .as_ref()
+            .ok_or_else(not_running)?
+            .request(command)
+            .await
     }
 }

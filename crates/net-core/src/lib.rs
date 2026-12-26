@@ -3,6 +3,7 @@
 
 pub mod actor;
 pub mod address;
+pub mod assisted;
 pub mod config;
 pub mod config_init;
 /// Unix-only configuration path resolution (`XDG`/`sudo` caller). Windows
@@ -11,6 +12,7 @@ pub mod config_init;
 pub mod config_path;
 pub mod config_stage;
 pub mod config_store;
+pub mod connection_intent;
 /// Local Unix control socket. Double-gated: never compiled for Windows and
 /// only compiled when a Unix frontend (`net-cli`) enables `control-socket`
 /// (ticket 052, SPEC §18.4.1).
@@ -31,7 +33,10 @@ pub mod io_mock;
 /// (SPEC §18.3.2). Platform-neutral so framing is tested on Linux.
 pub mod ipc;
 pub mod link;
+pub mod log_limit;
+pub mod member_identity;
 pub mod mock_link;
+pub mod network_identity;
 pub mod packet;
 pub mod pairing;
 pub mod redact;

@@ -13,17 +13,34 @@ use async_trait::async_trait;
 use net_core::domain::Command;
 use net_core::embedded::{CommandResult, SequencedEvent};
 use net_core::error::UiError;
-use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::protocol::{
-    parse_client_line, read_frame_line, write_frame, ClientFrame, CommandRequest, FrameError,
-    Hello, ServerFrame,
+    parse_client_line, read_frame_line, ClientFrame, FrameError, Hello, ServerFrame,
 };
 
 /// How long the GUI has to send `hello` after connecting.
 pub const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &ServerFrame) -> io::Result<()> {
+    tokio::time::timeout(FRAME_TIMEOUT, crate::protocol::write_frame(writer, frame))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+async fn next_frame<S: AsyncRead + Unpin>(
+    reader: &mut BufReader<S>,
+) -> Result<Option<Vec<u8>>, FrameError> {
+    reader.fill_buf().await?;
+    tokio::time::timeout(FRAME_TIMEOUT, read_frame_line(reader))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
 
 /// Values the pipe layer expects from the launch arguments and GUI process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,9 +286,10 @@ where
     /// Serve commands and events until stop, disconnect, GUI exit or a fatal
     /// engine condition.
     ///
-    /// One request is in flight at a time; the GUI serializes requests per
-    /// SPEC §18.3.2. Events are forwarded while a command is running so the
-    /// broadcast channel does not stall.
+    /// Only cancel and stop can interrupt a pending command. Protocol 1 has
+    /// no request IDs, so even interrupted requests get a response in order.
+    /// Forward events already queued at command completion before its reply.
+    /// Later events cannot extend this batch. Check controls between writes.
     pub async fn serve<H>(
         self,
         handler: std::sync::Arc<H>,
@@ -286,7 +304,7 @@ where
         let reader_task = tokio::spawn(async move {
             let mut reader = reader;
             loop {
-                match read_frame_line(&mut reader).await {
+                match next_frame(&mut reader).await {
                     Ok(Some(line)) => {
                         let parsed = parse_client_line(&line);
                         let failed = parsed.is_err();
@@ -350,6 +368,9 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut gui_exit_disabled = false;
+    let mut active = None;
+    let mut completed = None;
+    let mut queued_events = 0usize;
     loop {
         tokio::select! {
             biased;
@@ -360,29 +381,29 @@ where
                     Err(_) => gui_exit_disabled = true,
                 }
             }
-            event = events.recv() => {
-                match event {
-                    Ok(event) => {
-                        if write_event(writer, event).await.is_err() {
-                            return Ok(ServeEnd::Disconnect);
+            frame = frames.recv() => {
+                if (active.is_some() || completed.is_some())
+                    && matches!(&frame, Some(Ok(ClientFrame::Stop | ClientFrame::Request(_))))
+                {
+                    if let Some(Ok(ClientFrame::Request(request))) = &frame {
+                        if !matches!(request.command, Command::CancelPairing { .. }) {
+                            return Err(protocol_violation(writer, "overlapping business requests").await);
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!(skipped, "event stream lagged; GUI must resnapshot");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        let _ = write_frame(
-                            writer,
-                            &ServerFrame::Fatal {
-                                error: runtime_fatal_error(),
-                            },
-                        )
-                        .await;
-                        return Ok(ServeEnd::RuntimeFatal);
+                    drop(active.take());
+                    completed = None;
+                    queued_events = 0;
+                    let interrupted = ServerFrame::Response {
+                        ok: false,
+                        error: Some(UiError::new("ipc.busy", "ipc", "等待已中断，原操作结果未确认，请刷新状态核对", None)),
+                        snapshot: None,
+                        invite_candidates: None,
+                        event_seq: None,
+                    };
+                    if write_frame(writer, &interrupted).await.is_err() {
+                        return Ok(ServeEnd::Disconnect);
                     }
                 }
-            }
-            frame = frames.recv() => {
                 match frame {
                     None => return Ok(ServeEnd::Disconnect),
                     Some(Ok(ClientFrame::Eof)) => return Ok(ServeEnd::Disconnect),
@@ -407,21 +428,7 @@ where
                         .await)
                     }
                     Some(Ok(ClientFrame::Request(request))) => {
-                        match handle_request(handler.as_ref(), events, gui_exit, &mut gui_exit_disabled, writer, request).await {
-                            RequestEnd::Continue => {}
-                            RequestEnd::GuiExit => return Ok(ServeEnd::GuiExit),
-                            RequestEnd::Disconnect => return Ok(ServeEnd::Disconnect),
-                            RequestEnd::EventsClosed => {
-                                let _ = write_frame(
-                                    writer,
-                                    &ServerFrame::Fatal {
-                                        error: runtime_fatal_error(),
-                                    },
-                                )
-                                .await;
-                                return Ok(ServeEnd::RuntimeFatal);
-                            }
-                        }
+                        active = Some(Box::pin(tokio::time::timeout(COMMAND_TIMEOUT, handler.send(request.command))));
                     }
                     Some(Err(FrameError::LineTooLong)) => {
                         return Err(SessionError {
@@ -439,67 +446,43 @@ where
                     }
                 }
             }
-        }
-    }
-}
-
-/// Result of one in-flight request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RequestEnd {
-    /// Response written; keep serving.
-    Continue,
-    /// GUI exited while the command was running.
-    GuiExit,
-    /// The pipe broke while writing.
-    Disconnect,
-    /// The engine event stream closed unexpectedly.
-    EventsClosed,
-}
-
-/// Run one business command while still forwarding events and watching for
-/// GUI exit.
-async fn handle_request<H, W>(
-    handler: &H,
-    events: &mut broadcast::Receiver<SequencedEvent>,
-    gui_exit: &mut watch::Receiver<bool>,
-    gui_exit_disabled: &mut bool,
-    writer: &mut W,
-    request: CommandRequest,
-) -> RequestEnd
-where
-    H: SessionHandler,
-    W: AsyncWrite + Unpin,
-{
-    let future = handler.send(request.command);
-    tokio::pin!(future);
-    loop {
-        tokio::select! {
-            biased;
-            changed = gui_exit.changed(), if !*gui_exit_disabled => {
-                match changed {
-                    Ok(()) if *gui_exit.borrow() => return RequestEnd::GuiExit,
-                    Ok(()) => {}
-                    Err(_) => *gui_exit_disabled = true,
+            result = async { active.as_mut().unwrap().await }, if active.is_some() => {
+                active = None;
+                let Ok(result) = result else {
+                    return Err(SessionError::io("command timed out; outcome unknown"));
+                };
+                queued_events = events.len();
+                completed = Some(response_frame(result));
+            }
+            _ = std::future::ready(()), if completed.is_some() && queued_events == 0 => {
+                let response = completed.take().unwrap();
+                if write_frame(writer, &response).await.is_err() {
+                    return Ok(ServeEnd::Disconnect);
                 }
             }
             event = events.recv() => {
                 match event {
                     Ok(event) => {
+                        queued_events = queued_events.saturating_sub(1);
                         if write_event(writer, event).await.is_err() {
-                            return RequestEnd::Disconnect;
+                            return Ok(ServeEnd::Disconnect);
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        queued_events = queued_events.saturating_sub(skipped as usize);
                         warn!(skipped, "event stream lagged; GUI must resnapshot");
                     }
-                    Err(broadcast::error::RecvError::Closed) => return RequestEnd::EventsClosed,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let _ = write_frame(
+                            writer,
+                            &ServerFrame::Fatal {
+                                error: runtime_fatal_error(),
+                            },
+                        )
+                        .await;
+                        return Ok(ServeEnd::RuntimeFatal);
+                    }
                 }
-            }
-            result = &mut future => {
-                if write_frame(writer, &response_frame(result)).await.is_err() {
-                    return RequestEnd::Disconnect;
-                }
-                return RequestEnd::Continue;
             }
         }
     }
@@ -690,10 +673,17 @@ mod tests {
         }
     }
 
-    async fn spawn_server(handler: Arc<FakeHandler>) -> Server {
+    async fn spawn_server(handler: Arc<impl SessionHandler>) -> Server {
+        spawn_with_events(|_| handler).await
+    }
+
+    async fn spawn_with_events<H: SessionHandler>(
+        make_handler: impl FnOnce(broadcast::Sender<SequencedEvent>) -> Arc<H>,
+    ) -> Server {
         let (client, server) = tokio::io::duplex(1 << 20);
         let (gui_tx, gui_rx) = watch::channel(false);
         let (event_tx, event_rx) = broadcast::channel(16);
+        let handler = make_handler(event_tx.clone());
         let task = tokio::spawn(async move {
             let session = handshake(server, &expectations(), &identity(), || Ok(())).await?;
             session.serve(handler, event_rx, gui_rx).await
@@ -841,6 +831,172 @@ mod tests {
             ServeEnd::Disconnect
         );
         assert_eq!(handler.sends.load(Ordering::SeqCst), 1);
+    }
+
+    struct ReserveHandler(broadcast::Sender<SequencedEvent>);
+
+    #[async_trait]
+    impl SessionHandler for ReserveHandler {
+        async fn send(&self, command: Command) -> CommandResult {
+            assert!(matches!(command, Command::Reserve));
+            self.0
+                .send(SequencedEvent {
+                    seq: Seq::new(1),
+                    event: Event::EngineState(EngineState::Running),
+                })
+                .unwrap();
+            self.0
+                .send(SequencedEvent {
+                    seq: Seq::new(2),
+                    event: Event::JoinCredential {
+                        inviter: "10.77.0.1".parse().unwrap(),
+                        assigned: "10.77.0.2".parse().unwrap(),
+                        credential: "p2pjoin1:test".into(),
+                    },
+                })
+                .unwrap();
+            CommandResult {
+                event_seq: Some(Seq::new(2)),
+                ..empty_result()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reserve_delivers_join_credential_before_response_in_same_poll() {
+        let mut server = spawn_with_events(|events| Arc::new(ReserveHandler(events))).await;
+        server
+            .client
+            .write_line(b"{\"command\":{\"type\":\"reserve\"}}\n")
+            .await;
+        assert_eq!(server.client.read().await["type"], "event");
+        let credential = server.client.read().await;
+        assert_eq!(credential["seq"], "2");
+        assert!(credential["event"].get("JoinCredential").is_some());
+        let response = server.client.read().await;
+        assert_eq!(response["type"], "response");
+        assert_eq!(response["event_seq"], "2");
+        server.stop().await;
+    }
+
+    struct Blocked(tokio::sync::Notify);
+
+    #[async_trait]
+    impl SessionHandler for Blocked {
+        async fn send(&self, command: Command) -> CommandResult {
+            match command {
+                Command::QueryStatus => {
+                    self.0.notify_one();
+                    std::future::pending().await
+                }
+                Command::CancelPairing { .. } => CommandResult {
+                    event_seq: Some(Seq::new(9)),
+                    ..empty_result()
+                },
+                _ => panic!("unexpected command"),
+            }
+        }
+    }
+
+    async fn blocked_server() -> Server {
+        let handler = Arc::new(Blocked(tokio::sync::Notify::new()));
+        let mut server = spawn_server(Arc::clone(&handler)).await;
+        server
+            .client
+            .write_line(b"{\"command\":{\"type\":\"query_status\"}}\n")
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), handler.0.notified())
+            .await
+            .unwrap();
+        server
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_blocked_handler_in_reply_order() {
+        let mut server = blocked_server().await;
+        server
+            .client
+            .write_line(b"{\"command\":{\"type\":\"cancel_pairing\",\"peer\":\"10.77.0.2\"}}\n")
+            .await;
+        assert_eq!(server.client.read().await["ok"], false);
+        assert_eq!(server.client.read().await["event_seq"], "9");
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_blocked_handler_in_reply_order() {
+        let mut server = blocked_server().await;
+        server.client.write_line(b"{\"type\":\"stop\"}\n").await;
+        assert_eq!(server.client.read().await["ok"], false);
+        assert_eq!(server.client.read().await["ok"], true);
+        assert_eq!(server.task.await.unwrap().unwrap(), ServeEnd::Stop);
+    }
+
+    #[tokio::test]
+    async fn continuous_events_do_not_starve_cancel_or_stop() {
+        let mut server = blocked_server().await;
+        let events = server.event_tx.clone();
+        let producer = tokio::spawn(async move {
+            for sequence in 1.. {
+                if events
+                    .send(SequencedEvent {
+                        seq: Seq::new(sequence),
+                        event: Event::EngineState(EngineState::Running),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if sequence % 16 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            assert_eq!(server.client.read().await["type"], "event");
+            server
+                .client
+                .write_line(b"{\"command\":{\"type\":\"cancel_pairing\",\"peer\":\"10.77.0.2\"}}\n")
+                .await;
+            for expected in [false, true, true] {
+                let reply = loop {
+                    let frame = server.client.read().await;
+                    if frame["type"] != "event" {
+                        break frame;
+                    }
+                };
+                assert_eq!(reply["type"], "response");
+                assert_eq!(reply["ok"], expected);
+                if reply["event_seq"] == "9" {
+                    server.client.write_line(b"{\"type\":\"stop\"}\n").await;
+                }
+            }
+            assert_eq!(server.task.await.unwrap().unwrap(), ServeEnd::Stop);
+            producer.await.unwrap();
+        })
+        .await
+        .expect("events starved a control command");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_handler_has_a_deadline_even_without_an_interrupt() {
+        let server = blocked_server().await;
+        let end = tokio::time::timeout(std::time::Duration::from_secs(31), server.task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(end.is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnect_interrupts_blocked_handler() {
+        let server = blocked_server().await;
+        drop(server.client);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(2), server.task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(end.unwrap(), ServeEnd::Disconnect);
     }
 
     #[tokio::test]

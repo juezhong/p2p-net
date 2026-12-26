@@ -9,6 +9,8 @@ import type {
   Diagnostics,
   EngineView,
   JoinOutcome,
+  JoinPreview,
+  NetworkIdentitySummary,
   UiError,
 } from "./model";
 
@@ -21,6 +23,7 @@ export interface CloseConfirmPayload {
 
 /** Payload of `engine-event` / `engine-gap` / `engine-instance-changed`. */
 export interface EngineEventPayload {
+  instance_id: string;
   seq: string;
   event: unknown;
 }
@@ -47,6 +50,9 @@ export interface ExportReport {
   bytes: number;
 }
 
+/** Outcome of a clipboard-permission reset (ticket 040). */
+export type ClipboardResetOutcome = "Reset" | "Unsupported";
+
 /** Typed wrappers around the Tauri commands (snake_case argument rename). */
 export const api = {
   state(): Promise<AppSnapshot> {
@@ -64,11 +70,17 @@ export const api = {
   createNetwork(
     networkName: string,
     displayName: string,
+    address: string,
   ): Promise<AppSnapshot> {
     return invoke<AppSnapshot>("create_network", {
       network_name: networkName,
       display_name: displayName,
+      address,
     });
+  },
+
+  previewJoin(credential: string): Promise<JoinPreview> {
+    return invoke<JoinPreview>("preview_join", { credential });
   },
 
   joinNetwork(credential: string, displayName: string): Promise<JoinOutcome> {
@@ -78,8 +90,28 @@ export const api = {
     });
   },
 
-  setLocalDisplayName(name: string): Promise<AppSnapshot> {
-    return invoke<AppSnapshot>("set_local_display_name", { name });
+  saveSettings(network_name: string, display_name: string, personal_note: string): Promise<AppSnapshot> {
+    return invoke<AppSnapshot>("save_settings", { network_name, display_name, personal_note });
+  },
+
+  createNetworkIdentity(): Promise<NetworkIdentitySummary> {
+    return invoke<NetworkIdentitySummary>("create_network_identity");
+  },
+
+  renameNetworkIdentity(
+    networkId: string,
+    networkName: string,
+    deviceName: string,
+  ): Promise<NetworkIdentitySummary> {
+    return invoke<NetworkIdentitySummary>("rename_network_identity", {
+      network_id: networkId,
+      network_name: networkName,
+      device_name: deviceName,
+    });
+  },
+
+  listNetworkIdentities(): Promise<NetworkIdentitySummary[]> {
+    return invoke<NetworkIdentitySummary[]>("list_network_identities");
   },
 
   deleteConfig(): Promise<AppSnapshot> {
@@ -102,6 +134,10 @@ export const api = {
     return invoke<AppSnapshot>("clear_reservations");
   },
 
+  resetClipboardPermission(): Promise<ClipboardResetOutcome> {
+    return invoke<ClipboardResetOutcome>("reset_clipboard_permission");
+  },
+
   startNetwork(): Promise<EngineView> {
     return invoke<EngineView>("start_network");
   },
@@ -122,8 +158,12 @@ export const api = {
     return invoke<EngineView>("refresh_engine_status");
   },
 
-  reserveMember(mode: "bare" | "new"): Promise<PairingCommandResponse> {
+  reserveMember(mode: "bare" | "new" | `at:${string}`): Promise<PairingCommandResponse> {
     return invoke<PairingCommandResponse>("reserve_member", { mode });
+  },
+
+  reviewMemberReceipt(receipt: string, reservation: string): Promise<"offered" | "acknowledged"> {
+    return invoke("review_member_receipt", { receipt, reservation });
   },
 
   ackMemberReceipt(
@@ -158,8 +198,8 @@ export const api = {
     return invoke<PairingCommandResponse>("cancel_member_pairing", { peer });
   },
 
-  cancelMemberReservation(peer: string): Promise<PairingCommandResponse> {
-    return invoke<PairingCommandResponse>("cancel_member_reservation", { peer });
+  cancelMemberReservation(peer: string, epoch: string): Promise<PairingCommandResponse> {
+    return invoke<PairingCommandResponse>("cancel_member_reservation", { peer, epoch });
   },
 
   disconnectPeer(peer: string): Promise<PairingCommandResponse> {

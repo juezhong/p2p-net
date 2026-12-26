@@ -27,9 +27,9 @@ export interface EngineStatusSummary {
   peer_total: number;
   peer_connected: number;
   unpersisted_peers: number;
-  drop_unknown_address: number;
-  drop_peer_offline: number;
-  drop_invalid: number;
+  drop_unknown_address: number | string;
+  drop_peer_offline: number | string;
+  drop_invalid: number | string;
   peers: PeerRow[];
   reservations: ReservationRow[];
   overview: SessionOverview;
@@ -54,11 +54,11 @@ export interface PeerRow {
   label: string | null;
   state: SessionState;
   rtt_ms: number | null;
-  sent_packets: number;
-  received_packets: number;
-  sent_bytes: number;
-  received_bytes: number;
-  drop_total: number;
+  sent_packets: number | string;
+  received_packets: number | string;
+  sent_bytes: number | string;
+  received_bytes: number | string;
+  drop_total: number | string;
   effective_mtu: number;
   last_failure: UiError | null;
   remote_left: string | null;
@@ -68,6 +68,7 @@ export interface PeerRow {
 
 /** One engine-reported reservation (inviter selection). */
 export interface ReservationRow {
+  epoch?: string;
   assigned: string;
   inviter: string;
   state: "offered" | "acknowledged" | "released";
@@ -114,6 +115,7 @@ export function stoppedEngine(): EngineView {
 }
 
 export interface UiError {
+  check?: { peer: string | null };
   code: string;
   category: string;
   message_zh: string;
@@ -123,7 +125,7 @@ export interface UiError {
 export interface ConfigSummary {
   network_name: string;
   virtual_ip: string;
-  role: "creator" | "joiner";
+  role: "creator" | "joiner" | "legacy";
   peer_count: number;
   mtu: number;
   tun_name: string;
@@ -135,7 +137,21 @@ export interface PeerSummary {
   label: string | null;
 }
 
+/** Version-2 network identity (ticket 14): stable ids plus editable names. */
+export interface NetworkIdentitySummary {
+  id: string;
+  name: string;
+  creator_id: string;
+  creator_device: string;
+}
+
+export interface JoinPreview {
+  inviter: string;
+  assigned: string;
+}
+
 export interface AppSnapshot {
+  personal_note?: string;
   phase: Phase;
   data_dir: string | null;
   default_data_dir: string;
@@ -150,6 +166,9 @@ export interface AppSnapshot {
   offline_reservations: ReservationRow[];
   /** Corrupt/unreadable reservations.toml; fail closed. */
   reservations_error: UiError | null;
+  /** Version-2 network identities; fail closed via `networks_error`. */
+  networks?: NetworkIdentitySummary[];
+  networks_error?: UiError | null;
 }
 
 export interface Diagnostics {
@@ -205,6 +224,7 @@ export type AddMemberStep =
   | "await-credential"
   | "join-credential"
   | "await-receipt"
+  | "review-receipt"
   | "await-invite"
   | "invite"
   | "await-reply"
@@ -215,7 +235,7 @@ export type AddMemberStep =
   | "lost";
 
 /** Explicit add-member entry choice; `null` until the user picks one. */
-export type AddMemberMethod = "invite" | "paste_invite";
+export type AddMemberMethod = "invite" | "paste_invite" | "connect";
 
 /** Explicit reservation choice; never defaulted. */
 export type ReservationSelection =
@@ -243,19 +263,43 @@ export interface Action {
   reason: string | null;
 }
 
+interface PausedExchange {
+  crossedReply: boolean;
+  step: "invite" | "reply" | "await-confirmation";
+  addMemberMethod: AddMemberMethod | null;
+  connectionInput: string;
+  oneTimeInvite: string | null;
+  oneTimeReply: string | null;
+}
+
 export interface Model {
   snapshot: AppSnapshot | null;
   screen: Screen;
   loading: boolean;
   busy: boolean;
+  pendingPairing?: symbol;
   error: UiError | null;
   dataDirInput: string;
   dataDirError: UiError | null;
   role: Role | null;
   networkName: string;
+  creatorIp: string;
+  personalNote: string;
+  memberNotes?: Record<string, string>;
   localDisplayName: string;
+  /**
+   * Version-2 network identity editor (ticket 14): the selected record's id
+   * plus its editable network and creator device names. `identityId` is
+   * `null` when no record is selected or none exists.
+   */
+  identityId: string | null;
+  identityNetworkName: string;
+  identityDeviceName: string;
   credential: string;
+  preview: JoinPreview | null;
   receipt: string | null;
+  successToken?: symbol;
+  inviteAfterStart?: boolean;
   deleteConfirmed: boolean;
   diagnosticsOpen: boolean;
   diagnostics: Diagnostics | null;
@@ -272,8 +316,11 @@ export interface Model {
   oneTimeJoinCredential: string | null;
   oneTimeInvite: string | null;
   oneTimeReply: string | null;
+  /** Pending auto-copy of a freshly generated INVITE (consumed by the UI). */
+  inviteAutoCopy: string | null;
   /** Address the current pairing belongs to. */
   pairingPeer: string | null;
+  lastDeliveredSeq: string | null;
   /** Why a one-time text can no longer be shown, if it was lost. */
   lostReason: string | null;
   /** Step whose one-time text was lost; controls honest recovery actions. */
@@ -284,8 +331,14 @@ export interface Model {
   clearReservationsConfirm: boolean;
   /** Inputs typed into the add-member flow. */
   receiptInput: string;
-  inviteInput: string;
-  replyInput: string;
+  reviews: Record<string, string>;
+  revocations: ReservationRow[];
+  revocationResults: string[];
+  requestedIp: string;
+  connectionInput: string;
+  pendingJoin?: { peer: string; reply?: string };
+  crossedReply: boolean;
+  paused: Record<string, PausedExchange>;
   manualPeer: string;
   /** Non-error notice (cancelled pairing, connected, lost text). */
   notice: string | null;
@@ -295,7 +348,7 @@ export interface Model {
   disconnectAllConfirm: boolean;
 }
 
-const DEFAULT_NETWORK_NAME = "p2p";
+const DEFAULT_NETWORK_NAME = "我的网络";
 const MAX_NETWORK_NAME_CHARS = 64;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
@@ -310,8 +363,14 @@ export function initialModel(): Model {
     dataDirError: null,
     role: null,
     networkName: DEFAULT_NETWORK_NAME,
+    creatorIp: "",
+    personalNote: "",
     localDisplayName: "",
+    identityId: null,
+    identityNetworkName: "",
+    identityDeviceName: "",
     credential: "",
+    preview: null,
     receipt: null,
     deleteConfirmed: false,
     diagnosticsOpen: false,
@@ -326,13 +385,20 @@ export function initialModel(): Model {
     oneTimeJoinCredential: null,
     oneTimeInvite: null,
     oneTimeReply: null,
+    inviteAutoCopy: null,
+    crossedReply: false,
     pairingPeer: null,
+    lastDeliveredSeq: null,
     lostReason: null,
     lostFromStep: null,
     lostRecovery: null,
     receiptInput: "",
-    inviteInput: "",
-    replyInput: "",
+    reviews: {},
+    revocations: [],
+    revocationResults: [],
+    requestedIp: "",
+    connectionInput: "",
+    paused: {},
     manualPeer: "",
     notice: null,
     disconnectConfirmPeer: null,
@@ -346,12 +412,18 @@ export function hydrate(snapshot: AppSnapshot): Model {
   return {
     ...initialModel(),
     snapshot,
+    lastDeliveredSeq: snapshot.engine.event_seq,
     loading: false,
     screen: screenForSnapshot(snapshot),
     dataDirInput: snapshot.data_dir ?? snapshot.default_data_dir,
     dataDirError: snapshot.data_dir_error,
     localDisplayName: snapshot.local_display_name ?? "",
   };
+}
+
+/** Version-2 network identities from a snapshot; empty when absent or unready. */
+export function networkIdentities(snapshot: AppSnapshot | null): NetworkIdentitySummary[] {
+  return snapshot?.networks ?? [];
 }
 
 export function screenForSnapshot(snapshot: AppSnapshot): Screen {
@@ -389,7 +461,21 @@ export function applyEngineView(model: Model, engine: EngineView): Model {
   if (!model.snapshot) {
     return model;
   }
+  const current = model.snapshot.engine;
+  if (current.instance_id === engine.instance_id && current.phase === engine.phase &&
+      current.event_seq && engine.event_seq && BigInt(current.event_seq) > BigInt(engine.event_seq)) {
+    return model;
+  }
   const snapshot = { ...model.snapshot, engine };
+  if ((engine.phase === "engine_error" && current.phase !== "engine_error") ||
+      (engine.phase === "running" && current.instance_id && engine.instance_id &&
+        current.instance_id !== engine.instance_id)) {
+    return {
+      ...finishAddMember(model, snapshot),
+      diagnosticsOpen: model.diagnosticsOpen,
+      diagnostics: updatedDiagnostics(model.diagnostics, engine),
+    };
+  }
   const engineOwned = [
     "configured",
     "starting",
@@ -398,11 +484,27 @@ export function applyEngineView(model: Model, engine: EngineView): Model {
     "needs-admin",
     "engine-error",
   ].includes(model.screen.kind);
-  return {
+  const next: Model = {
     ...model,
     snapshot,
+    paused: activeExchanges(model, engine),
+    disconnectConfirmPeer: engine.phase === "running" && engine.status?.peers.some(row =>
+      row.ip === model.disconnectConfirmPeer && row.actions.includes("disconnect")) ? model.disconnectConfirmPeer : null,
+    error: model.error?.check && engine.phase !== "running" ? null : model.error,
+    diagnostics: updatedDiagnostics(model.diagnostics, engine),
+    lastDeliveredSeq: engine.instance_id === model.snapshot.engine.instance_id
+      ? model.lastDeliveredSeq : engine.event_seq,
     screen: engineOwned ? screenForSnapshot(snapshot) : model.screen,
   };
+  if (!model.inviteAfterStart || next.screen.kind === "starting") return next;
+  next.inviteAfterStart = false;
+  return next.screen.kind === "running"
+    ? continueAddMember(chooseAddMemberMethod(startAddMember(next), "invite")) : next;
+}
+
+export function beginSavedInvite(model: Model): Model {
+  if (!model.snapshot || model.screen.kind !== "wizard" || model.screen.step !== "receipt") return model;
+  return { ...finishReceipt(model, model.snapshot), inviteAfterStart: true };
 }
 
 export function setEngineEventSeq(model: Model, seq: string): Model {
@@ -429,6 +531,8 @@ export function applySnapshot(model: Model, snapshot: AppSnapshot): Model {
   return {
     ...model,
     snapshot,
+    paused: activeExchanges(model, snapshot.engine),
+    diagnostics: updatedDiagnostics(model.diagnostics, snapshot.engine),
     screen: preserved ? model.screen : screenForSnapshot(snapshot),
   };
 }
@@ -448,20 +552,8 @@ export function engineRunning(model: Model): boolean {
   return model.snapshot?.engine.phase === "running";
 }
 
-/**
- * Offline `reserve`/`reserve ack` gate (SPEC §18.6.5): initial `.1`, no
- * configured peers, engine stopped, and a readable reservation file.
- */
 export function offlineReserveAvailable(model: Model): boolean {
-  const config = model.snapshot?.config;
-  const engine = model.snapshot?.engine;
-  return Boolean(
-    config &&
-      config.virtual_ip === "10.77.0.1" &&
-      config.peer_count === 0 &&
-      engine?.phase === "stopped" &&
-      !model.snapshot?.reservations_error,
-  );
+  return offlineReserveReason(model) === null;
 }
 
 /** Why the offline action is unavailable, for the configured console. */
@@ -470,14 +562,40 @@ export function offlineReserveReason(model: Model): string | null {
     return "预留文件无法读取，请先修复或清理";
   }
   const config = model.snapshot?.config;
-  if (!config || config.virtual_ip !== "10.77.0.1") {
-    return "只有初始 10.77.0.1 可以在引擎停止时预留";
+  if (!config || (config.role !== "creator" && config.role !== "legacy")) {
+    return "加入设备需要先启动网络并同步成员信息";
   }
   if (config.peer_count > 0) {
     return "已有成员，预留需要引擎运行";
   }
   if (model.snapshot?.engine.phase !== "stopped") {
     return "引擎未停止，不能离线写入预留";
+  }
+  return null;
+}
+
+function reservationRange(model: Model) {
+  const config = model.snapshot?.config;
+  const peers = peerRows(model);
+  const hasMembers = Boolean(config?.peer_count || peers.length);
+  const initial = config?.role === "creator" && !hasMembers;
+  const rows = engineStatus(model)?.reservations ?? model.snapshot?.offline_reservations ?? [];
+  const occupied = new Set([
+    config?.virtual_ip,
+    ...(config?.peers ?? []).map(peer => peer.ip),
+    ...peers.map(peer => peer.ip),
+    ...rows.filter(row => row.state !== "released" || !row.persisted ||
+      (hasMembers && row.owner && row.pending_broadcast)).map(row => row.assigned),
+  ]);
+  return { first: initial ? 1 : 2, occupied };
+}
+
+export function reservationPreview(model: Model): string | null {
+  if (!engineRunning(model) && !offlineReserveAvailable(model)) return null;
+  const { first, occupied } = reservationRange(model);
+  for (let host = first; host <= 254; host++) {
+    const ip = `10.77.0.${host}`;
+    if (!occupied.has(ip)) return ip;
   }
   return null;
 }
@@ -503,9 +621,11 @@ export function selectedReservation(model: Model): ReservationRow | null {
 function clearOneTime(model: Model): Model {
   return {
     ...model,
+    crossedReply: false,
     oneTimeJoinCredential: null,
     oneTimeInvite: null,
     oneTimeReply: null,
+    inviteAutoCopy: null,
     lostReason: null,
     lostFromStep: null,
     lostRecovery: null,
@@ -513,8 +633,149 @@ function clearOneTime(model: Model): Model {
 }
 
 /** Leave the add-member flow for the running console. */
-export function finishAddMember(model: Model): Model {
-  return model.snapshot ? hydrate(model.snapshot) : initialModel();
+export function finishAddMember(model: Model, snapshot = model.snapshot): Model {
+  if (!snapshot) return initialModel();
+  const next = hydrate(snapshot);
+  if (snapshot.config && snapshot.data_dir === model.snapshot?.data_dir &&
+      snapshot.config.virtual_ip === model.snapshot.config?.virtual_ip) {
+    next.reviews = model.reviews;
+    next.receipt = model.receipt;
+    if (snapshot.engine.phase === "running" && snapshot.engine.instance_id === model.snapshot.engine.instance_id) {
+      next.paused = model.paused;
+    }
+  }
+  return next;
+}
+
+function activeExchanges(model: Model, engine: EngineView): Model["paused"] {
+  if (engine.phase !== "running" || engine.instance_id !== model.snapshot?.engine.instance_id) return {};
+  if (!engine.status) return model.paused;
+  return Object.fromEntries(Object.entries(model.paused).filter(([peer]) =>
+    engine.status?.peers.some(row => row.ip === peer && ["pairing", "connecting"].includes(row.state)) ||
+    engine.status?.reservations.some(row => row.assigned === peer && ["pairing", "connecting"].includes(row.session))));
+}
+
+export function forgetExchange(model: Model, peer: string): Model {
+  if (!model.paused[peer]) return model;
+  const paused = { ...model.paused };
+  delete paused[peer];
+  return { ...model, paused };
+}
+
+export function pauseExchange(model: Model): Model {
+  const { screen, pairingPeer, connectionInput, oneTimeInvite, oneTimeReply, addMemberMethod } = model;
+  const next = finishAddMember(model);
+  if (pairingPeer && screen.kind === "add-member" && engineRunning(model) &&
+      (screen.step === "invite" || screen.step === "reply" || screen.step === "await-confirmation")) {
+    next.paused = { ...next.paused, [pairingPeer]: { step: screen.step, crossedReply: model.crossedReply,
+      connectionInput, oneTimeInvite, oneTimeReply, addMemberMethod } };
+  }
+  return next;
+}
+
+export function resumeExchange(model: Model, peer: string): Model {
+  const saved = model.paused[peer];
+  if (!saved || !engineRunning(model) || model.busy || model.screen.kind !== "add-member" ||
+      model.screen.step !== "paste-invite") return model;
+  const { step, ...fields } = saved;
+  return { ...forgetExchange(model, peer), ...fields, pairingPeer: peer, screen: { kind: "add-member", step } };
+}
+
+export function invitationManager(model: Model): Model {
+  const fresh = startAddMember({ ...model, revocations: [], revocationResults: [] });
+  return continueAddMember(chooseAddMemberMethod(fresh, "invite"));
+}
+
+export function invitationKey(row: ReservationRow): string {
+  return `${row.inviter}/${row.assigned}/${row.epoch}`;
+}
+
+export function prepareRevocations(model: Model, peers: string[]): Model {
+  const revocations = reservationCandidates(model).filter(row => row.epoch && peers.includes(row.assigned));
+  return { ...invitationManager(model), revocations };
+}
+
+export async function confirmRevocations(
+  read: () => Model,
+  write: (next: Model) => void,
+  revoke: (peer: string, epoch: string) => Promise<{ view: EngineView; error: UiError | null }>,
+): Promise<void> {
+  const targets = read().revocations;
+  const instance = read().snapshot?.engine.instance_id;
+  const results: string[] = [];
+  for (const target of targets) {
+    const peer = target.assigned;
+    if (!target.epoch || !instance || read().snapshot?.engine.instance_id !== instance ||
+        !reservationCandidates(read()).some(row => invitationKey(row) === invitationKey(target))) {
+      results.push(`${peer}：邀请已变化，请重新核对`);
+      continue;
+    }
+    try {
+      const response = await revoke(peer, target.epoch);
+      if (response.view.instance_id !== instance || read().snapshot?.engine.instance_id !== instance) {
+        results.push(`${peer}：结果未明，请刷新核对`);
+        continue;
+      }
+      const next = applyEngineView(read(), response.view);
+      const reviews = { ...next.reviews };
+      if (!response.error) delete reviews[invitationKey(target)];
+      write({ ...next, reviews });
+      results.push(`${peer}：${response.error?.message_zh ?? "本机已撤销"}`);
+    } catch {
+      results.push(`${peer}：结果未明，请刷新核对`);
+    }
+  }
+  write({ ...read(), revocations: [], revocationResults: results });
+}
+
+export async function processReceipt(
+  read: () => Model,
+  write: (next: Model) => void,
+  backend: Pick<typeof import("./api").api, "reviewMemberReceipt" | "ackMemberReceipt">,
+): Promise<void> {
+  const current = read();
+  const row = selectedReservation(current);
+  const text = current.receiptInput.trim();
+  const action = primaryAction(current);
+  if (!row || !action.enabled || action.id !== "review-receipt") return;
+  const peer = row.assigned;
+  const key = invitationKey(row);
+  write(setBusy(setError(current, null), true));
+  try {
+    const state = await backend.reviewMemberReceipt(text, peer);
+    const latest = read();
+    const selected = selectedReservation(latest);
+    if (!selected || invitationKey(selected) !== key || latest.receiptInput.trim() !== text) return;
+    if (state === "acknowledged" && latest.snapshot) {
+      const reconcile = (rows: ReservationRow[]) => rows.map<ReservationRow>(item =>
+        item.owner && item.assigned === peer && item.state === "offered"
+          ? { ...item, state: "acknowledged" } : item);
+      const status = engineStatus(latest);
+      write(status ? applyEngineView(latest, { ...latest.snapshot.engine,
+        status: { ...status, reservations: reconcile(status.reservations) } })
+        : applySnapshot(latest, { ...latest.snapshot,
+          offline_reservations: reconcile(latest.snapshot.offline_reservations) }));
+    } else if (state === "offered") {
+      const response = await backend.ackMemberReceipt(text, peer);
+      if (response.error) {
+        write(setError(read(), response.error));
+        return;
+      }
+      if (response.snapshot) write(applySnapshot(read(), response.snapshot));
+      else if (read().snapshot?.engine.instance_id === response.view.instance_id) {
+        write(applyEngineView(read(), response.view));
+      }
+    }
+    const updated = read();
+    if (selectedReservation(updated)?.assigned !== peer || selectedReservation(updated)?.state !== "acknowledged") {
+      throw Error("请刷新邀请管理，核实回执接收结果");
+    }
+    const reviews = { ...updated.reviews };
+    delete reviews[key];
+    write(selectReservation({ ...updated, reviews }, peer));
+  } finally {
+    write(setBusy(read(), false));
+  }
 }
 
 /** Enter the add-member flow at the explicit method choice. */
@@ -526,8 +787,7 @@ export function startAddMember(model: Model): Model {
     reservationSelection: null,
     pairingPeer: null,
     receiptInput: "",
-    inviteInput: "",
-    replyInput: "",
+    connectionInput: "",
     manualPeer: "",
     error: null,
     notice: null,
@@ -539,10 +799,9 @@ export function cancelAddMember(model: Model): Model {
   if (!model.snapshot) {
     return initialModel();
   }
-  return {
-    ...hydrate(model.snapshot),
-    notice: "已取消添加成员；预留保留，不会自动释放。",
-  };
+  return withSuccess(finishAddMember(model), model.addMemberMethod === "connect"
+      ? `已取消与 ${model.pairingPeer} 的本次连接，成员和地址已保留。`
+      : "已取消添加成员；预留保留，不会自动释放。");
 }
 
 /** Record the explicit entry choice (no default). */
@@ -572,8 +831,12 @@ export function selectReservation(model: Model, assigned: string): Model {
   if (!row) {
     return model;
   }
+  const receiptInput = row.state === "offered" ? model.reviews[invitationKey(row)] ?? "" : "";
   return {
     ...model,
+    screen: { kind: "add-member", step: receiptInput ? "review-receipt" : "reserve" },
+    receiptInput,
+    pairingPeer: assigned,
     reservationSelection: { kind: "existing", assigned },
     error: null,
   };
@@ -581,7 +844,7 @@ export function selectReservation(model: Model, assigned: string): Model {
 
 /** Explicit "new reservation" choice (never a silent fallback). */
 export function selectNewReservation(model: Model): Model {
-  return { ...model, reservationSelection: { kind: "new" }, error: null };
+  return { ...model, pairingPeer: null, requestedIp: "", reservationSelection: { kind: "new" }, error: null };
 }
 
 /** Advance to the step that waits for an engine credential event. */
@@ -618,8 +881,8 @@ export function enterJoinCredential(
 }
 
 /** Wait for the engine to generate the connection INVITE. */
-export function awaitInvite(model: Model): Model {
-  return { ...model, screen: { kind: "add-member", step: "await-invite" } };
+export function awaitInvite(model: Model, peer = model.pairingPeer): Model {
+  return { ...model, pairingPeer: peer, screen: { kind: "add-member", step: "await-invite" } };
 }
 
 /** The engine returned a one-time connection INVITE. */
@@ -636,7 +899,16 @@ export function enterConnectionInvite(
     screen: { kind: "add-member", step: "invite" },
     pairingPeer: peer,
     oneTimeInvite: invite,
+    inviteAutoCopy: invite,
   };
+}
+
+/** The UI attempted the INVITE clipboard write; drop the pending intent. */
+export function clearInviteAutoCopy(model: Model): Model {
+  if (model.inviteAutoCopy === null) {
+    return model;
+  }
+  return { ...model, inviteAutoCopy: null };
 }
 
 /** The inviter sent the INVITE and is waiting for the joiner's REPLY. */
@@ -645,21 +917,26 @@ export function inviteSent(model: Model): Model {
 }
 
 /** The joiner generated a one-time REPLY. */
-export function enterReply(model: Model, peer: string, reply: string): Model {
+export function enterReply(model: Model, peer: string, reply: string | null, crossedReply = false): Model {
   if (model.screen.kind !== "add-member") {
     return model;
   }
   return {
     ...model,
     screen: { kind: "add-member", step: "reply" },
+    crossedReply,
+    addMemberMethod: "paste_invite",
     pairingPeer: peer,
+    oneTimeInvite: null,
+    connectionInput: "",
+    pendingJoin: undefined,
     oneTimeReply: reply,
   };
 }
 
 /** The joiner sent the REPLY and waits without an application timeout. */
 export function replySent(model: Model): Model {
-  return { ...model, screen: { kind: "add-member", step: "await-confirmation" } };
+  return { ...model, crossedReply: false, oneTimeReply: null, screen: { kind: "add-member", step: "await-confirmation" } };
 }
 
 /** Open the advanced manual pairing escape hatch. */
@@ -698,7 +975,8 @@ export function markOneTimeLost(
   recoveryOverride: LostRecovery | null = null,
   force = false,
 ): Model {
-  const cleared = clearOneTime(model);
+  const cleared = clearOneTime({ ...model, paused: {}, pendingJoin: undefined, pendingPairing: undefined,
+    busy: model.pendingPairing ? false : model.busy });
   const step = model.screen.kind === "add-member" ? model.screen.step : null;
   if (!force && step === null) {
     return cleared;
@@ -726,8 +1004,8 @@ export function markOneTimeLost(
     lostRecovery:
       recoveryOverride ?? inferLostRecovery(model, step, model.addMemberMethod),
     receiptInput: "",
-    inviteInput: "",
-    replyInput: "",
+    connectionInput: "",
+    pendingJoin: undefined,
     manualPeer: "",
   };
 }
@@ -799,7 +1077,7 @@ export function lostRecoveryAction(model: Model): Action | null {
     case "cancel_reservation_reinvite":
       return action(
         "cancel-reservation-reinvite",
-        "取消预留并重新邀请",
+        "核对要撤销的邀请",
         running && peer !== null && !model.busy,
         peer === null
           ? "找不到要取消的预留地址"
@@ -840,12 +1118,13 @@ export function recoverAfterReload(model: Model, reason: string): Model {
     return model;
   }
   const peers = model.snapshot.engine.status?.peers ?? [];
-  const pairing = peers.find(
+  const active = peers.filter(
     (row) => row.state === "pairing" || row.state === "connecting",
   );
-  if (!pairing) {
+  if (active.length !== 1) {
     return model;
   }
+  const [pairing] = active;
   const rows = reservationCandidates(model);
   const owner = rows.find((row) => row.assigned === pairing.ip);
   let recovery: LostRecovery;
@@ -871,14 +1150,12 @@ export function pairingConnected(model: Model, peer: string): Model {
   if (!model.snapshot) {
     return model;
   }
-  return {
-    ...hydrate(model.snapshot),
-    notice: `与 ${peer} 配对成功，已连接。`,
-  };
+  return withSuccess(finishAddMember(model), `与 ${peer} 配对成功，已连接。`);
 }
 
 /** Payload of `engine-event`. */
 export interface EngineEventPayload {
+  instance_id?: string;
   seq: string;
   event: unknown;
 }
@@ -892,7 +1169,15 @@ export function applyEngineEvent(
   model: Model,
   payload: EngineEventPayload,
 ): Model {
-  let next = setEngineEventSeq(model, payload.seq);
+  const engine = model.snapshot?.engine;
+  if ((payload.instance_id !== undefined && payload.instance_id !== engine?.instance_id) ||
+      (model.lastDeliveredSeq && BigInt(payload.seq) <= BigInt(model.lastDeliveredSeq))) {
+    return model;
+  }
+  let next: Model = { ...model, lastDeliveredSeq: payload.seq };
+  if (!engine?.event_seq || BigInt(payload.seq) > BigInt(engine.event_seq)) {
+    next = setEngineEventSeq(next, payload.seq);
+  }
   const event = payload.event;
   if (!event || typeof event !== "object") {
     return next;
@@ -905,6 +1190,7 @@ export function applyEngineEvent(
     };
     if (
       next.screen.kind === "add-member" &&
+      next.screen.step === "await-credential" &&
       next.addMemberMethod === "invite" &&
       typeof credential.assigned === "string" &&
       typeof credential.credential === "string"
@@ -922,23 +1208,47 @@ export function applyEngineEvent(
       peer?: unknown;
       text?: unknown;
     };
+    if (prompt.kind === "reply" && typeof prompt.peer === "string" && typeof prompt.text === "string") {
+      const saved = next.paused[prompt.peer];
+      if (saved?.step === "reply" && !saved.oneTimeReply) {
+        next.paused = { ...next.paused, [prompt.peer]: { ...saved, oneTimeReply: prompt.text } };
+      }
+    }
     if (
       next.screen.kind === "add-member" &&
+      !["reserve", "await-receipt", "review-receipt", "join-credential"].includes(next.screen.step) &&
+      (!next.pairingPeer || next.pairingPeer === prompt.peer) &&
       typeof prompt.peer === "string" &&
       typeof prompt.text === "string"
     ) {
-      if (prompt.kind === "invite") {
+      if (prompt.kind === "invite" && ["await-invite", "invite"].includes(next.screen.step)) {
+        // A freshly generated (or refreshed) INVITE is shown and auto-copied
+        // in both the waiting and already-showing states; stale prompts in
+        // reply/other steps stay ignored (ticket 41).
         next = enterConnectionInvite(next, prompt.peer, prompt.text);
-      } else if (prompt.kind === "reply") {
-        next = enterReply(next, prompt.peer, prompt.text);
+      } else if (prompt.kind === "reply" && next.pendingJoin?.peer === prompt.peer && !next.pendingJoin.reply) {
+        next.pendingJoin = { peer: prompt.peer, reply: prompt.text };
+      } else if (prompt.kind === "reply" && next.screen.step === "reply" && !next.oneTimeReply) {
+        next.oneTimeReply = prompt.text;
       }
       // `comparison_code` is auto-confirmed and never shown.
     }
   }
   if ("PeerState" in record) {
     const state = record.PeerState as { peer?: unknown; state?: unknown };
+    if (typeof state.peer === "string" && ["connected", "failed", "idle"].includes(String(state.state))) {
+      next = forgetExchange(next, state.peer);
+    }
     if (typeof state.peer === "string" && state.state === "connected") {
       next = pairingConnected(next, state.peer);
+    } else if (state.state === "failed" && state.peer === next.pairingPeer &&
+        next.screen.kind === "add-member" &&
+        (next.addMemberMethod === "connect" ||
+          ["invite", "await-reply", "reply", "await-confirmation"].includes(next.screen.step))) {
+      const message = next.addMemberMethod === "connect"
+        ? `与 ${state.peer} 连接失败，成员和地址已保留，可在成员行重试。`
+        : `与 ${state.peer} 连接失败，可重新配对。`;
+      next = setNotice(finishAddMember(next), message);
     }
   }
   return next;
@@ -978,19 +1288,19 @@ export function updateLocalDisplayName(model: Model, value: string): Model {
 }
 
 export function updateCredential(model: Model, value: string): Model {
-  return { ...model, credential: value };
+  return { ...model, credential: value, preview: null, error: null };
+}
+
+export function acceptPreview(model: Model, text: string, preview: JoinPreview): Model {
+  if (model.screen.kind !== "wizard" || model.screen.step !== "join" || model.credential !== text) return model;
+  return { ...model, preview };
 }
 
 export function setReceiptInput(model: Model, value: string): Model {
-  return { ...model, receiptInput: value };
-}
-
-export function setInviteInput(model: Model, value: string): Model {
-  return { ...model, inviteInput: value };
-}
-
-export function setReplyInput(model: Model, value: string): Model {
-  return { ...model, replyInput: value };
+  const row = selectedReservation(model);
+  const reviews = { ...model.reviews };
+  if (row?.state === "offered") reviews[invitationKey(row)] = value.trim();
+  return { ...model, receiptInput: value, reviews, error: null };
 }
 
 export function setManualPeer(model: Model, value: string): Model {
@@ -998,7 +1308,7 @@ export function setManualPeer(model: Model, value: string): Model {
 }
 
 export function setNotice(model: Model, notice: string | null): Model {
-  return { ...model, notice };
+  return { ...model, notice, successToken: undefined };
 }
 
 export function setDisconnectConfirmPeer(
@@ -1023,20 +1333,113 @@ export function clearLostState(model: Model): Model {
 }
 
 /** Enter the one-time receipt step after the config has been written. */
-export function receiptStep(model: Model, receipt: string): Model {
-  return { ...model, screen: { kind: "wizard", step: "receipt" }, receipt, busy: false };
+export function receiptStep(model: Model, receipt: string | null): Model {
+  return { ...model, screen: { kind: "wizard", step: "receipt" }, receipt, credential: "", preview: null, busy: false };
 }
 
-/** Leave the receipt step for the configured console, discarding the text. */
-export function finishReceipt(_model: Model, snapshot: AppSnapshot): Model {
-  return hydrate(snapshot);
+export async function copyJoinReceipt(
+  model: Model,
+  write: (text: string) => Promise<void>,
+  commit: (update: (current: Model) => Model) => void,
+): Promise<void> {
+  if (!model.receipt) return;
+  try {
+    await write(model.receipt);
+  } catch {
+    commit(current => current.receipt === model.receipt
+      ? setNotice(current, "无法写入剪贴板，请查看回执并手动复制，或重试。") : current);
+    return;
+  }
+  showSuccess("已复制回执，请交给邀请方。", commit, model.receipt);
+}
+
+export function withSuccess(model: Model, notice: string): Model {
+  return { ...model, notice, successToken: Symbol() };
+}
+
+export function expireSuccess(token: symbol, commit: (update: (current: Model) => Model) => void): void {
+  setTimeout(() => commit(current => current.successToken === token
+    ? setNotice(current, null) : current), 3000);
+}
+
+export function showSuccess(
+  message: string,
+  commit: (update: (current: Model) => Model) => void,
+  receipt?: string,
+): void {
+  const token = Symbol();
+  commit(current => !receipt || current.receipt === receipt
+    ? { ...current, successToken: token, notice: message } : current);
+  expireSuccess(token, commit);
+}
+
+export function finishReceipt(model: Model, snapshot: AppSnapshot): Model {
+  return finishAddMember(model, snapshot);
 }
 
 export function openEdit(model: Model): Model {
+  const identities = networkIdentities(model.snapshot);
+  const first = identities[0] ?? null;
   return {
     ...model,
     screen: { kind: "edit" },
+    networkName: model.snapshot?.config?.network_name ?? "",
+    personalNote: model.snapshot?.personal_note ?? "",
     localDisplayName: model.snapshot?.local_display_name ?? "",
+    identityId: first?.id ?? null,
+    identityNetworkName: first?.name ?? "",
+    identityDeviceName: first?.creator_device ?? "",
+    error: null,
+  };
+}
+
+/** The selected version-2 network identity record, if any. */
+export function selectedNetworkIdentity(model: Model): NetworkIdentitySummary | null {
+  if (!model.identityId) return null;
+  return networkIdentities(model.snapshot).find(identity => identity.id === model.identityId) ?? null;
+}
+
+/** Select one identity record into the settings editor. */
+export function selectNetworkIdentity(model: Model, id: string): Model {
+  const identity = networkIdentities(model.snapshot).find(record => record.id === id);
+  if (!identity) return model;
+  return {
+    ...model,
+    identityId: identity.id,
+    identityNetworkName: identity.name,
+    identityDeviceName: identity.creator_device,
+    error: null,
+  };
+}
+
+export function updateIdentityNetworkName(model: Model, value: string): Model {
+  return { ...model, identityNetworkName: value };
+}
+
+export function updateIdentityDeviceName(model: Model, value: string): Model {
+  return { ...model, identityDeviceName: value };
+}
+
+/** Validation issue for saving the selected identity's names (ticket 14). */
+export function identityDraftIssue(model: Model): string | null {
+  if (!model.identityId) return "请先选择或创建网络身份";
+  return networkNameIssue(model.identityNetworkName) ?? networkIdentityDeviceIssue(model.identityDeviceName);
+}
+
+/** Merge a created/renamed identity summary into the snapshot and editor. */
+export function applyNetworkIdentity(model: Model, identity: NetworkIdentitySummary): Model {
+  const snapshot = model.snapshot;
+  if (!snapshot) return model;
+  const existing = networkIdentities(snapshot);
+  const networks = existing.some(record => record.id === identity.id)
+    ? existing.map(record => record.id === identity.id ? identity : record)
+    : [...existing, identity];
+  return {
+    ...model,
+    snapshot: { ...snapshot, networks, networks_error: null },
+    identityId: identity.id,
+    identityNetworkName: identity.name,
+    identityDeviceName: identity.creator_device,
     error: null,
   };
 }
@@ -1054,11 +1457,27 @@ export function setDeleteConfirmed(model: Model, confirmed: boolean): Model {
   return { ...model, deleteConfirmed: confirmed };
 }
 
+function updatedDiagnostics(data: Diagnostics | null, engine: EngineView): Diagnostics | null {
+  if (!data) return null;
+  const same = data.engine.instance_id === engine.instance_id;
+  return { ...data, engine, engine_log_tail: same ? data.engine_log_tail : null };
+}
+
 export function toggleDiagnostics(model: Model): Model {
-  return { ...model, diagnosticsOpen: !model.diagnosticsOpen };
+  return {
+    ...model,
+    diagnosticsOpen: !model.diagnosticsOpen,
+    diagnostics: model.diagnosticsOpen ? null : model.diagnostics,
+  };
 }
 
 export function setDiagnostics(model: Model, diagnostics: Diagnostics): Model {
+  const current = model.snapshot?.engine;
+  if (current && (current.instance_id !== diagnostics.engine.instance_id ||
+      current.phase !== diagnostics.engine.phase ||
+      BigInt(current.event_seq ?? 0) > BigInt(diagnostics.engine.event_seq ?? 0))) {
+    return { ...model, diagnostics: updatedDiagnostics(diagnostics, current) };
+  }
   return { ...model, diagnostics };
 }
 
@@ -1066,7 +1485,25 @@ export function setBusy(model: Model, busy: boolean): Model {
   return { ...model, busy };
 }
 
+function connectionFailure(peer: string, error: UiError | null, canRetry: boolean): string {
+  const reason = error?.code === "transport.no_direct_path"
+    ? "无法建立直连，不会通过中继转发。请检查双方网络和防火墙。"
+    : `${error?.message_zh ?? "连接失败"}。`;
+  const retry = canRetry ? "可用原地址重试。" : "";
+  return `${peer}：${reason}已保存的成员和地址保留。${retry}`;
+}
+
 export function setError(model: Model, error: UiError | null): Model {
+  const target = model.pairingPeer;
+  if (target && error?.code === "transport.no_direct_path") {
+    error = { ...error, message_zh: connectionFailure(target, error, true), detail: null };
+  } else if (target && error && ["pairing.invalid_text", "pairing.peer_mismatch", "pairing.code_mismatch"].includes(error.code)) {
+    error = {
+      ...error,
+      message_zh: `${target}：${error.message_zh}。已保存的成员和地址保留，请核对对象后重新粘贴。`,
+      detail: null,
+    };
+  }
   return { ...model, error };
 }
 
@@ -1120,6 +1557,25 @@ export function displayNameIssue(value: string): string | null {
   return null;
 }
 
+/**
+ * Required creator-device name for a version-2 network identity (ticket 14).
+ * Unlike the optional local display name, an identity record always carries a
+ * non-empty device name, so empty input is rejected.
+ */
+export function networkIdentityDeviceIssue(value: string): string | null {
+  const text = value.trim();
+  if (text === "") {
+    return "设备名不能为空";
+  }
+  if ([...text].length > MAX_NETWORK_NAME_CHARS) {
+    return "设备名最多 64 个字符";
+  }
+  if (CONTROL_CHARS.test(text)) {
+    return "设备名不能包含控制字符";
+  }
+  return null;
+}
+
 export function joinCredentialIssue(value: string): string | null {
   const text = value.trim();
   if (text === "") {
@@ -1127,6 +1583,9 @@ export function joinCredentialIssue(value: string): string | null {
   }
   const prefix = "p2pjoin1:";
   if (!text.startsWith(prefix)) {
+    if (text.startsWith("p2pack1:")) return "这是加入回执，应交给邀请方。请向对方索取入网凭证。";
+    const hint = connectionHint(text);
+    if (hint) return `这是连接${hint.kind === "invite" ? "邀请" : "应答"}，请先向邀请方索取入网凭证。`;
     return "入网凭证必须以 p2pjoin1: 开头";
   }
   const body = text.slice(prefix.length).replace(/=+$/, "");
@@ -1158,12 +1617,53 @@ function base64BodyIssue(text: string, prefix: string, label: string): string | 
 
 /** `p2pack1:` receipt pasted by the inviter. */
 export function receiptIssue(value: string): string | null {
+  if (value.trim().startsWith("p2pjoin1:")) return "这是入网凭证，请对方确认加入后发回回执。";
+  const hint = connectionHint(value);
+  if (hint) return `这是连接${hint.kind === "invite" ? "邀请" : "应答"}，请粘贴对方的加入回执。`;
   return base64BodyIssue(value.trim(), "p2pack1:", "回执");
 }
 
 /** Connection-stage `p2pnet1:` INVITE or REPLY. */
 export function connectionInviteIssue(value: string): string | null {
   return base64BodyIssue(value.trim(), "p2pnet1:", "连接邀请文本");
+}
+
+export function connectionHint(value: string) {
+  const text = value.trim();
+  if (connectionInviteIssue(text)) return null;
+  try {
+    const { sdk, ip } = JSON.parse(atob(text.slice("p2pnet1:".length)));
+    if (typeof sdk !== "string" || !/^P2PR-(INV|REP)2-[\w-]+$/.test(sdk)) return null;
+    const peer = typeof ip === "number" ? `10.77.0.${ip}`
+      : typeof ip === "string" && ip.startsWith(".") ? `10.77.0${ip}` : ip;
+    if (typeof peer !== "string" || peerAddressIssue(peer)) return null;
+    return { peer, kind: sdk.startsWith("P2PR-INV2-") ? "invite" : "reply" };
+  } catch {
+    return null;
+  }
+}
+
+export function waitingForReply(model: Model, peer: string): boolean {
+  return model.paused[peer]?.step === "invite" || (!!model.oneTimeInvite && peer === model.pairingPeer) ||
+    peerRows(model).some(row => row.ip === peer && row.state === "pairing") ||
+    reservationCandidates(model).some(row => row.assigned === peer && row.session === "pairing");
+}
+
+export function connectionInputIssue(model: Model): string | null {
+  const value = model.connectionInput.trim();
+  if (value.startsWith("p2pjoin1:")) return "这是入网凭证，已有成员无需重新加入。";
+  if (value.startsWith("p2pack1:")) return "这是加入回执，请在邀请管理中核对。";
+  const hint = connectionHint(value);
+  if (!hint) return "请粘贴完整的连接邀请或应答。";
+  if (hint.peer === model.snapshot?.config?.virtual_ip) return "这是本机的文本，请粘贴对方发来的文本。";
+  if (model.pairingPeer && hint.peer !== model.pairingPeer) return `文本来自 ${hint.peer}，请粘贴 ${model.pairingPeer} 的文本。`;
+  const saved = model.paused[hint.peer];
+  if (model.crossedReply || saved?.crossedReply) {
+    return hint.kind === "reply" ? null : "已接受对方邀请，请粘贴对方的连接应答。";
+  }
+  if (saved && saved.step !== "invite") return "已接受邀请或提交应答，请继续原连接。";
+  if (hint.kind === "reply" && !waitingForReply(model, hint.peer)) return `找不到等待 ${hint.peer} 应答的连接。`;
+  return null;
 }
 
 /** Manual pairing address must be a 10.77.0.x host address. */
@@ -1173,7 +1673,7 @@ export function peerAddressIssue(value: string): string | null {
     return "请输入成员地址";
   }
   if (!/^10\.77\.0\.(?:[1-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-4])$/.test(text)) {
-    return "请输入 10.77.0.2–10.77.0.254 之间的地址";
+    return "请输入 10.77.0.1–10.77.0.254 之间的地址";
   }
   return null;
 }
@@ -1198,21 +1698,77 @@ export function peerStateLabel(state: SessionState): string {
   }
 }
 
+export function interruptionResult(
+  model: Model,
+  origin: EngineView,
+  peer: string | null,
+  view: EngineView | null,
+): Model {
+  const current = model.snapshot?.engine;
+  if (!current || current.instance_id !== origin.instance_id ||
+      (view?.instance_id && view.instance_id !== origin.instance_id) ||
+      (current.phase === "stopping" && (peer || view?.phase === "running")) ||
+      !["running", "stopping"].includes(current.phase)) return model;
+  const next = view ? applyEngineView(model, view) : model;
+  if (view && view.phase !== "running") return next;
+  if (view && peer) {
+    if (next === model && model.pairingPeer !== peer) return model;
+    const latest = next.snapshot?.engine ?? current;
+    const row = latest.status?.peers.find(row => row.ip === peer);
+    if (row?.actions.includes("disconnect")) return checkResult(model, latest, { peer });
+    if (latest.status && !row?.actions.includes("cancel_pairing")) {
+      const result = next.screen.kind === "add-member" && next.pairingPeer === peer
+        ? finishAddMember(next) : next;
+      return withSuccess(forgetExchange(result, peer), `${peer}：已取消本次连接，成员和地址预留保留。`);
+    }
+  }
+  return setError(setNotice(next, null), {
+    code: "gui.unconfirmed", category: "engine", check: { peer },
+    message_zh: `${peer ? `${peer}：取消连接` : "停止网络"}结果未确认。已保存记录保留，请核对当前状态。`,
+  });
+}
+
+export function checkResult(model: Model, view: EngineView, check?: UiError["check"]): Model {
+  if (view.instance_id && view.instance_id !== model.snapshot?.engine.instance_id) return model;
+  const next = applyEngineView(model, view);
+  if (next === model || !check || view.phase !== "running") return next;
+  const peer = check.peer;
+  const row = view.status?.peers.find(row => row.ip === peer);
+  const state = row ? peerStateLabel(row.state) : "未找到活动连接";
+  const message = peer
+    ? `${peer}：当前${state}。${row?.state === "connected" ? "如需结束连接，请选择断开。" : ""}`
+    : "网络仍在运行，可重新停止。";
+  const checked = peer && next.pairingPeer === peer && !row?.actions.includes("cancel_pairing")
+    ? finishAddMember(next) : next;
+  return setNotice(setError(checked, null), message);
+}
+
+export function memberFailure(row: PeerRow): string | null {
+  return row.state === "failed"
+    ? connectionFailure(row.ip, row.last_failure, row.actions.includes("reprime")) : null;
+}
+
 /** Running-console title derived from the session overview. */
 export function overviewText(status: EngineStatusSummary): string {
   switch (status.overview) {
     case "no_members":
-      return "运行中 · 无成员";
+      return status.peers.length ? "运行中 · 暂无连接" : "运行中 · 暂无成员";
     case "connecting":
-      return "运行中 · 正在配对/连接";
+      return status.peers.some(peer => peer.state === "pairing")
+        ? "运行中 · 等待回应，可继续等待或取消本次连接"
+        : "运行中 · 正在连接";
     case "connected":
       return `运行中 · 已连接 ${status.peer_connected}/${status.peer_total}`;
     case "partial_reconnect":
-      return `运行中 · 已连接 ${status.peer_connected}/${status.peer_total}（部分成员重连/失败）`;
+      return `运行中 · 已连接 ${status.peer_connected}/${status.peer_total} · ${
+        status.peers.some(peer => peer.state === "failed") ? "部分成员连接失败"
+          : status.peers.some(peer => peer.state === "reconnecting") ? "部分成员重连中" : "部分成员已离开"}`;
     case "reconnecting":
-      return "运行中 · 成员重连中";
+      return status.peers.every(peer => peer.state === "reconnecting")
+        ? "运行中 · 全部成员重连中" : "运行中 · 部分成员重连中";
     case "members_failed":
-      return "运行中 · 成员失败/离线";
+      return status.peers.some(peer => peer.state === "failed")
+        ? "运行中 · 暂无连接，成员连接失败" : "运行中 · 暂无连接";
   }
 }
 
@@ -1241,6 +1797,11 @@ function addMemberPrimary(model: Model): Action {
         );
       }
       if (model.reservationSelection.kind === "new") {
+        const ip = model.requestedIp.trim();
+        const { first, occupied } = reservationRange(model);
+        if (ip && (peerAddressIssue(ip) || Number(ip.split(".")[3]) < first || occupied.has(ip))) {
+          return action("reserve-new", "新建预留", false, `地址越界、已占用或已预留，请改选 10.77.0.${first}–254 的可用地址`);
+        }
         const available = engineRunning(model) || offlineReserveAvailable(model);
         return action(
           "reserve-new",
@@ -1256,9 +1817,12 @@ function addMemberPrimary(model: Model): Action {
         return action("none", "继续", false, "所选预留已释放或不可用");
       }
       if (row.state === "acknowledged") {
+        if (row.session === "pairing" || row.session === "connecting") {
+          return action("cancel-invitation-attempt", "取消本次连接", engineRunning(model) && !model.busy, busyReason);
+        }
         return action(
           "create-connection-invite",
-          "生成连接邀请",
+          "立即发连接邀请",
           engineRunning(model) && !model.busy,
           engineRunning(model)
             ? busyReason
@@ -1279,19 +1843,14 @@ function addMemberPrimary(model: Model): Action {
     case "await-credential":
       return action("none", "等待引擎生成凭证…", false, "请稍候");
     case "join-credential":
-      return action(
-        "credential-sent",
-        "我已发送凭证，等待回执",
-        !model.busy,
-        busyReason,
-      );
+    case "review-receipt":
     case "await-receipt": {
       const issue = receiptIssue(model.receiptInput);
       const ackAvailable =
         engineRunning(model) || offlineReserveAvailable(model);
       return action(
-        "ack-receipt",
-        "确认回执",
+        "review-receipt",
+        "核对回执",
         issue === null && ackAvailable && !model.busy,
         issue ?? (!ackAvailable
           ? (offlineReserveReason(model) ?? "请先启动网络（引擎）")
@@ -1300,44 +1859,19 @@ function addMemberPrimary(model: Model): Action {
     }
     case "await-invite":
       return action("none", "正在生成连接邀请…", false, "请稍候");
-    case "invite":
-      return action(
-        "invite-sent",
-        "我已发送邀请，等待 REPLY",
-        !model.busy,
-        busyReason,
-      );
-    case "await-reply": {
-      const issue = connectionInviteIssue(model.replyInput);
-      return action(
-        "submit-reply",
-        "提交 REPLY",
-        issue === null && engineRunning(model) && !model.busy,
-        issue ??
-          (engineRunning(model)
-            ? busyReason
-            : "提交 REPLY 需要引擎运行；请先启动网络"),
-      );
-    }
-    case "paste-invite": {
-      const issue = connectionInviteIssue(model.inviteInput);
-      return action(
-        "generate-reply",
-        "生成 REPLY",
-        issue === null && engineRunning(model) && !model.busy,
-        issue ??
-          (engineRunning(model)
-            ? busyReason
-            : "生成 REPLY 需要引擎运行；请先启动网络"),
-      );
-    }
     case "reply":
-      return action(
-        "reply-sent",
-        "我已发送 REPLY，等待确认",
-        !model.busy,
-        busyReason,
-      );
+    case "invite":
+    case "await-reply":
+    case "paste-invite": {
+      if (step === "reply" && !model.crossedReply) return action("none", "等待对方提交应答…", false, "无应用层超时；可取消");
+      const hint = connectionHint(model.connectionInput);
+      const reply = step === "reply" || (hint ? hint.kind === "reply" : step === "await-reply");
+      const issue = connectionInputIssue(model);
+      return action(reply ? "submit-reply" : "generate-reply",
+        reply ? "提交应答并连接" : "接受对方邀请",
+        !issue && engineRunning(model) && !model.busy,
+        issue ?? (engineRunning(model) ? busyReason : "请先启动网络"));
+    }
     case "await-confirmation":
       return action("none", "等待对方确认…", false, "无应用层超时；可取消");
     case "manual": {
@@ -1420,14 +1954,9 @@ export function primaryAction(model: Model): Action {
         "正在与引擎对账；完成前禁用所有操作",
       );
     case "stopping":
-      return action(
-        "none",
-        "停止中…",
-        false,
-        model.snapshot?.engine.stop_timeout
-          ? "引擎未退出，可能仍在清理"
-          : "正在清理虚拟网卡与路由",
-      );
+      return model.snapshot?.engine.stop_timeout
+        ? action("check-engine", "核对停止结果", !model.busy, "引擎未退出，停止结果未确认；已保存配置保留。")
+        : action("none", "停止中…", false, "正在清理虚拟网卡与路由");
     case "config-invalid":
       return action(
         "open-delete",
@@ -1452,7 +1981,8 @@ export function primaryAction(model: Model): Action {
         case "create": {
           const issue =
             networkNameIssue(model.networkName) ??
-            displayNameIssue(model.localDisplayName);
+            displayNameIssue(model.localDisplayName) ??
+            (model.creatorIp.trim() ? peerAddressIssue(model.creatorIp) : null);
           return action(
             "complete-create",
             "完成配置",
@@ -1461,18 +1991,19 @@ export function primaryAction(model: Model): Action {
           );
         }
         case "join": {
-          const issue = joinCredentialIssue(model.credential);
+          const issue = joinCredentialIssue(model.credential) ?? displayNameIssue(model.localDisplayName) ??
+            (model.preview ? null : "请先核对有效的入网凭证");
           return action(
             "complete-join",
-            "完成配置",
+            "确认加入",
             issue === null && !model.busy,
             issue ?? (model.busy ? "正在写入配置" : null),
           );
         }
         case "receipt":
           return action(
-            "finish-receipt",
-            "我已记录回执",
+            "invite-after-save",
+            "启动并进入邀请",
             !model.busy,
             model.busy ? "正在处理" : null,
           );
@@ -1481,7 +2012,11 @@ export function primaryAction(model: Model): Action {
     case "add-member":
       return addMemberPrimary(model);
     case "edit": {
-      const issue = displayNameIssue(model.localDisplayName);
+      const config = model.snapshot?.config;
+      const issue = displayNameIssue(model.localDisplayName) ?? networkNameIssue(model.networkName) ??
+        (config?.role !== "creator" && model.networkName !== config?.network_name ? "只有本机创建的网络可改名" : null) ??
+        (CONTROL_CHARS.test(model.personalNote) || Array.from(model.personalNote).length > 256
+          ? "个人备注最多 256 个字符，不能包含控制字符" : null);
       return action(
         "save-edit",
         "保存",
@@ -1511,7 +2046,8 @@ export function secondaryActions(model: Model): Action[] {
     case "data-dir":
       return [action("quit-app", "退出", enabled, null)];
     case "unconfigured":
-      return [action("toggle-diagnostics", "诊断", enabled, null)];
+      return [action("change-directory", "更改数据目录", enabled, null),
+        action("toggle-diagnostics", "诊断", enabled, null)];
     case "configured":
       return [
         ...(offlineReserveAvailable(model)
@@ -1524,7 +2060,7 @@ export function secondaryActions(model: Model): Action[] {
               ),
             ]
           : []),
-        action("open-edit", "修改配置", enabled, null),
+        action("open-edit", "网络设置", enabled, null),
         action("open-delete", "删除配置", enabled, null),
         action("toggle-diagnostics", "诊断", enabled, null),
       ];
@@ -1557,20 +2093,35 @@ export function secondaryActions(model: Model): Action[] {
       ];
     case "engine-error":
       return [
-        action("start-network", "重启引擎（再次 UAC）", !model.busy, null),
+        model.snapshot?.engine.engine_pid != null
+          ? action("check-engine", "核对引擎是否退出", enabled, null)
+          : action("start-network", "恢复引擎（需管理员授权）", enabled, null),
         action("quit-app", "退出", !model.busy, null),
         action("toggle-diagnostics", "诊断", true, null),
       ];
     case "config-invalid":
       return [action("toggle-diagnostics", "诊断", enabled, null)];
     case "wizard":
-      return [action("cancel-wizard", "取消", enabled, null)];
+      if (model.screen.step === "receipt") {
+        return [action("finish-receipt", "稍后再说", enabled, null)];
+      }
+      return [action("cancel-wizard", "返回", enabled, null)];
     case "add-member": {
       const step = model.screen.step;
+      const connecting = ["await-invite", "invite", "await-reply", "paste-invite", "reply", "await-confirmation"].includes(step);
+      const stop = engineRunning(model) && (connecting || step === "await-credential" || model.pendingPairing)
+        ? [action("stop-network", "停止网络", enabled || !!model.pendingPairing, null)] : [];
+      if (step === "review-receipt" || step === "await-receipt" || step === "join-credential" || step === "reserve") {
+        return [
+          ...(step === "reserve" && !model.reservationSelection ? [] : [action("invitation-manager", "返回", enabled, null)]),
+          action("finish-add-member", "稍后继续", enabled, null),
+          ...stop,
+        ];
+      }
       const cancel = action(
         "cancel-add-member",
-        step === "await-confirmation" ? "取消等待" : "取消",
-        enabled,
+        connecting ? "取消本次连接" : "取消",
+        enabled || (connecting && !!model.pendingPairing && !!model.pairingPeer),
         null,
       );
       if (step === "lost") {
@@ -1585,7 +2136,10 @@ export function secondaryActions(model: Model): Action[] {
       if (step === "manual") {
         return [action("back-to-method", "返回上一步", enabled, null), cancel];
       }
-      return [cancel];
+      if (connecting) {
+        return [action("finish-add-member", "稍后继续", enabled, null), cancel, ...stop];
+      }
+      return [cancel, ...stop];
     }
     case "edit":
       return [action("cancel-edit", "取消", enabled, null)];
@@ -1603,8 +2157,7 @@ export function wizardDirty(model: Model): boolean {
       model.oneTimeInvite !== null ||
       model.oneTimeReply !== null ||
       model.receiptInput.trim() !== "" ||
-      model.inviteInput.trim() !== "" ||
-      model.replyInput.trim() !== "" ||
+      model.connectionInput.trim() !== "" ||
       model.manualPeer.trim() !== ""
     );
   }

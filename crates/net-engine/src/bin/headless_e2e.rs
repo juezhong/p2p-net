@@ -357,6 +357,9 @@ mod windows_impl {
             .send_command(&Command::ReserveAck { receipt })
             .await?;
         println!("[harness] online reserve ack accepted");
+        client
+            .send_command(&Command::CancelPairing { peer: assigned })
+            .await?;
         Ok(Some(assigned))
     }
 

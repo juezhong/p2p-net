@@ -161,6 +161,30 @@ pub struct ConfigFile {
     /// `[log]` section; may be absent.
     #[serde(default)]
     pub log: Option<LogSection>,
+    #[serde(default, skip_serializing_if = "LocalSettings::is_empty")]
+    pub local: LocalSettings,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSettings {
+    pub created_here: Option<bool>,
+    pub personal_note: String,
+}
+
+impl LocalSettings {
+    fn is_empty(&self) -> bool {
+        self.created_here.is_none() && self.personal_note.is_empty()
+    }
+}
+
+pub fn allows_initial_allocation(config: &NetworkConfig, created_here: Option<bool>) -> bool {
+    config.peers.is_empty()
+        && match created_here {
+            Some(true) => crate::address::is_host_address(config.virtual_ip),
+            Some(false) => false,
+            None => crate::address::last_octet(config.virtual_ip) == Some(1),
+        }
 }
 
 /// `[network]` section.
@@ -225,6 +249,7 @@ impl From<NetworkConfig> for ConfigFile {
                 })
                 .collect(),
             log: None,
+            local: LocalSettings::default(),
         }
     }
 }

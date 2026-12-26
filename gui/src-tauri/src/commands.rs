@@ -10,12 +10,12 @@ use std::sync::Arc;
 use net_core::config::VirtualIp;
 use net_core::embedded::CommandResult;
 use net_core::error::UiError;
-use p2p_net_gui_core::app::{AppSnapshot, DataDirCheck, Diagnostics, JoinOutcome};
+use p2p_net_gui_core::app::{AppSnapshot, DataDirCheck, Diagnostics, JoinOutcome, JoinPreview};
 use p2p_net_gui_core::diagnostics::ExportReport;
 use p2p_net_gui_core::engine::{EnginePhase, EngineView};
+use p2p_net_gui_core::network_identity::NetworkSummary;
 use p2p_net_gui_core::pairing::{
-    is_retryable_reply_error, parse_reserve_mode, validate_receipt_for_reservation, PairingBackend,
-    PairingService,
+    is_retryable_reply_error, parse_reserve_mode, validate_receipt_for_reservation, PairingService,
 };
 use serde::Serialize;
 use tauri::{AppHandle, State};
@@ -97,9 +97,7 @@ fn parse_peer(peer: &str) -> Result<VirtualIp, UiError> {
 }
 
 fn pairing(state: &AppState) -> PairingService {
-    let runtime: Arc<EngineRuntime> = Arc::clone(state.engine());
-    let backend: Arc<dyn PairingBackend> = runtime;
-    PairingService::new(backend)
+    state.engine().pairing_service()
 }
 
 async fn local_virtual_ip(state: &AppState) -> Result<VirtualIp, UiError> {
@@ -198,18 +196,36 @@ pub async fn confirm_data_dir(
     path: String,
 ) -> Result<AppSnapshot, UiError> {
     let service = state.engine().service();
+    require_stopped(state.inner())?;
     run_blocking(move || service.confirm_data_dir(&path)).await?
 }
 
-/// Create the initial `.1` configuration.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn create_network(
     state: State<'_, AppState>,
     network_name: String,
     display_name: String,
+    address: Option<String>,
 ) -> Result<AppSnapshot, UiError> {
     let service = state.engine().service();
-    run_blocking(move || service.create_network(&network_name, &display_name)).await?
+    require_stopped(state.inner())?;
+    run_blocking(move || {
+        service.create_network_at(
+            &network_name,
+            &display_name,
+            address.as_deref().unwrap_or_default(),
+        )
+    })
+    .await?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn preview_join(
+    state: State<'_, AppState>,
+    credential: String,
+) -> Result<JoinPreview, UiError> {
+    let service = state.engine().service();
+    run_blocking(move || service.preview_join(&credential)).await?
 }
 
 /// Join with a `p2pjoin1:` credential; the receipt is returned once.
@@ -220,7 +236,21 @@ pub async fn join_network(
     display_name: String,
 ) -> Result<JoinOutcome, UiError> {
     let service = state.engine().service();
+    require_stopped(state.inner())?;
     run_blocking(move || service.join_network(&credential, &display_name)).await?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_settings(
+    state: State<'_, AppState>,
+    network_name: String,
+    display_name: String,
+    personal_note: String,
+) -> Result<AppSnapshot, UiError> {
+    require_stopped(state.inner())?;
+    let service = state.engine().service();
+    run_blocking(move || service.save_settings(&network_name, &display_name, &personal_note))
+        .await?
 }
 
 /// Set or clear the GUI-local display name.
@@ -231,6 +261,38 @@ pub async fn set_local_display_name(
 ) -> Result<AppSnapshot, UiError> {
     let service = state.engine().service();
     run_blocking(move || service.set_local_display_name(&name)).await?
+}
+
+/// Create a version-2 network identity (ticket 14). Independent of the legacy
+/// `config.toml` flow; does not require the engine to be stopped.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn create_network_identity(
+    state: State<'_, AppState>,
+) -> Result<NetworkSummary, UiError> {
+    let service = state.engine().service();
+    run_blocking(move || service.create_network_identity()).await?
+}
+
+/// Rename a version-2 network identity's network name and creator device name.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn rename_network_identity(
+    state: State<'_, AppState>,
+    network_id: String,
+    network_name: String,
+    device_name: String,
+) -> Result<NetworkSummary, UiError> {
+    let service = state.engine().service();
+    run_blocking(move || service.rename_network_identity(&network_id, &network_name, &device_name))
+        .await?
+}
+
+/// Enumerate every version-2 network identity.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_network_identities(
+    state: State<'_, AppState>,
+) -> Result<Vec<NetworkSummary>, UiError> {
+    let service = state.engine().service();
+    run_blocking(move || service.list_network_identities()).await?
 }
 
 /// Delete `config.toml` (caller has already confirmed).
@@ -285,6 +347,16 @@ pub async fn clear_reservations(state: State<'_, AppState>) -> Result<AppSnapsho
     run_blocking(move || service.clear_reservations()).await?
 }
 
+/// Reset a persisted WebView clipboard-read denial so pasting can recover
+/// without a reinstall (ticket 040). On Windows this clears the WebView2
+/// profile permission data; elsewhere it reports `unsupported`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reset_clipboard_permission(
+    app: AppHandle,
+) -> Result<p2p_net_gui_core::permission_policy::ClipboardResetOutcome, UiError> {
+    run_blocking(move || crate::clipboard_permission::reset_clipboard_permission(&app)).await?
+}
+
 /// Start the engine: pre-UAC preflight → UAC → hello → running.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn start_network(
@@ -330,7 +402,7 @@ pub async fn refresh_engine_status(
 /// Config-stage reservation for the inviter (`bare` or explicit `new`).
 ///
 /// A running engine owns allocation. With the engine stopped, only the initial
-/// `.1` with no peers may write `reservations.toml` offline (no UAC); every
+/// creator with no peers may write `reservations.toml` offline (no UAC); every
 /// other node is refused with an actionable reason.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn reserve_member(
@@ -362,6 +434,17 @@ pub async fn reserve_member(
         }
         _ => Err(engine_busy()),
     }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn review_member_receipt(
+    state: State<'_, AppState>,
+    receipt: String,
+    reservation: String,
+) -> Result<String, UiError> {
+    let peer = parse_peer(&reservation)?;
+    let service = state.engine().service();
+    run_blocking(move || service.review_receipt(&receipt, peer)).await?
 }
 
 /// Acknowledge a `p2pack1:` receipt for the explicitly selected reservation.
@@ -460,9 +543,18 @@ pub async fn cancel_member_reservation(
     app: AppHandle,
     state: State<'_, AppState>,
     peer: String,
+    epoch: String,
 ) -> Result<PairingCommandResponse, UiError> {
     let peer = parse_peer(&peer)?;
-    let result = pairing(state.inner()).cancel_reservation(peer).await;
+    let epoch = epoch.parse().map_err(|_| {
+        UiError::new(
+            "pairing.invalid_epoch",
+            "pairing",
+            "请刷新并重新选择要撤销的邀请",
+            None,
+        )
+    })?;
+    let result = pairing(state.inner()).cancel_reservation(peer, epoch).await;
     finish_pairing(&app, state.inner(), result).await
 }
 
